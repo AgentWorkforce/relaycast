@@ -773,7 +773,11 @@ export async function mintDirectReceiverToken(db: Db, workspaceId: string, agent
     .set({ receiverTokenHash: await sha256Hex(token) })
     .where(and(eq(nodes.workspaceId, workspaceId), eq(nodes.id, directNodeIdForAgent(agentId)), eq(nodes.role, 'direct')))
     .returning({ id: nodes.id, name: nodes.name });
-  return node ? { node_id: node.id, node_name: node.name, token } : null;
+  if (!node) return null;
+  // The hosted socket owner can otherwise coalesce an already accepted beat
+  // without reading the updated credential. Drop its cached heartbeat receipt.
+  await invalidateDirectPresence(db, workspaceId, [agentId]);
+  return { node_id: node.id, node_name: node.name, token };
 }
 
 export async function getNodeByReceiverTokenHash(db: Db, tokenHash: string) {
