@@ -108,6 +108,7 @@ function snapshot(handle: SqliteDbHandle) {
           rotation_idempotency_key_hash: _rotationIdempotencyKeyHash,
           rotation_request_digest: _rotationRequestDigest,
           liveness_revision: _livenessRevision,
+          receiver_token_hash: _receiverTokenHash,
           ...existing
         } = row as Record<string, unknown>;
         return JSON.stringify(existing);
@@ -248,7 +249,8 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
             .replace(', previous_token_expires_at INTEGER DEFAULT NULL', '')
             .replace(', rotation_idempotency_key_hash TEXT DEFAULT NULL', '')
             .replace(', rotation_request_digest TEXT DEFAULT NULL', '')
-            .replace(', liveness_revision INTEGER NOT NULL DEFAULT 0', ''),
+            .replace(', liveness_revision INTEGER NOT NULL DEFAULT 0', '')
+            .replace(', receiver_token_hash text', ''),
         };
       }
       if (table.name === 'node_providers') {
@@ -260,7 +262,7 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
       return {
         ...table,
         uniqueIndexes: table.uniqueIndexes.filter(index =>
-          !['idx_deliveries_id_lookup', 'idx_read_receipts_retention'].includes(index.name)
+          !['idx_deliveries_id_lookup', 'idx_read_receipts_retention', 'nodes_receiver_token_hash_unique'].includes(index.name)
             || original?.uniqueIndexes.some(previous => previous.name === index.name),
         ),
       };
@@ -290,6 +292,8 @@ describe('compact maintenance migration path', () => {
     const after = snapshot(handle);
     expect(handle.sqlite.prepare('SELECT status_before_liveness_loss FROM agents').all())
       .toEqual([{ status_before_liveness_loss: null }]);
+    expect(handle.sqlite.prepare('SELECT receiver_token_hash FROM nodes').all())
+      .toEqual([{ receiver_token_hash: null }]);
     // Remote-DM, direct-idempotency and credential-upgrade migrations add empty tables; every
     // pre-existing row and table must remain. messages_mention_fts is a new
     // index over those same message bodies, so its shadow tables are not

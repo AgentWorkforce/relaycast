@@ -333,7 +333,7 @@ function serveRuntime<R extends NodeRuntimeWithDb>(
               authResult.node.workspaceId,
               authResult.node.id,
               toEngineSocket(ws),
-              { receiveOnly: authResult.receiveOnly },
+              { receiverTokenHash: authResult.receiverTokenHash },
             );
             ws.on('message', (data) => { void handle.handleMessage(data.toString()); });
             ws.on('close', () => { void handle.handleClose(); });

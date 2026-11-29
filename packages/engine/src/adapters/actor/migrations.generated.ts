@@ -909,6 +909,13 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
       "CREATE INDEX IF NOT EXISTS idx_messages_channel_length_id\n  ON messages(channel_id, length(id), id)",
       "DROP INDEX IF EXISTS idx_messages_channel_time"
     ]
+  ],
+  [
+    "0091_node_receiver_token_hash.sql",
+    [
+      "ALTER TABLE nodes ADD COLUMN receiver_token_hash text",
+      "CREATE UNIQUE INDEX nodes_receiver_token_hash_unique ON nodes (receiver_token_hash)"
+    ]
   ]
 ];
 

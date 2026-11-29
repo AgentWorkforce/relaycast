@@ -3243,6 +3243,8 @@ paths:
         node. It allows registration and heartbeats on `/v1/node/ws` and
         receives content-free `deliver` notifications.
         Queue reads and acknowledgements require the agent credential.
+        Each mint rotates only the receiver credential. The implicit direct
+        node has one active delivery slot shared by both credential kinds.
       tags:
         - Agents
         - Nodes
@@ -3262,6 +3264,8 @@ paths:
                     $ref: '#/components/schemas/DirectNodeToken'
         '409':
           description: Agent is explicitly bound to another node
+        '501':
+          description: This transport does not support receive-only direct nodes
 
   /agents:
     post:

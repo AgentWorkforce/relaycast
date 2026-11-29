@@ -4115,6 +4115,12 @@ describe('node adapter conformance', () => {
     it('keeps a receive-only credential on its direct delivery socket', async () => {
       const ws = await createWorkspace(stack.app, 'receive-only-node');
       const agent = await registerAgent(stack.app, ws.workspaceKey, 'receiver');
+      const standard = await stack.app.request('/v1/agent/node-token', {
+        method: 'POST', headers: { authorization: `Bearer ${agent.token}` },
+      });
+      const standardToken = (await standard.json() as { data: { token: string } }).data.token;
+      const original = await authenticateNodeWs(stack.runtime.deps, standardToken);
+      if (!original.ok) throw new Error('Standard node authorization failed');
       const result = await stack.app.request('/v1/agent/node-receive-token', {
         method: 'POST', headers: { authorization: `Bearer ${agent.token}` },
       });
@@ -4123,16 +4129,19 @@ describe('node adapter conformance', () => {
       const auth = await authenticateNodeWs(stack.runtime.deps, data.token);
       expect(auth).toMatchObject({ ok: true, receiveOnly: true, node: { id: data.node_id, role: 'direct' } });
       if (!auth.ok) throw new Error('Socket authorization failed');
+      expect(await authenticateNodeWs(stack.runtime.deps, standardToken)).toMatchObject({ ok: true });
 
       const socket = new FakeSocket();
       const handle = stack.runtime.realtime.attachNodeSocket(ws.workspaceId, data.node_id, socket, {
-        receiveOnly: auth.receiveOnly,
+        receiverTokenHash: auth.receiverTokenHash,
       });
       await handle.handleMessage(JSON.stringify({
-        v: 1, id: 'register', type: 'node.register', node_id: data.node_id, name: data.node_name,
+        v: 1, id: 'register', type: 'node.register', node_id: data.node_id, name: 'other-name', machine_id: 'other-machine',
         capabilities: [], max_agents: 1, tags: [], version: 'receiver',
       }));
       expect(socket.received).toContainEqual(expect.objectContaining({ id: 'register', type: 'reply', ok: true }));
+      const pinned = await authenticateNodeWs(stack.runtime.deps, data.token);
+      expect(pinned).toMatchObject({ ok: true, node: { name: data.node_name, machineId: original.node.machineId } });
       await handle.handleMessage(JSON.stringify({
         v: 1, id: 'registration', type: 'agent.register', name: 'other', session_ref: 'test',
       }));
@@ -4152,6 +4161,20 @@ describe('node adapter conformance', () => {
         body: JSON.stringify({ from: 'receiver', text: 'restricted' }),
       });
       expect(rest.status).toBe(401);
+      const newStandard = await stack.app.request('/v1/agent/node-token', {
+        method: 'POST', headers: { authorization: `Bearer ${agent.token}` },
+      });
+      expect(newStandard.status).toBe(200);
+      const newStandardToken = (await newStandard.json() as { data: { token: string } }).data.token;
+      expect(await authenticateNodeWs(stack.runtime.deps, data.token)).toMatchObject({ ok: true });
+      const rotated = await stack.app.request('/v1/agent/node-receive-token', {
+        method: 'POST', headers: { authorization: `Bearer ${agent.token}` },
+      });
+      expect(rotated.status).toBe(200);
+      expect(await authenticateNodeWs(stack.runtime.deps, newStandardToken)).toMatchObject({ ok: true });
+      expect(await authenticateNodeWs(stack.runtime.deps, data.token)).toMatchObject({ ok: false });
+      await handle.handleMessage(JSON.stringify({ v: 1, type: 'node.heartbeat', node_id: data.node_id }));
+      expect(socket.closed).toBe(true);
       await handle.handleClose();
     });
   });

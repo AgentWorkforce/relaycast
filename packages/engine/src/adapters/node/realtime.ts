@@ -20,7 +20,7 @@ import {
   agents,
   observerTokens,
 } from '../../db/tables.js';
-import { handleNodeControlMessage, handleProviderDisconnect, IMPLICIT_DIRECT_NODE_ID_PREFIX, markNodeOffline } from '../../engine/node.js';
+import { getNodeByReceiverTokenHash, handleNodeControlMessage, handleProviderDisconnect, IMPLICIT_DIRECT_NODE_ID_PREFIX, markNodeOffline } from '../../engine/node.js';
 import { agentLivenessRefresh, RELEASED_AGENT_STATUS } from '../../engine/agent.js';
 import { serializeNodeOp } from '../../engine/nodeLock.js';
 import { DEFAULT_PROVIDER_NAME } from '../../engine/nodeProvider.js';
@@ -61,7 +61,7 @@ interface NodeConn {
   socket: EngineSocket;
   workspaceId: string;
   nodeId: string;
-  receiveOnly?: boolean;
+  receiverTokenHash?: string;
   providerName?: string;
   instanceId?: string;
   /** Null means legacy/immediate; a set means cursor-gated ready identities. */
@@ -146,6 +146,7 @@ export async function loadActiveObserverToken(
  * direct agents and broker-hosted agents both connect through `/v1/node/ws`.
  */
 export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeConnectionRegistry {
+  readonly supportsReceiveOnlyDirectNodes = true;
   private readonly workspaceSockets = new Map<string, Set<WorkspaceConn>>();
   /** Every attached node control connection, keyed by its registry connection id. */
   private readonly nodeConnections = new Map<string, NodeConn>();
@@ -609,14 +610,18 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
       return false;
     }
     const connection = this.providerConnection(nodeKey, providerName, true);
-    if (connection?.receiveOnly && message.type !== 'deliver') return false;
+    if (connection?.receiverTokenHash) {
+      if (message.type !== 'deliver' || !await this.receiverCredentialCurrent(connection)) return false;
+      // A different provider can take this slot during the credential read.
+      if (connection !== this.providerConnection(nodeKey, providerName, true)) return false;
+    }
     const socket = connection?.socket;
     if (socket) {
       let socketAccepted = false;
       try {
         // A wake-only consumer reads the actual message via its separately
         // authorized inbox. Its socket never exposes message or roster data.
-        socket.send(JSON.stringify(connection?.receiveOnly ? { v: 1, type: 'deliver' } : message));
+        socket.send(JSON.stringify(connection?.receiverTokenHash ? { v: 1, type: 'deliver' } : message));
         socketAccepted = true;
       } catch {
         this.detachProvider(workspaceId, nodeId, providerName);
@@ -640,6 +645,16 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     while (queue.length > 100) queue.shift();
     this.nodeQueues.set(queueKey, queue);
     return true;
+  }
+
+  private async receiverCredentialCurrent(connection: NodeConn): Promise<boolean> {
+    if (!connection.receiverTokenHash) return true;
+    const current = await getNodeByReceiverTokenHash(this.db, connection.receiverTokenHash);
+    if (current?.id === connection.nodeId && current.workspaceId === connection.workspaceId && current.role === 'direct') {
+      return true;
+    }
+    connection.socket.close(4001, 'node_token_invalid');
+    return false;
   }
 
   isNodeConnected(workspaceId: string, nodeId: string): boolean {
@@ -957,7 +972,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     workspaceId: string,
     nodeId: string,
     socket: EngineSocket,
-    options: { connectionId?: string; earlyDrain?: boolean; receiveOnly?: boolean } = {},
+    options: { connectionId?: string; earlyDrain?: boolean; receiverTokenHash?: string } = {},
   ): SocketHandle {
     const connectionId = options.connectionId ?? `nconn_${++this.connectionSeq}`;
     const nodeKey = this.nodeKey(workspaceId, nodeId);
@@ -965,7 +980,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
       socket,
       workspaceId,
       nodeId,
-      receiveOnly: options.receiveOnly,
+      receiverTokenHash: options.receiverTokenHash,
       lastSeen: Date.now(),
       attaches: 0,
       superseded: false,
@@ -980,6 +995,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     const handle: SocketHandle = {
       connectionId,
       handleMessage: async (raw) => {
+        if (!await this.receiverCredentialCurrent(conn)) return;
         conn.lastSeen = Date.now();
         const attachesBefore = conn.attaches;
         await handleNodeControlMessage({
@@ -991,7 +1007,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
           nodeId,
           socket,
           connectionId,
-          receiveOnly: options.receiveOnly,
+          receiveOnly: conn.receiverTokenHash !== undefined,
           // Read under the node lock from the handle's own connection object:
           // outlives the registry's marker, which goes with the close.
           connectionSuperseded: () => conn.superseded,

@@ -15,6 +15,9 @@ Use `POST /v1/agent/node-receive-token` to grant a hosted receiver
 that agent's direct delivery socket. The returned credential supports socket
 registration and heartbeats, and yields content-free delivery notifications.
 Keep message reads and acknowledgement on the agent-token side of your integration.
+One runtime owns the direct delivery slot at a time. Stop that runtime before
+starting a different receiver on the same agent. The ordinary node credential
+and receive credential rotate independently.
 
 Event subscriptions can filter `message.created` by `mentions`. A message
 posted through an inbound webhook (`POST /v1/hooks/:id`) never matches that

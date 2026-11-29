@@ -59,6 +59,7 @@ export interface NodeUpgradeArgs {
   nodeId: string;
   nodeName: string;
   receiveOnly?: boolean;
+  receiverTokenHash?: string;
   origin: { client: string; version: string };
   originActor?: string;
 }
@@ -144,6 +145,8 @@ export interface NodeDrainOptions {
 }
 
 export interface NodeConnectionRegistry {
+  /** This transport can authenticate and constrain direct receiver sockets. */
+  readonly supportsReceiveOnlyDirectNodes?: boolean;
   /**
    * Upgrade an incoming node-control request. Cloudflare adapters own the 101
    * response; the Node adapter handles upgrades in the HTTP server and exposes

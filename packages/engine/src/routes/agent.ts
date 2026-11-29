@@ -240,12 +240,19 @@ agentRoutes.post('/agent/node-receive-token', requireAgentToken, rateLimit, (c) 
 
 async function mintDirectNodeToken(c: Context<AppEnv>, receiveOnly: boolean) {
   try {
+    if (receiveOnly && !c.get('engine').nodeConnections.supportsReceiveOnlyDirectNodes) {
+      return jsonError(c, 'receiver_transport_unavailable', 'This transport does not support direct receivers', 501);
+    }
     const db = c.get('db');
     const workspace = c.get('workspace');
     const authAgent = c.get('agent')!;
     const directNode = await nodeEngine.ensureDirectNodeForAgent(db, workspace.id, authAgent, { online: false });
     if (!directNode) {
       return jsonError(c, 'agent_bound_to_node', 'Agent is explicitly bound to another node', 409);
+    }
+    if (receiveOnly) {
+      const receiver = await nodeEngine.mintDirectReceiverToken(db, workspace.id, authAgent.id);
+      return receiver ? jsonOk(c, receiver) : jsonError(c, 'agent_bound_to_node', 'Agent is explicitly bound to another node', 409);
     }
     const nodeWithToken = await nodeEngine.createNodeToken(db, workspace.id, {
       node_id: directNode.id,
@@ -262,7 +269,7 @@ async function mintDirectNodeToken(c: Context<AppEnv>, receiveOnly: boolean) {
       max_agents: 1,
       tags: ['implicit', 'direct'],
       version: 'implicit',
-    }, { directAgentId: authAgent.id, receiveOnly });
+    }, { directAgentId: authAgent.id });
     return jsonOk(c, { node_id: nodeWithToken.id, node_name: nodeWithToken.name, token: nodeWithToken.token });
   } catch (err: unknown) {
     return errorResponse(c, err);

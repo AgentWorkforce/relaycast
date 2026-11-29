@@ -216,6 +216,7 @@ export function createEngine(deps: EngineDeps): Hono<AppEnv> {
       nodeId: authResult.node.id,
       nodeName: authResult.node.name,
       receiveOnly: authResult.receiveOnly,
+      receiverTokenHash: authResult.receiverTokenHash,
       origin,
       originActor,
     });

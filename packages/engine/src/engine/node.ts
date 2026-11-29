@@ -522,7 +522,6 @@ export async function createNodeToken(
   authorization: {
     expectedTokenHash?: string;
     directAgentId?: string;
-    receiveOnly?: boolean;
     /**
      * Keyed recovery for a rotation (with `expectedTokenHash`) or a first
      * enrollment (without). The token is derived from the caller's secrets and
@@ -538,9 +537,7 @@ export async function createNodeToken(
     admitRegistration?: RegistrationAdmission;
   } = {},
 ) {
-  const token = authorization.receiveOnly && authorization.directAgentId !== undefined
-    ? `nt_hook_${randomHex(24)}`
-    : authorization.keyedRecovery?.replacementTokens[0] ?? await issueCredential(db, 'node', workspaceId);
+  const token = authorization.keyedRecovery?.replacementTokens[0] ?? await issueCredential(db, 'node', workspaceId);
   const tokenHash = await sha256Hex(token);
   const name = data.name.startsWith('#') ? data.name.slice(1) : data.name;
   // Reject names that are empty or still #-prefixed after normalization: an
@@ -766,6 +763,21 @@ export async function createNodeToken(
 
 export async function getNodeByTokenHash(db: Db, tokenHash: string) {
   const [node] = await db.select().from(nodes).where(eq(nodes.tokenHash, tokenHash));
+  return node ?? null;
+}
+
+/** Its own hash slot, outside enrollment proof, REST and standard token rotation. */
+export async function mintDirectReceiverToken(db: Db, workspaceId: string, agentId: string) {
+  const token = `nt_hook_${randomHex(24)}`;
+  const [node] = await db.update(nodes)
+    .set({ receiverTokenHash: await sha256Hex(token) })
+    .where(and(eq(nodes.workspaceId, workspaceId), eq(nodes.id, directNodeIdForAgent(agentId)), eq(nodes.role, 'direct')))
+    .returning({ id: nodes.id, name: nodes.name });
+  return node ? { node_id: node.id, node_name: node.name, token } : null;
+}
+
+export async function getNodeByReceiverTokenHash(db: Db, tokenHash: string) {
+  const [node] = await db.select().from(nodes).where(eq(nodes.receiverTokenHash, tokenHash));
   return node ?? null;
 }
 
@@ -4011,17 +4023,27 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
     return;
   }
 
-  if (args.receiveOnly && ((message.type !== 'node.register' && message.type !== 'node.heartbeat')
-    || (message.provider !== undefined && message.provider.name !== DEFAULT_PROVIDER_NAME))) {
-    sendControl(args.socket, {
-      v: 1,
-      id: requestId(message),
-      type: 'error',
-      ok: false,
-      code: 'receive_only_node',
-      message: 'This receiver can only register and keep its direct delivery socket alive',
-    });
-    return;
+  if (args.receiveOnly) {
+    if ((message.type !== 'node.register' && message.type !== 'node.heartbeat')
+      || (message.provider !== undefined && message.provider.name !== DEFAULT_PROVIDER_NAME)) {
+      sendControl(args.socket, {
+        v: 1,
+        id: requestId(message),
+        type: 'error',
+        ok: false,
+        code: 'receive_only_node',
+        message: 'This receiver can only register and keep its direct delivery socket alive',
+      });
+      return;
+    }
+    // A wake listener cannot rename the node or retarget the addressed inbox.
+    message.name = directNodeNameForAgent(args.nodeId.slice(IMPLICIT_DIRECT_NODE_ID_PREFIX.length));
+    if (message.type === 'node.register') {
+      delete message.machine_id;
+      message.tags = [];
+    }
+    message.capabilities = [];
+    message.max_agents = 1;
   }
 
   // A provider binds its name to the connection at node.register; later frames

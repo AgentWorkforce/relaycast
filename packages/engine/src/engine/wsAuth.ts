@@ -1,7 +1,7 @@
 import type { AuthProvider, Workspace, ObserverToken } from '../ports/auth.js';
 import type { EngineDb } from '../ports/database.js';
 import { getAuthTokenKind } from '../auth/tokenKind.js';
-import { getNodeByTokenHash, getNodeById, IMPLICIT_DIRECT_NODE_ID_PREFIX } from './node.js';
+import { getNodeByTokenHash, getNodeByReceiverTokenHash, getNodeById, IMPLICIT_DIRECT_NODE_ID_PREFIX } from './node.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { upgradedLegacyCredential } from './credentialUpgrade.js';
 import { acceptsOnlyAr } from '../auth/credentials.js';
@@ -34,6 +34,7 @@ export type NodeWsAuthResult =
       ok: true;
       node: NonNullable<Awaited<ReturnType<typeof getNodeByTokenHash>>>;
       receiveOnly?: true;
+      receiverTokenHash?: string;
     }
   | WsAuthError;
 
@@ -127,7 +128,7 @@ export async function authenticateNodeWs(deps: WsAuthDeps, token: string): Promi
   }
 
   const hash = await deps.auth.hashToken(token);
-  let node = await getNodeByTokenHash(deps.db, hash);
+  let node = receiveOnly ? await getNodeByReceiverTokenHash(deps.db, hash) : await getNodeByTokenHash(deps.db, hash);
   if (!node && family === 'legacy') {
     // An upgraded legacy node token works during its grace (`POST /v1/credentials/upgrade`).
     const upgraded = await upgradedLegacyCredential(deps.db, 'node', await sha256Hex(token));
@@ -147,5 +148,5 @@ export async function authenticateNodeWs(deps: WsAuthDeps, token: string): Promi
     return expiredWorkspaceWs();
   }
 
-  return { ok: true, node, ...(receiveOnly ? { receiveOnly: true } : {}) };
+  return { ok: true, node, ...(receiveOnly ? { receiveOnly: true, receiverTokenHash: hash } : {}) };
 }
