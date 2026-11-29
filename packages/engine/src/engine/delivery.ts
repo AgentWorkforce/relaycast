@@ -616,6 +616,30 @@ export async function ackNodeDelivery(
   };
 }
 
+/**
+ * How far a bare `delivery.ack { up_to_seq }` may move `delivery_ack_seq`.
+ *
+ * `rows` is every delivery with `seq` in `(cursor, upToSeq]`, in ascending
+ * `seq`. The prefix is contiguous from `cursor + 1`. A `delivered` row was
+ * written to the socket and can be consumed. An `acked` or `dead_lettered`
+ * row is already settled and is crossed. A `queued` or `failed` row, or a
+ * missing seq, stops the prefix: that row is not consumed, nothing above it
+ * is consumed, and the cursor stays in front of the hole so replay can still
+ * send it. Returning `cursor` means the ack changes nothing.
+ */
+export function cumulativeAckCursor(
+  cursor: number,
+  rows: readonly { seq: number; status: string }[],
+): number {
+  let next = cursor;
+  for (const row of rows) {
+    if (row.seq !== next + 1) break;
+    if (row.status !== 'delivered' && row.status !== 'acked' && row.status !== 'dead_lettered') break;
+    next = row.seq;
+  }
+  return next;
+}
+
 export async function ackDeliveriesUpToSeq(
   db: Db,
   workspaceId: string,
@@ -647,26 +671,36 @@ export async function ackDeliveriesUpToSeq(
     .where(and(
       eq(deliveries.workspaceId, workspaceId),
       eq(deliveries.agentId, agent.id),
+      gt(deliveries.seq, agent.deliveryAckSeq),
       lte(deliveries.seq, upToSeq),
-      notInArray(deliveries.status, ['acked', 'dead_lettered']),
     ))
     .orderBy(asc(deliveries.seq));
 
-  const pending = rows.map((row) => ({ ...row.delivery, channelId: row.channelId }));
+  const cursorTarget = cumulativeAckCursor(
+    agent.deliveryAckSeq,
+    rows.map((row) => ({ seq: row.delivery.seq, status: row.delivery.status })),
+  );
+  const none = { agent_id: agent.id, agent_name: agent.name, up_to_seq: upToSeq, acked: 0, acked_delivery_ids: [], replied_delivery_ids: [] };
+  if (cursorTarget === agent.deliveryAckSeq) return none;
+
+  const pending = rows
+    .filter((row) => row.delivery.status === 'delivered' && row.delivery.seq <= cursorTarget)
+    .map((row) => ({ ...row.delivery, channelId: row.channelId }));
   // Each row adds three cursor statements, and `up_to_seq` is caller-supplied.
   // One batch for the whole backlog exceeds D1's bound-parameter cap and holds
   // the write lock for every row. The cumulative cursor moves only with the
-  // last chunk, so a later chunk failing cannot skip rows still queued.
+  // last chunk, and only to {@link cumulativeAckCursor}, so a later chunk
+  // failing cannot skip a row the prefix did not cover.
   if (pending.length === 0) {
-    await ackRows(db, workspaceId, agent.id, [], upToSeq);
-    return { agent_id: agent.id, agent_name: agent.name, up_to_seq: upToSeq, acked: 0, acked_delivery_ids: [], replied_delivery_ids: [] };
+    await ackRows(db, workspaceId, agent.id, [], cursorTarget);
+    return none;
   }
   const ackedDeliveryIds: string[] = [];
   const repliedDeliveryIds: string[] = [];
   for (let offset = 0; offset < pending.length; offset += DELIVERY_EXPIRY_BATCH_SIZE) {
     const chunk = pending.slice(offset, offset + DELIVERY_EXPIRY_BATCH_SIZE);
     const last = offset + chunk.length === pending.length;
-    const { rows: updated, repliedIds } = await ackRows(db, workspaceId, agent.id, chunk, last ? upToSeq : undefined);
+    const { rows: updated, repliedIds } = await ackRows(db, workspaceId, agent.id, chunk, last ? cursorTarget : undefined);
     for (const row of updated) ackedDeliveryIds.push(row.id);
     repliedDeliveryIds.push(...repliedIds);
   }

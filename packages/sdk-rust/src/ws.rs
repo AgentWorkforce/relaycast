@@ -375,6 +375,10 @@ impl WsClient {
                     }
                 }
                 let _ = lifecycle_tx.send(WsLifecycleEvent::Open);
+                let mut ack_by_delivery_id = false;
+                let register_id = node_registration
+                    .as_ref()
+                    .map(|registration| format!("register-{}", registration.node_id));
 
                 // Re-subscribe all known channels on every new socket.
                 if node_registration.is_none() && !subscribed_channels.is_empty() {
@@ -400,10 +404,15 @@ impl WsClient {
                                 Some(Ok(Message::Text(text))) => {
                                     match serde_json::from_str::<serde_json::Value>(&text) {
                                         Ok(value) => {
+                                            if let Some(register_id) = &register_id {
+                                                if let Some(enabled) = register_reply_acks_by_delivery_id(register_id, &value) {
+                                                    ack_by_delivery_id = enabled;
+                                                }
+                                            }
                                             let event_value = normalize_node_message(value.clone()).unwrap_or_else(|| value.clone());
                                             let _ = raw_event_tx.send(event_value.clone());
                                             if node_registration.is_some() {
-                                                if let Some(ack) = node_delivery_ack(&value) {
+                                                if let Some(ack) = node_delivery_ack(&value, ack_by_delivery_id) {
                                                     if let Err(err) = write.send(Message::Text(ack.to_string())).await {
                                                         let _ = lifecycle_tx.send(WsLifecycleEvent::Error(err.to_string()));
                                                         break;
@@ -631,14 +640,48 @@ where
     write.send(Message::Text(msg.to_string())).await
 }
 
-fn node_delivery_ack(value: &serde_json::Value) -> Option<serde_json::Value> {
+const DELIVERY_ACK_BY_ID: &str = "delivery.ack.delivery_id";
+
+/// `Some` when `value` is this connection's `node.register` reply. The bool
+/// is whether that reply lists `delivery.ack.delivery_id`.
+fn register_reply_acks_by_delivery_id(register_id: &str, value: &serde_json::Value) -> Option<bool> {
+    if value.get("type")?.as_str()? != "reply" || value.get("id")?.as_str()? != register_id {
+        return None;
+    }
+    if value.get("ok")?.as_bool()? != true {
+        return None;
+    }
+    let listed = value
+        .get("data")
+        .and_then(|data| data.get("capabilities"))
+        .and_then(|capabilities| capabilities.as_array())
+        .is_some_and(|capabilities| {
+            capabilities.iter().any(|capability| capability.as_str() == Some(DELIVERY_ACK_BY_ID))
+        });
+    Some(listed)
+}
+
+fn node_delivery_ack(value: &serde_json::Value, ack_by_delivery_id: bool) -> Option<serde_json::Value> {
     if value.get("type")?.as_str()? != "deliver" {
         return None;
+    }
+    let agent = value.get("agent")?.as_str()?;
+    if ack_by_delivery_id {
+        if let Some(delivery_id) = value.get("delivery_id").and_then(|id| id.as_str()) {
+            if !delivery_id.is_empty() {
+                return Some(serde_json::json!({
+                    "v": 1,
+                    "type": "delivery.ack",
+                    "agent": agent,
+                    "delivery_id": delivery_id,
+                }));
+            }
+        }
     }
     Some(serde_json::json!({
         "v": 1,
         "type": "delivery.ack",
-        "agent": value.get("agent")?.as_str()?,
+        "agent": agent,
         "up_to_seq": value.get("seq")?.as_u64()?,
     }))
 }
@@ -738,7 +781,10 @@ fn truncate_str(s: &str, max_chars: usize) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{node_heartbeat, normalize_node_message, truncate_str, NodeRegistration};
+    use super::{
+        node_delivery_ack, node_heartbeat, normalize_node_message, register_reply_acks_by_delivery_id,
+        truncate_str, NodeRegistration,
+    };
     use crate::types::WsEvent;
     use serde_json::json;
 
@@ -790,5 +836,46 @@ mod tests {
         let event: WsEvent = serde_json::from_value(normalized)
             .expect("normalized context update should deserialize as a websocket event");
         assert!(matches!(event, WsEvent::DeliveryFailed(_)));
+    }
+
+    #[test]
+    fn register_reply_enables_delivery_id_acks_only_for_this_registration() {
+        let reply = json!({
+            "v": 1,
+            "type": "reply",
+            "id": "register-node_1",
+            "ok": true,
+            "data": { "capabilities": ["delivery.accepted", "delivery.ack.delivery_id"] }
+        });
+        assert_eq!(register_reply_acks_by_delivery_id("register-node_1", &reply), Some(true));
+        assert_eq!(
+            register_reply_acks_by_delivery_id("register-node_1", &json!({
+                "type": "reply", "id": "register-node_1", "ok": true, "data": {}
+            })),
+            Some(false)
+        );
+        assert_eq!(register_reply_acks_by_delivery_id("register-other", &reply), None);
+    }
+
+    #[test]
+    fn node_delivery_ack_names_the_row_when_the_engine_allows_it() {
+        let frame = json!({
+            "type": "deliver",
+            "agent": "bob",
+            "delivery_id": "del_2",
+            "seq": 2
+        });
+        assert_eq!(node_delivery_ack(&frame, true), Some(json!({
+            "v": 1,
+            "type": "delivery.ack",
+            "agent": "bob",
+            "delivery_id": "del_2"
+        })));
+        assert_eq!(node_delivery_ack(&frame, false), Some(json!({
+            "v": 1,
+            "type": "delivery.ack",
+            "agent": "bob",
+            "up_to_seq": 2
+        })));
     }
 }

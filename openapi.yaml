@@ -101,9 +101,12 @@ info:
     `delivery.ack.delivery_id` is the named acknowledgement:
     `delivery.ack { agent, delivery_id }` consumes exactly that one delivery and
     leaves the agent's `delivery_ack_seq` cursor untouched, so lower
-    unacknowledged rows are still replayed, whereas the cumulative
-    `delivery.ack { agent, up_to_seq }` settles every lower unsettled row. Older
-    engines accept only `up_to_seq` and reject the named frame.
+    unacknowledged rows are still replayed. The cumulative
+    `delivery.ack { agent, up_to_seq }` settles the contiguous prefix of rows
+    with `seq <= up_to_seq` that are already `delivered` (written to the socket),
+    crossing rows already `acked` or `dead_lettered`. It stops at a `queued` or
+    `failed` row, or a missing seq, and moves `delivery_ack_seq` only to the end
+    of that prefix. Older engines accept only `up_to_seq` and reject the named frame.
 
     Node action capabilities negotiate authenticated caller provenance with
     capability metadata `{ "relay.action-caller": "v1" }`. Only an exact

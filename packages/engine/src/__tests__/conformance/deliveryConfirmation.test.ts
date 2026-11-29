@@ -227,6 +227,30 @@ describe('delivery confirmation', () => {
     expect(node.sock.ofType('error')).toHaveLength(0);
   });
 
+  it('does not consume a queued hole or anything above it on a bare up_to_seq ack', async () => {
+    const ws = await createWorkspace(stack.app, 'confirm-ack-hole');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const node = await enrollBrokerNode(ws);
+    const bob = await registerViaNode(node, 'bob');
+    const cursor = () => (stack.runtime.handle.sqlite.prepare('SELECT delivery_ack_seq AS c FROM agents WHERE id = ?').get(bob.agentId) as { c: number }).c;
+
+    const first = await sendDm(alice.token, { to: 'bob', text: 'one' });
+    const second = await sendDm(alice.token, { to: 'bob', text: 'two' });
+    const third = await sendDm(alice.token, { to: 'bob', text: 'three' });
+    await stack.settle();
+    // Seq 1 was written. Seq 2 never made it to the socket. Seq 3 did.
+    stack.runtime.handle.sqlite.prepare("UPDATE deliveries SET status = 'queued', delivered_at = NULL WHERE id = ?").run(second.data.delivery!.id);
+
+    await node.handle.handleMessage(JSON.stringify({ v: 1, type: 'delivery.ack', agent: 'bob', up_to_seq: 3 }));
+    await stack.settle();
+
+    const status = (id: string) => (stack.runtime.handle.sqlite.prepare('SELECT status FROM deliveries WHERE id = ?').get(id) as { status: string }).status;
+    expect(status(first.data.delivery!.id)).toBe('acked');
+    expect(status(second.data.delivery!.id)).toBe('queued');
+    expect(status(third.data.delivery!.id)).toBe('delivered');
+    expect(cursor()).toBe(1);
+  });
+
   it('marks exactly the message a DM explicitly answers as replied, and nothing without reply_to_message_id', async () => {
     const ws = await createWorkspace(stack.app, 'confirm-reply');
     const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
@@ -514,8 +538,11 @@ describe('delivery confirmation', () => {
     expect(pendingLink(first.deliveryId)).toEqual({ reply_message_id: first.answerId, replied_at: expect.any(Number) });
     expect(pendingLink(second.deliveryId)).toEqual({ reply_message_id: second.answerId, replied_at: null });
 
-    // One chunk, one deliveries write: `first` (already replied) is acked
-    // without a second reply; `second` leaves queued and its link applies.
+    // The rows were forced back to queued so the link is still pending. A bare
+    // up_to_seq consumes only rows recorded as written, so mark that write
+    // without applying the link. One chunk, one deliveries write: `first`
+    // (already replied) is acked without a second reply; `second`'s link applies.
+    stack.runtime.handle.sqlite.prepare("UPDATE deliveries SET status = 'delivered' WHERE id IN (?, ?)").run(first.deliveryId, second.deliveryId);
     const ack = await deliveryUpdates(() => deliveryEngine.ackDeliveriesUpToSeq(db, ws.workspaceId, node.id, provider, 'bob', 2));
     expect(ack.result).toMatchObject({ acked_delivery_ids: [first.deliveryId, second.deliveryId], replied_delivery_ids: [second.deliveryId] });
     expect(ack.updates).toHaveLength(1);

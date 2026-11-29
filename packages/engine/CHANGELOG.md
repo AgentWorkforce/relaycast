@@ -7,7 +7,11 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Patch]
+
+### Fixed
+
+- `ackDeliveriesUpToSeq` (a bare node `delivery.ack { up_to_seq }`) consumes only the contiguous prefix of rows with `seq <= up_to_seq` whose status is `delivered`, crossing `acked` and `dead_lettered` rows. A `queued` or `failed` row, or a missing seq, stops the prefix: that row and every higher seq stay unsettled, and `delivery_ack_seq` advances only to the end of the prefix. A named `delivery_id` ack is unchanged.
 
 ## [12.16.0] - 2026-11-27
 

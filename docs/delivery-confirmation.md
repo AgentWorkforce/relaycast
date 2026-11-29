@@ -166,9 +166,14 @@ either a cumulative `up_to_seq` or a single `delivery_id`:
 - `delivery_id` given → the engine applies the frame to that row only and
   **ignores `up_to_seq`**. Rows are marked individually and may arrive out of
   order (N+1 before N); nothing is ever inferred by range from a named row.
-- bare `up_to_seq` → every unsettled row with `seq <= up_to_seq` (acceptance),
-  or the cumulative ack cursor (consumption, as before). Note that this
-  settles every unsettled row below, whether or not the client ever saw it.
+- bare `up_to_seq` on `delivery.accepted` → every unsettled row with
+  `seq <= up_to_seq`. On `delivery.ack` → the contiguous prefix of rows with
+  `seq <= up_to_seq` already written to the socket (`delivered`), crossing
+  rows already `acked` or `dead_lettered`. A `queued` or `failed` row, or a
+  missing seq, stops the prefix: that row and everything above it stay
+  unsettled, and `delivery_ack_seq` moves only to the end of the prefix.
+  A row already marked `delivered` on an earlier socket is still inside the
+  prefix, which is why a client that can send `delivery_id` does.
 
 The TypeScript SDK sends the `delivery_id` form whenever the engine accepts
 it: `delivery.accepted` only goes to an engine that listed it, and
@@ -186,11 +191,13 @@ is handed only to cursor-aware providers in the `agent.register` /
 `agent.recover` replies), so the only anchor a client could use is the first
 `seq` it sees on a connection, which proves nothing about the rows below it.
 The engine marks a reconnecting node delivery-ready before it replays that
-node's older unacked rows, so a live frame can reach the fresh socket first;
-a cumulative `up_to_seq` for it would settle the older rows on the engine
-before they were ever delivered here, and the replay would then skip them.
-The pre-12.8 ack and `ackMode: 'on-receipt'` send `up_to_seq: seq` for every
-frame and have exactly that exposure.
+node's older unacked rows, so a live frame can reach the fresh socket first.
+A cumulative `up_to_seq` for it no longer consumes a lower row that is still
+`queued` or `failed`, and it does not move `delivery_ack_seq` past that hole.
+It still consumes a lower row already marked `delivered` (a socket write, which
+may have landed on an earlier connection). The pre-12.8 ack and
+`ackMode: 'on-receipt'` send `up_to_seq: seq` for every frame and keep that
+exposure; `delivery_id` does not.
 
 Against an older engine, whose `node.register` reply lists neither
 capability, `delivery.accepted` is not sent at all (the persistence hook

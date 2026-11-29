@@ -18,6 +18,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ## [Unreleased - Patch]
 
+### Fixed
+
+- A bare node `delivery.ack { up_to_seq }` now consumes only the contiguous prefix of rows already written to the socket. A `queued` or `failed` row, or a missing seq, stops the prefix, and `delivery_ack_seq` does not move past that hole. The Rust and Swift SDKs send `delivery.ack { delivery_id }` when the `node.register` reply lists `delivery.ack.delivery_id`, and keep `up_to_seq` for older engines.
+
 ### Security
 
 - Updated the HTTP server, outbound HTTP client, request validation, MCP SDK and observer dashboard dependencies to patched releases, including the self-host image.

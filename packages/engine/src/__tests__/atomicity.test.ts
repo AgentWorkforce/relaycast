@@ -235,6 +235,8 @@ describe('atomic write paths', () => {
       }
       const bobRows = await db.select().from(deliveries).where(eq(deliveries.agentId, bob.agentId));
       expect(bobRows).toHaveLength(count);
+      // A bare up_to_seq consumes only rows the socket write already recorded.
+      await db.update(deliveries).set({ status: 'delivered' }).where(eq(deliveries.agentId, bob.agentId));
       const upToSeq = Math.max(...bobRows.map((row) => row.seq));
 
       const restore = injectUpdateFailure(db, dmParticipants, 'injected chunk cursor failure', {
@@ -248,7 +250,7 @@ describe('atomic write paths', () => {
 
       const mid = await db.select().from(deliveries).where(eq(deliveries.agentId, bob.agentId));
       expect(mid.filter((row) => row.status === 'acked')).toHaveLength(DELIVERY_EXPIRY_BATCH_SIZE);
-      expect(mid.filter((row) => row.status === 'queued')).toHaveLength(1);
+      expect(mid.filter((row) => row.status === 'delivered')).toHaveLength(1);
       const [paused] = await db.select({ seq: agents.deliveryAckSeq }).from(agents).where(eq(agents.id, bob.agentId));
       expect(paused.seq).toBe(0);
 
@@ -283,6 +285,7 @@ describe('atomic write paths', () => {
       const bobRows = (await db.select().from(deliveries).where(eq(deliveries.agentId, bob.agentId)))
         .sort((a, b) => a.seq - b.seq);
       expect(bobRows).toHaveLength(count);
+      await db.update(deliveries).set({ status: 'delivered' }).where(eq(deliveries.agentId, bob.agentId));
       const upToSeq = bobRows[count - 1].seq;
       const endOfChunkOne = bobRows[DELIVERY_EXPIRY_BATCH_SIZE - 1].messageId;
       const endOfBacklog = bobRows[count - 1].messageId;

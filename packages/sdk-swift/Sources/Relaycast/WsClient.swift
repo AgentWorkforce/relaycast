@@ -154,6 +154,8 @@ public final class WsClient: @unchecked Sendable {
     private let encoder = makeRelaycastEncoder()
     private let lock = NSLock()
 
+    /// Set from this connection's `node.register` reply when it lists `delivery.ack.delivery_id`.
+    private var ackByDeliveryId = false
     private var socket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
@@ -261,6 +263,7 @@ public final class WsClient: @unchecked Sendable {
         let task = session.webSocketTask(with: url)
         lock.withLock {
             socket = task
+            ackByDeliveryId = false
         }
         task.resume()
         reconnectAttempt = 0
@@ -312,6 +315,10 @@ public final class WsClient: @unchecked Sendable {
         }
 
         guard let data else { return }
+        if let registration = options.nodeRegistration,
+           let enabled = deliveryAckById(fromRegisterReply: data, registerId: "register-\(registration.nodeId)") {
+            lock.withLock { ackByDeliveryId = enabled }
+        }
         do {
             if let deliver = try? decoder.decode(NodeDeliverFrame.self, from: data), deliver.type == "deliver" {
                 sendNodeDeliveryAck(deliver)
@@ -427,13 +434,8 @@ public final class WsClient: @unchecked Sendable {
     }
 
     private func sendNodeDeliveryAck(_ deliver: NodeDeliverFrame) {
-        let frame: [String: JSONValue] = [
-            "v": 1,
-            "type": "delivery.ack",
-            "agent": .string(deliver.agent),
-            "up_to_seq": .int(deliver.seq)
-        ]
-        send(json: frame)
+        let byId = lock.withLock { ackByDeliveryId }
+        send(json: nodeDeliveryAckFrame(agent: deliver.agent, seq: deliver.seq, deliveryId: deliver.deliveryId, ackByDeliveryId: byId))
     }
 
     private func send(command: ClientWsCommand) {
@@ -544,6 +546,37 @@ public final class WsClient: @unchecked Sendable {
             callback(event)
         }
     }
+}
+
+/// `delivery.ack` for one `deliver` frame. Names `delivery_id` when this connection's
+/// `node.register` reply listed `delivery.ack.delivery_id`; otherwise the cumulative
+/// `up_to_seq` an older engine requires.
+func nodeDeliveryAckFrame(agent: String, seq: Int, deliveryId: String, ackByDeliveryId: Bool) -> [String: JSONValue] {
+    if ackByDeliveryId && !deliveryId.isEmpty {
+        return [
+            "v": .int(1),
+            "type": .string("delivery.ack"),
+            "agent": .string(agent),
+            "delivery_id": .string(deliveryId)
+        ]
+    }
+    return [
+        "v": .int(1),
+        "type": .string("delivery.ack"),
+        "agent": .string(agent),
+        "up_to_seq": .int(seq)
+    ]
+}
+
+/// `Some` when `data` is this connection's `node.register` reply. The bool is
+/// whether that reply lists `delivery.ack.delivery_id`.
+func deliveryAckById(fromRegisterReply data: Data, registerId: String) -> Bool? {
+    guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          object["type"] as? String == "reply",
+          object["id"] as? String == registerId,
+          (object["ok"] as? Bool) == true else { return nil }
+    let capabilities = (object["data"] as? [String: Any])?["capabilities"] as? [Any] ?? []
+    return capabilities.contains { ($0 as? String) == "delivery.ack.delivery_id" }
 }
 
 private struct NodeDeliverFrame: Codable {
