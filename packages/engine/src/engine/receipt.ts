@@ -50,9 +50,10 @@ export async function markRead(
 }
 
 /**
- * {@link markRead}, plus the ids of the reader's deliveries whose pending reply
- * link (a reply sent while the row was still `queued`) the read's own `acked`
- * transition applied, so the caller can tell the sender `replied`.
+ * {@link markRead}, plus the ids of the reader's deliveries this read moved to
+ * `acked`, and of those whose pending reply link (a reply sent while the row
+ * was still `queued`) that same transition applied, so the caller can tell the
+ * sender `acked`, then `replied`.
  */
 export async function markReadAndApplyReplies(
   db: Db,
@@ -61,6 +62,7 @@ export async function markReadAndApplyReplies(
   agentId: string,
 ): Promise<{
   receipt: { message_id: string; agent_id: string; read_at: string };
+  ackedDeliveryIds: string[];
   repliedDeliveryIds: string[];
 } | null> {
   // Verify message exists and belongs to workspace
@@ -153,6 +155,7 @@ export async function markReadAndApplyReplies(
       agent_id: receipt.agentId,
       read_at: receipt.readAt.toISOString(),
     },
+    ackedDeliveryIds: transitioned.map((row) => row.id),
     repliedDeliveryIds: appliedReplyLinks(locked, transitioned),
   };
 }

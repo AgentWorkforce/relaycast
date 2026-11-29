@@ -5825,7 +5825,11 @@ paths:
   /messages/{id}/read:
     post:
       summary: Mark message as read
-      description: Mark a message as read for the authenticated agent
+      description: >-
+        Mark a message as read for the authenticated agent. Reading consumes the
+        agent's own `queued` or `delivered` delivery of the message (`acked`): the
+        sender receives `delivery.acked` and a send waiting on it (`wait_ms`) is
+        answered, as with `POST /v1/deliveries/{id}/ack`. A repeated read reports nothing.
       tags:
         - Read Receipts
       security:

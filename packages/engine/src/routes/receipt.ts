@@ -39,15 +39,20 @@ receiptRoutes.post(
         return jsonNotFound(c, 'message_not_found', 'Message not found');
       }
       const result = marked.receipt;
-      // Reading consumes the row (`acked`); that same write applied a reply
-      // the reader sent while it was still queued, so the sender hears
-      // `delivery.replied`.
-      const replied = marked.repliedDeliveryIds;
-      if (replied.length > 0) {
+      // Reading consumes the row (`acked`), as `POST /v1/deliveries/:id/ack`
+      // does: the sender hears `delivery.acked` and a send parked on the row
+      // wakes. That same write applied a reply the reader sent while the row
+      // was still queued, so `delivery.replied` follows in the same task.
+      const { ackedDeliveryIds: acked, repliedDeliveryIds: replied } = marked;
+      if (acked.length > 0 || replied.length > 0) {
         runInBackground(
           c,
-          notifySenderDeliveryReceipts({ db, engine: c.get('engine') }, workspace.id, replied, 'replied'),
-          'notify sender delivery.replied',
+          (async () => {
+            const deps = { db, engine: c.get('engine') };
+            if (acked.length > 0) await notifySenderDeliveryReceipts(deps, workspace.id, acked, 'acked');
+            if (replied.length > 0) await notifySenderDeliveryReceipts(deps, workspace.id, replied, 'replied');
+          })(),
+          'notify sender delivery.acked',
         );
       }
 

@@ -12,7 +12,7 @@ Before this change the delivery row had three signals:
 | --- | --- | --- |
 | `queued` | the send's admission write | the row exists; delivery continues |
 | `delivered` | `markDeliveriesDelivered` after `nodeConnections.sendToProvider` returned `true` (a ws socket write accepted by the host) or an `http_push` 2xx | for ws: the host wrote bytes to a socket. Nothing about the receiver. |
-| `acked` | `POST /v1/deliveries/:id/ack`, the node frame `delivery.ack { up_to_seq }` (cumulative), `http_push` `on_2xx` / `response` ack modes | the recipient acknowledged |
+| `acked` | `POST /v1/deliveries/:id/ack`, `POST /v1/messages/:id/read`, the node frame `delivery.ack { up_to_seq }` (cumulative), `http_push` `on_2xx` / `response` ack modes | the recipient acknowledged |
 
 **When the TypeScript SDK sends `delivery.ack`.** `WsClient.handleNodeMessage`
 dispatches the `deliver` frame's payload to the user's handlers synchronously
@@ -86,7 +86,7 @@ Decisions:
 | --- | --- | --- |
 | `failed` | `status` in `failed`, `dead_lettered` | not delivered; `error` says why |
 | `replied` | `replied_at` set | the recipient explicitly answered it: a DM with `reply_to_message_id`, or a thread reply (`reply_message_id`) |
-| `consumed` | `status = acked` | the recipient acknowledged (REST ack, node `delivery.ack`, `http_push` ack modes) |
+| `consumed` | `status = acked` | the recipient acknowledged (REST ack or read, node `delivery.ack`, `http_push` ack modes) |
 | `delivered` | `accepted_at` set | the receiving software durably holds it (`delivery.accepted`, or an `http_push` 2xx) |
 | `queued` | otherwise — including raw `status = delivered` with `accepted_at: null` | the row exists; delivery continues. A host-side socket write is not a receipt |
 
@@ -236,6 +236,11 @@ Sender-side events (workspace stream + the sender's node `context.update`):
 {"type":"delivery.replied","delivery_id":"del_…","message_id":"msg_…","agent_id":"agt_…","agent_name":"bob","status":"replied","reply_message_id":"msg_…","at":"…"}
 ```
 
+`delivery.acked` is sent for every row an ack path moves to `acked`, including
+`POST /v1/messages/:id/read`, which consumes the reader's own `queued` or
+`delivered` row; a row already settled reports nothing again. A reply the
+reader sent while that row was still queued follows as `delivery.replied`.
+
 A ws socket write emits `delivery.delivered` with `accepted: false` (kept
 for #620 consumers; the row's `state` is still `queued`); the acceptance
 then emits a second one with `accepted: true` (unless the acceptance landed
@@ -269,7 +274,8 @@ short enough to sit inside a tool call.
   (no transaction is held while parked) and parks again on the ones still
   short. It returns once every row is accepted or settled (consumed, replied,
   failed), or when the budget ends — then with the rows as they stand.
-- Wakes come from: `delivery.accepted`, every ack path, `http_push` 2xx, the
+- Wakes come from: `delivery.accepted`, every ack path (including
+  `POST /v1/messages/:id/read`), `http_push` 2xx, the
   REST fail route, and the host-side socket write (which re-reads and keeps
   waiting, since it is not an acceptance).
 - Idempotent replays never park and repeat the stored receipt (`queued`).
