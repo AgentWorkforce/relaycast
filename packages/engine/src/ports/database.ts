@@ -415,6 +415,7 @@ export const PG_UNIQUE_CONSTRAINTS: Readonly<Record<string, readonly [table: str
   node_providers_pkey: ['node_providers', ['id']],
   node_providers_rowid_unique: ['node_providers', ['rowid']],
   nodes_pkey: ['nodes', ['id']],
+  nodes_receiver_token_hash_unique: ['nodes', ['receiver_token_hash']],
   nodes_rowid_unique: ['nodes', ['rowid']],
   nodes_token_hash_unique: ['nodes', ['token_hash']],
   nodes_workspace_id_unique: ['nodes', ['workspace_id', 'id']],
