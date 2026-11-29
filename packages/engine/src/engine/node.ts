@@ -109,6 +109,8 @@ export interface HandleNodeControlMessageArgs {
   workspaceId: string;
   nodeId: string;
   socket?: NodeSocketLike;
+  /** The socket authenticated with a receive-only direct node credential. */
+  receiveOnly?: boolean;
   /**
    * The registry connection this frame arrived on. Providers are bound to it at
    * `node.register`; later frames resolve their provider from it. Absent when a
@@ -520,6 +522,7 @@ export async function createNodeToken(
   authorization: {
     expectedTokenHash?: string;
     directAgentId?: string;
+    receiveOnly?: boolean;
     /**
      * Keyed recovery for a rotation (with `expectedTokenHash`) or a first
      * enrollment (without). The token is derived from the caller's secrets and
@@ -535,7 +538,9 @@ export async function createNodeToken(
     admitRegistration?: RegistrationAdmission;
   } = {},
 ) {
-  const token = authorization.keyedRecovery?.replacementTokens[0] ?? await issueCredential(db, 'node', workspaceId);
+  const token = authorization.receiveOnly && authorization.directAgentId !== undefined
+    ? `nt_hook_${randomHex(24)}`
+    : authorization.keyedRecovery?.replacementTokens[0] ?? await issueCredential(db, 'node', workspaceId);
   const tokenHash = await sha256Hex(token);
   const name = data.name.startsWith('#') ? data.name.slice(1) : data.name;
   // Reject names that are empty or still #-prefixed after normalization: an
@@ -4002,6 +4007,19 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
       ok: false,
       code: 'invalid_message',
       message: err instanceof Error ? err.message : 'Invalid node control message',
+    });
+    return;
+  }
+
+  if (args.receiveOnly && ((message.type !== 'node.register' && message.type !== 'node.heartbeat')
+    || (message.provider !== undefined && message.provider.name !== DEFAULT_PROVIDER_NAME))) {
+    sendControl(args.socket, {
+      v: 1,
+      id: requestId(message),
+      type: 'error',
+      ok: false,
+      code: 'receive_only_node',
+      message: 'This receiver can only register and keep its direct delivery socket alive',
     });
     return;
   }

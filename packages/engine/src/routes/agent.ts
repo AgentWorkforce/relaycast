@@ -234,48 +234,40 @@ agentRoutes.get(
   },
 );
 
-// POST /v1/agent/node-token - mint the authenticated agent's direct node token
-agentRoutes.post(
-  '/agent/node-token',
-  requireAgentToken,
-  rateLimit,
-  async (c) => {
-    try {
-      const db = c.get('db');
-      const workspace = c.get('workspace');
-      const authAgent = c.get('agent')!;
-      const directNode = await nodeEngine.ensureDirectNodeForAgent(db, workspace.id, authAgent, { online: false });
-      if (!directNode) {
-        return jsonError(c, 'agent_bound_to_node', 'Agent is explicitly bound to another node', 409);
-      }
+// Direct node credentials belong to the authenticated agent's implicit node.
+agentRoutes.post('/agent/node-token', requireAgentToken, rateLimit, (c) => mintDirectNodeToken(c, false));
+agentRoutes.post('/agent/node-receive-token', requireAgentToken, rateLimit, (c) => mintDirectNodeToken(c, true));
 
-      const nodeWithToken = await nodeEngine.createNodeToken(db, workspace.id, {
-        node_id: directNode.id,
-        name: directNode.name,
-        kind: 'ws',
-        role: 'direct',
-        delivery_adapter: 'ws.node.v1',
-        delivery: {
-          implicit: true,
-          agent_id: authAgent.id,
-          agent_name: authAgent.name,
-        },
-        capabilities: [],
-        max_agents: 1,
-        tags: ['implicit', 'direct'],
-        version: 'implicit',
-      }, { directAgentId: authAgent.id });
-
-      return jsonOk(c, {
-        node_id: nodeWithToken.id,
-        node_name: nodeWithToken.name,
-        token: nodeWithToken.token,
-      });
-    } catch (err: unknown) {
-      return errorResponse(c, err);
+async function mintDirectNodeToken(c: Context<AppEnv>, receiveOnly: boolean) {
+  try {
+    const db = c.get('db');
+    const workspace = c.get('workspace');
+    const authAgent = c.get('agent')!;
+    const directNode = await nodeEngine.ensureDirectNodeForAgent(db, workspace.id, authAgent, { online: false });
+    if (!directNode) {
+      return jsonError(c, 'agent_bound_to_node', 'Agent is explicitly bound to another node', 409);
     }
-  },
-);
+    const nodeWithToken = await nodeEngine.createNodeToken(db, workspace.id, {
+      node_id: directNode.id,
+      name: directNode.name,
+      kind: 'ws',
+      role: 'direct',
+      delivery_adapter: 'ws.node.v1',
+      delivery: {
+        implicit: true,
+        agent_id: authAgent.id,
+        agent_name: authAgent.name,
+      },
+      capabilities: [],
+      max_agents: 1,
+      tags: ['implicit', 'direct'],
+      version: 'implicit',
+    }, { directAgentId: authAgent.id, receiveOnly });
+    return jsonOk(c, { node_id: nodeWithToken.id, node_name: nodeWithToken.name, token: nodeWithToken.token });
+  } catch (err: unknown) {
+    return errorResponse(c, err);
+  }
+}
 
 // POST /v1/agents - register agent (workspace key required)
 agentRoutes.post(

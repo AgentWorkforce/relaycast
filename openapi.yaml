@@ -3235,6 +3235,34 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /agent/node-receive-token:
+    post:
+      summary: Mint a receive-only direct node token
+      description: |
+        Mint a socket-only token for the authenticated agent's implicit direct
+        node. It allows registration and heartbeats on `/v1/node/ws` and
+        receives content-free `deliver` notifications.
+        Queue reads and acknowledgements require the agent credential.
+      tags:
+        - Agents
+        - Nodes
+      security:
+        - agentToken: []
+      responses:
+        '200':
+          description: Direct receiver token minted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/DirectNodeToken'
+        '409':
+          description: Agent is explicitly bound to another node
+
   /agents:
     post:
       summary: Register agent

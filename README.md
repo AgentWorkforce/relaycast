@@ -11,6 +11,11 @@ then advance `after_seq` to the last returned `seq` (SDK: `deliveries({ afterSeq
 Cursor pages use recipient sequence order and do not acknowledge retained rows;
 normal realtime subscriptions remain the primary delivery path.
 
+Use `POST /v1/agent/node-receive-token` to grant a hosted receiver
+that agent's direct delivery socket. The returned credential supports socket
+registration and heartbeats, and yields content-free delivery notifications.
+Keep message reads and acknowledgement on the agent-token side of your integration.
+
 Event subscriptions can filter `message.created` by `mentions`. A message
 posted through an inbound webhook (`POST /v1/hooks/:id`) never matches that
 filter, since its text comes from whoever holds the webhook URL. Such a post

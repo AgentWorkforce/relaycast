@@ -13,6 +13,7 @@ import {
 } from './harness.js';
 import { actionInvocations, actions, agentNodeBindings, agents, channelMembers, deliveries, nodeProviders, nodes } from '../../db/tables.js';
 import { handleNodeControlMessage } from '../../node-control.js';
+import { authenticateNodeWs } from '../../engine/wsAuth.js';
 import type { NodeConnectionRegistry } from '../../ports/realtime.js';
 import type { EngineDb, TransactionCapability } from '../../ports/database.js';
 import { sha256Hex } from '../../lib/crypto.js';
@@ -4109,6 +4110,49 @@ describe('node adapter conformance', () => {
 
       expect(secondBody.data.node_id).toBe(firstBody.data.node_id);
       expect(secondBody.data.token).not.toBe(firstBody.data.token);
+    });
+
+    it('keeps a receive-only credential on its direct delivery socket', async () => {
+      const ws = await createWorkspace(stack.app, 'receive-only-node');
+      const agent = await registerAgent(stack.app, ws.workspaceKey, 'receiver');
+      const result = await stack.app.request('/v1/agent/node-receive-token', {
+        method: 'POST', headers: { authorization: `Bearer ${agent.token}` },
+      });
+      expect(result.status).toBe(200);
+      const { data } = await result.json() as { data: { node_id: string; node_name: string; token: string } };
+      const auth = await authenticateNodeWs(stack.runtime.deps, data.token);
+      expect(auth).toMatchObject({ ok: true, receiveOnly: true, node: { id: data.node_id, role: 'direct' } });
+      if (!auth.ok) throw new Error('Socket authorization failed');
+
+      const socket = new FakeSocket();
+      const handle = stack.runtime.realtime.attachNodeSocket(ws.workspaceId, data.node_id, socket, {
+        receiveOnly: auth.receiveOnly,
+      });
+      await handle.handleMessage(JSON.stringify({
+        v: 1, id: 'register', type: 'node.register', node_id: data.node_id, name: data.node_name,
+        capabilities: [], max_agents: 1, tags: [], version: 'receiver',
+      }));
+      expect(socket.received).toContainEqual(expect.objectContaining({ id: 'register', type: 'reply', ok: true }));
+      await handle.handleMessage(JSON.stringify({
+        v: 1, id: 'registration', type: 'agent.register', name: 'other', session_ref: 'test',
+      }));
+      expect(socket.received).toContainEqual(expect.objectContaining({ id: 'registration', code: 'receive_only_node' }));
+      const sender = await registerAgent(stack.app, ws.workspaceKey, 'sender');
+      const sent = await stack.app.request('/v1/dm', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${sender.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ to: 'receiver', text: 'private input' }),
+      });
+      expect(sent.status).toBe(201);
+      await stack.settle();
+      expect(socket.ofType('deliver')).toEqual([{ v: 1, type: 'deliver' }]);
+      const rest = await stack.app.request('/v1/channels/general/messages', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${data.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ from: 'receiver', text: 'restricted' }),
+      });
+      expect(rest.status).toBe(401);
+      await handle.handleClose();
     });
   });
 });

@@ -192,6 +192,7 @@ export class ActorRealtime implements RealtimeBus, ConnectionRegistry, NodeConne
   }
 
   async upgradeNode(args: NodeUpgradeArgs): Promise<Response> {
+    if (args.receiveOnly) return unauthorized('Receive-only node sockets are unavailable on this transport');
     return socketGrantResponse(await signSocketPrincipal(this.options.grantSecret, { v: 1, kind: 'node', workspace_id: args.workspaceId, node_id: args.nodeId }));
   }
 

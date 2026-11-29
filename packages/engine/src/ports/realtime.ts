@@ -58,6 +58,7 @@ export interface NodeUpgradeArgs {
   workspaceId: string;
   nodeId: string;
   nodeName: string;
+  receiveOnly?: boolean;
   origin: { client: string; version: string };
   originActor?: string;
 }

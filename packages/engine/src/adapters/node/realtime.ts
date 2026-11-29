@@ -61,6 +61,7 @@ interface NodeConn {
   socket: EngineSocket;
   workspaceId: string;
   nodeId: string;
+  receiveOnly?: boolean;
   providerName?: string;
   instanceId?: string;
   /** Null means legacy/immediate; a set means cursor-gated ready identities. */
@@ -209,28 +210,27 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     return this.providerIndex.get(nodeKey)?.get(providerName);
   }
 
-  private providerConnection(nodeKey: string, providerName: string): NodeConn | undefined {
+  private providerConnection(nodeKey: string, providerName: string, allowUnboundDefault = false): NodeConn | undefined {
     const connId = this.providerConnId(nodeKey, providerName);
-    return connId ? this.nodeConnections.get(connId) : undefined;
-  }
-
-  private providerSocket(nodeKey: string, providerName: string): EngineSocket | undefined {
-    const connId = this.providerConnId(nodeKey, providerName);
-    if (connId) return this.nodeConnections.get(connId)?.socket;
+    if (connId) return this.nodeConnections.get(connId);
     // Reconnect-before-reregister applies only to the synthetic `default`
     // provider (the legacy single-socket broker): its sole live connection is
     // addressable even before it re-registers, so queued frames drain to it. A
     // named provider's queue never drains to an unbound connection whose
     // identity isn't yet established — that could misroute to a different
     // provider that happens to be reconnecting.
-    if (providerName !== DEFAULT_PROVIDER_NAME) return undefined;
+    if (!allowUnboundDefault || providerName !== DEFAULT_PROVIDER_NAME) return undefined;
     const conns = this.nodeConnIndex.get(nodeKey);
     if (conns && conns.size === 1) {
       const [only] = [...conns];
       const conn = this.nodeConnections.get(only);
-      if (conn && !conn.providerName) return conn.socket;
+      if (conn && !conn.providerName) return conn;
     }
     return undefined;
+  }
+
+  private providerSocket(nodeKey: string, providerName: string): EngineSocket | undefined {
+    return this.providerConnection(nodeKey, providerName, true)?.socket;
   }
 
   /**
@@ -608,11 +608,15 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     ) {
       return false;
     }
-    const socket = this.providerSocket(nodeKey, providerName);
+    const connection = this.providerConnection(nodeKey, providerName, true);
+    if (connection?.receiveOnly && message.type !== 'deliver') return false;
+    const socket = connection?.socket;
     if (socket) {
       let socketAccepted = false;
       try {
-        socket.send(JSON.stringify(message));
+        // A wake-only consumer reads the actual message via its separately
+        // authorized inbox. Its socket never exposes message or roster data.
+        socket.send(JSON.stringify(connection?.receiveOnly ? { v: 1, type: 'deliver' } : message));
         socketAccepted = true;
       } catch {
         this.detachProvider(workspaceId, nodeId, providerName);
@@ -953,7 +957,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     workspaceId: string,
     nodeId: string,
     socket: EngineSocket,
-    options: { connectionId?: string; earlyDrain?: boolean } = {},
+    options: { connectionId?: string; earlyDrain?: boolean; receiveOnly?: boolean } = {},
   ): SocketHandle {
     const connectionId = options.connectionId ?? `nconn_${++this.connectionSeq}`;
     const nodeKey = this.nodeKey(workspaceId, nodeId);
@@ -961,6 +965,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
       socket,
       workspaceId,
       nodeId,
+      receiveOnly: options.receiveOnly,
       lastSeen: Date.now(),
       attaches: 0,
       superseded: false,
@@ -986,6 +991,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
           nodeId,
           socket,
           connectionId,
+          receiveOnly: options.receiveOnly,
           // Read under the node lock from the handle's own connection object:
           // outlives the registry's marker, which goes with the close.
           connectionSuperseded: () => conn.superseded,
