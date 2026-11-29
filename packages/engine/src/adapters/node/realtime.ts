@@ -649,7 +649,9 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
 
   private async receiverCredentialCurrent(connection: NodeConn): Promise<boolean> {
     if (!connection.receiverTokenHash) return true;
-    const current = await getNodeByReceiverTokenHash(this.db, connection.receiverTokenHash);
+    // An unavailable credential store must fail closed without rejecting the
+    // transport's message callback or exposing a stale authorization.
+    const current = await getNodeByReceiverTokenHash(this.db, connection.receiverTokenHash).catch(() => null);
     if (current?.id === connection.nodeId && current.workspaceId === connection.workspaceId && current.role === 'direct') {
       return true;
     }
@@ -995,7 +997,10 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     const handle: SocketHandle = {
       connectionId,
       handleMessage: async (raw) => {
-        if (!await this.receiverCredentialCurrent(conn)) return;
+        if (conn.receiverTokenHash) {
+          if (!await this.receiverCredentialCurrent(conn)) return;
+          if (this.nodeConnections.get(connectionId) !== conn) return;
+        }
         conn.lastSeen = Date.now();
         const attachesBefore = conn.attaches;
         await handleNodeControlMessage({
