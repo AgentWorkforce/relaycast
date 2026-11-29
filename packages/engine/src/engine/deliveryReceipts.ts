@@ -1,5 +1,5 @@
 import { and, eq, inArray } from 'drizzle-orm';
-import { agents, deliveries, messages } from '../db/tables.js';
+import { agents, channels, deliveries, dmConversations, messages } from '../db/tables.js';
 import { queryInChunks } from '../lib/queryChunks.js';
 import { toIso } from '../lib/serialize.js';
 import { publishEventsToAgents, type EventDispatchDeps } from './eventDispatch.js';
@@ -19,13 +19,16 @@ export type SenderDeliveryReceiptStatus = 'delivered' | 'acked' | 'replied';
  * One read resolves every row in the batch (sender, recipient name and the
  * transition timestamp), chunked under D1's bound-parameter cap; nothing is
  * read per row. Rows with no sender agent (workspace-key or system posts) and
- * self-addressed rows are skipped. A host-side `delivered` receipt is dropped
- * for a row that has already left `delivered`, or that the receiving software
- * has already accepted, by the time the batch is read: a routing pass reports
- * its batch only after every recipient settles, and a fast recipient can
- * accept or ack in between, so the late `delivered` would land after the
- * sender's stronger receipt and roll its view back. Best-effort: a failure
- * here never fails the transition that triggered it.
+ * self-addressed rows are skipped. Each event names the message's channel
+ * (`channel_id`, `channel`) or DM conversation (`conversation_id`), so observer
+ * channel and DM filters apply to it as they do to the message itself (a
+ * receipt without that context would skip them). A host-side `delivered`
+ * receipt is dropped for a row that has already left `delivered`, or that the
+ * receiving software has already accepted, by the time the batch is read: a
+ * routing pass reports its batch only after every recipient settles, and a
+ * fast recipient can accept or ack in between, so the late `delivered` would
+ * land after the sender's stronger receipt and roll its view back.
+ * Best-effort: a failure here never fails the transition that triggered it.
  *
  * A send parked on these rows (`wait_ms`) is woken first, whatever `status`.
  */
@@ -52,10 +55,16 @@ export async function notifySenderDeliveryReceipts(
       ackedAt: deliveries.ackedAt,
       repliedAt: deliveries.repliedAt,
       replyMessageId: deliveries.replyMessageId,
+      channelId: channels.id,
+      channelName: channels.name,
+      channelType: channels.channelType,
+      conversationId: dmConversations.id,
     })
     .from(deliveries)
     .innerJoin(messages, eq(deliveries.messageId, messages.id))
     .innerJoin(agents, eq(deliveries.agentId, agents.id))
+    .innerJoin(channels, eq(messages.channelId, channels.id))
+    .leftJoin(dmConversations, eq(dmConversations.channelId, channels.id))
     .where(and(eq(deliveries.workspaceId, workspaceId), inArray(deliveries.id, chunk))));
 
   const fallbackAt = new Date().toISOString();
@@ -73,6 +82,9 @@ export async function notifySenderDeliveryReceipts(
         message_id: row.messageId,
         agent_id: row.recipientId,
         agent_name: row.recipientName,
+        ...(row.channelType === 0
+          ? { channel_id: row.channelId, channel: row.channelName }
+          : (row.conversationId ? { conversation_id: row.conversationId } : {})),
         status,
         ...(status === 'delivered' ? { accepted: row.acceptedAt !== null } : {}),
         ...(status === 'replied' ? { reply_message_id: row.replyMessageId } : {}),

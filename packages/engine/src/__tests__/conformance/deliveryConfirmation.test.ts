@@ -901,11 +901,12 @@ describe('delivery confirmation', () => {
     await stack.settle();
     expect((await receipts(alice.token, sent.data.id))[0]).toMatchObject({ status: 'delivered', state: 'queued' });
 
-    // #620 shapes, unchanged except the additive `accepted` flag.
+    // #620 shapes, unchanged except the additive `accepted` flag and the
+    // message's `conversation_id` (observer DM filters apply to receipts).
     expect(stream.ofType('delivery.delivered')).toEqual([{
       type: 'delivery.delivered', created_at: expect.any(String), seq: expect.any(Number),
       delivery_id: sent.data.delivery!.id, message_id: sent.data.id, agent_id: bob.agentId, agent_name: 'bob',
-      status: 'delivered', accepted: false, at: expect.any(String),
+      conversation_id: sent.data.conversation_id, status: 'delivered', accepted: false, at: expect.any(String),
     }]);
 
     await bobHandle.handleMessage(JSON.stringify({ v: 1, type: 'delivery.ack', agent: 'bob', up_to_seq: 1 }));
@@ -913,7 +914,7 @@ describe('delivery confirmation', () => {
     expect(stream.ofType('delivery.acked')).toEqual([{
       type: 'delivery.acked', created_at: expect.any(String), seq: expect.any(Number),
       delivery_id: sent.data.delivery!.id, message_id: sent.data.id, agent_id: bob.agentId, agent_name: 'bob',
-      status: 'acked', at: expect.any(String),
+      conversation_id: sent.data.conversation_id, status: 'acked', at: expect.any(String),
     }]);
     const [receipt] = await receipts(alice.token, sent.data.id);
     expect(receipt).toMatchObject({ status: 'acked', state: 'consumed', acked_at: expect.any(String) });

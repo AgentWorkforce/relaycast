@@ -5891,7 +5891,11 @@ paths:
         once the receiving software accepted the row — the only value that
         means the client has it; `false` for the host's socket write),
         `delivery.acked` (the recipient consumed it) and `delivery.replied`
-        (the recipient explicitly answered it; `reply_message_id`) as they happen;
+        (the recipient explicitly answered it; `reply_message_id`) as they happen,
+        each naming the message's `channel_id` / `channel` or DM
+        `conversation_id` so observer channel and DM filters apply (a receipt
+        without that context reaches only observers admitted to every channel
+        and DM);
         `delivery.failed` already reports rejected, expired and unreachable
         rows. A send's `message.id` and `delivery.id` are the lookup keys here;
         the send's `Idempotency-Key` is the dedupe handle for retries.
@@ -6093,7 +6097,8 @@ paths:
         `consumed`; `accepted_at` is stamped if the receiver never sent
         `delivery.accepted`). The first ack emits `delivery.delivered` to the
         acking agent and `delivery.acked` (`delivery_id`, `message_id`,
-        recipient `agent_id` / `agent_name`, `status`, `at`) to the message
+        recipient `agent_id` / `agent_name`, the message's `channel_id` /
+        `channel` or DM `conversation_id`, `status`, `at`) to the message
         sender, and answers a send parked on the row; repeats emit nothing.
       tags:
         - Deliveries

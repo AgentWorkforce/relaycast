@@ -6,6 +6,7 @@ import { channels, dmConversations, files as fileRows, messageAttachments, messa
 import type { ObserverTokenFilters } from '../db/tables.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
+import { queryInChunks } from '../lib/queryChunks.js';
 import { generateId } from './snowflake.js';
 import { issueCredential } from '../auth/credentials.js';
 
@@ -558,6 +559,29 @@ function eventRequiredScopes(type: string): ObserverScope[] {
   return ['activity:read'];
 }
 
+/**
+ * The sender-side delivery receipts (`delivery.acked`, `delivery.replied`, and
+ * `delivery.delivered` with its sender-side `status`) describe one message, so
+ * an observer sees them only where it may see that message, as for
+ * `GET /v1/messages/:id/deliveries`. The recipient's own `delivery.delivered`
+ * (`{ delivery_id, message_id }`, no `status`) is not one of them.
+ */
+export function isSenderDeliveryReceipt(event: Record<string, unknown>): boolean {
+  const type = event.type;
+  return type === 'delivery.acked'
+    || type === 'delivery.replied'
+    || (type === 'delivery.delivered' && event.status === 'delivered');
+}
+
+/**
+ * Whether an observer may see a message wherever it lives: no channel filter
+ * and DM access to every conversation. The fail-closed test for a sender
+ * receipt whose message context is missing (or could not be resolved).
+ */
+function observerAllowsAnyMessageContext(observer: Pick<ObserverToken, 'filters' | 'scopes'>): boolean {
+  return observerAllowsChannel(observer, {}) && observerAllowsConversation(observer, null);
+}
+
 export function observerAllowsAnyEventType(
   observer: Pick<ObserverToken, 'filters'> | undefined,
   eventTypes: string[],
@@ -598,6 +622,11 @@ export function observerAllowsEvent(
     const channelId = typeof event.channel_id === 'string' ? event.channel_id : null;
     const channelName = eventChannelName(event);
     const hasChannelContext = Boolean(channelId || channelName);
+    // A sender receipt with neither channel nor conversation context (a null
+    // `conversation_id` included) fails closed for any restricted observer.
+    if (!hasChannelContext && isSenderDeliveryReceipt(event) && !observerAllowsAnyMessageContext(observer)) {
+      return false;
+    }
     // Only apply the channel filter when the event carries channel context, or
     // when its type is intrinsically channel-scoped (so missing metadata fails
     // closed). Workspace-wide events with no channel context skip this check so
@@ -632,6 +661,41 @@ export async function getMessageObserverResource(
     .leftJoin(dmConversations, eq(dmConversations.channelId, channels.id))
     .where(and(eq(messages.id, messageId), eq(messages.workspaceId, workspaceId)));
   return row ? { ...row, created_at: row.created_at.toISOString() } : null;
+}
+
+/**
+ * The channel (`channel_id`, `channel`) or DM conversation (`conversation_id`)
+ * of each message, keyed by message id, in the observer-event shape
+ * {@link observerAllowsEvent} reads. A DM without a conversation row maps to
+ * `{}` and a message outside the workspace is absent: both fail closed for a
+ * sender receipt. Chunked under D1's bound-parameter cap.
+ */
+export async function getMessageObserverEventContexts(
+  db: Db,
+  workspaceId: string,
+  messageIds: readonly string[],
+): Promise<Map<string, Record<string, string>>> {
+  const ids = [...new Set(messageIds)];
+  const contexts = new Map<string, Record<string, string>>();
+  if (ids.length === 0) return contexts;
+  const rows = await queryInChunks(ids, (chunk) => db
+    .select({
+      message_id: messages.id,
+      channel_id: channels.id,
+      channel_name: channels.name,
+      channel_type: channels.channelType,
+      conversation_id: dmConversations.id,
+    })
+    .from(messages)
+    .innerJoin(channels, eq(messages.channelId, channels.id))
+    .leftJoin(dmConversations, eq(dmConversations.channelId, channels.id))
+    .where(and(eq(messages.workspaceId, workspaceId), inArray(messages.id, chunk))));
+  for (const row of rows) {
+    contexts.set(row.message_id, row.channel_type === 0
+      ? { channel_id: row.channel_id, channel: row.channel_name }
+      : (row.conversation_id ? { conversation_id: row.conversation_id } : {}));
+  }
+  return contexts;
 }
 
 export async function getChannelObserverResource(

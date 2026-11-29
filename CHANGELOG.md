@@ -24,6 +24,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Security
 
+- Observer tokens limited to certain channels, or without DM access, no longer receive sender delivery receipts (the sender-side `delivery.delivered`, `delivery.acked` and `delivery.replied`) for messages outside those channels or for DMs. Receipts now include the message's channel (`channel_id`, `channel`) or DM conversation (`conversation_id`); older receipts in the workspace event log are checked against their message's channel or DM on replay.
 - Updated the HTTP server, outbound HTTP client, request validation, MCP SDK and observer dashboard dependencies to patched releases, including the self-host image.
 
 ## [12.16.0] - 2026-11-27

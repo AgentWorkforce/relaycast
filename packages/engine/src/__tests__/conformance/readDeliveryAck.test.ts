@@ -8,7 +8,10 @@ import {
   registerAgent,
   type TestStack,
 } from './harness.js';
+import { eq } from 'drizzle-orm';
 import { InProcessDeliveryWaiters } from '../../ports/deliveryWaiters.js';
+import { dmConversations, observerTokens } from '../../db/tables.js';
+import { publishEventsToAgents } from '../../engine/eventDispatch.js';
 
 /**
  * `POST /v1/messages/:id/read` consumes the reader's pending delivery
@@ -186,5 +189,189 @@ describe('mark read as a delivery ack', () => {
     const sent = (await (await sending).json()) as { data: { delivery: { id: string; status: string; state: string } } };
     expect(await outcomes[0]).toBe('notified');
     expect(sent.data.delivery).toMatchObject({ id: item!.id, status: 'acked', state: 'consumed' });
+  });
+
+  /** An observer-token stream, attached exactly as the workspace WebSocket route does. */
+  async function observerStream(workspaceId: string, workspaceKey: string, name: string, body: Record<string, unknown>) {
+    const res = await stack.app.request('/v1/observer-tokens', authed(workspaceKey, { method: 'POST', body: JSON.stringify({ name, ...body }) }));
+    expect(res.status).toBe(201);
+    const { data } = (await res.json()) as { data: { id: string; token: string } };
+    const [row] = await stack.runtime.deps.db.select().from(observerTokens).where(eq(observerTokens.id, data.id));
+    const sock = new FakeSocket();
+    stack.runtime.realtime.attachWorkspaceSocket(workspaceId, sock, row);
+    return { sock, token: data.token };
+  }
+
+  async function replayedAcks(token: string) {
+    const res = await stack.app.request('/v1/workspace/events', authed(token));
+    expect(res.status).toBe(200);
+    return ((await res.json()) as { data: { events: Array<{ type: string; payload: Record<string, unknown> }> } }).data.events
+      .filter((event) => event.type === 'delivery.acked');
+  }
+
+  const deliveryScopes = ['stream:read', 'deliveries:read'];
+
+  it('applies observer channel filters to the acked receipt of a channel post, live and replayed', async () => {
+    const ws = await createWorkspace(stack.app, 'read-ack-observer-channel');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const { sock: aliceSock } = await attachDirectNodeSocket(stack, ws.workspaceId, alice);
+    expect((await stack.app.request('/v1/channels', authed(alice.token, { method: 'POST', body: JSON.stringify({ name: 'team' }) }))).status).toBe(201);
+    expect((await stack.app.request('/v1/channels/team/join', authed(bob.token, { method: 'POST' }))).status).toBeLessThan(300);
+    const team = ((await (await stack.app.request('/v1/channels/team', authed(alice.token))).json()) as { data: { id: string } }).data;
+
+    const generalOnly = await observerStream(ws.workspaceId, ws.workspaceKey, 'general-only', { scopes: deliveryScopes, filters: { channel_names: ['general'] } });
+    const generalById = await observerStream(ws.workspaceId, ws.workspaceKey, 'general-by-id', { scopes: deliveryScopes, filters: { channel_ids: ['ch_not_team'] } });
+    const teamOnly = await observerStream(ws.workspaceId, ws.workspaceKey, 'team-only', { scopes: deliveryScopes, filters: { channel_names: ['team'] } });
+    const teamById = await observerStream(ws.workspaceId, ws.workspaceKey, 'team-by-id', { scopes: deliveryScopes, filters: { channel_ids: [team.id] } });
+    const unfiltered = await observerStream(ws.workspaceId, ws.workspaceKey, 'unfiltered', { scopes: deliveryScopes });
+
+    const post = await stack.app.request('/v1/channels/team/messages', authed(alice.token, { method: 'POST', body: JSON.stringify({ text: 'private standup' }) }));
+    expect(post.status).toBe(201);
+    const message = ((await post.json()) as { data: { id: string; deliveries: Array<{ id: string; agent_id: string }> } }).data;
+    const bobRow = message.deliveries.find((row) => row.agent_id === bob.agentId)!;
+    await stack.settle();
+    expect(await read(bob.token, message.id)).toBe(200);
+
+    expect(generalOnly.sock.ofType('delivery.acked')).toEqual([]);
+    expect(generalById.sock.ofType('delivery.acked')).toEqual([]);
+    expect(await replayedAcks(generalOnly.token)).toEqual([]);
+    for (const observer of [teamOnly, teamById, unfiltered]) {
+      expect(observer.sock.ofType('delivery.acked')).toEqual([
+        expect.objectContaining({ delivery_id: bobRow.id, message_id: message.id, channel_id: team.id, channel: 'team' }),
+      ]);
+    }
+    expect((await replayedAcks(teamOnly.token)).map((event) => event.payload.delivery_id)).toEqual([bobRow.id]);
+    // The sender still hears it on its node.
+    expect(contextUpdatesOfType(aliceSock, 'delivery.acked')).toHaveLength(1);
+  });
+
+  it('applies observer DM filters to the acked and replied receipts of a DM', async () => {
+    const ws = await createWorkspace(stack.app, 'read-ack-observer-dm');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const carol = await registerAgent(stack.app, ws.workspaceKey, 'carol');
+    const { sock: aliceSock } = await attachDirectNodeSocket(stack, ws.workspaceId, alice);
+
+    const question = await sendDm(alice.token, { to: 'bob', text: 'secret question' });
+    const otherDm = await sendDm(alice.token, { to: 'carol', text: 'other conversation' });
+    const conversationId = (question as unknown as { conversation_id: string }).conversation_id;
+    const otherConversationId = (otherDm as unknown as { conversation_id: string }).conversation_id;
+    expect(conversationId).toEqual(expect.any(String));
+    await stack.settle();
+
+    const channelOnly = await observerStream(ws.workspaceId, ws.workspaceKey, 'channel-only', { scopes: deliveryScopes, filters: { channel_names: ['general'] } });
+    const noDmScope = await observerStream(ws.workspaceId, ws.workspaceKey, 'no-dm-scope', { scopes: deliveryScopes, filters: { include_dms: true } });
+    const otherConversation = await observerStream(ws.workspaceId, ws.workspaceKey, 'other-dm', { scopes: [...deliveryScopes, 'dms:read'], filters: { include_dms: true, dm_conversation_ids: [otherConversationId] } });
+    const thisConversation = await observerStream(ws.workspaceId, ws.workspaceKey, 'this-dm', { scopes: [...deliveryScopes, 'dms:read'], filters: { include_dms: true, dm_conversation_ids: [conversationId] } });
+    const allDms = await observerStream(ws.workspaceId, ws.workspaceKey, 'all-dms', { scopes: [...deliveryScopes, 'dms:read'], filters: { channel_names: ['general'], include_dms: true } });
+
+    // bob polls, so his answer is held as a pending link until the read.
+    await sendDm(bob.token, { to: 'alice', text: 'secret answer', reply_to_message_id: question.id });
+    await stack.settle();
+    expect(await read(bob.token, question.id)).toBe(200);
+    expect(await read(carol.token, otherDm.id)).toBe(200);
+
+    const receiptsFor = (sock: FakeSocket, deliveryId: string) => sock.received
+      .filter((event) => event.delivery_id === deliveryId && (event.type === 'delivery.acked' || event.type === 'delivery.replied'))
+      .map((event) => event.type);
+    for (const excluded of [channelOnly, noDmScope, otherConversation]) {
+      expect(receiptsFor(excluded.sock, question.delivery.id)).toEqual([]);
+    }
+    expect(await replayedAcks(channelOnly.token)).toEqual([]);
+    expect(receiptsFor(otherConversation.sock, otherDm.delivery.id)).toEqual(['delivery.acked']);
+    for (const admitted of [thisConversation, allDms]) {
+      expect(receiptsFor(admitted.sock, question.delivery.id)).toEqual(['delivery.acked', 'delivery.replied']);
+      expect(admitted.sock.ofType('delivery.acked').find((event) => event.delivery_id === question.delivery.id))
+        .toMatchObject({ conversation_id: conversationId });
+    }
+    expect((await replayedAcks(thisConversation.token)).map((event) => event.payload.delivery_id)).toEqual([question.delivery.id]);
+    expect(contextUpdatesOfType(aliceSock, 'delivery.acked')).toHaveLength(2);
+    expect(contextUpdatesOfType(aliceSock, 'delivery.replied')).toHaveLength(1);
+  });
+
+  it('resolves the context of historical receipts on replay, and fails closed when it cannot', async () => {
+    const ws = await createWorkspace(stack.app, 'read-ack-legacy-replay');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const other = await createWorkspace(stack.app, 'read-ack-legacy-other');
+    const mallory = await registerAgent(stack.app, other.workspaceKey, 'mallory');
+    const eve = await registerAgent(stack.app, other.workspaceKey, 'eve');
+    expect((await stack.app.request('/v1/channels', authed(alice.token, { method: 'POST', body: JSON.stringify({ name: 'team' }) }))).status).toBe(201);
+    const post = await stack.app.request('/v1/channels/team/messages', authed(alice.token, { method: 'POST', body: JSON.stringify({ text: 'team post' }) }));
+    const teamMessage = ((await post.json()) as { data: { id: string } }).data;
+    const dm = await sendDm(alice.token, { to: 'bob', text: 'dm' });
+    const conversationId = (dm as unknown as { conversation_id: string }).conversation_id;
+    const foreignDm = await sendDm(mallory.token, { to: 'eve', text: 'another workspace' });
+    await stack.settle();
+
+    // Receipts as the log held them before they carried message context, plus
+    // the recipient's own `delivery.delivered` (not a sender receipt).
+    const legacy = (messageId: string, deliveryId: string) => ({
+      workspaceId: ws.workspaceId, agentId: alice.agentId, type: 'delivery.acked',
+      data: { delivery_id: deliveryId, message_id: messageId, agent_id: bob.agentId, agent_name: 'bob', status: 'acked', at: new Date().toISOString() },
+    });
+    await publishEventsToAgents({ db: stack.runtime.deps.db, engine: stack.runtime.deps }, [
+      legacy(teamMessage.id, 'del_legacy_team'),
+      legacy(dm.id, 'del_legacy_dm'),
+      legacy('msg_missing', 'del_legacy_missing'),
+      legacy(foreignDm.id, 'del_legacy_foreign'),
+      { workspaceId: ws.workspaceId, agentId: bob.agentId, type: 'delivery.delivered', data: { delivery_id: 'del_recipient_side', message_id: dm.id } },
+    ]);
+    await stack.settle();
+
+    const replay = async (name: string, body: Record<string, unknown>) => {
+      const { token } = await observerStream(ws.workspaceId, ws.workspaceKey, name, body);
+      const res = await stack.app.request('/v1/workspace/events', authed(token));
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { data: { events: Array<{ type: string; payload: Record<string, unknown> }> } }).data.events
+        .filter((event) => String(event.payload.delivery_id).startsWith('del_legacy') || event.payload.delivery_id === 'del_recipient_side')
+        .map((event) => event.payload.delivery_id);
+    };
+    const dmScopes = [...deliveryScopes, 'dms:read'];
+    expect(await replay('general-only', { scopes: deliveryScopes, filters: { channel_names: ['general'] } })).toEqual(['del_recipient_side']);
+    expect(await replay('team-only', { scopes: deliveryScopes, filters: { channel_names: ['team'] } })).toEqual(['del_legacy_team', 'del_recipient_side']);
+    expect(await replay('no-dm-access', { scopes: deliveryScopes })).toEqual(['del_legacy_team', 'del_recipient_side']);
+    expect(await replay('this-dm', { scopes: dmScopes, filters: { include_dms: true, dm_conversation_ids: [conversationId] } }))
+      .toEqual(['del_legacy_team', 'del_legacy_dm', 'del_recipient_side']);
+    // A conversation filter restricts DMs only; channel posts stay visible.
+    expect(await replay('other-dm', { scopes: dmScopes, filters: { include_dms: true, dm_conversation_ids: ['dm_other'] } }))
+      .toEqual(['del_legacy_team', 'del_recipient_side']);
+    // Only an observer admitted to every channel and every DM sees a receipt
+    // whose message is missing or belongs to another workspace.
+    expect(await replay('everything', { scopes: dmScopes, filters: { include_dms: true } }))
+      .toEqual(['del_legacy_team', 'del_legacy_dm', 'del_legacy_missing', 'del_legacy_foreign', 'del_recipient_side']);
+  });
+
+  it('fails a live ack closed for restricted observers when its DM has no conversation row', async () => {
+    const ws = await createWorkspace(stack.app, 'read-ack-null-conversation');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const { sock: aliceSock } = await attachDirectNodeSocket(stack, ws.workspaceId, alice);
+    const dmScopes = [...deliveryScopes, 'dms:read'];
+    const channelOnly = await observerStream(ws.workspaceId, ws.workspaceKey, 'channel-only', { scopes: deliveryScopes, filters: { channel_names: ['general'] } });
+    const noDmAccess = await observerStream(ws.workspaceId, ws.workspaceKey, 'no-dm-access', { scopes: deliveryScopes });
+    const listedDms = await observerStream(ws.workspaceId, ws.workspaceKey, 'listed-dms', { scopes: dmScopes, filters: { include_dms: true, dm_conversation_ids: ['dm_other'] } });
+    const everything = await observerStream(ws.workspaceId, ws.workspaceKey, 'everything', { scopes: dmScopes, filters: { include_dms: true } });
+
+    const sent = await sendDm(alice.token, { to: 'bob', text: 'orphaned conversation' });
+    await stack.settle();
+    const conversationId = (sent as unknown as { conversation_id: string }).conversation_id;
+    await stack.runtime.deps.db.delete(dmConversations).where(eq(dmConversations.id, conversationId));
+    const ack = await stack.app.request(`/v1/deliveries/${sent.delivery.id}/ack`, authed(bob.token, { method: 'POST' }));
+    expect(ack.status).toBe(200);
+    await stack.settle();
+
+    for (const restricted of [channelOnly, noDmAccess, listedDms]) {
+      expect(restricted.sock.ofType('delivery.acked')).toEqual([]);
+      expect(await replayedAcks(restricted.token)).toEqual([]);
+    }
+    const [acked] = everything.sock.ofType('delivery.acked');
+    expect(acked).toMatchObject({ delivery_id: sent.delivery.id, message_id: sent.id });
+    expect(acked).not.toHaveProperty('conversation_id');
+    expect((await replayedAcks(everything.token)).map((event) => event.payload.delivery_id)).toEqual([sent.delivery.id]);
+    // The sender is still told.
+    expect(contextUpdatesOfType(aliceSock, 'delivery.acked')).toHaveLength(1);
+    expect(await receipt(alice.token, sent.id, sent.delivery.id)).toMatchObject({ status: 'acked', state: 'consumed' });
   });
 });

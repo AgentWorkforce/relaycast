@@ -7,11 +7,16 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased - Patch]
+## [Unreleased - Minor]
 
 ### Fixed
 
 - `POST /v1/messages/:id/read` now tells the sender `delivery.acked` (workspace stream and the sender's node `context.update`) for each of the reader's deliveries the read moved from `queued` or `delivered` to `acked`, and wakes a send parked on that row with `wait_ms`, as `POST /v1/deliveries/:id/ack` does. Previously the row was consumed silently: the sender's live view stayed at `delivered` and a parked send ran out its whole budget. `markReadAndApplyReplies` also returns `ackedDeliveryIds`. A repeated read, or a row already settled, reports nothing; a reply applied by the same read still follows as `delivery.replied`.
+
+### Security
+
+- Sender delivery receipts (`delivery.delivered`, `delivery.acked`, `delivery.replied`) now carry the message's `channel_id` and `channel` (channel posts) or `conversation_id` (DMs), so observer-token channel and DM filters apply to them on the live workspace stream and in `GET /v1/workspace/events`. Previously these receipts had no channel or conversation context, so an observer limited to other channels, or without DM access, still received the message id, delivery id, recipient and timing for every delivery in the workspace. This affects every ack path (`POST /v1/deliveries/:id/ack`, `POST /v1/messages/:id/read`, node `delivery.ack`, `http_push` ack modes) and the delivered and replied receipts.
+- A sender delivery receipt without channel or conversation context (logged before the change above, or a DM whose conversation row is gone, which now omits `conversation_id` instead of sending `null`) fails closed in `observerAllowsEvent`: only an observer admitted to every channel and every DM sees it. `GET /v1/workspace/events` looks up the context of such a receipt by `message_id` within the workspace before filtering, so historical receipts still reach the observers their message admits.
 
 ## [12.16.0] - 2026-11-27
 

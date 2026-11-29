@@ -231,10 +231,19 @@ frames, and never another agent hosted on the same client.
 Sender-side events (workspace stream + the sender's node `context.update`):
 
 ```json
-{"type":"delivery.delivered","delivery_id":"del_…","message_id":"msg_…","agent_id":"agt_…","agent_name":"bob","status":"delivered","accepted":true,"at":"2026-11-04T04:00:00.000Z"}
-{"type":"delivery.acked","delivery_id":"del_…","message_id":"msg_…","agent_id":"agt_…","agent_name":"bob","status":"acked","at":"…"}
-{"type":"delivery.replied","delivery_id":"del_…","message_id":"msg_…","agent_id":"agt_…","agent_name":"bob","status":"replied","reply_message_id":"msg_…","at":"…"}
+{"type":"delivery.delivered","delivery_id":"del_…","message_id":"msg_…","agent_id":"agt_…","agent_name":"bob","conversation_id":"…","status":"delivered","accepted":true,"at":"2026-11-04T04:00:00.000Z"}
+{"type":"delivery.acked","delivery_id":"del_…","message_id":"msg_…","agent_id":"agt_…","agent_name":"bob","conversation_id":"…","status":"acked","at":"…"}
+{"type":"delivery.replied","delivery_id":"del_…","message_id":"msg_…","agent_id":"agt_…","agent_name":"bob","conversation_id":"…","status":"replied","reply_message_id":"msg_…","at":"…"}
 ```
+
+Each receipt names the message's DM conversation (`conversation_id`) or, for
+a channel post, its channel (`channel_id`, `channel`), so an observer token's
+channel and DM filters apply to receipts as they do to the message itself.
+A receipt with neither (one logged before receipts carried it, or a DM whose
+conversation row is gone) reaches only observers admitted to every channel and
+every DM; `GET /v1/workspace/events` first looks the context up by
+`message_id`, so older receipts keep reaching the observers their message
+admits.
 
 `delivery.acked` is sent for every row an ack path moves to `acked`, including
 `POST /v1/messages/:id/read`, which consumes the reader's own `queued` or
