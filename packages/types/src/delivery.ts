@@ -132,6 +132,8 @@ export const SentDeliverySchema = z.object({
 export type SentDelivery = z.infer<typeof SentDeliverySchema>;
 
 export const DELIVERY_SETTLEMENT_CAPABILITY = 'delivery.settle_without_read.v1';
+export const DeliveryCapabilitiesSchema = z.object({ capabilities: z.array(z.string()) });
+export type DeliveryCapabilities = z.infer<typeof DeliveryCapabilitiesSchema>;
 
 const evidenceId = z.string().min(1).refine((id) => new TextEncoder().encode(id).length <= 256);
 const evidenceFields = {

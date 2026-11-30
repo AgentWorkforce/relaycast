@@ -13,6 +13,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - `HttpClient` request options accept `timeoutMs`, which aborts each attempt (response and JSON body) after that many milliseconds as a `transport_error`. It is unset by default, so other requests keep having no timeout. A timed-out POST/PATCH without an idempotency key is never retried.
 
+- Recipient agents can discover, settle and explicitly consume deliveries through `deliveryCapabilities()`, `settleDelivery()` and `consumeDelivery()`. Sender snapshots include separate settlement and explicit-consume evidence.
+
 ### Fixed
 
 - `disconnect()` no longer hangs forever when an auto heartbeat never gets a response. The SDK's own auto-heartbeat and `disconnect()` requests now time out after 30 seconds, so `disconnect()` still sends `/v1/agents/disconnect`.
