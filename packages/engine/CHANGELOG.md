@@ -7,7 +7,11 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Patch]
+
+### Fixed
+
+- `GET /v1/inbox`, `GET /v1/dm/conversations`, `GET /v1/dm/conversations/all` and `GET /v1/agents` return their lists in a fixed order, the same on SQLite and PostgreSQL ([#654](https://github.com/AgentWorkforce/relaycast/issues/654)). `unread_channels` is ordered by channel name (binary order, `COLLATE "C"` on PostgreSQL). `unread_dms` is ordered by each conversation's newest unread message, newest first, and a group DM's `from` is the other participant with the lowest agent id. `recent_reactions` keeps newest `created_at` first and breaks same-second ties by reaction id, newest first. Each conversation's `participants` is ordered by agent id, and the agent roster by `created_at` with agent id breaking ties. The rows returned are unchanged.
 
 ## [12.16.0] - 2026-11-27
 
