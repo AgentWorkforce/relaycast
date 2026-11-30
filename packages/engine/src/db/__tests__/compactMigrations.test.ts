@@ -97,6 +97,8 @@ function snapshot(handle: SqliteDbHandle) {
           accepted_at: _acceptedAt,
           replied_at: _repliedAt,
           reply_message_id: _replyMessageId,
+          settlement: _settlement,
+          explicit_consume: _explicitConsume,
           ...existing
         } = row as Record<string, unknown>;
         return JSON.stringify(existing);
@@ -237,7 +239,9 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
           sql: table.sql
             .replace(', accepted_at INTEGER', '')
             .replace(', replied_at INTEGER', '')
-            .replace(', reply_message_id TEXT', ''),
+            .replace(', reply_message_id TEXT', '')
+            .replace(', settlement text', '')
+            .replace(', explicit_consume text', ''),
         };
       }
       if (table.name === 'nodes') {
@@ -287,6 +291,12 @@ describe('compact maintenance migration path', () => {
     const before = snapshot(handle);
     const beforeConstraints = constraints(handle);
     expect(runMigrations(handle).applied).toEqual(files.filter(name => name >= replacement));
+    expect(handle.sqlite.pragma('table_info(deliveries)')).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'settlement', type: 'TEXT', notnull: 0, dflt_value: null }),
+      expect.objectContaining({ name: 'explicit_consume', type: 'TEXT', notnull: 0, dflt_value: null }),
+    ]));
+    expect(handle.sqlite.prepare('SELECT COUNT(*) AS count FROM deliveries WHERE settlement IS NOT NULL OR explicit_consume IS NOT NULL')
+      .get()).toEqual({ count: 0 });
     const after = snapshot(handle);
     expect(handle.sqlite.prepare('SELECT status_before_liveness_loss FROM agents').all())
       .toEqual([{ status_before_liveness_loss: null }]);
