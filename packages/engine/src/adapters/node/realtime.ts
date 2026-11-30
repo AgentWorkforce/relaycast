@@ -18,9 +18,10 @@ import {
   actionInvocations,
   agentNodeBindings,
   agents,
+  nodes,
   observerTokens,
 } from '../../db/tables.js';
-import { handleNodeControlMessage, handleProviderDisconnect, IMPLICIT_DIRECT_NODE_ID_PREFIX, markNodeOffline } from '../../engine/node.js';
+import { getNodeByReceiverTokenHash, handleNodeControlMessage, handleProviderDisconnect, IMPLICIT_DIRECT_NODE_ID_PREFIX, markNodeOffline } from '../../engine/node.js';
 import { agentLivenessRefresh, RELEASED_AGENT_STATUS } from '../../engine/agent.js';
 import { serializeNodeOp } from '../../engine/nodeLock.js';
 import { DEFAULT_PROVIDER_NAME } from '../../engine/nodeProvider.js';
@@ -61,6 +62,7 @@ interface NodeConn {
   socket: EngineSocket;
   workspaceId: string;
   nodeId: string;
+  receiverTokenHash?: string;
   providerName?: string;
   instanceId?: string;
   /** Null means legacy/immediate; a set means cursor-gated ready identities. */
@@ -145,6 +147,7 @@ export async function loadActiveObserverToken(
  * direct agents and broker-hosted agents both connect through `/v1/node/ws`.
  */
 export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeConnectionRegistry {
+  readonly supportsReceiveOnlyDirectNodes = true;
   private readonly workspaceSockets = new Map<string, Set<WorkspaceConn>>();
   /** Every attached node control connection, keyed by its registry connection id. */
   private readonly nodeConnections = new Map<string, NodeConn>();
@@ -209,28 +212,27 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     return this.providerIndex.get(nodeKey)?.get(providerName);
   }
 
-  private providerConnection(nodeKey: string, providerName: string): NodeConn | undefined {
+  private providerConnection(nodeKey: string, providerName: string, allowUnboundDefault = false): NodeConn | undefined {
     const connId = this.providerConnId(nodeKey, providerName);
-    return connId ? this.nodeConnections.get(connId) : undefined;
-  }
-
-  private providerSocket(nodeKey: string, providerName: string): EngineSocket | undefined {
-    const connId = this.providerConnId(nodeKey, providerName);
-    if (connId) return this.nodeConnections.get(connId)?.socket;
+    if (connId) return this.nodeConnections.get(connId);
     // Reconnect-before-reregister applies only to the synthetic `default`
     // provider (the legacy single-socket broker): its sole live connection is
     // addressable even before it re-registers, so queued frames drain to it. A
     // named provider's queue never drains to an unbound connection whose
     // identity isn't yet established — that could misroute to a different
     // provider that happens to be reconnecting.
-    if (providerName !== DEFAULT_PROVIDER_NAME) return undefined;
+    if (!allowUnboundDefault || providerName !== DEFAULT_PROVIDER_NAME) return undefined;
     const conns = this.nodeConnIndex.get(nodeKey);
     if (conns && conns.size === 1) {
       const [only] = [...conns];
       const conn = this.nodeConnections.get(only);
-      if (conn && !conn.providerName) return conn.socket;
+      if (conn && !conn.providerName) return conn;
     }
     return undefined;
+  }
+
+  private providerSocket(nodeKey: string, providerName: string): EngineSocket | undefined {
+    return this.providerConnection(nodeKey, providerName, true)?.socket;
   }
 
   /**
@@ -325,6 +327,9 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     message: Extract<FleetRelaycastToBrokerMessage, { type: 'action.invoke' }>,
     authorization: ActionProviderAuthorization,
   ): Promise<boolean> {
+    if (this.providerConnection(this.nodeKey(workspaceId, nodeId), providerName, true)?.receiverTokenHash) {
+      return false;
+    }
     if (authorization.kind === 'release-generation-v1') {
       const releaseInput = message.input;
       const inputMatches = !!releaseInput
@@ -559,21 +564,31 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
         id: actionInvocations.id,
         callerId: actionInvocations.callerId,
         callerName: actionInvocations.callerName,
+        attempt: actionInvocations.providerAcceptedAttempt,
       });
     if (!accepted) return false;
 
-    // No await occurs between the acceptance CAS above resuming and
-    // this in-process socket owner accepting the frame. Remote owners
-    // implement the same serializable contract inside their own send boundary.
-    // `action.invoke` is never rejected by the send itself here (an
-    // unreachable provider queues it), so a recorded attempt always has a
-    // frame behind it.
-    return this.sendToProviderUnchecked(
+    // A wake-only socket can take the slot while the acceptance CAS is in
+    // flight. If it refused the frame, clear only this attempt's marker.
+    const sent = await this.sendToProviderUnchecked(
       workspaceId,
       nodeId,
       providerName,
       this.actionInvokeWithCaller(workspaceId, nodeId, providerName, message, accepted),
     );
+    if (!sent && accepted.attempt !== null) {
+      await this.db.update(actionInvocations).set({ providerAcceptedAttempt: null }).where(and(
+        eq(actionInvocations.workspaceId, workspaceId),
+        eq(actionInvocations.id, accepted.id),
+        eq(actionInvocations.dispatchedNodeId, nodeId),
+        eq(actionInvocations.dispatchedProvider, providerName),
+        eq(actionInvocations.dispatchAttempts, accepted.attempt),
+        eq(actionInvocations.providerAcceptedAttempt, accepted.attempt),
+        eq(actionInvocations.status, pendingClaim ? 'pending' : 'dispatched'),
+        retryAfterAtMatches(claimWrite.retryAfterAt),
+      ));
+    }
+    return sent;
   }
 
   private actionInvokeWithCaller(
@@ -608,11 +623,19 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     ) {
       return false;
     }
-    const socket = this.providerSocket(nodeKey, providerName);
+    const connection = this.providerConnection(nodeKey, providerName, true);
+    if (connection?.receiverTokenHash) {
+      if (message.type !== 'deliver' || !await this.receiverCredentialCurrent(connection)) return false;
+      // A different provider can take this slot during the credential read.
+      if (connection !== this.providerConnection(nodeKey, providerName, true)) return false;
+    }
+    const socket = connection?.socket;
     if (socket) {
       let socketAccepted = false;
       try {
-        socket.send(JSON.stringify(message));
+        // A wake-only consumer reads the actual message via its separately
+        // authorized inbox. Its socket never exposes message or roster data.
+        socket.send(JSON.stringify(connection?.receiverTokenHash ? { v: 1, type: 'deliver' } : message));
         socketAccepted = true;
       } catch {
         this.detachProvider(workspaceId, nodeId, providerName);
@@ -636,6 +659,36 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     while (queue.length > 100) queue.shift();
     this.nodeQueues.set(queueKey, queue);
     return true;
+  }
+
+  async invalidateDirectReceiver(workspaceId: string, nodeId: string, generation: string): Promise<void> {
+    const ids = this.nodeConnIndex.get(this.nodeKey(workspaceId, nodeId));
+    for (const id of ids ?? []) {
+      const connection = this.nodeConnections.get(id);
+      if (connection?.receiverTokenHash === generation) {
+        connection.superseded = true;
+        connection.socket.close(4001, 'node_token_invalid');
+      }
+    }
+  }
+
+  private async receiverCredentialCurrent(connection: NodeConn): Promise<boolean> {
+    if (!connection.receiverTokenHash) return true;
+    try {
+      const current = await getNodeByReceiverTokenHash(this.db, connection.receiverTokenHash);
+      if (current?.id === connection.nodeId && current.workspaceId === connection.workspaceId && current.role === 'direct') {
+        return true;
+      }
+    } catch (error) {
+      console.warn('[node.receiver] credential store unavailable', {
+        nodeId: connection.nodeId,
+        error: error instanceof Error ? error.name : 'unknown',
+      });
+      connection.socket.close(1011, 'receiver_credential_store_unavailable');
+      return false;
+    }
+    connection.socket.close(4001, 'node_token_invalid');
+    return false;
   }
 
   isNodeConnected(workspaceId: string, nodeId: string): boolean {
@@ -744,7 +797,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     callerAwareActions: readonly string[] = [],
   ): void {
     const conn = this.nodeConnections.get(connectionId);
-    if (!conn) return;
+    if (!conn || conn.superseded) return;
     const nodeKey = this.nodeKey(workspaceId, nodeId);
     let providers = this.providerIndex.get(nodeKey);
     if (!providers) {
@@ -953,7 +1006,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     workspaceId: string,
     nodeId: string,
     socket: EngineSocket,
-    options: { connectionId?: string; earlyDrain?: boolean } = {},
+    options: { connectionId?: string; earlyDrain?: boolean; receiverTokenHash?: string } = {},
   ): SocketHandle {
     const connectionId = options.connectionId ?? `nconn_${++this.connectionSeq}`;
     const nodeKey = this.nodeKey(workspaceId, nodeId);
@@ -961,6 +1014,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
       socket,
       workspaceId,
       nodeId,
+      receiverTokenHash: options.receiverTokenHash,
       lastSeen: Date.now(),
       attaches: 0,
       superseded: false,
@@ -975,6 +1029,10 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     const handle: SocketHandle = {
       connectionId,
       handleMessage: async (raw) => {
+        if (conn.receiverTokenHash) {
+          if (!await this.receiverCredentialCurrent(conn)) return;
+          if (conn.superseded || this.nodeConnections.get(connectionId) !== conn) return;
+        }
         conn.lastSeen = Date.now();
         const attachesBefore = conn.attaches;
         await handleNodeControlMessage({
@@ -986,6 +1044,8 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
           nodeId,
           socket,
           connectionId,
+          receiveOnly: conn.receiverTokenHash !== undefined,
+          receiverGeneration: conn.receiverTokenHash,
           // Read under the node lock from the handle's own connection object:
           // outlives the registry's marker, which goes with the close.
           connectionSuperseded: () => conn.superseded,
@@ -1002,7 +1062,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
         // one answered an error and must not certify anything.
         const after = this.nodeConnections.get(connectionId);
         if (after?.providerName && after.attaches > attachesBefore && nodeId.startsWith(IMPLICIT_DIRECT_NODE_ID_PREFIX)) {
-          await this.refreshDirectAgentLiveness(workspaceId, nodeId, after.providerName);
+          await this.refreshDirectAgentLiveness(workspaceId, nodeId, after.providerName, conn.receiverTokenHash);
         }
       },
       handleClose: async () => this.onNodeConnectionClose(connectionId),
@@ -1021,7 +1081,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
    * identity). The presence port is left alone: a direct agent's presence
    * rides its node's liveness, which the register just established.
    */
-  private async refreshDirectAgentLiveness(workspaceId: string, nodeId: string, providerName: string): Promise<void> {
+  private async refreshDirectAgentLiveness(workspaceId: string, nodeId: string, providerName: string, receiverGeneration?: string): Promise<void> {
     await serializeNodeOp(workspaceId, nodeId, async () => {
       await this.db
         .update(agents)
@@ -1032,6 +1092,9 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
           eq(agents.locationNodeId, nodeId),
           ne(agents.status, RELEASED_AGENT_STATUS),
           eq(agents.providerName, providerName),
+          receiverGeneration === undefined ? undefined : exists(this.db.select({ id: nodes.id }).from(nodes).where(and(
+            eq(nodes.workspaceId, workspaceId), eq(nodes.id, nodeId), eq(nodes.receiverTokenHash, receiverGeneration),
+          ))),
           exists(this.db.select({ id: agentNodeBindings.id }).from(agentNodeBindings).where(and(
             eq(agentNodeBindings.workspaceId, workspaceId),
             eq(agentNodeBindings.agentId, agents.id),

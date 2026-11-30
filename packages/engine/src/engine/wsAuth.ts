@@ -1,7 +1,7 @@
 import type { AuthProvider, Workspace, ObserverToken } from '../ports/auth.js';
 import type { EngineDb } from '../ports/database.js';
 import { getAuthTokenKind } from '../auth/tokenKind.js';
-import { getNodeByTokenHash, getNodeById } from './node.js';
+import { getNodeByTokenHash, getNodeByReceiverTokenHash, getNodeById, IMPLICIT_DIRECT_NODE_ID_PREFIX } from './node.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { upgradedLegacyCredential } from './credentialUpgrade.js';
 import { acceptsOnlyAr } from '../auth/credentials.js';
@@ -33,6 +33,8 @@ export type NodeWsAuthResult =
   | {
       ok: true;
       node: NonNullable<Awaited<ReturnType<typeof getNodeByTokenHash>>>;
+      receiveOnly?: true;
+      receiverTokenHash?: string;
     }
   | WsAuthError;
 
@@ -117,19 +119,22 @@ export async function authenticateRealtimeWs(deps: WsAuthDeps, token: string): P
 }
 
 export async function authenticateNodeWs(deps: WsAuthDeps, token: string): Promise<NodeWsAuthResult> {
+  // This prefix is intentionally outside all API credential families. Only
+  // the direct delivery WebSocket can authenticate it.
+  const receiveOnly = /^nt_hook_[a-f0-9]{48}$/.test(token);
   const family = parseCredential(token)?.family;
-  if (getAuthTokenKind(token) !== 'node' || (family !== 'ar' && acceptsOnlyAr(deps.db))) {
+  if (!receiveOnly && (getAuthTokenKind(token) !== 'node' || (family !== 'ar' && acceptsOnlyAr(deps.db)))) {
     return invalidWsToken('Invalid node token format');
   }
 
-  const hash = await deps.auth.hashToken(token);
-  let node = await getNodeByTokenHash(deps.db, hash);
+  const hash = receiveOnly ? await sha256Hex(token) : await deps.auth.hashToken(token);
+  let node = receiveOnly ? await getNodeByReceiverTokenHash(deps.db, hash) : await getNodeByTokenHash(deps.db, hash);
   if (!node && family === 'legacy') {
     // An upgraded legacy node token works during its grace (`POST /v1/credentials/upgrade`).
     const upgraded = await upgradedLegacyCredential(deps.db, 'node', await sha256Hex(token));
     if (upgraded) node = await getNodeById(deps.db, upgraded.workspaceId, upgraded.principalId);
   }
-  if (!node) {
+  if (!node || (receiveOnly && (node.role !== 'direct' || !node.id.startsWith(IMPLICIT_DIRECT_NODE_ID_PREFIX)))) {
     return invalidWsToken('Invalid node token');
   }
 
@@ -143,5 +148,5 @@ export async function authenticateNodeWs(deps: WsAuthDeps, token: string): Promi
     return expiredWorkspaceWs();
   }
 
-  return { ok: true, node };
+  return { ok: true, node, ...(receiveOnly ? { receiveOnly: true, receiverTokenHash: hash } : {}) };
 }

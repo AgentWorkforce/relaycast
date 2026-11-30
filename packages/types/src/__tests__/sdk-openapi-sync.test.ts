@@ -62,6 +62,8 @@ const NON_SDK_OPENAPI_PATHS = new Set([
   // Node-token self lookup: a service handed a node token (Cloud's node claim)
   // proves which node it is for. Agents never call it.
   '/v1/node/me',
+  // Cloud provisions wake-only sockets for hosted inbox receivers.
+  '/v1/agent/node-receive-token',
   // Pending-delivery proof: Cloud's owner-authority check calls it with the
   // receiving agent's token (relayed by Agent Relay Desktop) to learn who
   // really sent a message. Agent SDKs never need it.

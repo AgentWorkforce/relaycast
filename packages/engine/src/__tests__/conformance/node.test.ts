@@ -13,6 +13,7 @@ import {
 } from './harness.js';
 import { actionInvocations, actions, agentNodeBindings, agents, channelMembers, deliveries, nodeProviders, nodes } from '../../db/tables.js';
 import { handleNodeControlMessage } from '../../node-control.js';
+import { authenticateNodeWs } from '../../engine/wsAuth.js';
 import type { NodeConnectionRegistry } from '../../ports/realtime.js';
 import type { EngineDb, TransactionCapability } from '../../ports/database.js';
 import { sha256Hex } from '../../lib/crypto.js';
@@ -4109,6 +4110,131 @@ describe('node adapter conformance', () => {
 
       expect(secondBody.data.node_id).toBe(firstBody.data.node_id);
       expect(secondBody.data.token).not.toBe(firstBody.data.token);
+    });
+
+    it('keeps a receive-only credential on its direct delivery socket', async () => {
+      const ws = await createWorkspace(stack.app, 'receive-only-node');
+      const agent = await registerAgent(stack.app, ws.workspaceKey, 'receiver');
+      const standard = await stack.app.request('/v1/agent/node-token', {
+        method: 'POST', headers: { authorization: `Bearer ${agent.token}` },
+      });
+      const standardToken = (await standard.json() as { data: { token: string } }).data.token;
+      const original = await authenticateNodeWs(stack.runtime.deps, standardToken);
+      if (!original.ok) throw new Error('Standard node authorization failed');
+      const token = `nt_hook_${'a'.repeat(48)}`;
+      const generation = await sha256Hex(token);
+      const change = (method: string, digest = generation, previous: string | null = null) =>
+        stack.app.request('/v1/agent/node-receive-token', {
+          method, headers: { authorization: `Bearer ${agent.token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ generation: digest, previous_generation: previous }),
+        });
+      const result = await change('POST');
+      expect(result.status).toBe(200);
+      const { data: identity } = await result.json() as { data: { node_id: string; node_name: string } };
+      const data = { ...identity, token };
+      const auth = await authenticateNodeWs(stack.runtime.deps, data.token);
+      expect(auth).toMatchObject({ ok: true, receiveOnly: true, node: { id: data.node_id, role: 'direct' } });
+      if (!auth.ok) throw new Error('Socket authorization failed');
+      const rawAuth = { ...stack.runtime.deps.auth, hashToken: async (value: string) => value };
+      expect(await authenticateNodeWs({ ...stack.runtime.deps, auth: rawAuth }, data.token))
+        .toMatchObject({ ok: true, receiveOnly: true, receiverTokenHash: generation });
+      expect(await authenticateNodeWs(stack.runtime.deps, standardToken)).toMatchObject({ ok: true });
+
+      const socket = new FakeSocket();
+      const handle = stack.runtime.realtime.attachNodeSocket(ws.workspaceId, data.node_id, socket, {
+        receiverTokenHash: auth.receiverTokenHash,
+      });
+      await handle.handleMessage(JSON.stringify({
+        v: 1, id: 'register', type: 'node.register', node_id: data.node_id, name: 'other-name', machine_id: 'other-machine',
+        capabilities: [], max_agents: 1, tags: ['caller-tag'], repo_keys: ['AgentWorkforce/relaycast'], version: 'receiver',
+      }));
+      expect(socket.received).toContainEqual(expect.objectContaining({ id: 'register', type: 'reply', ok: true }));
+      const pinned = await authenticateNodeWs(stack.runtime.deps, data.token);
+      expect(pinned).toMatchObject({ ok: true, node: { name: data.node_name, machineId: original.node.machineId } });
+      expect(pinned).not.toMatchObject({ node: { tags: expect.arrayContaining(['repo:AgentWorkforce/relaycast']) } });
+      await handle.handleMessage(JSON.stringify({
+        v: 1, id: 'presence', type: 'node.heartbeat', node_id: data.node_id, name: 'other-heartbeat-name', active_agents: 1,
+        handlers_live: false,
+      }));
+      expect(socket.received).toContainEqual(expect.objectContaining({ id: 'presence', type: 'reply', ok: true }));
+      expect(await authenticateNodeWs(stack.runtime.deps, data.token))
+        .toMatchObject({ ok: true, node: { name: data.node_name, machineId: original.node.machineId } });
+      await handle.handleMessage(JSON.stringify({
+        v: 1, id: 'registration', type: 'agent.register', name: 'other', session_ref: 'test',
+      }));
+      expect(socket.received).toContainEqual(expect.objectContaining({ id: 'registration', code: 'receive_only_node' }));
+      const sender = await registerAgent(stack.app, ws.workspaceKey, 'sender');
+      const sent = await stack.app.request('/v1/dm', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${sender.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ to: 'receiver', text: 'private input' }),
+      });
+      expect(sent.status).toBe(201);
+      await stack.settle();
+      expect(socket.ofType('deliver')).toEqual([{ v: 1, type: 'deliver' }]);
+      const rest = await stack.app.request('/v1/channels/general/messages', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${data.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ from: 'receiver', text: 'restricted' }),
+      });
+      expect(rest.status).toBe(401);
+      const enroll = await stack.app.request('/v1/nodes', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${ws.workspaceKey}`, 'content-type': 'application/json',
+          'x-relaycast-node-token': data.token,
+        },
+        body: JSON.stringify({ name: data.node_name, role: 'direct' }),
+      });
+      expect(enroll.ok).toBe(false);
+      const newStandard = await stack.app.request('/v1/agent/node-token', {
+        method: 'POST', headers: { authorization: `Bearer ${agent.token}` },
+      });
+      expect(newStandard.status).toBe(200);
+      const newStandardToken = (await newStandard.json() as { data: { token: string } }).data.token;
+      expect(await authenticateNodeWs(stack.runtime.deps, data.token)).toMatchObject({ ok: true });
+      expect((await change('DELETE')).status).toBe(200);
+      expect(socket.closed).toBe(true);
+      expect(await authenticateNodeWs(stack.runtime.deps, data.token)).toMatchObject({ ok: false });
+      // These were admitted by the socket owner before revocation. The
+      // durable writes still fence them after waiting for the node lock.
+      const delayedSocket = new FakeSocket();
+      const delayedFrame = {
+        db: stack.runtime.handle.db, registry: stack.runtime.realtime, workspaceId: ws.workspaceId,
+        nodeId: data.node_id, socket: delayedSocket, connectionId: handle.connectionId, receiveOnly: true, receiverGeneration: generation,
+      };
+      await handleNodeControlMessage({ ...delayedFrame, raw: JSON.stringify({
+        v: 1, id: 'stale-register', type: 'node.register', node_id: data.node_id, name: data.node_name,
+        capabilities: [], max_agents: 1, tags: [], version: 'stale-register',
+      }) });
+      await handleNodeControlMessage({ ...delayedFrame, raw: JSON.stringify({
+        v: 1, id: 'stale-heartbeat', type: 'node.heartbeat', node_id: data.node_id,
+        active_agents: 1, handlers_live: false, version: 'stale-heartbeat',
+      }) });
+      expect(delayedSocket.ofType('error')).toEqual([
+        expect.objectContaining({ id: 'stale-register', code: 'node_token_invalid' }),
+        expect.objectContaining({ id: 'stale-heartbeat', code: 'node_token_invalid' }),
+      ]);
+      const [afterRevoke] = await stack.runtime.handle.db.select({ version: nodes.version })
+        .from(nodes).where(eq(nodes.id, data.node_id));
+      expect(afterRevoke?.version).not.toMatch(/^stale-/);
+      expect((await change('POST')).status).toBe(409);
+      expect((await change('DELETE')).status).toBe(200);
+      const replacement = `nt_hook_${'b'.repeat(48)}`;
+      const replacementGeneration = await sha256Hex(replacement);
+      expect((await change('POST', replacementGeneration, generation)).status).toBe(200);
+      expect((await change('DELETE')).status).toBe(409);
+      expect(await authenticateNodeWs(stack.runtime.deps, replacement)).toMatchObject({ ok: true });
+      expect(await authenticateNodeWs(stack.runtime.deps, newStandardToken)).toMatchObject({ ok: true });
+      await handle.handleClose();
+
+      // Revoke an allocated replacement before its first mint reaches Relaycast.
+      const pending = `nt_hook_${'c'.repeat(48)}`;
+      const pendingGeneration = await sha256Hex(pending);
+      expect((await change('DELETE', replacementGeneration, generation)).status).toBe(200);
+      expect((await change('DELETE', pendingGeneration, replacementGeneration)).status).toBe(200);
+      expect((await change('POST', pendingGeneration, replacementGeneration)).status).toBe(409);
+      expect(await authenticateNodeWs(stack.runtime.deps, pending)).toMatchObject({ ok: false });
     });
   });
 });
