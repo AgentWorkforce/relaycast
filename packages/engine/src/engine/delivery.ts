@@ -883,7 +883,7 @@ export async function recordDeliveryEvidence(
     const consuming = request.kind === 'explicit_consume';
     const existing = consuming ? parseRecordedEvidence(row.explicitConsume) : settlement;
     if (existing) {
-      const { delivery_id, recipient_agent_id, recorded_at, ...stored } = existing;
+      const { delivery_id: _deliveryId, recipient_agent_id: _recipientId, recorded_at: _recordedAt, ...stored } = existing;
       const matches = Object.keys(request).length === Object.keys(stored).length
         && Object.entries(request).every(([key, value]) => stored[key as keyof typeof stored] === value);
       return matches ? { evidence: existing, changed: false, replied: false } : { error: 'evidence_conflict' };
