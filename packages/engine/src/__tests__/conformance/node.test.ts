@@ -4144,6 +4144,13 @@ describe('node adapter conformance', () => {
       expect(pinned).toMatchObject({ ok: true, node: { name: data.node_name, machineId: original.node.machineId } });
       expect(pinned).not.toMatchObject({ node: { tags: expect.arrayContaining(['repo:AgentWorkforce/relaycast']) } });
       await handle.handleMessage(JSON.stringify({
+        v: 1, id: 'presence', type: 'node.heartbeat', node_id: data.node_id, name: 'other-heartbeat-name', active_agents: 1,
+        handlers_live: false,
+      }));
+      expect(socket.received).toContainEqual(expect.objectContaining({ id: 'presence', type: 'reply', ok: true }));
+      expect(await authenticateNodeWs(stack.runtime.deps, data.token))
+        .toMatchObject({ ok: true, node: { name: data.node_name, machineId: original.node.machineId } });
+      await handle.handleMessage(JSON.stringify({
         v: 1, id: 'registration', type: 'agent.register', name: 'other', session_ref: 'test',
       }));
       expect(socket.received).toContainEqual(expect.objectContaining({ id: 'registration', code: 'receive_only_node' }));
