@@ -326,6 +326,9 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     message: Extract<FleetRelaycastToBrokerMessage, { type: 'action.invoke' }>,
     authorization: ActionProviderAuthorization,
   ): Promise<boolean> {
+    if (this.providerConnection(this.nodeKey(workspaceId, nodeId), providerName, true)?.receiverTokenHash) {
+      return false;
+    }
     if (authorization.kind === 'release-generation-v1') {
       const releaseInput = message.input;
       const inputMatches = !!releaseInput
@@ -560,21 +563,31 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
         id: actionInvocations.id,
         callerId: actionInvocations.callerId,
         callerName: actionInvocations.callerName,
+        attempt: actionInvocations.providerAcceptedAttempt,
       });
     if (!accepted) return false;
 
-    // No await occurs between the acceptance CAS above resuming and
-    // this in-process socket owner accepting the frame. Remote owners
-    // implement the same serializable contract inside their own send boundary.
-    // `action.invoke` is never rejected by the send itself here (an
-    // unreachable provider queues it), so a recorded attempt always has a
-    // frame behind it.
-    return this.sendToProviderUnchecked(
+    // A wake-only socket can take the slot while the acceptance CAS is in
+    // flight. If it refused the frame, clear only this attempt's marker.
+    const sent = await this.sendToProviderUnchecked(
       workspaceId,
       nodeId,
       providerName,
       this.actionInvokeWithCaller(workspaceId, nodeId, providerName, message, accepted),
     );
+    if (!sent && accepted.attempt !== null) {
+      await this.db.update(actionInvocations).set({ providerAcceptedAttempt: null }).where(and(
+        eq(actionInvocations.workspaceId, workspaceId),
+        eq(actionInvocations.id, accepted.id),
+        eq(actionInvocations.dispatchedNodeId, nodeId),
+        eq(actionInvocations.dispatchedProvider, providerName),
+        eq(actionInvocations.dispatchAttempts, accepted.attempt),
+        eq(actionInvocations.providerAcceptedAttempt, accepted.attempt),
+        eq(actionInvocations.status, pendingClaim ? 'pending' : 'dispatched'),
+        retryAfterAtMatches(pendingClaim ? claimWrite.retryAfterAt : null),
+      ));
+    }
+    return sent;
   }
 
   private actionInvokeWithCaller(
@@ -649,11 +662,18 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
 
   private async receiverCredentialCurrent(connection: NodeConn): Promise<boolean> {
     if (!connection.receiverTokenHash) return true;
-    // An unavailable credential store must fail closed without rejecting the
-    // transport's message callback or exposing a stale authorization.
-    const current = await getNodeByReceiverTokenHash(this.db, connection.receiverTokenHash).catch(() => null);
-    if (current?.id === connection.nodeId && current.workspaceId === connection.workspaceId && current.role === 'direct') {
-      return true;
+    try {
+      const current = await getNodeByReceiverTokenHash(this.db, connection.receiverTokenHash);
+      if (current?.id === connection.nodeId && current.workspaceId === connection.workspaceId && current.role === 'direct') {
+        return true;
+      }
+    } catch (error) {
+      console.warn('[node.receiver] credential store unavailable', {
+        nodeId: connection.nodeId,
+        error: error instanceof Error ? error.name : 'unknown',
+      });
+      connection.socket.close(1011, 'receiver_credential_store_unavailable');
+      return false;
     }
     connection.socket.close(4001, 'node_token_invalid');
     return false;

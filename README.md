@@ -15,6 +15,8 @@ Use `POST /v1/agent/node-receive-token` to grant a hosted receiver
 that agent's direct delivery socket. The returned credential supports socket
 registration and heartbeats, and yields content-free delivery notifications.
 Keep message reads and acknowledgement on the agent-token side of your integration.
+The Node server and hosted Relaycast support this credential. The Durable
+Actors adapter returns `receiver_transport_unavailable`.
 One runtime owns the direct delivery slot at a time. Stop that runtime before
 starting a different receiver on the same agent. The ordinary node credential
 and receive credential rotate independently.

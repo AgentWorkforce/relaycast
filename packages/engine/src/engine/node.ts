@@ -4045,6 +4045,7 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
     if (message.type === 'node.register') {
       delete message.machine_id;
       message.tags = [];
+      message.repo_keys = [];
     }
     message.capabilities = [];
     message.max_agents = 1;

@@ -4137,11 +4137,12 @@ describe('node adapter conformance', () => {
       });
       await handle.handleMessage(JSON.stringify({
         v: 1, id: 'register', type: 'node.register', node_id: data.node_id, name: 'other-name', machine_id: 'other-machine',
-        capabilities: [], max_agents: 1, tags: [], version: 'receiver',
+        capabilities: [], max_agents: 1, tags: ['caller-tag'], repo_keys: ['AgentWorkforce/relaycast'], version: 'receiver',
       }));
       expect(socket.received).toContainEqual(expect.objectContaining({ id: 'register', type: 'reply', ok: true }));
       const pinned = await authenticateNodeWs(stack.runtime.deps, data.token);
       expect(pinned).toMatchObject({ ok: true, node: { name: data.node_name, machineId: original.node.machineId } });
+      expect(pinned).not.toMatchObject({ node: { tags: expect.arrayContaining(['repo:AgentWorkforce/relaycast']) } });
       await handle.handleMessage(JSON.stringify({
         v: 1, id: 'registration', type: 'agent.register', name: 'other', session_ref: 'test',
       }));
@@ -4161,6 +4162,15 @@ describe('node adapter conformance', () => {
         body: JSON.stringify({ from: 'receiver', text: 'restricted' }),
       });
       expect(rest.status).toBe(401);
+      const enroll = await stack.app.request('/v1/nodes', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${ws.workspaceKey}`, 'content-type': 'application/json',
+          'x-relaycast-node-token': data.token,
+        },
+        body: JSON.stringify({ name: data.node_name, role: 'direct' }),
+      });
+      expect(enroll.ok).toBe(false);
       const newStandard = await stack.app.request('/v1/agent/node-token', {
         method: 'POST', headers: { authorization: `Bearer ${agent.token}` },
       });
