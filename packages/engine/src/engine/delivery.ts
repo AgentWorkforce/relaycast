@@ -153,7 +153,7 @@ async function listDeliveriesUnlabeled(
     ? and(eq(deliveries.status, opts.status), isNull(deliveries.settlement))
     // Keep the default active predicate literal so SQLite can use the partial
     // idx_deliveries_agent_active_created index. Explicit status queries
-    // intentionally continue to reflect durable stored state.
+    // reflect legacy queue states. V1 evidence is exposed through sender snapshots.
     : sql`${deliveries.status} IN ('queued', 'delivered')`;
   // A bounded workspace sweep may spend its batch on another agent's older
   // backlog. Never expose this agent's still-unswept expired rows through the

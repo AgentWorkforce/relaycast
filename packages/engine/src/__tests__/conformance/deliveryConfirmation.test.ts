@@ -282,6 +282,13 @@ describe('delivery confirmation', () => {
       state: 'delivered', read_at: null, acked_at: null, settlement: evidence, explicit_consume: null,
     });
 
+    const delivered = await stack.app.request('/v1/deliveries?status=delivered', authed(bob.token));
+    expect(delivered.status).toBe(200);
+    expect(await delivered.json()).toMatchObject({ data: [{ id: first.data.delivery!.id }] });
+    const acked = await stack.app.request('/v1/deliveries?status=acked', authed(bob.token));
+    expect(acked.status).toBe(200);
+    expect(await acked.json()).toMatchObject({ data: [] });
+
     await node.handle.handleClose();
     const reconnected = await enrollBrokerNode(ws, node.id, true);
     await reconnected.handle.handleMessage(JSON.stringify({

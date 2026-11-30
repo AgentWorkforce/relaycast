@@ -6191,7 +6191,11 @@ paths:
         - name: status
           in: query
           required: false
-          description: Filter by a single delivery status.
+          description: >-
+            Filter the recipient queue by stored legacy-compatible status.
+            `delivered` selects outstanding rows that have been handed off.
+            V1-settled rows are excluded from all queue filters. Their evidence
+            is available in the sender's message delivery snapshot.
           schema:
             type: string
             enum: [queued, delivered, acked, failed, dead_lettered]
