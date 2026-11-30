@@ -40,3 +40,30 @@ Core must remain unenrolled when no trusted t0 exists: #95 enrollment requires r
 - Race two identical submissions, lose the ACK after commit, expire the claim and restart. Assert one durable projection per audience, stable publication IDs, no second execution and no receipt loop. Exercise conflicting replay, lookup unavailability and positively fenced not_sent separately.
 
 Core owns the pre-wait event producer and native consumer. The policy author owns enrollment, decision and host export. Hosted MCP owns verification, publication and scoped recovery. Relaycast owns this contract review. Fixture passes against synthetic authorities do not qualify remote trust, installed harness delivery or production enforcement.
+
+## Hosted encoding and recovery profile
+
+For producer 149d39a7 the signed notice is exactly the payload built by kit/headless.py::_policy_notice, excluding its outbox/claim wrapper. Every field below is required; additional fields and absent keys are refused. ID fields are nonempty strings. Time fields are producer UTC timestamp strings preserved verbatim. revision is a positive JSON safe integer. Validate the original UTF-8 input using a duplicate-key-aware decoder before converting objects to maps (including nested and escape-equivalent member names).
+
+| Object | Exact fields and types |
+| --- | --- |
+| notice | event_class = system.response-receipt, reply_required = false, policy_version = response-sla.v1, notice_id, event = overdue or recovered, audience = sender or owner, audience_id, workspace_id, message_id, delivery_id, sender_id, recipient_id, session_id, owner_id, decision_id, revision, decision, observed_at, evidence, readiness = null, workload = null, publication_capability = unwired |
+| decision | decision_id and revision equal the outer values; state = degraded, unknown or monitoring; reason = unresolved-deadlines-latched, clock-uncertain, ingress-provenance-unknown or below-miss-threshold; evaluated_at is a timestamp; clock_uncertain is boolean |
+| overdue evidence | breach_id, stage = ack, response or checkpoint, due_at, deadline_observed_at, ingress_qualified (boolean), ingress_event_id, ingress_authority = relay.ingress.v1, relaycast.ingress.v1 or unknown |
+| recovered evidence | recovery_id, readiness_id, disposition_id |
+
+The publication action key for this profile is the stable notice_id; carry action_id = notice_id in proof metadata, without injecting an action_id key into the signed notice. The notice audience_id must equal the corresponding original sender_id or owner_id. Validate the historical notice/decision pair against the outbox even when a newer decision exists. A source schema change requires explicit profile negotiation.
+
+Canonical byte vector: the following single line (no trailing LF) is the expected UTF-8 RFC 8785 encoding of this synthetic notice. Reordering input fields and escaping the letter w as a Unicode escape must produce identical bytes. Omitting readiness, inserting a second revision key or replacing the nested historical revision with a newer value must fail validation or authoritative comparison.
+
+```json
+{"audience":"sender","audience_id":"s","decision":{"clock_uncertain":false,"decision_id":"d","evaluated_at":"2026-11-30T00:01:00Z","reason":"below-miss-threshold","revision":1,"state":"monitoring"},"decision_id":"d","delivery_id":"v","event":"overdue","event_class":"system.response-receipt","evidence":{"breach_id":"b","deadline_observed_at":"2026-11-30T00:01:00Z","due_at":"2026-11-30T00:01:00Z","ingress_authority":"relay.ingress.v1","ingress_event_id":"i","ingress_qualified":true,"stage":"ack"},"message_id":"m","notice_id":"n","observed_at":"2026-11-30T00:01:00Z","owner_id":"o","policy_version":"response-sla.v1","publication_capability":"unwired","readiness":null,"recipient_id":"r","reply_required":false,"revision":1,"sender_id":"s","session_id":"t","workload":null,"workspace_id":"w"}
+```
+
+Expected vector SHA-256: `5afd08a32d62f9f4ce2773c33d529ff466328acad321d988031bfe4d124286a8`.
+
+Verifier result is a tagged union: verified carries operation, verified_claims (all bound claims for that operation), authority_revision, claim_fence, verified_at and valid_until. claim_fence is required for publish and null for read-only operations. refused and unavailable carry only operation and a safe reason code; neither grants permission. A verified result is scoped to a single operation. For reconciliation use purpose response-policy.reconcile.v1 with current publisher identity, original claim and exact audience authority. Expired publication claims may be inspected under fresh read-only authorization. Refuse revoked audiences. Reconciliation can return an existing durable receipt; it cannot initiate a publication.
+
+A new publication requires a linearizable commit guard covering current exporter, enrollment, audience grant revisions, claim status and fencing generation. Revocation, claim closure and commit must serialize at the publication authority: if closure wins, stale writers cannot commit; if commit wins, later reconciliation returns its durable IDs to an authorized reader. To prove not_sent, atomically close/fence the claim against all future commits and verify no prior commit exists, then persist closure proof. Neither preflight validation followed by a separate write nor asynchronous revocation polling satisfies this guarantee. If the authorities lack an equivalent shared fence, return unavailable/unknown.
+
+Recovery pages are scoped to (workspace, audience_role, audience_subject_id). Authorize on every page, bind opaque cursors to that scope and a stable append-only commit position, and return only records after the cursor in commit order. Advance durable consumer position after applying a page. On interruption, deduplicate by the scoped publication uniqueness key. An actor in both roles uses two independent cursors. Refuse swapped cursors and withhold revoked projections even with an earlier valid cursor. Include expiry/commit races, fenced non-publication, read-only retries and cross-role cursor swaps in the synthetic acceptance suite.
