@@ -16,7 +16,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased - Patch]
+## [Unreleased - Minor]
+
+### Added
+
+- Transactional engine adapters support recipient-authenticated settlement without marking a message read. Sender delivery snapshots expose native acceptance and separately attested explicit consumption.
 
 ### Security
 

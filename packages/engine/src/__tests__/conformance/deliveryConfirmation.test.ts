@@ -1,3 +1,8 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { and, eq } from 'drizzle-orm';
+import { agents, channelMembers, dmParticipants } from '../../db/tables.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   attachDirectNodeSocket,
@@ -14,6 +19,7 @@ import {
 import { sweepExpiredDeliveries } from '../../routes/deliveryRouting.js';
 import { createEngine } from '../../engine.js';
 import * as deliveryEngine from '../../engine/delivery.js';
+import { conformancePgDb } from './pgMode.js';
 import { markReadAndApplyReplies } from '../../engine/receipt.js';
 
 // Lets a test drop the best-effort `delivery.replied` sender notification a
@@ -72,12 +78,14 @@ describe('delivery confirmation', () => {
     return ((await res.json()) as { data: { deliveries: Receipt[] } }).data.deliveries;
   }
 
-  async function enrollBrokerNode(ws: { workspaceKey: string; workspaceId: string }, id = 'node_confirm') {
-    const create = await stack.app.request('/v1/nodes', authed(ws.workspaceKey, {
-      method: 'POST',
-      body: JSON.stringify({ node_id: id, name: id, capabilities: ['spawn:claude'], max_agents: 4, tags: ['test'], version: 'v0' }),
-    }));
-    expect(create.status).toBe(201);
+  async function enrollBrokerNode(ws: { workspaceKey: string; workspaceId: string }, id = 'node_confirm', reconnect = false) {
+    if (!reconnect) {
+      const create = await stack.app.request('/v1/nodes', authed(ws.workspaceKey, {
+        method: 'POST',
+        body: JSON.stringify({ node_id: id, name: id, capabilities: ['spawn:claude'], max_agents: 4, tags: ['test'], version: 'v0' }),
+      }));
+      expect(create.status).toBe(201);
+    }
     const sock = new FakeSocket();
     const handle = stack.runtime.realtime.attachNodeSocket(ws.workspaceId, id, sock);
     await handle.handleMessage(JSON.stringify({
@@ -225,6 +233,205 @@ describe('delivery confirmation', () => {
     expect(stream.ofType('delivery.acked').map((e) => e.delivery_id).sort()).toEqual([first.data.delivery!.id, second.data.delivery!.id].sort());
     expect(cursor()).toBe(2);
     expect(node.sock.ofType('error')).toHaveLength(0);
+  });
+
+  it('settles only sequence two across reconnect and keeps legacy read separate from explicit consume', async () => {
+    const ws = await createWorkspace(stack.app, 'settlement-reconnect');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const node = await enrollBrokerNode(ws);
+    const bob = await registerViaNode(node, 'bob');
+    const first = await sendDm(alice.token, { to: 'bob', text: 'one' });
+    const second = await sendDm(alice.token, { to: 'bob', text: 'two' });
+    await stack.settle();
+
+    const capability = await stack.app.request('/v1/deliveries/capabilities', authed(bob.token));
+    expect(await capability.json()).toMatchObject({ data: { capabilities: ['delivery.settle_without_read.v1'] } });
+    const evidence = {
+      message_id: second.data.id, evidence_id: 'accept-2', kind: 'native_accepted',
+      adapter: 'codex', session_id: 'session-2', turn_id: 'turn-2',
+      source_at: null, source_authority: null, observed_at: '2026-11-30T06:15:00Z',
+    };
+    const write = async (path: string, body: unknown, token = bob.token) => {
+      const response = await stack.app.request(`/v1/deliveries/${second.data.delivery!.id}/${path}`,
+        authed(token, { method: 'POST', body: JSON.stringify(body) }));
+      return { status: response.status, body: await response.json() };
+    };
+    const explicit = { ...evidence, kind: 'explicit_consume', evidence_id: 'consume-2', consume_turn_id: 'turn-3' };
+    expect(await write('consume', explicit)).toMatchObject({ status: 409, body: { error: { code: 'settlement_required' } } });
+    expect((await stack.app.request('/v1/deliveries/capabilities', authed(ws.workspaceKey))).status).toBe(401);
+    const otherWs = await createWorkspace(stack.app, 'settlement-foreign');
+    const otherBob = await registerAgent(stack.app, otherWs.workspaceKey, 'bob');
+    const denied = await write('settle', evidence, alice.token);
+    expect(denied).toMatchObject({ status: 404, body: { error: { code: 'delivery_not_found' } } });
+    expect(await write('settle', { ...evidence, message_id: first.data.id })).toEqual(denied);
+    expect(await write('settle', evidence, otherBob.token)).toEqual(denied);
+    expect(await write('settle', { ...evidence, observed_at: 'not-a-date' })).toMatchObject({ status: 400 });
+    const settled = await write('settle', evidence);
+    expect(settled).toMatchObject({ status: 200, body: { data: { ...evidence, recorded_at: expect.any(String) } } });
+    expect(await write('settle', evidence)).toEqual(settled);
+    expect(await write('settle', { ...evidence, turn_id: 'wrong' })).toMatchObject({ status: 409 });
+    await stack.settle();
+    const db = stack.runtime.deps.db;
+    const cursor = async () => (await db.select({ seq: agents.deliveryAckSeq }).from(agents)
+      .where(eq(agents.id, bob.agentId)))[0]!.seq;
+    const dmCursor = async () => (await db.select({ id: dmParticipants.lastReadId }).from(dmParticipants)
+      .where(and(eq(dmParticipants.agentId, bob.agentId), eq(dmParticipants.conversationId, second.data.conversation_id))))[0]!.id;
+    expect(await cursor()).toBe(0);
+    expect(await dmCursor()).toBeNull();
+    expect((await receipts(alice.token, second.data.id))[0]).toMatchObject({
+      state: 'delivered', read_at: null, acked_at: null, settlement: evidence, explicit_consume: null,
+    });
+
+    await node.handle.handleClose();
+    const reconnected = await enrollBrokerNode(ws, node.id, true);
+    await reconnected.handle.handleMessage(JSON.stringify({
+      v: 1, type: 'inventory.sync', agents: [{ agent_id: bob.agentId, name: 'bob', session_ref: 'sess-bob' }],
+    }));
+    await stack.settle();
+    expect(reconnected.sock.ofType('deliver').map((frame) => frame.seq)).toEqual([1]);
+    await reconnected.handle.handleMessage(JSON.stringify({ v: 1, type: 'delivery.ack', agent: 'bob', up_to_seq: 2 }));
+    await stack.settle();
+    expect(await cursor()).toBe(2);
+    expect(await dmCursor()).toBe(first.data.id);
+    expect((await receipts(alice.token, first.data.id))[0]).toMatchObject({ read_at: expect.any(String) });
+    expect((await receipts(alice.token, second.data.id))[0]).toMatchObject({ read_at: null, acked_at: null });
+    expect(await write('fail', { error: 'late failure' })).toMatchObject({ status: 200 });
+    expect(await write('settle', evidence)).toEqual(settled);
+    expect(await write('consume', { ...explicit, session_id: 'other' })).toMatchObject({ status: 409 });
+    const consumed = await write('consume', explicit);
+    expect(consumed).toMatchObject({ status: 200, body: { data: explicit } });
+    expect(await write('consume', explicit)).toEqual(consumed);
+    expect((await receipts(alice.token, second.data.id))[0]).toMatchObject({
+      state: 'consumed', read_at: null, acked_at: null, explicit_consume: explicit,
+    });
+    const read = await stack.app.request(`/v1/messages/${second.data.id}/read`, authed(bob.token, { method: 'POST' }));
+    expect(read.status).toBe(200);
+    expect(await dmCursor()).toBe(second.data.id);
+    expect((await receipts(alice.token, second.data.id))[0]).toMatchObject({ read_at: expect.any(String), explicit_consume: explicit });
+  });
+
+  it('preserves the first exact reply around settlement and respects terminal failure and expiry', async () => {
+    const ws = await createWorkspace(stack.app, 'settlement-terminal');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const send = () => sendDm(alice.token, { to: 'bob', text: 'request' });
+    const reply = (id: string) => sendDm(bob.token, { to: 'alice', text: 'reply', reply_to_message_id: id });
+    const settle = async (sent: Awaited<ReturnType<typeof send>>) => {
+      const response = await stack.app.request(`/v1/deliveries/${sent.data.delivery!.id}/settle`, authed(bob.token, {
+        method: 'POST',
+        body: JSON.stringify({
+          message_id: sent.data.id, evidence_id: sent.data.id, kind: 'native_accepted',
+          adapter: 'codex', session_id: 'session', turn_id: null,
+          source_at: null, source_authority: null, observed_at: '2026-11-30T06:15:00Z',
+        }),
+      }));
+      return { status: response.status, body: await response.json() };
+    };
+
+    const before = await send();
+    const originalReply = await reply(before.data.id);
+    expect((await receipts(alice.token, before.data.id))[0]).toMatchObject({ reply_message_id: null });
+    expect((await settle(before)).status).toBe(200);
+    await reply(before.data.id);
+    expect((await receipts(alice.token, before.data.id))[0]).toMatchObject({
+      state: 'replied', reply_message_id: originalReply.data.id, read_at: null,
+    });
+
+    const concurrent = await send();
+    const [settled, linked] = await Promise.all([settle(concurrent), reply(concurrent.data.id)]);
+    expect(settled.status).toBe(200);
+    expect(linked.status).toBe(201);
+    expect((await receipts(alice.token, concurrent.data.id))[0]).toMatchObject({
+      state: 'replied', reply_message_id: linked.data.id, read_at: null,
+    });
+
+    const failed = await send();
+    const fail = await stack.app.request(`/v1/deliveries/${failed.data.delivery!.id}/fail`, authed(bob.token, {
+      method: 'POST', body: JSON.stringify({ error: 'adapter failed' }),
+    }));
+    expect(fail.status).toBe(200);
+    expect(await settle(failed)).toMatchObject({ status: 409, body: { error: { code: 'delivery_terminal' } } });
+    const expired = await send();
+    await stack.settle();
+    await sweepExpiredDeliveries(stack.runtime.deps, { workspaceId: ws.workspaceId, now: new Date(Date.now() + 86_400_000) });
+    expect(await settle(expired)).toMatchObject({ status: 409, body: { error: { code: 'delivery_terminal' } } });
+    expect((await receipts(alice.token, concurrent.data.id))[0]).toMatchObject({ state: 'replied', read_at: null });
+  });
+
+  it('leaves channel membership read state untouched by settlement', async () => {
+    const ws = await createWorkspace(stack.app, 'settlement-channel');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const post = await stack.app.request('/v1/channels/general/messages', authed(alice.token, {
+      method: 'POST', body: JSON.stringify({ text: 'channel message' }),
+    }));
+    expect(post.status).toBe(201);
+    const { data } = await post.json() as { data: { id: string; channel_id: string } };
+    const [row] = await receipts(alice.token, data.id);
+    const member = async () => (await stack.runtime.deps.db.select({ cursor: channelMembers.lastReadId })
+      .from(channelMembers).where(and(eq(channelMembers.channelId, data.channel_id), eq(channelMembers.agentId, bob.agentId))))[0];
+    const original = await member();
+    expect(original).toBeDefined();
+    const result = await stack.app.request(`/v1/deliveries/${row!.id}/settle`, authed(bob.token, {
+      method: 'POST',
+      body: JSON.stringify({
+        message_id: data.id, evidence_id: 'channel-evidence', kind: 'native_accepted',
+        adapter: 'codex', session_id: 'session', turn_id: 'turn',
+        source_at: null, source_authority: null, observed_at: '2026-11-30T06:15:00Z',
+      }),
+    }));
+    expect(result.status).toBe(200);
+    expect(await member()).toEqual(original);
+    expect((await receipts(alice.token, data.id))[0]).toMatchObject({ state: 'delivered', read_at: null });
+  });
+
+  it('recovers canonical settlement after a lost response and engine restart', async (ctx) => {
+    if (conformancePgDb()) return ctx.skip('This restart case owns a file-backed SQLite fixture');
+    const dir = mkdtempSync(join(tmpdir(), 'relaycast-settlement-restart-'));
+    const dbPath = join(dir, 'engine.sqlite');
+    try {
+      await stack.close();
+      stack = makeNodeStack({ dbPath });
+      const ws = await createWorkspace(stack.app, 'settlement-file-restart');
+      const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+      const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+      const before = await sendDm(alice.token, { to: 'bob', text: 'one' });
+      const sent = await sendDm(alice.token, { to: 'bob', text: 'two' });
+      const write = () => stack.app.request(`/v1/deliveries/${sent.data.delivery!.id}/settle`, authed(bob.token, {
+        method: 'POST',
+        body: JSON.stringify({
+          message_id: sent.data.id, evidence_id: 'restart-evidence', kind: 'native_accepted',
+          adapter: 'codex', session_id: 'session', turn_id: null,
+          source_at: null, source_authority: null, observed_at: '2026-11-30T06:15:00Z',
+        }),
+      }));
+      expect((await write()).status).toBe(200);
+      const canonical = (await receipts(alice.token, sent.data.id))[0]!.settlement;
+      await stack.close();
+
+      stack = makeNodeStack({ dbPath });
+      const db = stack.runtime.deps.db;
+      const transaction = Object.getOwnPropertyDescriptor(db, 'withTransaction')!;
+      Reflect.deleteProperty(db, 'withTransaction');
+      try {
+        const discovery = await stack.app.request('/v1/deliveries/capabilities', authed(bob.token));
+        expect(await discovery.json()).toMatchObject({ data: { capabilities: [] } });
+        expect((await write()).status).toBe(501);
+      } finally {
+        Object.defineProperty(db, 'withTransaction', transaction);
+      }
+      const retry = await write();
+      expect(retry.status).toBe(200);
+      expect((await retry.json() as { data: unknown }).data).toEqual(canonical);
+      const queue = await stack.app.request('/v1/deliveries?after_seq=0', authed(bob.token));
+      expect(await queue.json()).toMatchObject({ data: [{ id: before.data.delivery!.id }] });
+      expect((await receipts(alice.token, sent.data.id))[0]).toMatchObject({
+        state: 'delivered', read_at: null, acked_at: null, settlement: canonical,
+      });
+    } finally {
+      await stack.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('marks exactly the message a DM explicitly answers as replied, and nothing without reply_to_message_id', async () => {
@@ -918,8 +1125,8 @@ describe('delivery confirmation', () => {
     const [receipt] = await receipts(alice.token, sent.data.id);
     expect(receipt).toMatchObject({ status: 'acked', state: 'consumed', acked_at: expect.any(String) });
     expect(Object.keys(receipt).sort()).toEqual([
-      'accepted_at', 'acked_at', 'agent_id', 'agent_name', 'created_at', 'dead_lettered_at', 'delivered_at', 'error', 'id',
-      'read_at', 'replied_at', 'reply_message_id', 'state', 'status',
+      'accepted_at', 'acked_at', 'agent_id', 'agent_name', 'created_at', 'dead_lettered_at', 'delivered_at', 'error', 'explicit_consume', 'id',
+      'read_at', 'replied_at', 'reply_message_id', 'settlement', 'state', 'status',
     ]);
     // Never `delivered`: the client never said it held the row.
     expect(stream.ofType('delivery.delivered').filter((event) => event.accepted === true)).toEqual([]);

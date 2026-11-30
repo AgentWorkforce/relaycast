@@ -1366,6 +1366,8 @@ export const deliveries = sqliteTable(
     deliveredAt: integer('delivered_at', { mode: 'timestamp' }),
     // The receiving software's acceptance (`delivery.accepted` / http_push 2xx).
     acceptedAt: integer('accepted_at', { mode: 'timestamp' }),
+    settlement: text('settlement'),
+    explicitConsume: text('explicit_consume'),
     ackedAt: integer('acked_at', { mode: 'timestamp' }),
     // The recipient's DM reply in the same conversation (DMs only).
     repliedAt: integer('replied_at', { mode: 'timestamp' }),

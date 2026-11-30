@@ -131,6 +131,47 @@ export const SentDeliverySchema = z.object({
 });
 export type SentDelivery = z.infer<typeof SentDeliverySchema>;
 
+export const DELIVERY_SETTLEMENT_CAPABILITY = 'delivery.settle_without_read.v1';
+
+const evidenceId = z.string().min(1).refine((id) => new TextEncoder().encode(id).length <= 256);
+const evidenceFields = {
+  message_id: evidenceId,
+  evidence_id: evidenceId,
+  adapter: evidenceId,
+  session_id: evidenceId,
+  turn_id: evidenceId.nullable(),
+  source_at: z.iso.datetime().nullable(),
+  source_authority: evidenceId.nullable(),
+  observed_at: z.iso.datetime(),
+};
+const settlementEvidence = z.strictObject({
+  ...evidenceFields,
+  kind: z.literal('native_accepted'),
+});
+const consumeEvidence = z.strictObject({
+  ...evidenceFields,
+  kind: z.literal('explicit_consume'),
+  consume_turn_id: evidenceId.optional(),
+});
+function hasConsistentSource(evidence: { source_at: string | null; source_authority: string | null }) {
+  return (evidence.source_at === null) === (evidence.source_authority === null);
+}
+export const DeliverySettlementRequestSchema = settlementEvidence.refine(hasConsistentSource);
+export const DeliveryConsumeRequestSchema = consumeEvidence.refine(hasConsistentSource);
+export type DeliveryEvidenceRequest = z.infer<typeof DeliverySettlementRequestSchema>
+  | z.infer<typeof DeliveryConsumeRequestSchema>;
+
+const recordedEvidenceFields = {
+  delivery_id: evidenceId,
+  recipient_agent_id: evidenceId,
+  recorded_at: z.iso.datetime(),
+};
+export const RecordedDeliveryEvidenceSchema = z.discriminatedUnion('kind', [
+  settlementEvidence.extend(recordedEvidenceFields),
+  consumeEvidence.extend(recordedEvidenceFields),
+]).refine(hasConsistentSource);
+export type RecordedDeliveryEvidence = z.infer<typeof RecordedDeliveryEvidenceSchema>;
+
 // One recipient's delivery and read state for a message, as the sender sees it
 // through `GET /v1/messages/:id/deliveries`.
 export const MessageDeliveryReceiptSchema = z.object({
@@ -153,6 +194,8 @@ export const MessageDeliveryReceiptSchema = z.object({
   error: z.string().nullable(),
   /** When the recipient marked the message read (or acked it, which also reads it); `null` until then. */
   read_at: z.string().nullable(),
+  settlement: RecordedDeliveryEvidenceSchema.nullable().optional(),
+  explicit_consume: RecordedDeliveryEvidenceSchema.nullable().optional(),
 });
 export type MessageDeliveryReceipt = z.infer<typeof MessageDeliveryReceiptSchema>;
 

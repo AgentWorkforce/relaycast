@@ -1419,6 +1419,66 @@ components:
           format: date-time
           nullable: true
 
+    DeliveryEvidenceInput:
+      type: object
+      description: Recipient-attested evidence. Opaque IDs and adapter names are limited to 256 UTF-8 bytes. Source time and authority must both be null or both be supplied.
+      required: [message_id, evidence_id, kind, adapter, session_id, turn_id, source_at, source_authority, observed_at]
+      properties:
+        kind:
+          type: string
+          enum: [native_accepted, explicit_consume]
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        evidence_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        adapter:
+          type: string
+          minLength: 1
+          maxLength: 256
+        session_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        turn_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        source_at:
+          type: string
+          format: date-time
+          nullable: true
+        source_authority:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        observed_at:
+          type: string
+          format: date-time
+    RecordedDeliveryEvidence:
+      allOf:
+        - $ref: '#/components/schemas/DeliveryEvidenceInput'
+        - type: object
+          required: [delivery_id, recipient_agent_id, recorded_at]
+          properties:
+            delivery_id:
+              type: string
+            recipient_agent_id:
+              type: string
+            recorded_at:
+              type: string
+              format: date-time
+            consume_turn_id:
+              type: string
+              minLength: 1
+              maxLength: 256
+              description: Later turn in the original session, for explicit_consume only.
+
     MessageDeliveryReceipt:
       type: object
       description: One recipient's delivery and read state for a message, as its sender sees it.
@@ -1476,6 +1536,17 @@ components:
           format: date-time
           nullable: true
           description: When the recipient marked the message read. Acking a delivery also reads it.
+
+        settlement:
+          description: Native-acceptance evidence. Null when unavailable or withheld from observers.
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/RecordedDeliveryEvidence'
+        explicit_consume:
+          description: Separately attested consume evidence. Null when unavailable or withheld from observers.
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/RecordedDeliveryEvidence'
 
     MessageDeliveries:
       type: object
@@ -5944,6 +6015,162 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
+
+  /deliveries/capabilities:
+    get:
+      summary: Discover durable delivery evidence capabilities
+      tags: [Deliveries]
+      security:
+        - agentToken: []
+      responses:
+        '200':
+          description: Supported capabilities for the serving adapter; an empty list selects legacy semantics.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                  data:
+                    type: object
+                    required: [capabilities]
+                    properties:
+                      capabilities:
+                        type: array
+                        items:
+                          type: string
+                          enum: [delivery.settle_without_read.v1]
+
+  /deliveries/{id}/settle:
+    post:
+      summary: Settle one delivery without read or cursor advancement
+      tags: [Deliveries]
+      security:
+        - agentToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/DeliveryEvidenceInput'
+                - type: object
+                  properties:
+                    kind:
+                      type: string
+                      enum: [native_accepted]
+      responses:
+        '200':
+          description: Canonical evidence, including on identical retry.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/RecordedDeliveryEvidence'
+        '400':
+          description: Invalid evidence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Delivery missing or outside the authenticated recipient and message binding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Conflicting evidence, terminal delivery, or settlement required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: Adapter does not support this capability
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /deliveries/{id}/consume:
+    post:
+      summary: Record explicit consumption for an already settled delivery
+      tags: [Deliveries]
+      security:
+        - agentToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/DeliveryEvidenceInput'
+                - type: object
+                  properties:
+                    kind:
+                      type: string
+                      enum: [explicit_consume]
+                    consume_turn_id:
+                      type: string
+                      minLength: 1
+                      maxLength: 256
+                      description: Attested later turn in the session that accepted the original input.
+      responses:
+        '200':
+          description: Canonical evidence, including on identical retry.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/RecordedDeliveryEvidence'
+        '400':
+          description: Invalid evidence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Delivery missing or outside the authenticated recipient and message binding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Conflicting evidence, terminal delivery, or settlement required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: Adapter does not support this capability
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /deliveries:
     get:
