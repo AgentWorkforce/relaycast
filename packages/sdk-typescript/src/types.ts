@@ -344,6 +344,8 @@ export type NodeDeliveryAuth =
   };
 
 export interface HttpPushNodeDelivery {
+  /** Explicit receiver opt-in to immutable sender reply intent on delivery payloads. */
+  replyIntentV1?: boolean;
   url: string;
   ackMode?: NodeAckMode;
   auth?: NodeDeliveryAuth;

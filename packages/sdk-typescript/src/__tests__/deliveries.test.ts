@@ -220,3 +220,25 @@ describe('AgentClient durable delivery', () => {
     });
   });
 });
+
+
+describe('reply intent polling compatibility', () => {
+  it('serializes explicit false and camelizes known true/false without filling unknown', async () => {
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(() => mockResponse([
+      { message: { id: 'one', reply_required: true } },
+      { message: { id: 'two', reply_required: false } },
+      { message: { id: 'three' } },
+    ]));
+    const client = new AgentClient(new HttpClient({ apiKey: 'at_live_fixture' }));
+    const items = await client.deliveries({ includeReplyIntent: true });
+    expect(mockFetch.mock.calls[0][0]).toContain('include_reply_intent=true');
+    expect(items[0].message).toHaveProperty('replyRequired', true);
+    expect(items[1].message).toHaveProperty('replyRequired', false);
+    expect(items[2].message).not.toHaveProperty('replyRequired');
+    await client.deliveries({ includeReplyIntent: false });
+    expect(mockFetch.mock.calls[1][0]).toContain('include_reply_intent=false');
+    await client.deliveries();
+    expect(mockFetch.mock.calls[2][0]).not.toContain('include_reply_intent');
+  });
+});

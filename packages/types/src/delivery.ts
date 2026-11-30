@@ -27,6 +27,8 @@ export type DeliveryState = z.infer<typeof DeliveryStateSchema>;
 // The message payload carried alongside a queued delivery item so an offline
 // consumer can recover what it missed without a second round-trip.
 export const DeliveryMessageSchema = z.object({
+  /** Only present after explicit recipient transport negotiation. */
+  reply_required: z.boolean().optional(),
   id: z.string(),
   channel_id: z.string(),
   agent_id: z.string().nullable(),
@@ -82,6 +84,7 @@ export const DeliveryItemSchema = DeliverySchema.extend({
 export type DeliveryItem = z.infer<typeof DeliveryItemSchema>;
 
 export const ListDeliveriesQuerySchema = z.object({
+  include_reply_intent: z.preprocess(value => value === 'true' ? true : value === 'false' ? false : value, z.boolean()).optional(),
   status: DeliveryStatusSchema.optional(),
   // Coerce so the same schema validates both typed callers and raw HTTP query strings.
   limit: z.coerce.number().int().positive().max(200).optional(),

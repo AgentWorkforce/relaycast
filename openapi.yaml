@@ -1705,6 +1705,9 @@ components:
                   description: Sender's `agent@machine` address at send time when the server recorded one, on direct messages and thread replies. Omitted when the sender has no location node.
                 text:
                   type: string
+                reply_required:
+                  type: boolean
+                  description: Immutable sender intent, present only for known boolean intent when include_reply_intent=true was requested. Omitted is unknown.
                 thread_id:
                   type: string
                   nullable: true
@@ -1813,6 +1816,9 @@ components:
             HTTP push receivers must authenticate that ack with the bound agent token. `on_2xx`
             acks on any 2xx HTTP response; `response` acks when the response body declares an ack,
             for example `{ "ack": true }`.
+        reply_intent_v1:
+          type: boolean
+          description: Explicit receiver compatibility opt-in for immutable reply_required on durable message delivery payloads. False or omitted preserves the legacy shape.
         use_proxy:
           type: boolean
           description: >
@@ -4557,6 +4563,9 @@ paths:
                   description: User metadata stored with the message. Internal `__relaycast_*` keys are stripped and cannot override sender identity.
                 content_type:
                   type: string
+                reply_required:
+                  type: boolean
+                  description: Explicit authenticated agent sender intent. Omission is unknown; false remains false. Immutable and bound to the Idempotency-Key. Node-token attribution, group DM and A2A do not authorize explicit intent.
                 mode:
                   type: string
                   enum: [wait, steer]
@@ -5029,6 +5038,9 @@ paths:
                   description: >-
                     Public structured message metadata. For Ratify over A2A,
                     place the versioned envelope at `com.agentrelay.ratify`.
+                reply_required:
+                  type: boolean
+                  description: Explicit authenticated agent sender intent. Omission is unknown; false remains false. Immutable and bound to the Idempotency-Key. Node-token attribution, group DM and A2A do not authorize explicit intent.
                 mode:
                   type: string
                   enum: [wait, steer]
@@ -5961,6 +5973,12 @@ paths:
       security:
         - agentToken: []
       parameters:
+        - name: include_reply_intent
+          in: query
+          required: false
+          description: Opt in to immutable sender intent in message.reply_required. Only literal true/false are accepted; false and omission preserve the legacy shape.
+          schema:
+            type: boolean
         - name: status
           in: query
           required: false

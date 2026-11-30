@@ -107,6 +107,8 @@ interface DeliveryConfirmationOption {
 }
 
 export interface SendDmOptions extends IdempotencyOption, DeliveryConfirmationOption {
+  /** Explicit sender intent; omitted means unknown, not false. */
+  replyRequired?: boolean;
   mode?: 'wait' | 'steer';
   attachments?: string[];
   data?: Record<string, unknown> | null;
@@ -120,6 +122,8 @@ export interface SendDmOptions extends IdempotencyOption, DeliveryConfirmationOp
 }
 
 export interface SendMessageOptions extends IdempotencyOption, DeliveryConfirmationOption {
+  /** Explicit sender intent; omitted means unknown, not false. */
+  replyRequired?: boolean;
   attachments?: string[];
   blocks?: MessageBlock[];
   data?: Record<string, unknown> | null;
@@ -629,6 +633,7 @@ export class AgentClient {
       ...(opts?.blocks ? { blocks: opts.blocks } : {}),
       ...(opts?.data !== undefined ? { data: opts.data } : {}),
       ...(opts?.ownerApproval ? { ownerApproval: opts.ownerApproval } : {}),
+      ...(opts?.replyRequired !== undefined ? { replyRequired: opts.replyRequired } : {}),
       mode: opts?.mode ?? 'wait',
       ...(opts?.waitMs != null ? { waitMs: opts.waitMs } : {}),
     };
@@ -720,6 +725,7 @@ export class AgentClient {
       ...(opts?.attachments ? { attachments: opts.attachments } : {}),
       ...(opts?.data !== undefined ? { data: opts.data } : {}),
       ...(opts?.ownerApproval ? { ownerApproval: opts.ownerApproval } : {}),
+      ...(opts?.replyRequired !== undefined ? { replyRequired: opts.replyRequired } : {}),
       mode: opts?.mode ?? 'wait',
       ...(opts?.replyTo ? { replyToMessageId: opts.replyTo } : {}),
       ...(opts?.waitMs != null ? { waitMs: opts.waitMs } : {}),
@@ -739,6 +745,7 @@ export class AgentClient {
       ...(opts?.attachments ? { attachments: opts.attachments } : {}),
       ...(opts?.data !== undefined ? { data: opts.data } : {}),
       ...(opts?.ownerApproval ? { ownerApproval: opts.ownerApproval } : {}),
+      ...(opts?.replyRequired !== undefined ? { replyRequired: opts.replyRequired } : {}),
       mode: opts?.mode ?? 'wait',
       ...(opts?.replyTo ? { replyToMessageId: opts.replyTo } : {}),
       ...(opts?.waitMs != null ? { waitMs: opts.waitMs } : {}),
@@ -1013,12 +1020,13 @@ export class AgentClient {
    * arrives or the wait expires. A connected agent (`connect()`) receives
    * deliveries over its socket and needs no polling at all.
    */
-  async deliveries(options?: { status?: DeliveryStatus; limit?: number; waitMs?: number; afterSeq?: number }): Promise<DeliveryItem[]> {
+  async deliveries(options?: { status?: DeliveryStatus; limit?: number; waitMs?: number; afterSeq?: number; includeReplyIntent?: boolean }): Promise<DeliveryItem[]> {
     const params: Record<string, string> = {};
     if (options?.status) params.status = options.status;
     if (options?.limit != null) params.limit = String(options.limit);
     if (options?.waitMs != null) params.wait = String(options.waitMs);
     if (options?.afterSeq != null) params.after_seq = String(options.afterSeq);
+    if (options?.includeReplyIntent !== undefined) params.include_reply_intent = String(options.includeReplyIntent);
     return this.client.get('/v1/deliveries', params);
   }
 
