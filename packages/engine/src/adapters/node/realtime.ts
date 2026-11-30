@@ -18,6 +18,7 @@ import {
   actionInvocations,
   agentNodeBindings,
   agents,
+  nodes,
   observerTokens,
 } from '../../db/tables.js';
 import { getNodeByReceiverTokenHash, handleNodeControlMessage, handleProviderDisconnect, IMPLICIT_DIRECT_NODE_ID_PREFIX, markNodeOffline } from '../../engine/node.js';
@@ -664,7 +665,10 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     const ids = this.nodeConnIndex.get(this.nodeKey(workspaceId, nodeId));
     for (const id of ids ?? []) {
       const connection = this.nodeConnections.get(id);
-      if (connection?.receiverTokenHash === generation) connection.socket.close(4001, 'node_token_invalid');
+      if (connection?.receiverTokenHash === generation) {
+        connection.superseded = true;
+        connection.socket.close(4001, 'node_token_invalid');
+      }
     }
   }
 
@@ -793,7 +797,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     callerAwareActions: readonly string[] = [],
   ): void {
     const conn = this.nodeConnections.get(connectionId);
-    if (!conn) return;
+    if (!conn || conn.superseded) return;
     const nodeKey = this.nodeKey(workspaceId, nodeId);
     let providers = this.providerIndex.get(nodeKey);
     if (!providers) {
@@ -1027,7 +1031,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
       handleMessage: async (raw) => {
         if (conn.receiverTokenHash) {
           if (!await this.receiverCredentialCurrent(conn)) return;
-          if (this.nodeConnections.get(connectionId) !== conn) return;
+          if (conn.superseded || this.nodeConnections.get(connectionId) !== conn) return;
         }
         conn.lastSeen = Date.now();
         const attachesBefore = conn.attaches;
@@ -1041,6 +1045,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
           socket,
           connectionId,
           receiveOnly: conn.receiverTokenHash !== undefined,
+          receiverGeneration: conn.receiverTokenHash,
           // Read under the node lock from the handle's own connection object:
           // outlives the registry's marker, which goes with the close.
           connectionSuperseded: () => conn.superseded,
@@ -1057,7 +1062,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
         // one answered an error and must not certify anything.
         const after = this.nodeConnections.get(connectionId);
         if (after?.providerName && after.attaches > attachesBefore && nodeId.startsWith(IMPLICIT_DIRECT_NODE_ID_PREFIX)) {
-          await this.refreshDirectAgentLiveness(workspaceId, nodeId, after.providerName);
+          await this.refreshDirectAgentLiveness(workspaceId, nodeId, after.providerName, conn.receiverTokenHash);
         }
       },
       handleClose: async () => this.onNodeConnectionClose(connectionId),
@@ -1076,7 +1081,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
    * identity). The presence port is left alone: a direct agent's presence
    * rides its node's liveness, which the register just established.
    */
-  private async refreshDirectAgentLiveness(workspaceId: string, nodeId: string, providerName: string): Promise<void> {
+  private async refreshDirectAgentLiveness(workspaceId: string, nodeId: string, providerName: string, receiverGeneration?: string): Promise<void> {
     await serializeNodeOp(workspaceId, nodeId, async () => {
       await this.db
         .update(agents)
@@ -1087,6 +1092,9 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
           eq(agents.locationNodeId, nodeId),
           ne(agents.status, RELEASED_AGENT_STATUS),
           eq(agents.providerName, providerName),
+          receiverGeneration === undefined ? undefined : exists(this.db.select({ id: nodes.id }).from(nodes).where(and(
+            eq(nodes.workspaceId, workspaceId), eq(nodes.id, nodeId), eq(nodes.receiverTokenHash, receiverGeneration),
+          ))),
           exists(this.db.select({ id: agentNodeBindings.id }).from(agentNodeBindings).where(and(
             eq(agentNodeBindings.workspaceId, workspaceId),
             eq(agentNodeBindings.agentId, agents.id),

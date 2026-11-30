@@ -111,6 +111,8 @@ export interface HandleNodeControlMessageArgs {
   socket?: NodeSocketLike;
   /** The socket authenticated with a receive-only direct node credential. */
   receiveOnly?: boolean;
+  /** Bind the durable control write to the credential that admitted the frame. */
+  receiverGeneration?: string;
   /**
    * The registry connection this frame arrived on. Providers are bound to it at
    * `node.register`; later frames resolve their provider from it. Absent when a
@@ -991,6 +993,7 @@ export async function registerNode(
   authenticatedNodeId: string,
   message: FleetNodeRegisterMessage,
   provider: FleetProviderIdentity,
+  receiverGeneration?: string,
 ): Promise<RegisterNodeResult> {
   if (message.node_id !== authenticatedNodeId) {
     throw codedError('node_id does not match the authenticated node token', 'node_id_mismatch', 403);
@@ -1003,6 +1006,9 @@ export async function registerNode(
     .where(and(eq(nodes.workspaceId, workspaceId), eq(nodes.id, authenticatedNodeId)));
   if (!existing) {
     throw codedError('Node token is not enrolled in this workspace', 'node_not_found', 404);
+  }
+  if (receiverGeneration !== undefined && (existing.role !== 'direct' || existing.receiverTokenHash !== receiverGeneration)) {
+    throw codedError('Receiver credential is no longer valid', 'node_token_invalid', 401);
   }
 
   const tags = registrationTags(message);
@@ -1056,8 +1062,12 @@ export async function registerNode(
         loadReported: false,
         lastHeartbeatAt: now,
       })
-      .where(and(eq(nodes.workspaceId, workspaceId), eq(nodes.id, authenticatedNodeId)))
+      .where(and(eq(nodes.workspaceId, workspaceId), eq(nodes.id, authenticatedNodeId),
+        receiverGeneration === undefined ? undefined : and(eq(nodes.role, 'direct'), eq(nodes.receiverTokenHash, receiverGeneration))))
       .returning();
+    if (receiverGeneration !== undefined && !updated) {
+      throw codedError('Receiver credential is no longer valid', 'node_token_invalid', 401);
+    }
     return { node: publicNode(updated), acceptance: [], provider };
   }
 
@@ -1137,6 +1147,7 @@ export async function heartbeatNode(
   // probe: `null` means "the row was missing", an object supplies its role.
   // `undefined` keeps the historical own-read behavior.
   priorNode?: { role: string | null } | null,
+  receiverGeneration?: string,
 ) {
   // A heartbeat is provider-scoped by connection. It may carry the provider's
   // roster snapshot so the engine can refresh the descriptor between (or in the
@@ -1154,6 +1165,9 @@ export async function heartbeatNode(
       .where(and(eq(nodes.workspaceId, workspaceId), eq(nodes.id, nodeId))))[0]
     : priorNode;
   if (!nodeState) return null;
+  if (receiverGeneration !== undefined && nodeState.role !== 'direct') {
+    throw codedError('Receiver credential is no longer valid', 'node_token_invalid', 401);
+  }
 
   if (nodeState.role === 'direct') {
     const rosterUpdate: Partial<typeof nodes.$inferInsert> = {};
@@ -1173,8 +1187,12 @@ export async function heartbeatNode(
         // registration and disconnect writes that also touch lastHeartbeatAt.
         provenLiveAt: new Date(),
       })
-      .where(and(eq(nodes.workspaceId, workspaceId), eq(nodes.id, nodeId)))
+      .where(and(eq(nodes.workspaceId, workspaceId), eq(nodes.id, nodeId),
+        receiverGeneration === undefined ? undefined : and(eq(nodes.role, 'direct'), eq(nodes.receiverTokenHash, receiverGeneration))))
       .returning();
+    if (receiverGeneration !== undefined && !updated) {
+      throw codedError('Receiver credential is no longer valid', 'node_token_invalid', 401);
+    }
     return updated ? publicNode(updated) : null;
   }
 
@@ -4131,7 +4149,8 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
           }
         }
         const priorStatus = await readNodeStatus(args.db, args.workspaceId, args.nodeId);
-        const registered = await registerNode(args.db, args.workspaceId, args.nodeId, message, provider);
+        const registered = await registerNode(args.db, args.workspaceId, args.nodeId, message, provider, args.receiverGeneration);
+        if (args.receiveOnly && args.connectionSuperseded?.()) return;
         const readinessSupported = supportsProviderDeliveryReadiness(args.registry);
         const acceptance = registered.acceptance.map((capability) => (
           capability.name === FLEET_DELIVERY_CURSOR_CAPABILITY && !readinessSupported
@@ -4240,6 +4259,7 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
           frameProviderName,
           message,
           checkpoint ? { role: checkpoint.role } : prior!.node ?? null,
+          args.receiverGeneration,
         );
         // The node row is already persisted, so emit the durable online
         // transition before draining: a drainNode rejection must not skip the
@@ -4274,6 +4294,9 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
               eq(agents.locationNodeId, args.nodeId),
               ne(agents.status, RELEASED_AGENT_STATUS),
               eq(agents.providerName, frameProviderName),
+              args.receiverGeneration === undefined ? undefined : exists(args.db.select({ id: nodes.id }).from(nodes).where(and(
+                eq(nodes.workspaceId, args.workspaceId), eq(nodes.id, args.nodeId), eq(nodes.receiverTokenHash, args.receiverGeneration),
+              ))),
               exists(args.db.select({ id: agentNodeBindings.id }).from(agentNodeBindings).where(and(
                 eq(agentNodeBindings.workspaceId, args.workspaceId),
                 eq(agentNodeBindings.agentId, agents.id),

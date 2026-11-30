@@ -127,7 +127,7 @@ export async function authenticateNodeWs(deps: WsAuthDeps, token: string): Promi
     return invalidWsToken('Invalid node token format');
   }
 
-  const hash = await deps.auth.hashToken(token);
+  const hash = receiveOnly ? await sha256Hex(token) : await deps.auth.hashToken(token);
   let node = receiveOnly ? await getNodeByReceiverTokenHash(deps.db, hash) : await getNodeByTokenHash(deps.db, hash);
   if (!node && family === 'legacy') {
     // An upgraded legacy node token works during its grace (`POST /v1/credentials/upgrade`).

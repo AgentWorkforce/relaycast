@@ -4135,6 +4135,9 @@ describe('node adapter conformance', () => {
       const auth = await authenticateNodeWs(stack.runtime.deps, data.token);
       expect(auth).toMatchObject({ ok: true, receiveOnly: true, node: { id: data.node_id, role: 'direct' } });
       if (!auth.ok) throw new Error('Socket authorization failed');
+      const rawAuth = { ...stack.runtime.deps.auth, hashToken: async (value: string) => value };
+      expect(await authenticateNodeWs({ ...stack.runtime.deps, auth: rawAuth }, data.token))
+        .toMatchObject({ ok: true, receiveOnly: true, receiverTokenHash: generation });
       expect(await authenticateNodeWs(stack.runtime.deps, standardToken)).toMatchObject({ ok: true });
 
       const socket = new FakeSocket();
@@ -4193,6 +4196,28 @@ describe('node adapter conformance', () => {
       expect((await change('DELETE')).status).toBe(200);
       expect(socket.closed).toBe(true);
       expect(await authenticateNodeWs(stack.runtime.deps, data.token)).toMatchObject({ ok: false });
+      // These were admitted by the socket owner before revocation. The
+      // durable writes still fence them after waiting for the node lock.
+      const delayedSocket = new FakeSocket();
+      const delayedFrame = {
+        db: stack.runtime.handle.db, registry: stack.runtime.realtime, workspaceId: ws.workspaceId,
+        nodeId: data.node_id, socket: delayedSocket, connectionId: handle.connectionId, receiveOnly: true, receiverGeneration: generation,
+      };
+      await handleNodeControlMessage({ ...delayedFrame, raw: JSON.stringify({
+        v: 1, id: 'stale-register', type: 'node.register', node_id: data.node_id, name: data.node_name,
+        capabilities: [], max_agents: 1, tags: [], version: 'stale-register',
+      }) });
+      await handleNodeControlMessage({ ...delayedFrame, raw: JSON.stringify({
+        v: 1, id: 'stale-heartbeat', type: 'node.heartbeat', node_id: data.node_id,
+        active_agents: 1, handlers_live: false, version: 'stale-heartbeat',
+      }) });
+      expect(delayedSocket.ofType('error')).toEqual([
+        expect.objectContaining({ id: 'stale-register', code: 'node_token_invalid' }),
+        expect.objectContaining({ id: 'stale-heartbeat', code: 'node_token_invalid' }),
+      ]);
+      const [afterRevoke] = await stack.runtime.handle.db.select({ version: nodes.version })
+        .from(nodes).where(eq(nodes.id, data.node_id));
+      expect(afterRevoke?.version).not.toMatch(/^stale-/);
       expect((await change('POST')).status).toBe(409);
       expect((await change('DELETE')).status).toBe(200);
       const replacement = `nt_hook_${'b'.repeat(48)}`;
