@@ -988,6 +988,41 @@ describe('delivery confirmation', () => {
     await stack.settle();
   });
 
+  it('keeps explicit consumption in a parked send while another recipient is pending', async () => {
+    const ws = await createWorkspace(stack.app, 'settlement-channel-wait');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const node = await enrollBrokerNode(ws);
+    const bob = await registerViaNode(node, 'bob');
+    await registerViaNode(node, 'carol');
+    const posting = stack.app.request('/v1/channels/general/messages', authed(alice.token, {
+      method: 'POST', body: JSON.stringify({ text: 'all hands', wait_ms: 2000 }),
+    }));
+    const frames = await untilDelivered(node.sock, 'message.created', 2);
+    const frame = frames.find((item) => item.agent_id === bob.agentId)!;
+    const evidence = {
+      message_id: frame.msg_id ?? (frame.payload as { data: { id: string } }).data.id,
+      evidence_id: 'accepted', adapter: 'codex', session_id: 'session', turn_id: 'turn',
+      source_at: null, source_authority: null, observed_at: '2026-11-30T06:15:00Z',
+    };
+    for (const [path, body] of [
+      ['settle', { ...evidence, kind: 'native_accepted' }],
+      ['consume', { ...evidence, evidence_id: 'consumed', kind: 'explicit_consume' }],
+    ] as const) {
+      const result = await stack.app.request(`/v1/deliveries/${frame.delivery_id}/${path}`, authed(bob.token, {
+        method: 'POST', body: JSON.stringify(body),
+      }));
+      expect(result.status).toBe(200);
+    }
+    await node.handle.handleMessage(JSON.stringify({ v: 1, type: 'delivery.accepted', agent: 'carol', up_to_seq: 1 }));
+    const response = await posting;
+    expect(response.status).toBe(201);
+    const { data } = await response.json() as { data: { deliveries: SentDelivery[] } };
+    expect(data.deliveries.find((row) => row.id === frame.delivery_id)).toMatchObject({
+      status: 'delivered', state: 'consumed', accepted_at: expect.any(String),
+    });
+    await stack.settle();
+  });
+
   it('answers at once on a host without a delivery waiter, and on an idempotent replay', async () => {
     const ws = await createWorkspace(stack.app, 'confirm-no-waiter');
     const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');

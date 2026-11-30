@@ -1460,6 +1460,97 @@ components:
         observed_at:
           type: string
           format: date-time
+    DeliverySettlementRequest:
+      type: object
+      additionalProperties: false
+      description: Recipient-attested evidence. Opaque IDs and adapter names are limited to 256 UTF-8 bytes. Source time and authority must both be null or both be supplied.
+      required: [message_id, evidence_id, kind, adapter, session_id, turn_id, source_at, source_authority, observed_at]
+      properties:
+        kind:
+          type: string
+          enum: [native_accepted]
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        evidence_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        adapter:
+          type: string
+          minLength: 1
+          maxLength: 256
+        session_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        turn_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        source_at:
+          type: string
+          format: date-time
+          nullable: true
+        source_authority:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        observed_at:
+          type: string
+          format: date-time
+
+    DeliveryConsumeRequest:
+      type: object
+      additionalProperties: false
+      description: Recipient-attested evidence. Opaque IDs and adapter names are limited to 256 UTF-8 bytes. Source time and authority must both be null or both be supplied.
+      required: [message_id, evidence_id, kind, adapter, session_id, turn_id, source_at, source_authority, observed_at]
+      properties:
+        kind:
+          type: string
+          enum: [explicit_consume]
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        evidence_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        adapter:
+          type: string
+          minLength: 1
+          maxLength: 256
+        session_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        turn_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        source_at:
+          type: string
+          format: date-time
+          nullable: true
+        source_authority:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        observed_at:
+          type: string
+          format: date-time
+        consume_turn_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Attested later turn in the session that accepted the original input.
+
     RecordedDeliveryEvidence:
       allOf:
         - $ref: '#/components/schemas/DeliveryEvidenceInput'
@@ -1539,14 +1630,18 @@ components:
 
         settlement:
           description: Native-acceptance evidence. Null when unavailable or withheld from observers.
-          nullable: true
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/RecordedDeliveryEvidence'
+            - type: object
+              nullable: true
+              enum: [null]
         explicit_consume:
           description: Separately attested consume evidence. Null when unavailable or withheld from observers.
-          nullable: true
-          allOf:
+          anyOf:
             - $ref: '#/components/schemas/RecordedDeliveryEvidence'
+            - type: object
+              nullable: true
+              enum: [null]
 
     MessageDeliveries:
       type: object
@@ -6060,13 +6155,7 @@ paths:
         content:
           application/json:
             schema:
-              allOf:
-                - $ref: '#/components/schemas/DeliveryEvidenceInput'
-                - type: object
-                  properties:
-                    kind:
-                      type: string
-                      enum: [native_accepted]
+              $ref: '#/components/schemas/DeliverySettlementRequest'
       responses:
         '200':
           description: Canonical evidence, including on identical retry.
@@ -6122,18 +6211,7 @@ paths:
         content:
           application/json:
             schema:
-              allOf:
-                - $ref: '#/components/schemas/DeliveryEvidenceInput'
-                - type: object
-                  properties:
-                    kind:
-                      type: string
-                      enum: [explicit_consume]
-                    consume_turn_id:
-                      type: string
-                      minLength: 1
-                      maxLength: 256
-                      description: Attested later turn in the session that accepted the original input.
+              $ref: '#/components/schemas/DeliveryConsumeRequest'
       responses:
         '200':
           description: Canonical evidence, including on identical retry.
