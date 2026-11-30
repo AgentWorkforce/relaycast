@@ -345,12 +345,24 @@ describe('delivery confirmation', () => {
       state: 'replied', reply_message_id: linked.data.id, read_at: null,
     });
 
-    const failed = await send();
-    const fail = await stack.app.request(`/v1/deliveries/${failed.data.delivery!.id}/fail`, authed(bob.token, {
+    const fail = (deliveryId: string) => stack.app.request(`/v1/deliveries/${deliveryId}/fail`, authed(bob.token, {
       method: 'POST', body: JSON.stringify({ error: 'adapter failed' }),
     }));
-    expect(fail.status).toBe(200);
+    const failed = await send();
+    expect((await fail(failed.data.delivery!.id)).status).toBe(200);
     expect(await settle(failed)).toMatchObject({ status: 409, body: { error: { code: 'delivery_terminal' } } });
+
+    const racing = await send();
+    const [attempt, failure] = await Promise.all([settle(racing), fail(racing.data.delivery!.id)]);
+    expect(failure.status).toBe(200);
+    const [winner] = await receipts(alice.token, racing.data.id);
+    if (attempt.status === 200) {
+      expect(winner).toMatchObject({ state: 'delivered', error: null, settlement: expect.any(Object), read_at: null });
+    } else {
+      expect(attempt).toMatchObject({ status: 409, body: { error: { code: 'delivery_terminal' } } });
+      expect(winner).toMatchObject({ state: 'failed', error: 'adapter failed', settlement: null, read_at: null });
+    }
+
     const expired = await send();
     await stack.settle();
     await sweepExpiredDeliveries(stack.runtime.deps, { workspaceId: ws.workspaceId, now: new Date(Date.now() + 86_400_000) });
