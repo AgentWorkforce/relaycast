@@ -298,6 +298,9 @@ describe('delivery confirmation', () => {
     expect(await write('fail', { error: 'late failure' })).toMatchObject({ status: 200 });
     expect(await write('settle', evidence)).toEqual(settled);
     expect(await write('consume', { ...explicit, session_id: 'other' })).toMatchObject({ status: 409 });
+    expect(await write('consume', { ...explicit, adapter: 'claude' })).toMatchObject({
+      status: 409, body: { error: { code: 'evidence_conflict' } },
+    });
     const consumed = await write('consume', explicit);
     expect(consumed).toMatchObject({ status: 200, body: { data: explicit } });
     expect(await write('consume', explicit)).toEqual(consumed);

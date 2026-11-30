@@ -891,6 +891,7 @@ export async function recordDeliveryEvidence(
     if (consuming) {
       if (!settlement) return { error: 'settlement_required' };
       if (request.evidence_id === settlement.evidence_id
+          || request.adapter !== settlement.adapter
           || request.session_id !== settlement.session_id || request.turn_id !== settlement.turn_id) {
         return { error: 'evidence_conflict' };
       }
