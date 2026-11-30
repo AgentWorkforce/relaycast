@@ -35,6 +35,7 @@ export async function postMessage(
     data?: Record<string, unknown> | null;
     content_type?: string;
     mode?: 'wait' | 'steer';
+    reply_required?: boolean;
     /** Validated by the route; stored in its own immutable column. */
     owner_approval?: OwnerApproval | null;
   },
@@ -80,6 +81,7 @@ export async function postMessage(
           sessionRef,
           hasAttachments,
           ownerApproval: data.owner_approval ?? null,
+          replyRequired: data.reply_required ?? null,
           createdAt,
         })
         .returning(),
@@ -138,7 +140,7 @@ export async function postMessage(
     );
 
     return writes;
-  }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy) });
+  }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy) || data.reply_required !== undefined });
   const [message] = results[0] as (typeof messages.$inferSelect)[];
   const deliveryOutcomes: DeliveryOutcomeRecords = await fetchChannelDeliveryOutcomes(db, {
     messageId,

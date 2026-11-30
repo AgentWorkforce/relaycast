@@ -18,6 +18,7 @@ import {
   FLEET_ACTION_CALLER_METADATA_KEY,
   FLEET_ACTION_CALLER_METADATA_VERSION,
   FLEET_DELIVERY_CURSOR_CAPABILITY,
+  FLEET_REPLY_INTENT_CAPABILITY,
   NODE_CAPABILITIES,
   NODE_REGISTRATION_CONTRACT_V1,
   parseFleetBrokerToRelaycastMessage,
@@ -227,7 +228,9 @@ function adoptNodeProviderName(current: string, nodeProviderNames: string[]): st
 
 function normalizeCapabilities(capabilities: CapabilityLike[]): FleetCapability[] {
   return capabilities.map((capability) => (
-    typeof capability === 'string' ? { name: capability } : capability
+    (typeof capability === 'string' ? capability : capability.name) === FLEET_REPLY_INTENT_CAPABILITY
+      ? { name: FLEET_REPLY_INTENT_CAPABILITY, kind: 'capacity' }
+      : typeof capability === 'string' ? { name: capability } : capability
   ));
 }
 
@@ -334,7 +337,7 @@ async function providerAdvertisesDeliveryCursor(
  * flush already sent. The registered value stands until the next
  * `node.register`.
  */
-const NEGOTIATED_PROTOCOL_CAPABILITIES: readonly string[] = [FLEET_DELIVERY_CURSOR_CAPABILITY];
+const NEGOTIATED_PROTOCOL_CAPABILITIES: readonly string[] = [FLEET_DELIVERY_CURSOR_CAPABILITY, FLEET_REPLY_INTENT_CAPABILITY];
 
 function isNegotiatedProtocolCapability(capability: FleetCapability): boolean {
   return NEGOTIATED_PROTOCOL_CAPABILITIES.includes(capability.name);
@@ -4081,7 +4084,9 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
         const registered = await registerNode(args.db, args.workspaceId, args.nodeId, message, provider);
         const readinessSupported = supportsProviderDeliveryReadiness(args.registry);
         const acceptance = registered.acceptance.map((capability) => (
-          capability.name === FLEET_DELIVERY_CURSOR_CAPABILITY && !readinessSupported
+          capability.name === FLEET_REPLY_INTENT_CAPABILITY && !args.registry.setProviderReplyIntent
+            ? { ...capability, accepted: false, reason: 'reply_intent_unsupported' }
+            : capability.name === FLEET_DELIVERY_CURSOR_CAPABILITY && !readinessSupported
             ? { ...capability, accepted: false, reason: 'delivery_readiness_unsupported' }
             : capability
         ));
@@ -4110,6 +4115,8 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
             callerAwareActions,
           );
         }
+        args.registry.setProviderReplyIntent?.(args.workspaceId, args.nodeId, provider.name, args.connectionId,
+          acceptance.some(capability => capability.name === FLEET_REPLY_INTENT_CAPABILITY && capability.accepted));
         args.registry.setProviderDeliveryReadiness?.(
           args.workspaceId,
           args.nodeId,

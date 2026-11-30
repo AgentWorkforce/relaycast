@@ -88,6 +88,7 @@ function snapshot(handle: SqliteDbHandle) {
         const {
           reply_to_message_id: _replyToMessageId,
           owner_approval: _ownerApproval,
+          reply_required: _replyRequired,
           ...existing
         } = row as Record<string, unknown>;
         return JSON.stringify(existing);
@@ -230,7 +231,7 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
       if (table.name === 'messages') {
         table = {
           ...table,
-          sql: table.sql.replace(', reply_to_message_id TEXT', '').replace(', owner_approval TEXT', ''),
+          sql: table.sql.replace(', reply_to_message_id TEXT', '').replace(', owner_approval TEXT', '').replace(', reply_required INTEGER CHECK (reply_required IS NULL OR reply_required IN (0, 1))', ''),
         };
       }
       if (table.name === 'deliveries') {
@@ -298,6 +299,8 @@ describe('compact maintenance migration path', () => {
     expect(handle.sqlite.prepare('SELECT COUNT(*) AS count FROM deliveries WHERE settlement IS NOT NULL OR explicit_consume IS NOT NULL')
       .get()).toEqual({ count: 0 });
     const after = snapshot(handle);
+    expect(handle.sqlite.prepare('SELECT COUNT(*) AS n FROM messages WHERE reply_required IS NOT NULL').get()).toEqual({ n: 0 });
+    expect(handle.sqlite.prepare("SELECT type, \"notnull\" AS required, dflt_value FROM pragma_table_info('messages') WHERE name = 'reply_required'").get()).toEqual({ type: 'INTEGER', required: 0, dflt_value: null });
     expect(handle.sqlite.prepare('SELECT status_before_liveness_loss FROM agents').all())
       .toEqual([{ status_before_liveness_loss: null }]);
     // Remote-DM, direct-idempotency and credential-upgrade migrations add empty tables; every

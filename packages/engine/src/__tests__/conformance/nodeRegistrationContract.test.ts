@@ -36,7 +36,7 @@ describe('authenticated node registration contract', () => {
         // Inbound frames this engine understands beyond the baseline; a node
         // sends `delivery.accepted`, or a `delivery.ack` naming a `delivery_id`,
         // only when this lists it.
-        capabilities: ['delivery.accepted', 'delivery.ack.delivery_id'] },
+        capabilities: ['delivery.accepted', 'delivery.ack.delivery_id', 'relay:reply-intent-v1'] },
     });
     await send({ id: 'create-request', type: 'agent.register', name: 'contract-worker', auto_join_general: false });
     const reply = socket.ofType('reply').find(frame => frame.id === 'create-request') as

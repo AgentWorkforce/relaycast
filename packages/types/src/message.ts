@@ -247,6 +247,8 @@ export const MessageWithMetaSchema = z.object({
 export type MessageWithMeta = z.infer<typeof MessageWithMetaSchema>;
 
 export const PostMessageRequestSchema = z.object({
+  /** Explicit authenticated sender intent; omission remains unknown. */
+  reply_required: z.boolean().optional(),
   text: z.string(),
   blocks: z.array(MessageBlockSchema).optional(),
   attachments: z.array(z.string()).optional(),

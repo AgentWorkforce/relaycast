@@ -160,12 +160,16 @@ export interface NodeConnectionRegistry {
     message: FleetRelaycastToBrokerMessage,
   ): Promise<boolean>;
 
+  /** Negotiate on this exact registered socket; absent adapter support means no new fields. */
+  setProviderReplyIntent?(workspaceId: string, nodeId: string, providerName: string, connectionId: string | undefined, enabled: boolean): void;
+
   /** Push a typed node protocol message to a specific provider's socket. */
   sendToProvider(
     workspaceId: string,
     nodeId: string,
     providerName: string,
     message: FleetRelaycastToBrokerMessage,
+    projection?: { replyRequired?: boolean | null },
   ): Promise<boolean>;
 
   /**
