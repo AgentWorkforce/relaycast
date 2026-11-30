@@ -11,15 +11,19 @@ then advance `after_seq` to the last returned `seq` (SDK: `deliveries({ afterSeq
 Cursor pages use recipient sequence order and do not acknowledge retained rows;
 normal realtime subscriptions remain the primary delivery path.
 
-Use `POST /v1/agent/node-receive-token` to grant a hosted receiver
-that agent's direct delivery socket. The returned credential supports socket
+Use `POST /v1/agent/node-receive-token` to activate a receive-only credential
+for that agent's direct delivery socket. Generate an `nt_hook_` token from
+24 random bytes encoded as lowercase hex and send its SHA-256 digest as
+`generation`, with `previous_generation` set to the prior revoked digest
+or null. The token supports socket
 registration and heartbeats, and yields content-free delivery notifications.
 Keep message reads and acknowledgement on the agent-token side of your integration.
 The Node server and hosted Relaycast support this credential. The Durable
 Actors adapter returns `receiver_transport_unavailable`.
-One runtime owns the direct delivery slot at a time. Stop that runtime before
-starting a different receiver on the same agent. The ordinary node credential
-and receive credential rotate independently.
+One runtime owns the direct delivery slot at a time. Use `DELETE` on the
+same endpoint with the old generation and its predecessor to close the
+receiver before starting a replacement. Revocation fences delayed requests
+for that generation. The ordinary node credential stays valid.
 
 Event subscriptions can filter `message.created` by `mentions`. A message
 posted through an inbound webhook (`POST /v1/hooks/:id`) never matches that

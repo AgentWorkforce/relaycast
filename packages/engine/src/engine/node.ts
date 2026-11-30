@@ -766,18 +766,26 @@ export async function getNodeByTokenHash(db: Db, tokenHash: string) {
   return node ?? null;
 }
 
-/** Its own hash slot, outside enrollment proof, REST and standard token rotation. */
-export async function mintDirectReceiverToken(db: Db, workspaceId: string, agentId: string) {
-  const token = `nt_hook_${randomHex(24)}`;
+/** The hash is also the credential generation. Keep a revocation marker in
+ * the slot so a delayed mint can never resurrect that generation. Markers
+ * cannot match the SHA-256 digest used to authenticate a socket. */
+export async function updateDirectReceiverToken(
+  db: Db, workspaceId: string, agentId: string,
+  generation: string, previousGeneration: string | null, revoke: boolean,
+) {
+  const revoked = `revoked:${generation}`;
+  const predecessor = previousGeneration === null
+    ? isNull(nodes.receiverTokenHash)
+    : eq(nodes.receiverTokenHash, `revoked:${previousGeneration}`);
   const [node] = await db.update(nodes)
-    .set({ receiverTokenHash: await sha256Hex(token) })
-    .where(and(eq(nodes.workspaceId, workspaceId), eq(nodes.id, directNodeIdForAgent(agentId)), eq(nodes.role, 'direct')))
+    .set({ receiverTokenHash: revoke ? revoked : generation })
+    .where(and(
+      eq(nodes.workspaceId, workspaceId), eq(nodes.id, directNodeIdForAgent(agentId)), eq(nodes.role, 'direct'),
+      or(predecessor, eq(nodes.receiverTokenHash, generation), ...(revoke ? [eq(nodes.receiverTokenHash, revoked)] : [])),
+    ))
     .returning({ id: nodes.id, name: nodes.name });
   if (!node) return null;
-  // The hosted socket owner can otherwise coalesce an already accepted beat
-  // without reading the updated credential. Drop its cached heartbeat receipt.
-  await invalidateDirectPresence(db, workspaceId, [agentId]);
-  return { node_id: node.id, node_name: node.name, token };
+  return { node_id: node.id, node_name: node.name };
 }
 
 export async function getNodeByReceiverTokenHash(db: Db, tokenHash: string) {

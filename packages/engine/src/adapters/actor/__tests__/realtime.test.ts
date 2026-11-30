@@ -79,6 +79,17 @@ function rows(actor: FakeWorkspaceActor, sql: string, ...bindings: string[]) {
 describe('workspace actor realtime', () => {
   afterEach(() => { vi.useRealTimers(); });
 
+  it('refuses direct receiver credentials on an unsupported transport', async () => {
+    const actor = new FakeWorkspaceActor(WORKSPACE_ID);
+    const { alice } = await workspaceWithAgents(actor);
+    const credential = { generation: 'a'.repeat(64), previous_generation: null };
+    for (const method of ['POST', 'DELETE']) {
+      const response = await call(actor, method, '/v1/agent/node-receive-token', credential, alice);
+      expect(response.status).toBe(501);
+      expect(response.json.error?.code).toBe('receiver_transport_unavailable');
+    }
+  });
+
   it('answers an authenticated node upgrade with a socket grant and refuses a bad token', async () => {
     const actor = new FakeWorkspaceActor(WORKSPACE_ID);
     const { alice } = await workspaceWithAgents(actor);

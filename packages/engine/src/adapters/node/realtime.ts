@@ -660,6 +660,14 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     return true;
   }
 
+  async invalidateDirectReceiver(workspaceId: string, nodeId: string, generation: string): Promise<void> {
+    const ids = this.nodeConnIndex.get(this.nodeKey(workspaceId, nodeId));
+    for (const id of ids ?? []) {
+      const connection = this.nodeConnections.get(id);
+      if (connection?.receiverTokenHash === generation) connection.socket.close(4001, 'node_token_invalid');
+    }
+  }
+
   private async receiverCredentialCurrent(connection: NodeConn): Promise<boolean> {
     if (!connection.receiverTokenHash) return true;
     try {

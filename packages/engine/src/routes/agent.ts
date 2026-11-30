@@ -235,24 +235,53 @@ agentRoutes.get(
 );
 
 // Direct node credentials belong to the authenticated agent's implicit node.
-agentRoutes.post('/agent/node-token', requireAgentToken, rateLimit, (c) => mintDirectNodeToken(c, false));
-agentRoutes.post('/agent/node-receive-token', requireAgentToken, rateLimit, (c) => mintDirectNodeToken(c, true));
+agentRoutes.post('/agent/node-token', requireAgentToken, rateLimit, mintDirectNodeToken);
+agentRoutes.post('/agent/node-receive-token', requireAgentToken, rateLimit, c => setDirectReceiverToken(c, false));
+agentRoutes.delete('/agent/node-receive-token', requireAgentToken, rateLimit, c => setDirectReceiverToken(c, true));
 
-async function mintDirectNodeToken(c: Context<AppEnv>, receiveOnly: boolean) {
+const receiverGeneration = z.string().regex(/^[a-f0-9]{64}$/);
+const receiverCredentialChange = z.object({
+  generation: receiverGeneration,
+  previous_generation: receiverGeneration.nullable(),
+}).refine(value => value.generation !== value.previous_generation);
+
+async function setDirectReceiverToken(c: Context<AppEnv>, revoke: boolean) {
   try {
-    if (receiveOnly && !c.get('engine').nodeConnections.supportsReceiveOnlyDirectNodes) {
+    const registry = c.get('engine').nodeConnections;
+    if (!registry.supportsReceiveOnlyDirectNodes || !registry.invalidateDirectReceiver) {
       return jsonError(c, 'receiver_transport_unavailable', 'This transport does not support direct receivers', 501);
     }
+    const parsed = await parseJsonBody(c, receiverCredentialChange, 'Invalid receiver credential generation');
+    if (!parsed.ok) return parsed.response;
+    const db = c.get('db');
+    const workspace = c.get('workspace');
+    const authAgent = c.get('agent')!;
+    const existingReceiverNode = revoke ? await nodeEngine.getNodeById(db, workspace.id, nodeEngine.directNodeIdForAgent(authAgent.id)) : null;
+    const directNode = existingReceiverNode
+      ?? await nodeEngine.ensureDirectNodeForAgent(db, workspace.id, authAgent, { online: false });
+    if (!directNode) {
+      return jsonError(c, 'agent_bound_to_node', 'Agent is explicitly bound to another node', 409);
+    }
+    const { generation, previous_generation } = parsed.data;
+    const receiver = await nodeEngine.updateDirectReceiverToken(db, workspace.id, authAgent.id, generation, previous_generation, revoke);
+    if (!receiver) {
+      return jsonError(c, 'receiver_generation_conflict', 'Receiver credential generation has changed', 409);
+    }
+    if (revoke) await registry.invalidateDirectReceiver(workspace.id, receiver.node_id, generation);
+    return jsonOk(c, receiver);
+  } catch (err: unknown) {
+    return errorResponse(c, err);
+  }
+}
+
+async function mintDirectNodeToken(c: Context<AppEnv>) {
+  try {
     const db = c.get('db');
     const workspace = c.get('workspace');
     const authAgent = c.get('agent')!;
     const directNode = await nodeEngine.ensureDirectNodeForAgent(db, workspace.id, authAgent, { online: false });
     if (!directNode) {
       return jsonError(c, 'agent_bound_to_node', 'Agent is explicitly bound to another node', 409);
-    }
-    if (receiveOnly) {
-      const receiver = await nodeEngine.mintDirectReceiverToken(db, workspace.id, authAgent.id);
-      return receiver ? jsonOk(c, receiver) : jsonError(c, 'agent_bound_to_node', 'Agent is explicitly bound to another node', 409);
     }
     const nodeWithToken = await nodeEngine.createNodeToken(db, workspace.id, {
       node_id: directNode.id,

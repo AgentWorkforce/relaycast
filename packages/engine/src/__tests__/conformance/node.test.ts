@@ -4121,11 +4121,17 @@ describe('node adapter conformance', () => {
       const standardToken = (await standard.json() as { data: { token: string } }).data.token;
       const original = await authenticateNodeWs(stack.runtime.deps, standardToken);
       if (!original.ok) throw new Error('Standard node authorization failed');
-      const result = await stack.app.request('/v1/agent/node-receive-token', {
-        method: 'POST', headers: { authorization: `Bearer ${agent.token}` },
-      });
+      const token = `nt_hook_${'a'.repeat(48)}`;
+      const generation = await sha256Hex(token);
+      const change = (method: string, digest = generation, previous: string | null = null) =>
+        stack.app.request('/v1/agent/node-receive-token', {
+          method, headers: { authorization: `Bearer ${agent.token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ generation: digest, previous_generation: previous }),
+        });
+      const result = await change('POST');
       expect(result.status).toBe(200);
-      const { data } = await result.json() as { data: { node_id: string; node_name: string; token: string } };
+      const { data: identity } = await result.json() as { data: { node_id: string; node_name: string } };
+      const data = { ...identity, token };
       const auth = await authenticateNodeWs(stack.runtime.deps, data.token);
       expect(auth).toMatchObject({ ok: true, receiveOnly: true, node: { id: data.node_id, role: 'direct' } });
       if (!auth.ok) throw new Error('Socket authorization failed');
@@ -4184,15 +4190,26 @@ describe('node adapter conformance', () => {
       expect(newStandard.status).toBe(200);
       const newStandardToken = (await newStandard.json() as { data: { token: string } }).data.token;
       expect(await authenticateNodeWs(stack.runtime.deps, data.token)).toMatchObject({ ok: true });
-      const rotated = await stack.app.request('/v1/agent/node-receive-token', {
-        method: 'POST', headers: { authorization: `Bearer ${agent.token}` },
-      });
-      expect(rotated.status).toBe(200);
-      expect(await authenticateNodeWs(stack.runtime.deps, newStandardToken)).toMatchObject({ ok: true });
-      expect(await authenticateNodeWs(stack.runtime.deps, data.token)).toMatchObject({ ok: false });
-      await handle.handleMessage(JSON.stringify({ v: 1, type: 'node.heartbeat', node_id: data.node_id }));
+      expect((await change('DELETE')).status).toBe(200);
       expect(socket.closed).toBe(true);
+      expect(await authenticateNodeWs(stack.runtime.deps, data.token)).toMatchObject({ ok: false });
+      expect((await change('POST')).status).toBe(409);
+      expect((await change('DELETE')).status).toBe(200);
+      const replacement = `nt_hook_${'b'.repeat(48)}`;
+      const replacementGeneration = await sha256Hex(replacement);
+      expect((await change('POST', replacementGeneration, generation)).status).toBe(200);
+      expect((await change('DELETE')).status).toBe(409);
+      expect(await authenticateNodeWs(stack.runtime.deps, replacement)).toMatchObject({ ok: true });
+      expect(await authenticateNodeWs(stack.runtime.deps, newStandardToken)).toMatchObject({ ok: true });
       await handle.handleClose();
+
+      // Revoke an allocated replacement before its first mint reaches Relaycast.
+      const pending = `nt_hook_${'c'.repeat(48)}`;
+      const pendingGeneration = await sha256Hex(pending);
+      expect((await change('DELETE', replacementGeneration, generation)).status).toBe(200);
+      expect((await change('DELETE', pendingGeneration, replacementGeneration)).status).toBe(200);
+      expect((await change('POST', pendingGeneration, replacementGeneration)).status).toBe(409);
+      expect(await authenticateNodeWs(stack.runtime.deps, pending)).toMatchObject({ ok: false });
     });
   });
 });

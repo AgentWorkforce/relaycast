@@ -3237,22 +3237,39 @@ paths:
 
   /agent/node-receive-token:
     post:
-      summary: Mint a receive-only direct node token
+      summary: Activate a receive-only direct node credential
       description: |
-        Mint a socket-only token for the authenticated agent's implicit direct
-        node. It allows registration and heartbeats on `/v1/node/ws` and
+        Activate a caller-generated socket credential for the authenticated
+        agent's implicit direct node. Generate 24 random bytes as lowercase
+        hex, prefix them with nt_hook_, and send the SHA-256 digest as the
+        generation. The token allows registration and heartbeats on `/v1/node/ws` and
         receives content-free `deliver` notifications.
         Queue reads and acknowledgements require the agent credential.
-        Each mint rotates only the receiver credential. The implicit direct
-        node has one active delivery slot shared by both credential kinds.
+        A replacement must name the previous revoked generation. The implicit
+        direct node has one delivery slot shared by both credential kinds.
       tags:
         - Agents
         - Nodes
       security:
         - agentToken: []
+      requestBody: &directReceiverGenerationRequest
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [generation, previous_generation]
+              properties:
+                generation:
+                  type: string
+                  pattern: '^[a-f0-9]{64}$'
+                previous_generation:
+                  type: string
+                  nullable: true
+                  pattern: '^[a-f0-9]{64}$'
       responses:
         '200':
-          description: Direct receiver token minted
+          description: Receiver credential activated
           content:
             application/json:
               schema:
@@ -3261,9 +3278,29 @@ paths:
                   ok:
                     type: boolean
                   data:
-                    $ref: '#/components/schemas/DirectNodeToken'
+                    type: object
+                    required: [node_id, node_name]
+                    properties:
+                      node_id:
+                        type: string
+                      node_name:
+                        type: string
         '409':
-          description: Agent is explicitly bound to another node
+          description: Agent is bound elsewhere or the generation has changed
+        '501':
+          description: This transport does not support receive-only direct nodes
+    delete:
+      summary: Revoke a receive-only direct node credential
+      description: Revoke the exact generation and close its live sockets. A retry cannot revoke its successor.
+      tags: [Agents, Nodes]
+      security:
+        - agentToken: []
+      requestBody: *directReceiverGenerationRequest
+      responses:
+        '200':
+          description: Receiver generation revoked
+        '409':
+          description: Agent is bound elsewhere or the generation has changed
         '501':
           description: This transport does not support receive-only direct nodes
 
