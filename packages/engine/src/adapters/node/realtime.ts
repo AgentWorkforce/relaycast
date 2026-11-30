@@ -584,7 +584,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
         eq(actionInvocations.dispatchAttempts, accepted.attempt),
         eq(actionInvocations.providerAcceptedAttempt, accepted.attempt),
         eq(actionInvocations.status, pendingClaim ? 'pending' : 'dispatched'),
-        retryAfterAtMatches(pendingClaim ? claimWrite.retryAfterAt : null),
+        retryAfterAtMatches(claimWrite.retryAfterAt),
       ));
     }
     return sent;

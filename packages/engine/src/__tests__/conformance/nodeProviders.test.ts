@@ -55,6 +55,40 @@ describe('node providers', () => {
     return (await res.json() as { data: { token: string } }).data.token;
   }
 
+  it('clears a refused dispatched agent action acceptance with a retry deadline', async () => {
+    const ws = await createWorkspace(stack.app, 'np-refused-action-acceptance');
+    const nodeId = 'action-node';
+    await enrollNode(ws, nodeId, 'action-node');
+    const handler = await registerAgent(stack.app, ws.workspaceKey, 'handler');
+    const { db } = stack.runtime.handle;
+    const registry = stack.runtime.realtime;
+    const actionId = 'action-refused';
+    const invocationId = 'inv-refused';
+    const retryAfterAt = new Date('2030-01-01T00:00:00Z');
+    await db.update(agents).set({
+      locationType: 'via_node', locationNodeId: nodeId, providerName: 'default',
+    }).where(eq(agents.id, handler.agentId));
+    await db.insert(actions).values({
+      id: actionId, workspaceId: ws.workspaceId, name: 'run', description: 'Run', handlerAgentId: handler.agentId,
+    });
+    await db.insert(actionInvocations).values({
+      id: invocationId, workspaceId: ws.workspaceId, actionId, actionName: 'run',
+      invocationOrigin: 'registered_action', handlerAgentId: handler.agentId, handlerNodeId: nodeId,
+    });
+    // Model a wake-only socket taking over the slot after the acceptance CAS.
+    const handoff = vi.spyOn(registry as unknown as { sendToProviderUnchecked(): Promise<boolean> },
+      'sendToProviderUnchecked').mockResolvedValueOnce(false);
+    expect(await registry.sendAuthorizedActionToProvider!(ws.workspaceId, nodeId, 'default', {
+      v: 1, type: 'action.invoke', invocation_id: invocationId, action: 'run', agent_id: handler.agentId, input: {},
+    }, {
+      kind: 'agent-action-v1', invocationId, actionId, handlerAgentId: handler.agentId,
+      recordAttempt: true, pending: false, retryAfterAt,
+    })).toBe(false);
+    expect(handoff).toHaveBeenCalledOnce();
+    const [row] = await db.select().from(actionInvocations).where(eq(actionInvocations.id, invocationId));
+    expect(row).toMatchObject({ status: 'dispatched', retryAfterAt, dispatchAttempts: 1, providerAcceptedAttempt: null });
+  });
+
   it('allows node-owned spawn status reads without exposing other invocations or mutation authority', async () => {
     const ws = await createWorkspace(stack.app, 'np-spawn-status');
     const foreign = await createWorkspace(stack.app, 'np-spawn-status-foreign');
