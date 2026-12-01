@@ -270,7 +270,7 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
         recipientIds = rows.map((row) => row.agentId);
         if (!recipientIds.includes(input.agentId)) throw invalid();
         const [external] = await tx.select({ id: a2aAgents.id }).from(a2aAgents).where(and(eq(a2aAgents.workspaceId, input.workspaceId), inArray(a2aAgents.relayAgentId, recipientIds))).limit(1);
-        if (external) throw invalid(); // Thread fanout cannot attest external A2A transport.
+        if (external) throw codedError('Qualified sender requires local DM participants', 'sender_incarnation_invalid', 403); // Thread fanout cannot attest external A2A transport.
       }
       // Delivery allocation takes these same agent locks in ID order. Taking
       // the sender alone first can deadlock opposite-direction PostgreSQL DMs.

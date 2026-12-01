@@ -20,7 +20,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - Recover verified qualified receipts independently of fresh delivery-policy and Control resolver outages, with immutable admission-time delivery responses.
-- Preserve unsigned reply fingerprint parity across SQL/KV recovery and refuse qualified replies involving external A2A proxies.
+- Recover semantically identical unsigned reply retries after cache loss.
+- Refuse qualified replies involving external A2A proxies.
 - Retain millisecond authority observations and positive subsecond lifetimes without regressing an older same-revision snapshot.
 - Preserve channel context on qualified reply streams and durable replay.
 - Preserve current schema guards when an unfinished actor import crosses an upgrade.

@@ -616,6 +616,7 @@ describe('qualified OP sender admission', () => {
     const path = `/v1/messages/${parent.json.data.id}/replies`, body = JSON.stringify({ text: 'must stay local' });
     const result = await request(path, alice.token, body, proofHeaders(epoch, body, 'external-reply', path).headers);
     expect(result.response.status).toBe(403);
+    expect(result.json.error).toEqual({ code: 'sender_incarnation_invalid', message: 'Qualified sender requires local DM participants' });
     expect(await stack.runtime.deps.db.select().from(messages)).toHaveLength(1);
     expect(await stack.runtime.deps.db.select().from(directDmIdempotency).where(isNotNull(directDmIdempotency.senderBinding))).toHaveLength(0);
   });
