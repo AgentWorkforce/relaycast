@@ -398,8 +398,10 @@ workspaceRoutes.get(
  * `message_id` within the workspace: its author and creation time drive
  * `agent_ids` and `created_after`, and a receipt logged before receipts
  * carried their message's channel or DM takes that context from the lookup.
- * A receipt whose message cannot be resolved fails closed for a restricted
- * observer.
+ * When the message cannot be resolved, `agent_ids` and `created_after` reject
+ * the receipt; channel and DM filters still apply to any channel or
+ * conversation context the receipt itself carries, and a receipt with none
+ * reaches only observers admitted to every channel and DM.
  */
 async function filterObserverWorkspaceEvents(
   c: Context<AppEnv>,
