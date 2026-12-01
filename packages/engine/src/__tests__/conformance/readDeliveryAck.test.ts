@@ -13,6 +13,22 @@ import { InProcessDeliveryWaiters } from '../../ports/deliveryWaiters.js';
 import { dmConversations, observerTokens } from '../../db/tables.js';
 import { publishEventsToAgents } from '../../engine/eventDispatch.js';
 
+// Records each sender-receipt notification attempt, and lets a test make the
+// `delivery.acked` one reject while every other status runs for real.
+const senderReceiptNotifier = vi.hoisted(() => ({ failAcked: false, attempts: [] as string[] }));
+vi.mock('../../engine/deliveryReceipts.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../engine/deliveryReceipts.js')>();
+  return {
+    ...actual,
+    notifySenderDeliveryReceipts: (...args: Parameters<typeof actual.notifySenderDeliveryReceipts>) => {
+      senderReceiptNotifier.attempts.push(args[3]);
+      return senderReceiptNotifier.failAcked && args[3] === 'acked'
+        ? Promise.reject(new Error('acked notification failed'))
+        : actual.notifySenderDeliveryReceipts(...args);
+    },
+  };
+});
+
 /**
  * `POST /v1/messages/:id/read` consumes the reader's pending delivery
  * (`acked`), so the sender hears `delivery.acked` and a send parked on that
@@ -22,6 +38,8 @@ describe('mark read as a delivery ack', () => {
   let stack: TestStack;
   beforeEach(() => { stack = makeNodeStack({ ttlMs: 60_000 }); });
   afterEach(async () => {
+    senderReceiptNotifier.failAcked = false;
+    senderReceiptNotifier.attempts = [];
     vi.restoreAllMocks();
     await stack.close();
   });
@@ -123,6 +141,33 @@ describe('mark read as a delivery ack', () => {
     expect(await read(bob.token, question.id)).toBe(200);
     expect(senderReceipts(stream, question.delivery.id)).toEqual(['delivery.acked', 'delivery.replied']);
     expect(stream.ofType('delivery.replied')).toEqual([expect.objectContaining({ delivery_id: question.delivery.id, reply_message_id: answer.id })]);
+    expect(await receipt(alice.token, question.id, question.delivery.id)).toMatchObject({ status: 'acked', state: 'replied' });
+  });
+
+  it('still reports the replied receipt when the acked notification fails', async () => {
+    const ws = await createWorkspace(stack.app, 'read-ack-fails-replied');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const { sock: aliceSock } = await attachDirectNodeSocket(stack, ws.workspaceId, alice);
+    const stream = new FakeSocket();
+    stack.runtime.realtime.attachWorkspaceSocket(ws.workspaceId, stream);
+
+    // bob polls, so his row stays queued and his answer is held as a pending link.
+    const question = await sendDm(alice.token, { to: 'bob', text: 'still there?' });
+    await stack.settle();
+    const answer = await sendDm(bob.token, { to: 'alice', text: 'yes', reply_to_message_id: question.id });
+    await stack.settle();
+    senderReceiptNotifier.attempts = [];
+    senderReceiptNotifier.failAcked = true;
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    expect(await read(bob.token, question.id)).toBe(200);
+    expect(senderReceiptNotifier.attempts).toEqual(['acked', 'replied']);
+    expect(senderReceipts(stream, question.delivery.id)).toEqual(['delivery.replied']);
+    expect(stream.ofType('delivery.replied')).toEqual([expect.objectContaining({ delivery_id: question.delivery.id, reply_message_id: answer.id })]);
+    expect(contextUpdatesOfType(aliceSock, 'delivery.replied')).toHaveLength(1);
+    expect(contextUpdatesOfType(aliceSock, 'delivery.acked')).toHaveLength(0);
+    expect(JSON.stringify(logged.mock.calls)).toContain('acked notification failed');
     expect(await receipt(alice.token, question.id, question.delivery.id)).toMatchObject({ status: 'acked', state: 'replied' });
   });
 
