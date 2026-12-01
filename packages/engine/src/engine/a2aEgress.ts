@@ -134,7 +134,9 @@ export async function expireA2aEgressForReuse(
 }
 
 /** Bounded cleanup for transport-independent DM request claims. Once the
- * 24-hour replay window ends, the same caller key is intentionally fresh.
+ * 24-hour replay window ends, the same caller key is intentionally fresh for
+ * unbound claims. Protected sender-bound claims are excluded and retained until
+ * workspace deletion.
  */
 export async function cleanupDirectDmIdempotency(
   db: EngineDb,

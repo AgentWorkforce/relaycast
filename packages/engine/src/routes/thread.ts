@@ -107,6 +107,7 @@ threadRoutes.post(
           ));
         },
         afterOperation: async (data) => {
+          if ((data as { _idempotency_replayed?: boolean })._idempotency_replayed) return;
           await sendWebhookEvent(c, {
             type: 'thread.reply',
             workspaceId: workspace.id,
@@ -115,6 +116,8 @@ threadRoutes.post(
         },
       });
 
+      const effectiveIdempotent = (idempotent.data as { _idempotency_replayed?: boolean })._idempotency_replayed
+        ? { ...idempotent, replayed: true } : idempotent;
       const notificationsDurable = Boolean((idempotent.data as { _notifications_durable?: boolean })._notifications_durable);
       if (protectedResult && !protectedResult.replayed && capturedReplyEvent) {
         const event = capturedReplyEvent;
@@ -123,7 +126,7 @@ threadRoutes.post(
       }
       if (protectedResult && !protectedResult.replayed && !notificationsDurable) await sendWebhookEvent(c, { type: 'thread.reply', workspaceId: workspace.id, data: toThreadReplyEventData(protectedResult.data) }, protectedResult.data._deliveries);
 
-      if (!idempotent.replayed) {
+      if (!effectiveIdempotent.replayed) {
         const {
           _deliveries,
           _delivery_rejections,
@@ -170,7 +173,7 @@ threadRoutes.post(
         });
       }
 
-      return jsonIdempotentOk(c, idempotent);
+      return jsonIdempotentOk(c, effectiveIdempotent);
     } catch (err: unknown) {
       return errorResponse(c, err);
     }

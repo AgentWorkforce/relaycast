@@ -542,6 +542,24 @@ async function replayAcceptedA2aEgress(db: Db, id: string): Promise<void> {
   }
 }
 
+/** Shared exact recipient resolution for admission lock planning and the write. */
+export async function resolveDirectRecipient(db: Db, workspaceId: string, fromAgentId: string, to: string, address?: string) {
+  const recipientQuery = db
+    .select({ agent: agents, node: addressNodeSelection() })
+    .from(agents)
+    .leftJoin(nodes, eq(nodes.id, agents.locationNodeId));
+  const [recipient] = address !== undefined
+    ? [selectAddressedRecipient(address, await recipientQuery.where(and(
+      eq(agents.workspaceId, workspaceId),
+      inArray(agents.name, addressSplits(address).map((split) => split.agent)),
+    )))]
+    : await recipientQuery.where(and(
+      eq(agents.workspaceId, workspaceId),
+      to === '@self' ? eq(agents.id, fromAgentId) : eq(agents.name, to),
+    ));
+  return recipient;
+}
+
 export async function sendDm(
   db: Db,
   workspaceId: string,
@@ -680,19 +698,7 @@ export async function sendDm(
   const workspacePolicy = options.resolveWorkspaceDeliveryPolicy
     ? await options.resolveWorkspaceDeliveryPolicy() : options.workspaceDeliveryPolicy;
 
-  const recipientQuery = db
-    .select({ agent: agents, node: addressNodeSelection() })
-    .from(agents)
-    .leftJoin(nodes, eq(nodes.id, agents.locationNodeId));
-  const [recipient] = options.address !== undefined
-    ? [selectAddressedRecipient(options.address, await recipientQuery.where(and(
-      eq(agents.workspaceId, workspaceId),
-      inArray(agents.name, addressSplits(options.address).map((split) => split.agent)),
-    )))]
-    : await recipientQuery.where(and(
-      eq(agents.workspaceId, workspaceId),
-      data.to === '@self' ? eq(agents.id, fromAgentId) : eq(agents.name, data.to),
-    ));
+  const recipient = await resolveDirectRecipient(db, workspaceId, fromAgentId, data.to, options.address);
   const addressedRecipient = options.address !== undefined && recipient?.agent.locationNodeId
     ? {
       agentId: recipient.agent.id,

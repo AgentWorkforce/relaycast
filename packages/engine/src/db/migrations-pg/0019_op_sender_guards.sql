@@ -40,3 +40,16 @@ $$;
 CREATE TRIGGER "agents_retire_sender_epoch" AFTER UPDATE OF status,location_node_id,provider_name ON "public"."agents"
 FOR EACH ROW WHEN (NEW.status = 'released' OR OLD.location_node_id IS DISTINCT FROM NEW.location_node_id OR OLD.provider_name IS DISTINCT FROM NEW.provider_name)
 EXECUTE FUNCTION "public"."agents_retire_sender_epoch"();
+
+--> statement-breakpoint
+CREATE FUNCTION "public"."agents_delete_retire_sender_epoch"() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+ UPDATE "public"."sender_incarnations" SET retired_at = floor(extract(epoch FROM statement_timestamp())), fence = fence + 1
+ WHERE workspace_id = OLD.workspace_id AND agent_id = OLD.id AND retired_at IS NULL;
+ RETURN OLD;
+END;
+$$;
+--> statement-breakpoint
+CREATE TRIGGER "agents_delete_retire_sender_epoch" AFTER DELETE ON "public"."agents"
+FOR EACH ROW EXECUTE FUNCTION "public"."agents_delete_retire_sender_epoch"();

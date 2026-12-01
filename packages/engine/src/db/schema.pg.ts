@@ -943,6 +943,7 @@ export const directDmIdempotency = pgTable(
     index('idx_direct_dm_idempotency_workspace_created').on(table.workspaceId, table.createdAt),
     index('idx_direct_dm_sender_message').on(table.workspaceId, table.messageId).where(sql`${table.senderBinding} IS NOT NULL`),
     index('idx_direct_dm_idempotency_retention').on(table.createdAt, table.id),
+    index('idx_direct_dm_unbound_retention').on(table.createdAt, table.id).where(sql`${table.senderBinding} IS NULL`),
   ],
 );
 
@@ -1779,6 +1780,8 @@ export const a2aInbound = pgTable('a2a_inbound', {
 }, table => [uniqueIndex('a2a_inbound_rowid_unique').on(table.rowid), index('idx_a2a_inbound_workspace').on(table.workspaceId), index('idx_a2a_inbound_message').on(table.messageId), index('idx_a2a_inbound_retention').on(table.createdAt, table.id)]);
 
 // OP sender lifecycle facts only. Control retains canonical enrollment/grants.
+// No agent FK: historical epochs and request tombstones survive hard deletion.
+// An agent DELETE trigger terminally retires its remaining epochs.
 export const senderIncarnations = pgTable('sender_incarnations', {
     rowid: rowid(),
     id: text('id').primaryKey(),
@@ -1812,6 +1815,8 @@ export const senderChallenges = pgTable('sender_challenges', {
   }, (table) => [
     uniqueIndex('sender_challenges_rowid_unique').on(table.rowid),
     index('sender_challenges_expiry').on(table.expiresAt),
+    index('sender_challenges_workspace').on(table.workspaceId),
+    index('sender_challenges_unused_expiry').on(table.expiresAt, table.id).where(sql`${table.consumedAt} IS NULL`),
   ]);
 export const senderEnrollmentOperations = pgTable('sender_enrollment_operations', {
     rowid: rowid(),

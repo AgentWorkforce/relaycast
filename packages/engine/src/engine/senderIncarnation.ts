@@ -1,10 +1,10 @@
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { inheritCredentials } from '../auth/credentials.js';
 import { configureNodeLiveness, nodeLivenessAuthority } from '../ports/nodeLiveness.js';
 import { buildIdempotencyStorageKey, stripDeliveryInternals } from '../middleware/idempotency.js';
 import type { KeyValueStore } from '../ports/kv.js';
 import type { EngineDb } from '../ports/database.js';
-import { hasTransactionCapability, runAtomic } from '../ports/database.js';
+import { DEADLOCK_RETRIES, hasTransactionCapability, isDeadlockError, runAtomic } from '../ports/database.js';
 import type { SenderIncarnationConfig, SenderEnrollmentResolution } from '../ports/senderIncarnation.js';
 import { senderEnrollmentResolutionSchema } from '../ports/senderIncarnation.js';
 import { agents, directDmIdempotency, deliveries, dmConversations, dmParticipants, messages, pendingEvents, senderChallenges, senderEnrollmentOperations, senderIncarnations } from '../db/tables.js';
@@ -13,7 +13,7 @@ import { sha256Hex } from '../lib/crypto.js';
 import { generateId } from './snowflake.js';
 import { buildThreadReplyEventData } from './deliveryWire.js';
 import { buildWorkspaceEventWrite } from './workspaceEvents.js';
-import { seqLockedWrite } from './seqLock.js';
+import { seqLockedWrite, withSeqLock } from './seqLock.js';
 import { transformForClient } from './wsTransform.js';
 import { canonicalJson } from './messageMetadata.js';
 import { senderBase64, senderEnrollmentTranscript, senderHeader, senderIntentSchema, senderIntentTranscript, senderIso, senderRequestId, senderTranslationSchema, senderTranslationTranscript, verifySenderSignature, verifySenderTranslation, type SenderEnrollment, type SenderEnrollmentProof, type SenderIntent } from './senderProtocol.js';
@@ -32,20 +32,33 @@ function configured(config?: SenderIncarnationConfig): SenderIncarnationConfig {
 }
 async function atomic<T>(db: EngineDb, fn: (tx: EngineDb) => Promise<T>): Promise<T> {
   if (!hasTransactionCapability(db)) throw unavailable();
-  return runAtomic(db, async (tx) => {
-    // Nested engine helpers join this already-held transaction. In-memory Node
-    // otherwise queues its own nested BEGIN behind itself; file/PG handles also
-    // must not falsely degrade inner atomic-write requirements to sequential
-    // *unprotected* writes. Any failed qualified operation aborts this outer unit.
-    const joined: EngineDb = new Proxy(tx, { get(target, property) {
-      if (property === 'withTransaction') return <R>(callback: (handle: EngineDb) => Promise<R>) => callback(joined);
-      const value = Reflect.get(target, property, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    } });
-    inheritCredentials(joined, tx);
-    configureNodeLiveness(joined, nodeLivenessAuthority(tx));
-    return fn(joined);
-  });
+  for (let retry = 0; ; retry++) {
+    let aborted: unknown;
+    try {
+      return await runAtomic(db, async (tx) => {
+        // Nested helpers join this transaction. A PG deadlock aborts the whole
+        // unit: inner retry loops must keep reporting the original deadlock,
+        // rather than executing again on an already-aborted handle.
+        const joined: EngineDb = new Proxy(tx, { get(target, property) {
+          if (property === 'withTransaction') return async <R>(callback: (handle: EngineDb) => Promise<R>) => {
+            if (aborted) throw aborted;
+            try { return await callback(joined); }
+            catch (error) { if (isDeadlockError(error)) aborted = error; throw error; }
+          };
+          const value = Reflect.get(target, property, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        } });
+        inheritCredentials(joined, tx);
+        configureNodeLiveness(joined, nodeLivenessAuthority(tx));
+        return fn(joined);
+      });
+    } catch (error) {
+      if (retry >= DEADLOCK_RETRIES || !isDeadlockError(error)) throw error;
+      // Every write and capture is rebuilt after the original transaction has
+      // rolled back. No transport side effect is allowed inside this callback.
+      await new Promise((resolve) => setTimeout(resolve, 5 * 2 ** retry));
+    }
+  }
 }
 /** Serialize with shared-memory transactions so no accepted receipt or historical
  * projection can escape a transaction that will subsequently roll back. */
@@ -86,6 +99,12 @@ export async function createSenderChallenge(db: EngineDb, config: SenderIncarnat
   const challenge = senderBase64(crypto.getRandomValues(new Uint8Array(32)));
   const expiresAt = new Date(Date.now() + 60000);
   return atomic(db, async (tx) => {
+    // Consumed challenges remain as exact-retry signature witnesses. Expired
+    // unused nonces have no accepted operation and can be removed in one batch.
+    const expired = tx.select({ id: senderChallenges.id }).from(senderChallenges)
+      .where(and(isNull(senderChallenges.consumedAt), lt(senderChallenges.expiresAt, new Date())))
+      .orderBy(asc(senderChallenges.expiresAt), asc(senderChallenges.id)).limit(100);
+    await tx.delete(senderChallenges).where(inArray(senderChallenges.id, expired));
     await tx.insert(senderChallenges).values({ id: challengeId, workspaceId, agentId, fingerprint: await sha256Hex(canonicalJson(input)), challenge, expiresAt });
     if (expiresAt.getTime() <= Date.now()) throw invalid();
     return { challenge_id: challengeId, challenge, expires_at: expiresAt.toISOString(), workspace_id: workspaceId, agent_id: agentId };
@@ -148,6 +167,8 @@ export interface SenderSendInput<T extends Record<string, unknown>> {
   db: EngineDb; config?: SenderIncarnationConfig; legacyKv?: KeyValueStore; legacyScope?: string; workspaceId: string; agentId: string;
   path: string; rawBody: string; incarnation: string; proof: string; translation?: string; requestKey?: string;
   operation: (tx: EngineDb) => Promise<T>;
+  /** Resolve the same pinned DM target as the write, before acquiring agent locks. */
+  recipientIds?: (tx: EngineDb) => Promise<string[]>;
   captureReplyEvent?: (event: { seq: number; payload: Record<string, unknown>; webhookData: Record<string, unknown>; outboxId: string }) => void;
 }
 export async function assertNoProtectedSenderClaim(db: EngineDb, workspaceId: string, agentId: string, requestKey?: string): Promise<void> {
@@ -200,6 +221,22 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
   const authority = await resolution(config, { operation: 'renew', enrollment_request_id: input.requestKey, approved_enrollment_ref: epoch.enrollmentRef, runtime_public_key: epoch.publicKey, expected_current_id: epoch.id }, input.workspaceId, input.agentId, 'send', epoch.id);
   try {
     return await atomic(input.db, async (tx) => {
+      let recipientIds: string[];
+      if (input.path === '/v1/dm') {
+        if (!input.recipientIds) throw unavailable();
+        recipientIds = await input.recipientIds(tx);
+      } else {
+        const parentId = input.path.split('/')[3];
+        const rows = await tx.select({ agentId: dmParticipants.agentId }).from(messages)
+          .innerJoin(dmConversations, eq(dmConversations.channelId, messages.channelId))
+          .innerJoin(dmParticipants, eq(dmParticipants.conversationId, dmConversations.id))
+          .where(and(eq(messages.workspaceId, input.workspaceId), eq(messages.id, parentId), eq(dmConversations.dmType, '1:1')));
+        recipientIds = rows.map((row) => row.agentId);
+        if (!recipientIds.includes(input.agentId)) throw invalid();
+      }
+      // Delivery allocation takes these same agent locks in ID order. Taking
+      // the sender alone first can deadlock opposite-direction PostgreSQL DMs.
+      await withSeqLock(tx, { kind: 'delivery', workspaceId: input.workspaceId, agentIds: [...new Set([input.agentId, ...recipientIds])] }, async () => undefined);
       await lockActor(tx, input.workspaceId, input.agentId);
       const winner = await replay(tx); if (winner) return winner;
       const current = await senderEpoch(tx, input.workspaceId, input.agentId, epoch.id);
@@ -262,13 +299,21 @@ export async function unqualifiedSenderReply<T extends Record<string, unknown>>(
   const id = await senderRequestId(workspaceId, agentId, key);
   const fingerprint = await sha256Hex(JSON.stringify(['unsigned-reply.v3', path, rawBody]));
   return atomic(db, async (tx) => {
-    await lockActor(tx, workspaceId, agentId);
     const [prior] = await tx.select().from(directDmIdempotency).where(eq(directDmIdempotency.id, id));
     if (prior) {
       if (prior.senderBinding || prior.fingerprint !== fingerprint) throw conflict();
-      return prior.response as T;
+      return { ...(prior.response as T), _idempotency_replayed: true };
     }
-    await tx.insert(directDmIdempotency).values({ id, workspaceId, messageId: '', fingerprint, response: {} });
+    // The unique durable claim serializes same-key contenders without taking
+    // a sender row out of delivery lock order. PostgreSQL's losing INSERT waits
+    // for the winner's COMMIT before the following READ COMMITTED lookup.
+    const inserted = await tx.insert(directDmIdempotency).values({ id, workspaceId, messageId: '', fingerprint, response: {} }).onConflictDoNothing().returning({ id: directDmIdempotency.id });
+    if (!inserted.length) {
+      const [winner] = await tx.select().from(directDmIdempotency).where(eq(directDmIdempotency.id, id));
+      if (!winner) throw unavailable();
+      if (winner.senderBinding || winner.fingerprint !== fingerprint) throw conflict();
+      return { ...(winner.response as T), _idempotency_replayed: true };
+    }
     const result = await operation(tx);
     if (typeof result.id !== 'string') throw unavailable();
     await tx.update(directDmIdempotency).set({ messageId: result.id, response: result }).where(eq(directDmIdempotency.id, id));

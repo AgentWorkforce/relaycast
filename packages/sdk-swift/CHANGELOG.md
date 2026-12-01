@@ -6,6 +6,10 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 
 ## [Unreleased]
 
+### Added
+
+- Support the purpose-specific `credential-intake:read` observer scope.
+
 ## [12.7.0] - 2026-11-03
 
 ### Added

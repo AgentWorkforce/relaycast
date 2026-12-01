@@ -1,41 +1,154 @@
-# OP sender v3 — implementation wire freeze
+# OP sender incarnation protocol v3
 
-Status: Root selected PoP + Control-approved logical enrollment + authenticated Gate translation for SOURCE. Engine primary /root/infraops_credential_broker; Gate sole writer /root/review_op_broker; Core KJG. Live service disabled until protected bootstrap and authority ordering acceptance. Actual installed Gate mode UNKNOWN.
+This opt-in source feature binds original local DMs and DM replies to a Control-approved logical runtime and its private-key possession proof. It is disabled without explicit authority configuration. It does not attest physical hardware or itself authorize credential disclosure. The actual installed Core/Gate mode remains unverified until operator cutover checks.
 
 ## Encoding
-All binary values base64url without padding; Ed25519 raw public key32bytes, signature64bytes; SHA256 lowercase64hex. Transcripts are UTF8 JSON arrays of strings in exact order, no whitespace (`JSON.stringify(array)` / serde_json compact array); nullable expected/current ID encoded empty string. IDs/ref/revision bounded ASCII visible1–255, request key existing Idempotency-Key ASCII1–255. Raw body means received UTF8 JSON bytes, not reserialized JSON. No query string allowed on proof operations. Signed-body capture runs before admission parsing and rejects UTF-8 BOM and malformed UTF-8; an explicitly present empty proof header cannot downgrade to legacy admission.
 
-## Enrollment HTTP (agent authenticated; Gate opt-in forwards same body)
-POST /v1/agent/sender-incarnation/challenge body {operation:"enroll"|"renew"|"retire",enrollment_request_id,approved_enrollment_ref,runtime_public_key,expected_current_id:string|null}. Agent/workspace come from actual Engine auth. Reply {challenge_id,challenge,expires_at,workspace_id,agent_id}; challenge random32bytes,60s, persisted single-use and tuplebound.
-POST /v1/agent/sender-incarnation/enroll body same fields + {challenge_id,signature}. Transcript ["relaycast.op-sender.enrollment.v3",operation,workspace_id,agent_id,enrollment_request_id,approved_enrollment_ref,expected_current_id||"",runtime_public_key,challenge_id,challenge]. Engine verifies key, independent Control-approved binding and current epoch CAS; enrollment_request_id is stable across exact retry and conflicts on changed tuple. Exact retry returns original public result without reviving retired generation. Enrollment response {sender_incarnation:{id,issued_at,workspace_id,agent_id,approved_enrollment_ref,runtime_public_key}}. Numeric Engine agent_id is DISTINCT from Gate local agent UUID; Core signs the returned Engine ID/workspace.
-GET /v1/agent/sender-incarnations/:id returns same-agent public record {id,workspace_id,agent_id,approved_enrollment_ref,runtime_public_key,issued_at,retired_at}; Gate uses it to verify original PoP. It is NOT an enrollment or observer authorization. No private key ever transmitted.
-Renew requires same key,current ID,fresh challenge,current canonical enrollment; preserves ID across bearer renewal. Replacement enroll uses NEW approved key+expectedoldCAS; retires previous atomically. Retire requires current key+challenge and terminally retires; safe denial can retire without external resolver success. Takeover/recover/unregister independently retire. Plain bearer rotation does not change epoch. No enrollment via current rgn receive socket or generic workspace key.
+- Binary values use canonical base64url without padding. Ed25519 public keys are 32 raw bytes and signatures are 64 bytes. SHA-256 digests are 64 lowercase hexadecimal characters.
+- Signing transcripts are UTF-8 compact JSON arrays of strings in the exact order below. JavaScript `JSON.stringify(array)` and compact `serde_json` serialization agree. A nullable expected/current ID is encoded as an empty string in the transcript.
+- IDs, references and revisions are bounded visible ASCII strings of 1–255 characters. Request keys follow the existing `Idempotency-Key` visible-ASCII limit.
+- A raw body is the exact received UTF-8 JSON, before parsing or reserialization. Signed-body middleware rejects a UTF-8 BOM and malformed UTF-8 before admission parsing. Proof-bearing sends do not accept query strings. An explicitly present empty proof header is an invalid qualified request; it cannot fall back to legacy admission.
+- `src/__tests__/fixtures/op-sender-v3.json` contains fixed, public-test-key cryptographic vectors. Its fixed timestamps test serialization and signatures, not current admission. End-to-end admission tests create and sign fresh timestamped translations.
 
-## Core send proof (DM and DM-thread replies only)
-Authorization existing agent/Gate bearer; Idempotency-Key required. Header Relay-Sender-Incarnation:<serverID>. Header Relay-Sender-Proof:<base64url UTF8 JSON object {v:3,workspace_id,agent_id,incarnation_id,request_key,method:"POST",path,body_sha256,signature}>. No aliases/mixedcase JSON fallbacks. Paths exactly /v1/dm or /v1/messages/<numericOriginalParent>/replies. Signed transcript ["relaycast.op-sender.intent.v3",workspace_id,agent_id,incarnation_id,request_key,"POST",path,body_sha256]. Original proof object's digest is SHA256 of this transcript (EXCLUDESsignature bytes); field original_proof_sha256 below means this transcript digest. Direct mode requires proof path/body digest equal actual request. Header absence legacyunknown; partial/invalid proof rejects. Core freezes epoch/key/body/signature per operation; no automatic newerIDretry.
+All HTTP routes use the existing `{ok:true,data:...}` or `{ok:false,error:{code,message}}` envelope. Field names below are snake_case.
+
+## Enrollment HTTP
+
+These routes require the existing authenticated Engine agent. Workspace and numeric agent identity come from authentication, never from a claimed request identity. Gate forwards enrollment bodies unchanged through its opt-in port and pinned upstream actor credential.
+
+`POST /v1/agent/sender-incarnation/challenge` accepts:
+
+```text
+{operation:"enroll"|"renew"|"retire", enrollment_request_id,
+ approved_enrollment_ref, runtime_public_key, expected_current_id:string|null}
+```
+
+It returns `{challenge_id,challenge,expires_at,workspace_id,agent_id}`. The persisted challenge is a random 32-byte nonce, valid for 60 seconds, single-use and bound to the exact enrollment tuple.
+
+`POST /v1/agent/sender-incarnation/enroll` accepts the same fields plus `challenge_id` and `signature`. Its transcript is:
+
+```text
+["relaycast.op-sender.enrollment.v3", operation, workspace_id, agent_id,
+ enrollment_request_id, approved_enrollment_ref, expected_current_id||"",
+ runtime_public_key, challenge_id, challenge]
+```
+
+The Engine verifies possession, resolves independent canonical enrollment and applies a current-epoch compare-and-swap. The response is:
+
+```text
+{sender_incarnation:{id,issued_at,workspace_id,agent_id,
+ approved_enrollment_ref,runtime_public_key}}
+```
+
+Retirement also returns `retired:true`. Enrollment request IDs are stable across exact retries and conflict when their tuple changes. A retry returns its original public receipt without reviving a retired epoch. Expired, unused challenges are removed in bounded batches. Consumed challenges remain as signature witnesses for exact accepted-enrollment recovery.
+
+`GET /v1/agent/sender-incarnations/:id` returns the same authenticated actor's public epoch record, including `retired_at`. Gate uses this to verify original runtime signatures. It supplies neither enrollment approval nor observer authority. No private runtime key is transmitted.
+
+Renewal requires the same key, current epoch ID, a fresh challenge and current canonical enrollment. It preserves the epoch across ordinary bearer renewal. Replacement requires a new approved key and the expected old epoch; it retires the old epoch atomically. A retired key cannot be re-enrolled. Signed retirement requires the current key and challenge, and can safely deny further admission without a successful external resolver call. Identity takeover/recovery, unregister, location/provider replacement and hard deletion also retire affected epochs. Historical epochs survive actor deletion; they are terminal lifecycle records, not reusable grants. Plain bearer rotation is not a new epoch. The existing receive-only `rgn_` socket and generic workspace credentials are not enrollment authority.
+
+## Runtime send proof
+
+Existing agent/Gate authentication and `Idempotency-Key` are required. Supported paths are exactly `/v1/dm` and `/v1/messages/<numeric_parent_id>/replies`. Qualified replies must belong to a local one-to-one DM.
+
+- `Relay-Sender-Incarnation` contains the enrolled `incarnation_id`.
+- `Relay-Sender-Proof` contains base64url-encoded UTF-8 JSON:
+
+```text
+{v:3,workspace_id,agent_id,incarnation_id,request_key,method:"POST",
+ path,body_sha256,signature}
+```
+
+The runtime signs:
+
+```text
+["relaycast.op-sender.intent.v3",workspace_id,agent_id,incarnation_id,
+ request_key,"POST",path,body_sha256]
+```
+
+`original_proof_sha256` means the digest of this transcript, excluding the signature and header encoding. In direct mode, the path and body digest must match the actual request. Missing proof headers preserve legacy, unknown provenance; partial or invalid proofs reject the request.
+
+Core freezes the epoch, key, original bytes and signature for a logical operation. It must never silently retry that operation under a newer epoch or key. Numeric Engine `agent_id` and `workspace_id` are returned by enrollment; Gate's local agent UUID is not the Engine actor ID.
 
 ## Gate translation
-Gate verifies Core original raw bytes/signature using same-actor Engine public record. Generic upstream.asAgent MUST NOT handle protected operations because its401takeover can change identity. Use already-stored pinned upstream actor/token, no automatic takeover or workspace-key fallback. Gate strips caller Relay-Sender-Translation, preserves original Relay-Sender-Proof, authorizes normal ACL/target transformation, and freezes first exact final bytes+target+mapping revision DURABLY before dispatch. Same Engineworkspace/actor/requestkey with changed original epoch/route/body conflicts; retry never re-resolves under rename/newpolicy.
-Header Relay-Sender-Translation:<base64url UTF8 JSON object {v:3,translator_id,key_id,audience,purpose:"op-sender:attest",issued_at,expires_at,original_proof_sha256,final_path,final_body_sha256,target_kind:"agent"|"parent",target_id,mapping_revision,signature}>. DMtarget_id=actual numeric Engine recipient actor, final body uses `to` exact pinned name or address as Engine schema allows; replytarget_id=exact numeric parent in path. Mapping_revision Gate policyVersion plus immutable recipient identity snapshot, boundedASCII255. HMACSHA256 signature over ["relaycast.op-sender.translation.v3",translator_id,key_id,audience,"op-sender:attest",issued_at,expires_at,workspace_id,agent_id,incarnation_id,request_key,original_proof_sha256,"POST",final_path,final_body_sha256,target_kind,target_id,mapping_revision], base64url32bytes. audience is the exact configured Engine HTTPS origin (no path or trailing slash); issued_at/expires_at are exact ISO8601 UTC millisecond strings, positive lifetime<=30s, no future-issued values. key_id selects a configured32byte base64url HMAC key under the exact translator. Re-sign translation on retries with fresh timestamps/key; admission fingerprint excludes translator auth timestamps,key_id/signature but includes stable translator/mapping/target/finalbody. Gate requires an explicit configured rw_ workspace pin and stored numeric Engine actor; never infer workspace from workspacekey/appUUID/metadata. Purpose-specific protected translator key is configured privately on Gate+Engine with exact translator ID and allowed Relay workspace IDs; default absentdisabled. Originalmethod/path remain same supported operation; normalization does not permit different replyparent, sender, workspace, epoch or requestkey. Engine recomputes final digest/path and canonical recipient/parent, validates HMAC + original runtime signature + resolver-approved translator. Runtime proof alone cannot bypass a Gate-required enrollment.
 
-## Control typed resolver port (missing default =>503unavailable)
-POST exact configured HTTPS /internal/v1/op-runtime-enrollments/resolve, dedicated serviceBearer (no redirects,5stimeout). Request strict {purpose:"op-runtime-enrollment:resolve",operation:"enroll"|"renew"|"send",approved_enrollment_ref,workspace_id,agent_id,runtime_public_key,sender_incarnation_id:string|null}. Engine derives actor/workspace, never calleridentity. Response strict {active:true,enrollment_ref,revision,workspace_id,agent_id,logical_runtime_id,runtime_public_key,allowed_translator_id:string|null,observed_at,valid_until}. Positive lifetime<=60s; ID,key,translator bindings must match. nulltranslator means explicitly approved direct mode; string means requires THAT Gate assertion. Owner/appUUID/rw mapping/operatorapproval/grants remain Controlcanonical, not copied EngineownerDB. Exact caller/audience/purpose are protected configuredservice policy, not bodyassertion. No production endpoint/credentials assumed.
+Gate verifies the original bytes and signature using the same-actor Engine public record, applies its normal ACL and target normalization, and durably freezes the first exact final bytes, canonical target and mapping revision before dispatch. Retries recover that mapping without resolving a renamed recipient or changed policy again. Reusing the same Engine workspace/actor/request key with a different original epoch, route or body conflicts.
 
-## Engine acceptance/replay/observer
-Local SQL currentepoch fence+claim+message+historicalbinding+normaldelivery effects atomic; unsupported adapters503. Durable request namespace SHA256([workspace_id,agent_id,request_key]), independentepoch and path. Fingerprint binds originaltranscriptdigest + finalmethod/path/bodydigest + translator/target/mappingrevision/proofmode; exact retry recovers original message even after retirement but conveys no currentgrant. Changed epoch/body/path/target/proofmode409idempotency_key_reused. Protectedclaims survive ALLgeneric24h pruning and KVexpiry; originaldeleted410with retainedtombstone, never re-admit. Unsigned retry cannot bypass protectedclaim.
-GET /v1/messages/:id/sender-incarnation requires observer-only credential-intake:read AND dms:read plus include_dms:true and DM/actor/thread/datefilters; no agent/node/workspace fallback. {status:"unknown"} for existing legacy; bound response {status:"bound",purpose:"op-credential-intake.v3",message_id,workspace_id,agent_id,registration_epoch,approved_enrollment_ref,logical_runtime_id,accepted_at,original_proof_sha256,accepted_request_sha256,content:{accepted_text_sha256,current_text_sha256,unchanged},current:{local_observed_at,local_epoch_active,retired_at,enrollment_revision,observed_at,valid_until}}. No text/privateproof/grant. Control MUST require accepted/currenttextdigest equality and bind exact broker requesttext from independent message read; mutableeditedtext cannot reuse oldproof. Historical metadataimmutable. ObserverGET does not touchlastSeen. CurrentControlmetadata is only bounded as-of snapshot, NOT globallyatomicrevocation. FinalControl verifier must recheck canonicalbinding/grants+shortvalidity and decline if required ordering cannot be proven. EngineSQL fences only localepoch, not independentControl.
+Protected operations must use the stored, pinned upstream actor token. They cannot use generic `asAgent` recovery, automatic 401 takeover, or workspace-key fallback. Gate strips any caller-supplied translation header and preserves the original runtime proof.
 
-Errors: sender_incarnation_unavailable503, sender_incarnation_invalid403, sender_incarnation_stale409, sender_enrollment_conflict409, idempotency_key_reused409, sender_original_unavailable410. Do not include payload,token,key,signature,authorityresponse in errors/logs.
+`Relay-Sender-Translation` contains base64url-encoded UTF-8 JSON:
 
-## Authenticated outcome lookup
-POST /v1/agent/sender-incarnation/outcome with actual agent authentication and body {request_key,incarnation_id,original_proof_sha256}; same-actor/workspace durableclaim lookup returns {status:"accepted",message_id,outcome:<originalreceipt>} or {status:"missing"}, or410sender_original_unavailable for deleted original. Changed epoch/digest409. A newer credential of SAMEimmutableactor may query original outcome but never perform fresh send under newepoch. Gate transports this source route using stored pinned upstreamtoken, without automatic401takeover; no runtimegrant conveyed.
+```text
+{v:3,translator_id,key_id,audience,purpose:"op-sender:attest",
+ issued_at,expires_at,original_proof_sha256,final_path,final_body_sha256,
+ target_kind:"agent"|"parent",target_id,mapping_revision,signature}
+```
 
-## Source status and deployment limits
+The HMAC-SHA256 transcript is:
 
-This feature is opt-in source, not an activated credential service. Configure EngineConfig.senderIncarnations with an independently authenticated canonical Control resolver, exact Engine audience and protected per-purpose Gate keys/workspace pins. No resolver or translator is supplied by default. Do not use a workspace key, ordinary agent/node bearer, caller metadata or hostname as the enrollment authority. This attests an operator-enrolled logical runtime and private-key possession; it does not attest physical hardware.
+```text
+["relaycast.op-sender.translation.v3",translator_id,key_id,audience,
+ "op-sender:attest",issued_at,expires_at,workspace_id,agent_id,
+ incarnation_id,request_key,original_proof_sha256,"POST",final_path,
+ final_body_sha256,target_kind,target_id,mapping_revision]
+```
 
-Qualified DMs require local recipients; outbound A2A dispatch is refused before admission because external side effects cannot join the local transaction. Qualified writes require an interactive transactional adapter; nested messaging helpers join the outer admission transaction. Qualified DM and DM-reply admission commits the message, protected binding, webhook outbox and workspace event cursor together. Transport fast paths run after COMMIT; a transport crash does not erase durable delivery work. Receipt replay, outcome lookup and historical projections use the same transaction gate, including on the shared-memory SQLite adapter, and cannot publish an uncommitted success that later rolls back. Unsupported adapters fail closed. SQLite and PostgreSQL source migrations are provisional until reconciled with the held migration lanes. Protected request claims persist until workspace deletion; message deletion leaves a no-reissue tombstone. Regular legacy claims retain their existing 24-hour expiry.
+The signature is 32 bytes. The configured `key_id` selects a private, purpose-specific key under the exact translator ID and allowed Relay workspace IDs. The audience is the exact configured HTTPS Engine origin, without a path or trailing slash. Timestamps use exact UTC millisecond ISO strings, with no future issue time and a positive lifetime of at most 30 seconds.
 
-Local SQL serializes epoch replacement/retirement with admission. Control observations are bounded snapshots: independent Control revocation is not globally atomic with Engine commit. The final Control verifier must recheck current canonical enrollment/grant authority and enforce required ordering before any broker disclosure; otherwise cutover remains unavailable. The observer reports local_observed_at separately from its last Control observed_at/valid_until and never refreshes sender activity. Control must compare accepted/current text hashes and bind the exact original credential request; edited text invalidates that interpretation.
+A DM target is the actual numeric Engine recipient actor. A reply target is the exact numeric parent in the path. The mapping revision identifies the policy snapshot and immutable recipient snapshot and is bounded to 255 visible ASCII characters. The final body uses the Engine's supported recipient name/address syntax. A retry may refresh translation timestamps or rotate the selected translator key; these authentication fields are excluded from the stable admission fingerprint. Translator identity, target, mapping revision and final bytes remain bound.
 
-No owner/grant database or OP token is added here. Human-protected operator enrollment, service credentials, reviewed deployment and positive/negative canaries remain required before activation.
+Gate requires an explicit configured Relay workspace pin and stored numeric upstream actor. It must not infer the workspace from a workspace key, application UUID or caller metadata. Engine verifies the HMAC, original runtime signature, final bytes/path and resolved target, and requires the translator approved by canonical enrollment. A Gate-required enrollment cannot bypass Gate by omitting its translation. Ordinary Gate token bindings are immutable: replacement needs a fresh unbound token plus independently approved new runtime key and old-epoch compare-and-swap. Same-key renewal preserves the exact logical-runtime tuple.
+
+## Canonical Control resolver port
+
+Missing configuration returns `sender_incarnation_unavailable` (503). The source adapter calls an exact configured HTTPS endpoint at `/internal/v1/op-runtime-enrollments/resolve`, authenticates with a dedicated service bearer, refuses redirects and uses a five-second timeout. It bounds the response while streaming to 16 KiB. No endpoint or credential is enabled by default.
+
+The strict request is:
+
+```text
+{purpose:"op-runtime-enrollment:resolve",operation:"enroll"|"renew"|"send",
+ approved_enrollment_ref,workspace_id,agent_id,runtime_public_key,
+ sender_incarnation_id:string|null}
+```
+
+The strict response is:
+
+```text
+{active:true,enrollment_ref,revision,workspace_id,agent_id,
+ logical_runtime_id,runtime_public_key,allowed_translator_id:string|null,
+ observed_at,valid_until}
+```
+
+All identity/key/reference fields must match the authenticated tuple. Observation lifetime is positive and at most 60 seconds. A null translator explicitly approves direct mode; a string requires that Gate translator. The configured service identity, audience and purpose protect the resolver. A request field or peer's prose does not establish authority.
+
+Control remains canonical for owner identity, application-to-Relay workspace mapping, operator-approved logical enrollment and grants. Engine stores lifecycle and accepted-event facts only; it adds no parallel owner or grant database.
+
+## Acceptance, recovery and observer
+
+Local SQL admission atomically commits the current-epoch fence, message, delivery effects, protected request binding, webhook outbox and workspace cursor. Qualified sends require an interactive transactional adapter and local recipients; external A2A dispatch is refused before admission. Nested helpers join the outer transaction. Transport fast paths run only after COMMIT, and a crash there leaves durable delivery work. Agent locks follow the same ordered recipient-lock convention as delivery allocation. A PostgreSQL deadlock retries the entire rolled-back unit rather than using an aborted inner transaction.
+
+The durable request namespace is SHA-256 of `[workspace_id,agent_id,request_key]`, independent of epoch and route. Its fingerprint binds the original transcript digest, final path/body digest and stable translator/target/mapping information. Exact retry recovers the original receipt even after retirement and conveys no current grant. Changed epoch, body, path, target or proof mode returns `idempotency_key_reused` (409). Protected claims survive generic 24-hour cleanup and KV expiry. Deletion of the original message leaves a no-reissue tombstone and returns 410. An unsigned send cannot reuse a protected claim. SQL replay of an unsigned reply also skips fresh-send notifications when its KV receipt was lost.
+
+`POST /v1/agent/sender-incarnation/outcome` requires actual same-actor authentication and accepts `{request_key,incarnation_id,original_proof_sha256}`. It returns `{status:"missing"}` or `{status:"accepted",message_id,outcome:<original_public_operation_receipt>}`. A changed epoch or digest conflicts. A newer credential of the same immutable actor may recover an original outcome but cannot re-admit its send under a new epoch. Gate reconstructs the normal HTTP envelope from the raw operation receipt; lookup grants no runtime authority.
+
+`GET /v1/messages/:id/sender-incarnation` requires an observer token with both `credential-intake:read` and `dms:read`, `include_dms:true`, and matching actor/conversation/date filters. Agent, node and workspace administrator credentials do not implicitly gain this purpose-specific read. A missing or out-of-scope message returns `message_not_found` (404), with the same response for both. Existing legacy messages return `{status:"unknown"}`. Qualified messages return:
+
+```text
+{status:"bound",purpose:"op-credential-intake.v3",message_id,workspace_id,
+ agent_id,registration_epoch,approved_enrollment_ref,logical_runtime_id,
+ accepted_at,original_proof_sha256,accepted_request_sha256,
+ content:{accepted_text_sha256,current_text_sha256,unchanged},
+ current:{local_observed_at,local_epoch_active,retired_at,enrollment_revision,
+          observed_at,valid_until}}
+```
+
+No message text, private proof or grant is exposed. The broker/Control must compare accepted and current text digests and bind the exact independently fetched credential-request text. Editing a message cannot reinterpret the original proof as authority for new content. The observer never updates sender activity. Receipt replay, outcome and historical projection reads use the same transaction gate as admission, including on shared-memory SQLite; they cannot publish an uncommitted success that later rolls back.
+
+`observed_at` and `valid_until` describe a bounded canonical snapshot. `local_observed_at` is a separate local lifecycle observation. Engine SQL fences local epochs only and does not serialize independent Control revocation globally. The final Control verifier must recheck active canonical enrollment and grant authority, issue short validity, and refuse disclosure when required authority ordering cannot be established.
+
+## Errors and activation limits
+
+Expected errors are `sender_incarnation_unavailable` (503), `sender_incarnation_invalid` (403), `sender_incarnation_stale` (409), `sender_enrollment_conflict` (409), `idempotency_key_reused` (409), and `sender_original_unavailable` (410). Errors and logs must not include payloads, tokens, private keys, signatures or authority responses.
+
+This branch's SQLite and PostgreSQL migration filenames and journal placement are provisional and unreserved until reconciled with held migration lanes. Verify the final merged upgrade order before landing or deployment. Source review and fake-backed tests are not an activated credential service.
+
+Protected operator enrollment, service credentials, translator custody, actual installed-mode verification, reviewed deployment and positive/negative canaries remain required before activation. No OP token is stored in this repository. The final credential broker remains disabled until its independent authority and protected bootstrap prerequisites are complete.

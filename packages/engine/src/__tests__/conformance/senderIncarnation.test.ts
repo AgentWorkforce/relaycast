@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { createWorkspace, makeNodeStack, registerAgent, type TestStack } from './harness.js';
-import { agents, directDmIdempotency, messages, pendingEvents, senderIncarnations, workspaceEvents } from '../../db/tables.js';
+import { agents, directDmIdempotency, messages, pendingEvents, senderIncarnations, senderChallenges, workspaceEvents } from '../../db/tables.js';
 import { cleanupDirectDmIdempotency } from '../../engine/a2aEgress.js';
 import { requireTransactionCapability, type TransactionCapability } from '../../ports/database.js';
 import type { SenderEnrollmentQuery, SenderIncarnationConfig } from '../../ports/senderIncarnation.js';
@@ -232,6 +232,77 @@ describe('qualified OP sender admission', () => {
       expect(await db.select().from(workspaceEvents)).toHaveLength(baselineEvents);
       expect(await db.select().from(pendingEvents)).toHaveLength(baselinePending);
     } finally { release(); db.withTransaction = original; }
+  });
+  it('removes only one bounded batch of expired unused challenges and preserves exact retry witnesses', async () => {
+    const accepted = await enroll();
+    const epoch = accepted.json.data.sender_incarnation.id;
+    const db = stack.runtime.deps.db;
+    const old = new Date(Date.now() - 120000);
+    await db.update(senderChallenges).set({ expiresAt: old });
+    await db.insert(senderChallenges).values(Array.from({ length: 101 }, (_, i) => ({ id: `expired-${String(i).padStart(3, '0')}`, workspaceId: workspace.workspaceId, agentId: alice.agentId, fingerprint: 'unused', challenge: 'unused', expiresAt: old })));
+    const input = { operation: 'renew', enrollment_request_id: 'cleanup-canary', approved_enrollment_ref: 'approved-test', runtime_public_key: vector.public_key, expected_current_id: epoch };
+    expect((await request('/v1/agent/sender-incarnation/challenge', alice.token, input)).response.status).toBe(200);
+    const remaining = await db.select().from(senderChallenges);
+    expect(remaining.filter((c) => c.consumedAt === null && c.expiresAt.getTime() < Date.now())).toHaveLength(1);
+    const replay = await request('/v1/agent/sender-incarnation/enroll', alice.token, accepted.proof);
+    expect(replay.response.status).toBe(200);
+    expect(replay.json.data.sender_incarnation.id).toBe(epoch);
+  });
+  it('terminally retires historical epochs when retention hard-deletes the actor', async () => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const db = stack.runtime.deps.db;
+    await db.delete(agents).where(eq(agents.id, alice.agentId));
+    const [historical] = await db.select().from(senderIncarnations).where(eq(senderIncarnations.id, epoch));
+    expect(historical.retiredAt).not.toBeNull();
+    expect(historical.fence).toBe(1);
+  });
+  it('marks a durable unsigned reply replay and skips fresh-send hooks when its KV receipt was lost', async () => {
+    const parent = await request('/v1/dm', bob.token, { to: 'alice', text: 'unsigned parent' });
+    await stack.settle();
+    const kv = stack.runtime.deps.kv;
+    const originalGet = kv.get.bind(kv), originalPut = kv.put.bind(kv);
+    kv.get = async (key) => key.startsWith('idem:v1:') ? null : originalGet(key);
+    kv.put = async (key, value, options) => { if (key.startsWith('idem:v1:')) throw new Error('fixture lost KV receipt'); await originalPut(key, value, options); };
+    try {
+      const path = `/v1/messages/${parent.json.data.id}/replies`;
+      const headers = { 'Idempotency-Key': 'unsigned-lost-receipt' };
+      const first = await request(path, alice.token, { text: 'one unsigned reply' }, headers);
+      expect(first.response.status).toBe(201);
+      await stack.settle();
+      const baseline = (await stack.runtime.deps.db.select().from(workspaceEvents)).length;
+      const second = await request(path, alice.token, { text: 'one unsigned reply' }, headers);
+      expect(second.response.status).toBe(201);
+      expect(second.response.headers.get('Idempotency-Replayed')).toBe('true');
+      expect(second.json.data.id).toBe(first.json.data.id);
+      await stack.settle();
+      expect(await stack.runtime.deps.db.select().from(workspaceEvents)).toHaveLength(baseline);
+      expect((await stack.runtime.deps.db.select().from(messages)).filter((m) => m.body === 'one unsigned reply')).toHaveLength(1);
+    } finally { kv.get = originalGet; kv.put = originalPut; }
+  });
+  it('retries a fully rolled-back outer transaction after a deadlock without duplicating acceptance effects', async () => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const db = requireTransactionCapability(stack.runtime.deps.db);
+    const original = db.withTransaction.bind(db);
+    let failedMessageId: string | undefined, rollbacks = 0;
+    db.withTransaction = ((callback: any) => original(async (tx) => {
+      const result = await callback(tx);
+      const [claim] = await tx.select().from(directDmIdempotency);
+      if (rollbacks === 0 && claim?.senderBinding) {
+        rollbacks++; failedMessageId = claim.messageId;
+        throw Object.assign(new Error('fixture deadlock'), { code: '40P01', severity: 'ERROR' });
+      }
+      return result;
+    })) as TransactionCapability['withTransaction'];
+    try {
+      const body = JSON.stringify({ to: 'bob', text: 'outer retry survives' });
+      const result = await request('/v1/dm', alice.token, body, proofHeaders(epoch, body, 'deadlock-retry').headers);
+      expect(result.response.status).toBe(201);
+      expect(rollbacks).toBe(1);
+      expect(result.json.data.id).not.toBe(failedMessageId);
+      expect(await db.select().from(directDmIdempotency)).toHaveLength(1);
+      expect((await db.select().from(messages)).filter((m) => m.body === 'outer retry survives')).toHaveLength(1);
+      expect((await db.select().from(workspaceEvents)).filter((event) => event.type === 'dm.received')).toHaveLength(1);
+    } finally { db.withTransaction = original; }
   });
   it('denies missing authority and distinguishes unknown legacy without liveness writes', async () => {
     controlDown = true;

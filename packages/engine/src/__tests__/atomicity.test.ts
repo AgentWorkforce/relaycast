@@ -13,6 +13,7 @@ import {
 } from './conformance/harness.js';
 import {
   agentIdentityAudit,
+  senderIncarnations,
   agents,
   channelMembers,
   channels,
@@ -362,6 +363,7 @@ describe('atomic write paths', () => {
         .select({ tokenHash: agents.tokenHash })
         .from(agents)
         .where(eq(agents.id, alice.agentId));
+      await db.insert(senderIncarnations).values({ id: 'si_atomic_fixture', workspaceId: ws.workspaceId, agentId: alice.agentId, publicKey: 'public-test-key', enrollmentRef: 'test-enrollment', enrollmentRevision: 'test-revision', logicalRuntimeId: 'test-runtime', allowedTranslatorId: null, issuedAt: new Date(), observedAt: new Date(), validUntil: new Date(Date.now() + 60000), fence: 7 });
       const batches = attachFakeBatch(db);
 
       const recovered = await rotateAgentIdentity(db, {
@@ -388,6 +390,9 @@ describe('atomic write paths', () => {
       expect(after.tokenHash).not.toBe(before.tokenHash);
       expect(after.previousTokenHash).toBe(before.tokenHash);
       expect(await db.select().from(agentIdentityAudit)).toHaveLength(1);
+      const [retired] = await db.select().from(senderIncarnations).where(eq(senderIncarnations.id, 'si_atomic_fixture'));
+      expect(retired.retiredAt).not.toBeNull();
+      expect(retired.fence).toBe(8);
     });
 
     it('does not append an audit record when the target changes before a D1 batch', async () => {

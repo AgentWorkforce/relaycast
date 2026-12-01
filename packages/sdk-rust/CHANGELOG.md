@@ -8,6 +8,10 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+### Added
+
+- Support the purpose-specific `credential-intake:read` observer scope.
+
 ## [12.1.0] - 2026-11-09
 
 ### Added

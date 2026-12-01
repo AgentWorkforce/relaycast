@@ -20,7 +20,9 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Added
 
-- Opt-in, proof-of-possession sender incarnations for DMs and DM replies, durable cross-generation replay protection and a purpose-scoped historical observer; requires independent canonical enrollment and explicit deployment configuration.
+- Bind original DMs and replies to approved sender incarnations with proof of possession; deployments must opt in and use canonical enrollment.
+- Prevent replay across sender generations.
+- Add a purpose-scoped historical observer for qualified sender metadata.
 
 
 ### Security

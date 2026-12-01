@@ -172,6 +172,11 @@ dmRoutes.post(
       const protectedResult = qualified ? await protectedSenderSend({
         db, config: c.get('engine').config.senderIncarnations, legacyKv: c.get('engine').kv, legacyScope: 'dm:direct', workspaceId: workspace.id, agentId: agent!.id,
         path: c.req.path, rawBody: signedRawBody!, incarnation: incarnation!, proof: runtimeProof!, translation, requestKey: idempotencyKey,
+        recipientIds: async (tx) => {
+          const recipient = await dmEngine.resolveDirectRecipient(tx, workspace.id, agent!.id, to, address);
+          if (!recipient) return [];
+          return [recipient.agent.id];
+        },
         operation: (tx) => {
           assertMessageAdmitted(c);
           return dmEngine.sendDm(tx, workspace.id, agent!.id, { to, text, attachments: normalizedAttachments, data, mode, reply_to_message_id: replyToMessageId, ...(owner_approval ? { owner_approval } : {}) }, { mailbox, address, workspaceDeliveryPolicy: qualifiedPolicy, senderQualified: true, afterAdmission: (...args) => { capturedAdmission = args; } });

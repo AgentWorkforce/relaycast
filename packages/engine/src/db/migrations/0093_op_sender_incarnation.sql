@@ -39,3 +39,11 @@ CREATE TRIGGER agents_retire_sender_epoch AFTER UPDATE OF status, location_node_
 WHEN NEW.status = 'released' OR OLD.location_node_id IS NOT NEW.location_node_id OR OLD.provider_name IS NOT NEW.provider_name
 BEGIN UPDATE sender_incarnations SET retired_at = unixepoch(), fence = fence + 1
  WHERE workspace_id = NEW.workspace_id AND agent_id = NEW.id AND retired_at IS NULL; END;
+
+CREATE INDEX sender_challenges_workspace ON sender_challenges(workspace_id);
+CREATE INDEX sender_challenges_unused_expiry ON sender_challenges(expires_at,id) WHERE consumed_at IS NULL;
+CREATE INDEX idx_direct_dm_unbound_retention ON direct_dm_idempotency(created_at,id) WHERE sender_binding IS NULL;
+-- Preserve historical epochs when agent retention hard-deletes its actor.
+CREATE TRIGGER agents_delete_retire_sender_epoch AFTER DELETE ON agents
+BEGIN UPDATE sender_incarnations SET retired_at = unixepoch(), fence = fence + 1
+ WHERE workspace_id = OLD.workspace_id AND agent_id = OLD.id AND retired_at IS NULL; END;
