@@ -1,7 +1,7 @@
 import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { eq } from 'drizzle-orm';
+import { eq, isNotNull } from 'drizzle-orm';
 import { createWorkspace, makeNodeStack, registerAgent, type TestStack } from './harness.js';
 import { agents, directDmIdempotency, messages, pendingEvents, senderIncarnations, senderChallenges, workspaceEvents } from '../../db/tables.js';
 import { cleanupDirectDmIdempotency } from '../../engine/a2aEgress.js';
@@ -64,6 +64,9 @@ describe('qualified OP sender admission', () => {
     const { headers } = proofHeaders(epoch, body);
     const sent = await request('/v1/dm', alice.token, body, headers);
     expect(sent.response.status).toBe(201);
+    const recovered = await request('/v1/agent/sender-incarnation/outcome', alice.token, { request_key: headers['Idempotency-Key'], incarnation_id: epoch, original_proof_sha256: proofHeaders(epoch, body, headers['Idempotency-Key']).originalHash });
+    expect(recovered.json.data.outcome.delivery.id).toBe(sent.json.data.delivery.id);
+    expect(recovered.json.data.outcome).not.toHaveProperty('_delivery');
     const read = await request(`/v1/messages/${sent.json.data.id}/sender-incarnation`, await observer());
     expect(read.response.status).toBe(200);
     expect(read.json.data).toMatchObject({ status: 'bound', agent_id: alice.agentId, registration_epoch: epoch, logical_runtime_id: 'operator-enrolled-logical-runtime', content: { unchanged: true, accepted_text_sha256: digest('approved test request') } });
@@ -91,7 +94,7 @@ describe('qualified OP sender admission', () => {
     const body = JSON.stringify({ to: 'bob', text: 'immutable approved content' }), frozen = proofHeaders(epoch, body, 'retained-operation');
     const first = await request('/v1/dm', alice.token, body, frozen.headers); expect(first.response.status).toBe(201);
     await stack.runtime.deps.db.update(directDmIdempotency).set({ createdAt: new Date(Date.now() - 3 * 86400000) });
-    expect(await cleanupDirectDmIdempotency(stack.runtime.deps.db)).toBe(0);
+    expect(await cleanupDirectDmIdempotency(stack.runtime.deps.db)).toBe(1); // expired content-free namespace only
     expect((await request('/v1/dm', alice.token, body, { 'Idempotency-Key': 'retained-operation' })).response.status).toBe(409);
     await stack.runtime.deps.db.update(messages).set({ body: 'changed request' }).where(eq(messages.id, first.json.data.id));
     const projection = await request(`/v1/messages/${first.json.data.id}/sender-incarnation`, await observer());
@@ -100,7 +103,7 @@ describe('qualified OP sender admission', () => {
     expect((await request('/v1/dm', alice.token, body, frozen.headers)).json.data.id).toBe(first.json.data.id);
     await stack.runtime.deps.db.delete(messages).where(eq(messages.id, first.json.data.id));
     expect((await request('/v1/dm', alice.token, body, frozen.headers)).response.status).toBe(410);
-    const [tombstone] = await stack.runtime.deps.db.select().from(directDmIdempotency);
+    const [tombstone] = await stack.runtime.deps.db.select().from(directDmIdempotency).where(isNotNull(directDmIdempotency.senderBinding));
     expect(tombstone.response).toEqual({});
     expect(tombstone.senderBinding).toMatchObject({ registration_epoch: epoch });
     expect(JSON.stringify(tombstone)).not.toContain('immutable approved content');
@@ -148,6 +151,10 @@ describe('qualified OP sender admission', () => {
   });
   it('rejects empty proof headers and legacy-to-qualified key upgrades', async () => {
     const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const raw = JSON.stringify({ to: 'bob', text: 'strict qualification' });
+    const valid = proofHeaders(epoch, raw);
+    expect((await request('/v1/dm', alice.token, raw, { ...valid.headers, 'Relay-Sender-Translation': '' })).response.status).toBe(403);
+    expect((await request('/v1/dm?', alice.token, raw, valid.headers)).response.status).toBe(403);
     const body = JSON.stringify({ to: 'bob', text: 'legacy operation' });
     expect((await request('/v1/dm', alice.token, body, { 'Relay-Sender-Incarnation': '' })).response.status).toBe(403);
     expect((await request('/v1/dm', alice.token, '\uFEFF' + body, proofHeaders(epoch, body, 'bom-operation').headers)).response.status).toBe(403);
@@ -216,7 +223,7 @@ describe('qualified OP sender admission', () => {
       await Promise.race([afterBinding, new Promise((_, reject) => setTimeout(() => reject(new Error('binding barrier not reached')), 2000))]);
       // Raw test instrumentation can see the shared connection's pending rows.
       // Qualified public reads must wait for COMMIT/ROLLBACK instead.
-      const [ghost] = await db.select().from(directDmIdempotency);
+      const [ghost] = await db.select().from(directDmIdempotency).where(isNotNull(directDmIdempotency.senderBinding));
       expect(ghost?.senderBinding).toBeTruthy();
       expect(await db.select().from(workspaceEvents)).toHaveLength(baselineEvents + 1);
       expect(await db.select().from(pendingEvents)).toHaveLength(baselinePending + 1);
@@ -247,7 +254,7 @@ describe('qualified OP sender admission', () => {
     expect(first.response.status).toBe(201);
     const db = stack.runtime.deps.db;
     await db.delete(messages).where(eq(messages.id, first.json.data.id));
-    const [tombstone] = await db.select().from(directDmIdempotency);
+    const [tombstone] = await db.select().from(directDmIdempotency).where(isNotNull(directDmIdempotency.senderBinding));
     expect(tombstone.response).toEqual({});
     expect(tombstone.senderBinding).toMatchObject({ registration_epoch: epoch });
     expect(JSON.stringify(tombstone)).not.toContain('sensitive accepted reply');
@@ -300,15 +307,27 @@ describe('qualified OP sender admission', () => {
       expect((await stack.runtime.deps.db.select().from(messages)).filter((m) => m.body === 'one unsigned reply')).toHaveLength(1);
     } finally { kv.get = originalGet; kv.put = originalPut; }
   });
-  it('retries a fully rolled-back outer transaction after a deadlock without duplicating acceptance effects', async () => {
+  it.each(['outer', 'inner'])('retries a fully rolled-back %s deadlock without duplicating acceptance effects', async (stage) => {
     const epoch = (await enroll()).json.data.sender_incarnation.id;
     const db = requireTransactionCapability(stack.runtime.deps.db);
     const original = db.withTransaction.bind(db);
     let failedMessageId: string | undefined, rollbacks = 0;
     db.withTransaction = ((callback: any) => original(async (tx) => {
-      const result = await callback(tx);
-      const [claim] = await tx.select().from(directDmIdempotency);
-      if (rollbacks === 0 && claim?.senderBinding) {
+      const wrap = (builder: any): any => new Proxy(builder, { get(target, property) {
+        if (property === 'then') return (resolve: any, reject: any) => Promise.resolve(target).then((rows: any) => {
+          if (!rollbacks) { rollbacks++; failedMessageId = rows?.[0]?.id; throw Object.assign(new Error('fixture nested deadlock'), { code: '40P01' }); }
+          return rows;
+        }).then(resolve, reject);
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? (...args: unknown[]) => { const next = value.apply(target, args); return next && typeof next === 'object' ? wrap(next) : next; } : value;
+      } });
+      const inner = stage === 'inner' ? new Proxy(tx, { get(target, property) {
+        if (property === 'insert') return (table: unknown) => table === messages ? wrap(target.insert(table as any)) : target.insert(table as any);
+        const value = Reflect.get(target, property, target); return typeof value === 'function' ? value.bind(target) : value;
+      } }) : tx;
+      const result = await callback(inner);
+      const [claim] = await tx.select().from(directDmIdempotency).where(isNotNull(directDmIdempotency.senderBinding));
+      if (stage === 'outer' && rollbacks === 0 && claim?.senderBinding) {
         rollbacks++; failedMessageId = claim.messageId;
         throw Object.assign(new Error('fixture deadlock'), { code: '40P01', severity: 'ERROR' });
       }
@@ -320,10 +339,117 @@ describe('qualified OP sender admission', () => {
       expect(result.response.status).toBe(201);
       expect(rollbacks).toBe(1);
       expect(result.json.data.id).not.toBe(failedMessageId);
-      expect(await db.select().from(directDmIdempotency)).toHaveLength(1);
+      expect(await db.select().from(directDmIdempotency).where(isNotNull(directDmIdempotency.senderBinding))).toHaveLength(1);
       expect((await db.select().from(messages)).filter((m) => m.body === 'outer retry survives')).toHaveLength(1);
       expect((await db.select().from(workspaceEvents)).filter((event) => event.type === 'dm.received')).toHaveLength(1);
     } finally { db.withTransaction = original; }
+  });
+  it('preserves unsigned reply parent scopes and original TTL while fencing qualified key upgrades', async () => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const p1 = await request('/v1/dm', bob.token, { to: 'alice', text: 'parent one' });
+    const p2 = await request('/v1/dm', bob.token, { to: 'alice', text: 'parent two' });
+    const kv = stack.runtime.deps.kv, originalGet = kv.get.bind(kv), originalPut = kv.put.bind(kv);
+    const ttls: number[] = [];
+    kv.get = async (key) => key.startsWith('idem:v1:') ? null : originalGet(key);
+    kv.put = async (key, value, options) => { if (key.startsWith('idem:v1:')) { if (!key.endsWith(':lock')) ttls.push(options!.expirationTtl!); return; } await originalPut(key, value, options); };
+    try {
+      const key = 'same-key-two-parent-scopes', h = { 'Idempotency-Key': key };
+      const path1 = `/v1/messages/${p1.json.data.id}/replies`, path2 = `/v1/messages/${p2.json.data.id}/replies`;
+      const first = await request(path1, alice.token, { text: 'first parent response' }, h);
+      const second = await request(path2, alice.token, { text: 'second parent response' }, h);
+      expect(first.response.status).toBe(201); expect(second.response.status).toBe(201);
+      expect(first.json.data.id).not.toBe(second.json.data.id);
+      const db = stack.runtime.deps.db;
+      await db.update(directDmIdempotency).set({ createdAt: new Date(Date.now() - 2 * 3600000) }).where(eq(directDmIdempotency.messageId, first.json.data.id));
+      const recovered = await request(path1, alice.token, { text: 'first parent response' }, h);
+      expect(recovered.response.headers.get('Idempotency-Replayed')).toBe('true');
+      expect(recovered.json.data.id).toBe(first.json.data.id);
+      expect(ttls.at(-1)).toBeLessThanOrEqual(22 * 3600);
+      expect(ttls.at(-1)).toBeGreaterThan(21 * 3600);
+      await db.update(directDmIdempotency).set({ createdAt: new Date(Date.now() - 3 * 86400000) }).where(eq(directDmIdempotency.messageId, first.json.data.id));
+      const fresh = await request(path1, alice.token, { text: 'fresh use after expiry' }, h);
+      expect(fresh.response.status).toBe(201); expect(fresh.json.data.id).not.toBe(first.json.data.id);
+      const unchangedOtherParent = await request(path2, alice.token, { text: 'second parent response' }, h);
+      expect(unchangedOtherParent.json.data.id).toBe(second.json.data.id);
+      const qualifiedBody = JSON.stringify({ to: 'bob', text: 'cannot upgrade this legacy key' });
+      expect((await request('/v1/dm', alice.token, qualifiedBody, proofHeaders(epoch, qualifiedBody, key).headers)).response.status).toBe(409);
+    } finally { kv.get = originalGet; kv.put = originalPut; }
+  });
+  it('allows a fresh qualified operation after an unbound direct claim expires without reinterpreting the legacy message', async () => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id, key = 'expired-direct-upgrade';
+    const legacy = await request('/v1/dm', alice.token, { to: 'bob', text: 'legacy original' }, { 'Idempotency-Key': key });
+    expect(legacy.response.status).toBe(201);
+    await stack.runtime.deps.db.update(directDmIdempotency).set({ createdAt: new Date(Date.now() - 3 * 86400000) });
+    const kv = stack.runtime.deps.kv, originalGet = kv.get.bind(kv);
+    kv.get = async (cacheKey) => cacheKey.startsWith('idem:v1:') ? null : originalGet(cacheKey);
+    try {
+      const body = JSON.stringify({ to: 'bob', text: 'fresh signed operation after expiry' });
+      const qualified = await request('/v1/dm', alice.token, body, proofHeaders(epoch, body, key).headers);
+      expect(qualified.response.status).toBe(201); expect(qualified.json.data.id).not.toBe(legacy.json.data.id);
+      expect((await request(`/v1/messages/${legacy.json.data.id}/sender-incarnation`, await observer())).json.data.status).toBe('unknown');
+    } finally { kv.get = originalGet; }
+  });
+  it('does not regress opaque authority revisions or observation metadata after timestamp truncation', async () => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const db = stack.runtime.deps.db, cfg = stack.runtime.deps.config.senderIncarnations!;
+    const base = await cfg.resolveEnrollment({ purpose: 'op-runtime-enrollment:resolve', operation: 'send', approved_enrollment_ref: 'approved-test', workspace_id: workspace.workspaceId, agent_id: alice.agentId, runtime_public_key: vector.public_key, sender_incarnation_id: epoch });
+    const storedTime = Math.floor(Date.now() / 1000) * 1000 - 4000;
+    const storedUntil = new Date(Math.floor(Date.now() / 1000) * 1000 + 40000);
+    await db.update(senderIncarnations).set({ enrollmentRevision: 'opaque-newer', observedAt: new Date(storedTime), validUntil: storedUntil }).where(eq(senderIncarnations.id, epoch));
+    const observation = (revision: string, observed: number) => ({ ...base, revision, observed_at: new Date(observed).toISOString(), valid_until: new Date(Date.now() + 45000).toISOString() });
+    cfg.resolveEnrollment = async () => observation('opaque-older', storedTime - 1000);
+    expect((await enroll('renew', epoch)).response.status).toBe(409);
+    cfg.resolveEnrollment = async () => observation('opaque-different', storedTime + 500);
+    expect((await enroll('renew', epoch)).response.status).toBe(409); // same stored second cannot order opaque revisions
+    cfg.resolveEnrollment = async () => observation('opaque-newer', storedTime - 1000);
+    expect((await enroll('renew', epoch)).response.status).toBe(200);
+    let [record] = await db.select().from(senderIncarnations).where(eq(senderIncarnations.id, epoch));
+    expect(record.enrollmentRevision).toBe('opaque-newer');
+    expect(record.observedAt.getTime()).toBe(storedTime); expect(record.validUntil).toEqual(storedUntil);
+    cfg.resolveEnrollment = async () => observation('opaque-current', storedTime + 1000);
+    const body = JSON.stringify({ to: 'bob', text: 'current authority observation' });
+    expect((await request('/v1/dm', alice.token, body, proofHeaders(epoch, body, 'newer-authority').headers)).response.status).toBe(201);
+    [record] = await db.select().from(senderIncarnations).where(eq(senderIncarnations.id, epoch));
+    expect(record.enrollmentRevision).toBe('opaque-current'); expect(record.observedAt.getTime()).toBe(storedTime + 1000);
+    cfg.resolveEnrollment = async () => observation('opaque-newer', storedTime);
+    expect((await enroll('renew', epoch)).response.status).toBe(409);
+    [record] = await db.select().from(senderIncarnations).where(eq(senderIncarnations.id, epoch));
+    expect(record.enrollmentRevision).toBe('opaque-current');
+  });
+  it.each(['release', 'delete'])('keeps retirement after issuance across skewed clocks on actor %s', async (operation) => {
+    const db = stack.runtime.deps.db, issued = new Date(Math.floor(Date.now() / 1000) * 1000 + 10000);
+    await db.insert(senderIncarnations).values({ id: 'si_clock_fixture', workspaceId: workspace.workspaceId, agentId: bob.agentId, publicKey: vector.public_key, enrollmentRef: 'clock-test', enrollmentRevision: 'r1', logicalRuntimeId: 'clock-test-runtime', issuedAt: issued, observedAt: new Date(), validUntil: new Date(Date.now() + 60000) });
+    if (operation === 'delete') await db.delete(agents).where(eq(agents.id, bob.agentId));
+    else await db.update(agents).set({ status: 'released' }).where(eq(agents.id, bob.agentId));
+    const [record] = await db.select().from(senderIncarnations).where(eq(senderIncarnations.id, 'si_clock_fixture'));
+    expect(record.retiredAt!.getTime()).toBeGreaterThanOrEqual(record.issuedAt.getTime());
+  });
+  it('consumes the enrollment witness before epoch insertion so expiry cleanup cannot erase accepted recovery', async () => {
+    const db = requireTransactionCapability(stack.runtime.deps.db), original = db.withTransaction.bind(db);
+    let consumedBeforeEpoch = false;
+    db.withTransaction = ((callback: any) => original(async (tx) => {
+      const wrap = (builder: any): any => new Proxy(builder, { get(target, property) {
+        if (property === 'then') return (resolve: any, reject: any) => Promise.resolve(target).then(async (rows) => {
+          const [witness] = await tx.select().from(senderChallenges);
+          consumedBeforeEpoch = Boolean(witness && witness.consumedAt !== null);
+          await tx.update(senderChallenges).set({ expiresAt: new Date(Date.now() - 1000) });
+          return rows;
+        }).then(resolve, reject);
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? (...args: unknown[]) => { const next = value.apply(target, args); return next && typeof next === 'object' ? wrap(next) : next; } : value;
+      } });
+      return callback(new Proxy(tx, { get(target, property) {
+        if (property === 'insert') return (table: unknown) => table === senderIncarnations ? wrap(target.insert(table as any)) : target.insert(table as any);
+        const value = Reflect.get(target, property, target); return typeof value === 'function' ? value.bind(target) : value;
+      } }));
+    })) as TransactionCapability['withTransaction'];
+    let result: Awaited<ReturnType<typeof enroll>>;
+    try { result = await enroll(); } finally { db.withTransaction = original; }
+    expect(result.response.status).toBe(200); expect(consumedBeforeEpoch).toBe(true);
+    const input = { operation: 'renew', enrollment_request_id: 'cleanup-after-accepted', approved_enrollment_ref: 'approved-test', runtime_public_key: vector.public_key, expected_current_id: result.json.data.sender_incarnation.id };
+    expect((await request('/v1/agent/sender-incarnation/challenge', alice.token, input)).response.status).toBe(200);
+    const recovered = await request('/v1/agent/sender-incarnation/enroll', alice.token, result.proof);
+    expect(recovered.response.status).toBe(200); expect(recovered.json.data).toEqual(result.json.data);
   });
   it('denies missing authority and distinguishes unknown legacy without liveness writes', async () => {
     controlDown = true;

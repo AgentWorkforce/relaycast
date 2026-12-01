@@ -1,4 +1,4 @@
-import { captureSenderBody } from '../middleware/senderBody.js';
+import { captureSenderBody, senderQualification } from '../middleware/senderBody.js';
 import { assertNoProtectedSenderClaim, protectedSenderSend, unqualifiedSenderReply } from '../engine/senderIncarnation.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -65,11 +65,7 @@ threadRoutes.post(
         return jsonError(c, 'agent_token_required', 'Agent token required to post replies', 403);
       }
 
-      const incarnation = c.req.header('Relay-Sender-Incarnation');
-      const runtimeProof = c.req.header('Relay-Sender-Proof');
-      const translation = c.req.header('Relay-Sender-Translation');
-      const qualified = incarnation !== undefined || runtimeProof !== undefined || translation !== undefined;
-      if (qualified && (!incarnation || !runtimeProof || new URL(c.req.url).search)) return jsonError(c, 'sender_incarnation_invalid', 'Incomplete sender proof', 403);
+      const { incarnation, proof: runtimeProof, translation, qualified } = senderQualification(c.req);
       if (!qualified) await assertNoProtectedSenderClaim(db, workspace.id, agentId, idempotencyKey);
       const rawBody = await c.req.text();
       const parentId = c.req.param('id');
@@ -93,6 +89,7 @@ threadRoutes.post(
         scope: `thread-reply:${parentId}`,
         key: idempotencyKey,
         status: 201,
+        ttlSecondsForResult: (result) => (result as { _idempotency_ttl_seconds?: number })._idempotency_ttl_seconds,
         fingerprint: JSON.stringify({ parentId, text, blocks, data }),
         kv: c.get('engine').kv,
         operation: () => {
@@ -104,7 +101,7 @@ threadRoutes.post(
             agentId,
             { text, blocks, data },
             { mailbox, workspaceDeliveryPolicy },
-          ));
+          ), Boolean(c.get('engine').config.senderIncarnations));
         },
         afterOperation: async (data) => {
           if ((data as { _idempotency_replayed?: boolean })._idempotency_replayed) return;

@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNull, lt, lte, sql } from 'drizzle-orm';
 import { inheritCredentials } from '../auth/credentials.js';
 import { configureNodeLiveness, nodeLivenessAuthority } from '../ports/nodeLiveness.js';
 import { buildIdempotencyStorageKey, stripDeliveryInternals } from '../middleware/idempotency.js';
@@ -11,7 +11,7 @@ import { agents, directDmIdempotency, deliveries, dmConversations, dmParticipant
 import { codedError } from '../lib/httpError.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { generateId } from './snowflake.js';
-import { buildThreadReplyEventData } from './deliveryWire.js';
+import { buildThreadReplyEventData, sentDmDeliveryReceipt } from './deliveryWire.js';
 import { buildWorkspaceEventWrite } from './workspaceEvents.js';
 import { seqLockedWrite, withSeqLock } from './seqLock.js';
 import { transformForClient } from './wsTransform.js';
@@ -89,6 +89,15 @@ async function resolution(config: SenderIncarnationConfig, input: SenderEnrollme
     return result;
   } catch { throw unavailable(); }
 }
+/** Revisions are opaque. Only canonical observation time orders snapshots.
+ * Storage is second precision: a different revision in the same stored second
+ * is ambiguous and fails closed, rather than guessing lexical revision order. */
+function adoptObservation(current: Epoch, incoming: SenderEnrollmentResolution): boolean {
+  const observed = Math.floor(senderIso(incoming.observed_at) / 1000) * 1000;
+  const stored = current.observedAt.getTime();
+  if (incoming.revision !== current.enrollmentRevision && observed <= stored) throw stale();
+  return observed >= stored;
+}
 function fresh(result: SenderEnrollmentResolution): void {
   const now = Date.now(), observed = senderIso(result.observed_at), until = senderIso(result.valid_until);
   if (observed > now || until <= now || until - observed > 60000) throw unavailable();
@@ -104,7 +113,7 @@ export async function createSenderChallenge(db: EngineDb, config: SenderIncarnat
     const expired = tx.select({ id: senderChallenges.id }).from(senderChallenges)
       .where(and(isNull(senderChallenges.consumedAt), lt(senderChallenges.expiresAt, new Date())))
       .orderBy(asc(senderChallenges.expiresAt), asc(senderChallenges.id)).limit(100);
-    await tx.delete(senderChallenges).where(inArray(senderChallenges.id, expired));
+    await tx.delete(senderChallenges).where(and(inArray(senderChallenges.id, expired), isNull(senderChallenges.consumedAt), lt(senderChallenges.expiresAt, new Date())));
     await tx.insert(senderChallenges).values({ id: challengeId, workspaceId, agentId, fingerprint: await sha256Hex(canonicalJson(input)), challenge, expiresAt });
     if (expiresAt.getTime() <= Date.now()) throw invalid();
     return { challenge_id: challengeId, challenge, expires_at: expiresAt.toISOString(), workspace_id: workspaceId, agent_id: agentId };
@@ -125,29 +134,32 @@ export async function completeSenderEnrollment(db: EngineDb, cfg: SenderIncarnat
     await lockActor(tx, workspaceId, agentId);
     const [winner] = await tx.select().from(senderEnrollmentOperations).where(eq(senderEnrollmentOperations.id, id));
     if (winner) { if (winner.fingerprint !== fingerprint) throw conflict(); return winner.response; }
-    const [liveChallenge] = await tx.select().from(senderChallenges).where(eq(senderChallenges.id, challenge_id));
-    if (!liveChallenge || liveChallenge.consumedAt || liveChallenge.expiresAt.getTime() <= Date.now()) throw invalid();
+    // Claim the nonce before epoch writes. The conditional UPDATE locks the
+    // witness against cleanup; a losing/expired consumer cannot commit an epoch.
+    const [consumed] = await tx.update(senderChallenges).set({ consumedAt: new Date() })
+      .where(and(eq(senderChallenges.id, challenge_id), isNull(senderChallenges.consumedAt), gt(senderChallenges.expiresAt, new Date())))
+      .returning({ id: senderChallenges.id });
+    if (!consumed) throw invalid();
     const [current] = await tx.select().from(senderIncarnations).where(and(eq(senderIncarnations.workspaceId, workspaceId), eq(senderIncarnations.agentId, agentId), isNull(senderIncarnations.retiredAt)));
     if ((current?.id ?? null) !== fields.expected_current_id) throw enrollmentConflict();
     let response: Record<string, unknown>;
     if (fields.operation === 'enroll') {
       const [reused] = await tx.select({ id: senderIncarnations.id }).from(senderIncarnations).where(and(eq(senderIncarnations.workspaceId, workspaceId), eq(senderIncarnations.agentId, agentId), eq(senderIncarnations.publicKey, fields.runtime_public_key)));
       if (reused) throw enrollmentConflict();
-      if (current) await tx.update(senderIncarnations).set({ retiredAt: new Date(), fence: sql`${senderIncarnations.fence} + 1` }).where(eq(senderIncarnations.id, current.id));
+      if (current) await tx.update(senderIncarnations).set({ retiredAt: new Date(Math.max(Date.now(), current.issuedAt.getTime())), fence: sql`${senderIncarnations.fence} + 1` }).where(eq(senderIncarnations.id, current.id));
       const [created] = await tx.insert(senderIncarnations).values({ id: `si_${generateId()}`, workspaceId, agentId, publicKey: fields.runtime_public_key, enrollmentRef: authority!.enrollment_ref, enrollmentRevision: authority!.revision, logicalRuntimeId: authority!.logical_runtime_id, allowedTranslatorId: authority!.allowed_translator_id, previousId: current?.id ?? null, issuedAt: new Date(), observedAt: new Date(authority!.observed_at), validUntil: new Date(authority!.valid_until) }).returning();
       response = { sender_incarnation: epochPublic(created!) };
     } else {
       if (!current || current.publicKey !== fields.runtime_public_key || current.enrollmentRef !== fields.approved_enrollment_ref) throw enrollmentConflict();
       if (fields.operation === 'retire') {
-        await tx.update(senderIncarnations).set({ retiredAt: new Date(), fence: sql`${senderIncarnations.fence} + 1` }).where(eq(senderIncarnations.id, current.id));
+        await tx.update(senderIncarnations).set({ retiredAt: new Date(Math.max(Date.now(), current.issuedAt.getTime())), fence: sql`${senderIncarnations.fence} + 1` }).where(eq(senderIncarnations.id, current.id));
         response = { retired: true, sender_incarnation: epochPublic(current) };
       } else {
         if (authority!.logical_runtime_id !== current.logicalRuntimeId || authority!.allowed_translator_id !== current.allowedTranslatorId) throw enrollmentConflict();
-        await tx.update(senderIncarnations).set({ observedAt: new Date(authority!.observed_at), validUntil: new Date(authority!.valid_until), enrollmentRevision: authority!.revision, fence: sql`${senderIncarnations.fence} + 1` }).where(eq(senderIncarnations.id, current.id));
+        if (adoptObservation(current, authority!)) await tx.update(senderIncarnations).set({ observedAt: new Date(authority!.observed_at), validUntil: new Date(authority!.valid_until), enrollmentRevision: authority!.revision, fence: sql`${senderIncarnations.fence} + 1` }).where(eq(senderIncarnations.id, current.id));
         response = { sender_incarnation: epochPublic(current) };
       }
     }
-    await tx.update(senderChallenges).set({ consumedAt: new Date() }).where(eq(senderChallenges.id, challenge_id));
     await tx.insert(senderEnrollmentOperations).values({ id, workspaceId, agentId, fingerprint, response });
     if (authority) fresh(authority);
     return response;
@@ -178,6 +190,16 @@ export async function assertNoProtectedSenderClaim(db: EngineDb, workspaceId: st
   const [row] = hasTransactionCapability(db) ? await committedSenderRead(db, read) : await read(db);
   if (row?.binding) throw conflict();
 }
+const UNSIGNED_REPLY_TTL_MS = 86400000;
+/** One actor/key mutex and legacy eligibility marker; this contains no message
+ * content or authority. Parent-scoped receipts retain legacy HTTP key scopes. */
+async function lockSenderNamespace(tx: EngineDb, workspaceId: string, agentId: string, key: string) {
+  const id = `sns_${await sha256Hex(JSON.stringify([workspaceId, agentId, key]))}`;
+  await tx.insert(directDmIdempotency).values({ id, workspaceId, messageId: '', fingerprint: 'sender-namespace.v3', response: { legacy_until: 0 } }).onConflictDoNothing();
+  const [row] = await tx.update(directDmIdempotency).set({ fingerprint: sql`${directDmIdempotency.fingerprint}` }).where(eq(directDmIdempotency.id, id)).returning();
+  if (!row || row.senderBinding || row.fingerprint !== 'sender-namespace.v3') throw unavailable();
+  return row;
+}
 export async function protectedSenderSend<T extends Record<string, unknown>>(input: SenderSendInput<T>): Promise<{ data: T; replayed: boolean }> {
   const config = configured(input.config);
   let proof: SenderIntent;
@@ -205,7 +227,11 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
   async function replay(db: EngineDb): Promise<{ data: T; replayed: boolean } | undefined> {
     const [prior] = await db.select().from(directDmIdempotency).where(eq(directDmIdempotency.id, claimId));
     if (!prior) return;
-    if (!prior.senderBinding || prior.fingerprint !== fingerprint) throw conflict();
+    if (!prior.senderBinding) {
+      if (prior.createdAt.getTime() + UNSIGNED_REPLY_TTL_MS <= Date.now()) return;
+      throw conflict();
+    }
+    if (prior.fingerprint !== fingerprint) throw conflict();
     const [original] = await db.select({ id: messages.id }).from(messages).where(and(eq(messages.id, prior.messageId), eq(messages.workspaceId, input.workspaceId), eq(messages.agentId, input.agentId)));
     if (!original) throw codedError('Original accepted message is unavailable', 'sender_original_unavailable', 410);
     return { data: prior.response as T, replayed: true };
@@ -221,6 +247,10 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
   const authority = await resolution(config, { operation: 'renew', enrollment_request_id: input.requestKey, approved_enrollment_ref: epoch.enrollmentRef, runtime_public_key: epoch.publicKey, expected_current_id: epoch.id }, input.workspaceId, input.agentId, 'send', epoch.id);
   try {
     return await atomic(input.db, async (tx) => {
+      const namespace = await lockSenderNamespace(tx, input.workspaceId, input.agentId, input.requestKey!);
+      await tx.delete(directDmIdempotency).where(and(eq(directDmIdempotency.id, claimId), isNull(directDmIdempotency.senderBinding), lte(directDmIdempotency.createdAt, new Date(Date.now() - UNSIGNED_REPLY_TTL_MS))));
+      const accepted = await replay(tx); if (accepted) return accepted;
+      if (typeof namespace.response.legacy_until === 'number' && namespace.response.legacy_until > Date.now()) throw conflict();
       let recipientIds: string[];
       if (input.path === '/v1/dm') {
         if (!input.recipientIds) throw unavailable();
@@ -240,10 +270,11 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
       await lockActor(tx, input.workspaceId, input.agentId);
       const winner = await replay(tx); if (winner) return winner;
       const current = await senderEpoch(tx, input.workspaceId, input.agentId, epoch.id);
-      if (current.retiredAt || current.publicKey !== epoch.publicKey || current.enrollmentRevision !== authority.revision || current.logicalRuntimeId !== authority.logical_runtime_id || current.allowedTranslatorId !== authority.allowed_translator_id) throw stale();
+      if (current.retiredAt || current.publicKey !== epoch.publicKey || current.logicalRuntimeId !== authority.logical_runtime_id || current.allowedTranslatorId !== authority.allowed_translator_id) throw stale();
       fresh(authority);
       if (translationExpiresAt !== undefined && translationExpiresAt <= Date.now()) throw invalid();
-      await tx.update(senderIncarnations).set({ fence: sql`${senderIncarnations.fence} + 1`, observedAt: new Date(authority.observed_at), validUntil: new Date(authority.valid_until) }).where(eq(senderIncarnations.id, current.id));
+      const adopt = adoptObservation(current, authority);
+      await tx.update(senderIncarnations).set({ fence: sql`${senderIncarnations.fence} + 1`, ...(adopt ? { enrollmentRevision: authority.revision, observedAt: new Date(authority.observed_at), validUntil: new Date(authority.valid_until) } : {}) }).where(eq(senderIncarnations.id, current.id));
       await tx.insert(directDmIdempotency).values({ id: claimId, workspaceId: input.workspaceId, messageId: '', fingerprint, response: {} });
       const result = await input.operation(tx);
       if (typeof result.id !== 'string') throw unavailable();
@@ -287,36 +318,38 @@ export async function senderOutcome(db: EngineDb, workspaceId: string, agentId: 
     if (!row.senderBinding || row.senderBinding.registration_epoch !== epochId || row.senderBinding.original_proof_sha256 !== originalHash) throw conflict();
     const [message] = await tx.select({ id: messages.id }).from(messages).where(and(eq(messages.workspaceId, workspaceId), eq(messages.agentId, agentId), eq(messages.id, row.messageId)));
     if (!message) throw codedError('Original accepted message is unavailable', 'sender_original_unavailable', 410);
-    return { status: 'accepted', message_id: message.id, outcome: stripDeliveryInternals(row.response) };
+    const stored = row.response;
+    const outcome = Object.hasOwn(stored, '_delivery')
+      ? { ...stored, delivery: stored._delivery === null ? null : sentDmDeliveryReceipt(stored._delivery as Parameters<typeof sentDmDeliveryReceipt>[0]) }
+      : stored;
+    return { status: 'accepted', message_id: message.id, outcome: stripDeliveryInternals(outcome) };
   });
 }
-/** Unqualified keyed DM replies contend in the SAME durable actor/key namespace.
- * On adapters unable to qualify writes, retain the old route behavior after the
- * protected-claim check; a protected fresh write is disabled on those handles. */
-export async function unqualifiedSenderReply<T extends Record<string, unknown>>(db: EngineDb, workspaceId: string, agentId: string, key: string | undefined, path: string, rawBody: string, operation: (tx: EngineDb) => Promise<T>): Promise<T> {
+/** Enabled qualification keeps an actor/key fence while unsigned receipts
+ * preserve legacy parent scopes and 24-hour TTL. Disabled/unsupported adapters
+ * retain the original KV route behavior after the protected-claim check. */
+export async function unqualifiedSenderReply<T extends Record<string, unknown>>(db: EngineDb, workspaceId: string, agentId: string, key: string | undefined, path: string, rawBody: string, operation: (tx: EngineDb) => Promise<T>, enabled = false): Promise<T> {
   await assertNoProtectedSenderClaim(db, workspaceId, agentId, key);
-  if (!key || !hasTransactionCapability(db)) return operation(db);
-  const id = await senderRequestId(workspaceId, agentId, key);
+  if (!enabled || !key || !hasTransactionCapability(db)) return operation(db);
+  const id = `sreply_${await sha256Hex(JSON.stringify([workspaceId, agentId, path, key]))}`;
   const fingerprint = await sha256Hex(JSON.stringify(['unsigned-reply.v3', path, rawBody]));
   return atomic(db, async (tx) => {
+    const namespace = await lockSenderNamespace(tx, workspaceId, agentId, key);
+    await assertNoProtectedSenderClaim(tx, workspaceId, agentId, key);
+    const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+    await tx.delete(directDmIdempotency).where(and(eq(directDmIdempotency.id, id), isNull(directDmIdempotency.senderBinding), lte(directDmIdempotency.createdAt, new Date(now.getTime() - UNSIGNED_REPLY_TTL_MS))));
     const [prior] = await tx.select().from(directDmIdempotency).where(eq(directDmIdempotency.id, id));
     if (prior) {
       if (prior.senderBinding || prior.fingerprint !== fingerprint) throw conflict();
-      return { ...(prior.response as T), _idempotency_replayed: true };
+      return { ...(prior.response as T), _idempotency_replayed: true, _idempotency_ttl_seconds: Math.max(0, Math.floor((prior.createdAt.getTime() + UNSIGNED_REPLY_TTL_MS - now.getTime()) / 1000)) };
     }
-    // The unique durable claim serializes same-key contenders without taking
-    // a sender row out of delivery lock order. PostgreSQL's losing INSERT waits
-    // for the winner's COMMIT before the following READ COMMITTED lookup.
-    const inserted = await tx.insert(directDmIdempotency).values({ id, workspaceId, messageId: '', fingerprint, response: {} }).onConflictDoNothing().returning({ id: directDmIdempotency.id });
-    if (!inserted.length) {
-      const [winner] = await tx.select().from(directDmIdempotency).where(eq(directDmIdempotency.id, id));
-      if (!winner) throw unavailable();
-      if (winner.senderBinding || winner.fingerprint !== fingerprint) throw conflict();
-      return { ...(winner.response as T), _idempotency_replayed: true };
-    }
+    await tx.insert(directDmIdempotency).values({ id, workspaceId, messageId: '', fingerprint, response: {}, createdAt: now });
     const result = await operation(tx);
     if (typeof result.id !== 'string') throw unavailable();
     await tx.update(directDmIdempotency).set({ messageId: result.id, response: result }).where(eq(directDmIdempotency.id, id));
-    return result;
+    // A fresh reply extends only the actor/key eligibility fence. Replaying an
+    // older parent never refreshes its own original 24-hour receipt lifetime.
+    await tx.update(directDmIdempotency).set({ createdAt: now, response: { legacy_until: now.getTime() + UNSIGNED_REPLY_TTL_MS } }).where(eq(directDmIdempotency.id, namespace.id));
+    return { ...result, _idempotency_ttl_seconds: Math.max(0, Math.floor((now.getTime() + UNSIGNED_REPLY_TTL_MS - Date.now()) / 1000)) };
   });
 }

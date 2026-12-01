@@ -227,13 +227,21 @@ components:
           type: string
           minLength: 1
           maxLength: 255
+          pattern: '^[!-~]+$'
         approved_enrollment_ref:
           type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
         runtime_public_key:
           type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
           description: Unpadded base64url raw Ed25519 public key, 32 bytes
         expected_current_id:
           type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
           nullable: true
     SenderEnrollmentProof:
       type: object
@@ -247,18 +255,30 @@ components:
           type: string
           minLength: 1
           maxLength: 255
+          pattern: '^[!-~]+$'
         approved_enrollment_ref:
           type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
         runtime_public_key:
           type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
           description: Unpadded base64url raw Ed25519 public key, 32 bytes
         expected_current_id:
           type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
           nullable: true
         challenge_id:
           type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
         signature:
           type: string
+          pattern: '^[A-Za-z0-9_-]{86}$'
           description: Unpadded base64url Ed25519 signature, 64 bytes
 
     WorkspaceProvenanceInput:

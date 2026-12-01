@@ -1,4 +1,4 @@
-import { captureSenderBody } from '../middleware/senderBody.js';
+import { captureSenderBody, senderQualification } from '../middleware/senderBody.js';
 import { assertNoProtectedSenderClaim, protectedSenderSend } from '../engine/senderIncarnation.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -129,11 +129,7 @@ dmRoutes.post(
         return jsonError(c, 'invalid_idempotency_key', idempotencyError, 400);
       }
 
-      const incarnation = c.req.header('Relay-Sender-Incarnation');
-      const runtimeProof = c.req.header('Relay-Sender-Proof');
-      const translation = c.req.header('Relay-Sender-Translation');
-      const qualified = incarnation !== undefined || runtimeProof !== undefined || translation !== undefined;
-      if (qualified && (!incarnation || !runtimeProof || new URL(c.req.url).search)) return jsonError(c, 'sender_incarnation_invalid', 'Incomplete sender proof', 403);
+      const { incarnation, proof: runtimeProof, translation, qualified } = senderQualification(c.req);
       if (!qualified) await assertNoProtectedSenderClaim(db, workspace.id, agent!.id, idempotencyKey);
       const mailbox = resolveMailboxConfig(c.get('engine').config, workspace.id);
       const toDmReceivedEventData = (data: Awaited<ReturnType<typeof dmEngine.sendDm>>) => buildDmReceivedEventData(data, {

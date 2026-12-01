@@ -149,7 +149,7 @@ export async function cleanupDirectDmIdempotency(
     .orderBy(asc(directDmIdempotency.createdAt), asc(directDmIdempotency.id))
     .limit(directClaimBatchLimit(limit));
   const deleted = await db.delete(directDmIdempotency)
-    .where(inArray(directDmIdempotency.id, expired))
+    .where(and(inArray(directDmIdempotency.id, expired), isNull(directDmIdempotency.senderBinding), lte(directDmIdempotency.createdAt, new Date(now.getTime() - A2A_EGRESS_RETRY_WINDOW_MS))))
     .returning({ id: directDmIdempotency.id });
   return deleted.length;
 }

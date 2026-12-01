@@ -37,7 +37,7 @@ WHEN OLD.sender_binding IS NOT NULL AND (OLD.id IS NOT NEW.id OR OLD.workspace_i
 BEGIN SELECT RAISE(ABORT, 'accepted sender binding is immutable'); END;
 CREATE TRIGGER agents_retire_sender_epoch AFTER UPDATE OF status, location_node_id, provider_name ON agents
 WHEN NEW.status = 'released' OR OLD.location_node_id IS NOT NEW.location_node_id OR OLD.provider_name IS NOT NEW.provider_name
-BEGIN UPDATE sender_incarnations SET retired_at = unixepoch(), fence = fence + 1
+BEGIN UPDATE sender_incarnations SET retired_at = MAX(unixepoch(), issued_at), fence = fence + 1
  WHERE workspace_id = NEW.workspace_id AND agent_id = NEW.id AND retired_at IS NULL; END;
 
 CREATE INDEX sender_challenges_workspace ON sender_challenges(workspace_id);
@@ -45,7 +45,7 @@ CREATE INDEX sender_challenges_unused_expiry ON sender_challenges(expires_at,id)
 CREATE INDEX idx_direct_dm_unbound_retention ON direct_dm_idempotency(created_at,id) WHERE sender_binding IS NULL;
 -- Preserve historical epochs when agent retention hard-deletes its actor.
 CREATE TRIGGER agents_delete_retire_sender_epoch AFTER DELETE ON agents
-BEGIN UPDATE sender_incarnations SET retired_at = unixepoch(), fence = fence + 1
+BEGIN UPDATE sender_incarnations SET retired_at = MAX(unixepoch(), issued_at), fence = fence + 1
  WHERE workspace_id = OLD.workspace_id AND agent_id = OLD.id AND retired_at IS NULL; END;
 -- Message retention must erase copied receipt content while preserving the
 -- immutable no-reissue identity and content-free historical binding.
