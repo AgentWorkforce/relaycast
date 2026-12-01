@@ -1,3 +1,4 @@
+import { captureSenderBody } from '../middleware/senderBody.js';
 import { assertNoProtectedSenderClaim, protectedSenderSend } from '../engine/senderIncarnation.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -55,12 +56,14 @@ dmRoutes.post(
   '/dm',
   requireAgentToken,
   rateLimit,
+  captureSenderBody,
   admitMessage,
   async (c) => {
     try {
       const db = c.get('db');
       const workspace = c.get('workspace');
       const agent = c.get('agent');
+      const signedRawBody = c.get('senderRawBody');
       const parsed = await parseJsonBody(c, sendDmSchema, (failure) => {
         const hasToIssue = failure.error.issues.some((issue) => issue.path[0] === 'to');
         const hasTextIssue = failure.error.issues.some((issue) => issue.path[0] === 'text');
@@ -145,13 +148,33 @@ dmRoutes.post(
         to_agent_name: data.to ?? to,
       });
 
+      type AdmissionHandler = NonNullable<NonNullable<Parameters<typeof dmEngine.sendDm>[4]>['afterAdmission']>;
+      const afterAdmission: AdmissionHandler = (data, event) => {
+              runInBackground(c, c.get('engine').realtime.publishToWorkspaceStream({
+                workspaceId: workspace.id, event: { ...event.payload, seq: event.seq },
+              }), 'publish admitted dm.received');
+              if (event.outboxId) {
+                runInBackground(c, c.get('engine').webhookQueue.send({
+                  type: 'dm.received', workspaceId: workspace.id,
+                  data: event.webhookData, outboxId: event.outboxId,
+                }), 'queue admitted dm.received');
+              }
+              if (data._delivery) runInBackground(c,
+                routeDeliveryOutcomes(c, [data._delivery], 'dm.received', event.data),
+                'route admitted dm delivery');
+              if (data._delivery_rejections.length) runInBackground(c,
+                notifyDeliveryRejections(c, agent!.id, data._delivery_rejections),
+                'notify admitted dm delivery rejection');
+              trackDmSent(data);
+      };
+      let capturedAdmission: Parameters<AdmissionHandler> | undefined;
       const qualifiedPolicy = qualified ? await resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace) : undefined;
       const protectedResult = qualified ? await protectedSenderSend({
         db, config: c.get('engine').config.senderIncarnations, legacyKv: c.get('engine').kv, legacyScope: 'dm:direct', workspaceId: workspace.id, agentId: agent!.id,
-        path: c.req.path, rawBody: await c.req.text(), incarnation: incarnation!, proof: runtimeProof!, translation, requestKey: idempotencyKey,
+        path: c.req.path, rawBody: signedRawBody!, incarnation: incarnation!, proof: runtimeProof!, translation, requestKey: idempotencyKey,
         operation: (tx) => {
           assertMessageAdmitted(c);
-          return dmEngine.sendDm(tx, workspace.id, agent!.id, { to, text, attachments: normalizedAttachments, data, mode, reply_to_message_id: replyToMessageId, ...(owner_approval ? { owner_approval } : {}) }, { mailbox, address, workspaceDeliveryPolicy: qualifiedPolicy, senderQualified: true });
+          return dmEngine.sendDm(tx, workspace.id, agent!.id, { to, text, attachments: normalizedAttachments, data, mode, reply_to_message_id: replyToMessageId, ...(owner_approval ? { owner_approval } : {}) }, { mailbox, address, workspaceDeliveryPolicy: qualifiedPolicy, senderQualified: true, afterAdmission: (...args) => { capturedAdmission = args; } });
         },
       }) : undefined;
       const idempotent = protectedResult ? { ...protectedResult, status: 201 } : await runIdempotent({
@@ -180,24 +203,7 @@ dmRoutes.post(
             ...(owner_approval ? { owner_approval } : {}),
           }, { mailbox, resolveWorkspaceDeliveryPolicy: () => resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace), idempotencyKey, address,
             hasWebhookSubscriptions,
-            afterAdmission: (data, event) => {
-              runInBackground(c, c.get('engine').realtime.publishToWorkspaceStream({
-                workspaceId: workspace.id, event: { ...event.payload, seq: event.seq },
-              }), 'publish admitted dm.received');
-              if (event.outboxId) {
-                runInBackground(c, c.get('engine').webhookQueue.send({
-                  type: 'dm.received', workspaceId: workspace.id,
-                  data: event.webhookData, outboxId: event.outboxId,
-                }), 'queue admitted dm.received');
-              }
-              if (data._delivery) runInBackground(c,
-                routeDeliveryOutcomes(c, [data._delivery], 'dm.received', event.data),
-                'route admitted dm delivery');
-              if (data._delivery_rejections.length) runInBackground(c,
-                notifyDeliveryRejections(c, agent!.id, data._delivery_rejections),
-                'notify admitted dm delivery rejection');
-              trackDmSent(data);
-            },
+            afterAdmission,
           });
         },
         afterOperation: async (data) => {
@@ -210,7 +216,8 @@ dmRoutes.post(
         },
       });
 
-      if (protectedResult && !protectedResult.replayed) await sendWebhookEvent(c, { type: 'dm.received', workspaceId: workspace.id, data: toDmReceivedEventData(protectedResult.data) }, protectedResult.data._delivery ? [protectedResult.data._delivery] : []);
+      if (protectedResult && !protectedResult.replayed && capturedAdmission) afterAdmission(...capturedAdmission);
+      if (protectedResult && !protectedResult.replayed && !protectedResult.data._notifications_durable) await sendWebhookEvent(c, { type: 'dm.received', workspaceId: workspace.id, data: toDmReceivedEventData(protectedResult.data) }, protectedResult.data._delivery ? [protectedResult.data._delivery] : []);
 
       const effectiveIdempotent = idempotent.data._idempotency_replayed && !idempotent.replayed
         ? { ...idempotent, replayed: true }

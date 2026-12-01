@@ -7,10 +7,14 @@ import type { EngineDb } from '../ports/database.js';
 import { hasTransactionCapability, runAtomic } from '../ports/database.js';
 import type { SenderIncarnationConfig, SenderEnrollmentResolution } from '../ports/senderIncarnation.js';
 import { senderEnrollmentResolutionSchema } from '../ports/senderIncarnation.js';
-import { agents, directDmIdempotency, dmConversations, dmParticipants, messages, senderChallenges, senderEnrollmentOperations, senderIncarnations } from '../db/tables.js';
+import { agents, directDmIdempotency, deliveries, dmConversations, dmParticipants, messages, pendingEvents, senderChallenges, senderEnrollmentOperations, senderIncarnations } from '../db/tables.js';
 import { codedError } from '../lib/httpError.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { generateId } from './snowflake.js';
+import { buildThreadReplyEventData } from './deliveryWire.js';
+import { buildWorkspaceEventWrite } from './workspaceEvents.js';
+import { seqLockedWrite } from './seqLock.js';
+import { transformForClient } from './wsTransform.js';
 import { canonicalJson } from './messageMetadata.js';
 import { senderBase64, senderEnrollmentTranscript, senderHeader, senderIntentSchema, senderIntentTranscript, senderIso, senderRequestId, senderTranslationSchema, senderTranslationTranscript, verifySenderSignature, verifySenderTranslation, type SenderEnrollment, type SenderEnrollmentProof, type SenderIntent } from './senderProtocol.js';
 
@@ -43,6 +47,10 @@ async function atomic<T>(db: EngineDb, fn: (tx: EngineDb) => Promise<T>): Promis
     return fn(joined);
   });
 }
+/** Serialize with shared-memory transactions so no accepted receipt or historical
+ * projection can escape a transaction that will subsequently roll back. */
+export async function committedSenderRead<T>(db: EngineDb, read: (tx: EngineDb) => Promise<T>): Promise<T> { return atomic(db, read); }
+
 /** A self-update locks the immutable actor on PG and takes SQLite's writer lock.
  * Every qualified enrollment, retirement and send uses the same lock. */
 async function lockActor(db: EngineDb, workspaceId: string, agentId: string): Promise<void> {
@@ -54,9 +62,11 @@ function epochPublic(epoch: Epoch) {
   return { id: epoch.id, issued_at: epoch.issuedAt.toISOString(), workspace_id: epoch.workspaceId, agent_id: epoch.agentId, approved_enrollment_ref: epoch.enrollmentRef, runtime_public_key: epoch.publicKey };
 }
 export async function senderEpoch(db: EngineDb, workspaceId: string, agentId: string, id: string): Promise<Epoch> {
-  const [epoch] = await db.select().from(senderIncarnations).where(and(eq(senderIncarnations.workspaceId, workspaceId), eq(senderIncarnations.agentId, agentId), eq(senderIncarnations.id, id)));
-  if (!epoch) throw invalid();
-  return epoch;
+  return committedSenderRead(db, async (tx) => {
+    const [epoch] = await tx.select().from(senderIncarnations).where(and(eq(senderIncarnations.workspaceId, workspaceId), eq(senderIncarnations.agentId, agentId), eq(senderIncarnations.id, id)));
+    if (!epoch) throw invalid();
+    return epoch;
+  });
 }
 async function resolution(config: SenderIncarnationConfig, input: SenderEnrollment, workspaceId: string, agentId: string, operation: 'enroll' | 'renew' | 'send', epochId: string | null): Promise<SenderEnrollmentResolution> {
   try {
@@ -75,17 +85,20 @@ export async function createSenderChallenge(db: EngineDb, config: SenderIncarnat
   const challengeId = `sc_${generateId()}`;
   const challenge = senderBase64(crypto.getRandomValues(new Uint8Array(32)));
   const expiresAt = new Date(Date.now() + 60000);
-  await db.insert(senderChallenges).values({ id: challengeId, workspaceId, agentId, fingerprint: await sha256Hex(canonicalJson(input)), challenge, expiresAt });
-  return { challenge_id: challengeId, challenge, expires_at: expiresAt.toISOString(), workspace_id: workspaceId, agent_id: agentId };
+  return atomic(db, async (tx) => {
+    await tx.insert(senderChallenges).values({ id: challengeId, workspaceId, agentId, fingerprint: await sha256Hex(canonicalJson(input)), challenge, expiresAt });
+    if (expiresAt.getTime() <= Date.now()) throw invalid();
+    return { challenge_id: challengeId, challenge, expires_at: expiresAt.toISOString(), workspace_id: workspaceId, agent_id: agentId };
+  });
 }
 export async function completeSenderEnrollment(db: EngineDb, cfg: SenderIncarnationConfig | undefined, workspaceId: string, agentId: string, input: SenderEnrollmentProof) {
   const config = configured(cfg);
   const { challenge_id, signature, ...fields } = input;
   const fingerprint = await sha256Hex(canonicalJson(fields));
   const id = `seo_${await sha256Hex(JSON.stringify([workspaceId, agentId, fields.enrollment_request_id]))}`;
-  const [challenge] = await db.select().from(senderChallenges).where(and(eq(senderChallenges.id, challenge_id), eq(senderChallenges.workspaceId, workspaceId), eq(senderChallenges.agentId, agentId)));
+  const [challenge] = await committedSenderRead(db, async (tx) => tx.select().from(senderChallenges).where(and(eq(senderChallenges.id, challenge_id), eq(senderChallenges.workspaceId, workspaceId), eq(senderChallenges.agentId, agentId))));
   if (!challenge || challenge.fingerprint !== fingerprint || !await verifySenderSignature(fields.runtime_public_key, signature, senderEnrollmentTranscript(fields, workspaceId, agentId, challenge_id, challenge.challenge))) throw invalid();
-  const [prior] = await db.select().from(senderEnrollmentOperations).where(eq(senderEnrollmentOperations.id, id));
+  const [prior] = await committedSenderRead(db, async (tx) => tx.select().from(senderEnrollmentOperations).where(eq(senderEnrollmentOperations.id, id)));
   if (prior) { if (prior.fingerprint !== fingerprint) throw conflict(); return prior.response; }
   if (challenge.consumedAt || challenge.expiresAt.getTime() <= Date.now()) throw invalid();
   const authority = fields.operation === 'retire' ? undefined : await resolution(config, fields, workspaceId, agentId, fields.operation, fields.expected_current_id);
@@ -121,14 +134,27 @@ export async function completeSenderEnrollment(db: EngineDb, cfg: SenderIncarnat
     return response;
   });
 }
+/** Read before JSON parsing: Fetch.text() can strip a UTF-8 BOM or replace
+ * malformed bytes, which would violate the signed exact-byte contract. */
+export async function qualifiedSenderBody(request: { arrayBuffer(): Promise<ArrayBuffer> }): Promise<string> {
+  try {
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) throw invalid();
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch { throw invalid(); }
+}
+
 export interface SenderSendInput<T extends Record<string, unknown>> {
   db: EngineDb; config?: SenderIncarnationConfig; legacyKv?: KeyValueStore; legacyScope?: string; workspaceId: string; agentId: string;
   path: string; rawBody: string; incarnation: string; proof: string; translation?: string; requestKey?: string;
   operation: (tx: EngineDb) => Promise<T>;
+  captureReplyEvent?: (event: { seq: number; payload: Record<string, unknown>; webhookData: Record<string, unknown>; outboxId: string }) => void;
 }
 export async function assertNoProtectedSenderClaim(db: EngineDb, workspaceId: string, agentId: string, requestKey?: string): Promise<void> {
   if (!requestKey) return;
-  const [row] = await db.select({ binding: directDmIdempotency.senderBinding }).from(directDmIdempotency).where(eq(directDmIdempotency.id, await senderRequestId(workspaceId, agentId, requestKey)));
+  const id = await senderRequestId(workspaceId, agentId, requestKey);
+  const read = async (tx: EngineDb) => tx.select({ binding: directDmIdempotency.senderBinding }).from(directDmIdempotency).where(eq(directDmIdempotency.id, id));
+  const [row] = hasTransactionCapability(db) ? await committedSenderRead(db, read) : await read(db);
   if (row?.binding) throw conflict();
 }
 export async function protectedSenderSend<T extends Record<string, unknown>>(input: SenderSendInput<T>): Promise<{ data: T; replayed: boolean }> {
@@ -158,16 +184,12 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
   async function replay(db: EngineDb): Promise<{ data: T; replayed: boolean } | undefined> {
     const [prior] = await db.select().from(directDmIdempotency).where(eq(directDmIdempotency.id, claimId));
     if (!prior) return;
-    // The in-memory adapter shares its connection with concurrent readers.
-    // A same-operation placeholder is uncommitted, not a legacy collision;
-    // acquire the actor transaction lock below and reread the committed winner.
-    if (!prior.senderBinding && prior.messageId === '' && prior.fingerprint === fingerprint) return;
     if (!prior.senderBinding || prior.fingerprint !== fingerprint) throw conflict();
     const [original] = await db.select({ id: messages.id }).from(messages).where(and(eq(messages.id, prior.messageId), eq(messages.workspaceId, input.workspaceId), eq(messages.agentId, input.agentId)));
     if (!original) throw codedError('Original accepted message is unavailable', 'sender_original_unavailable', 410);
     return { data: prior.response as T, replayed: true };
   }
-  const prior = await replay(input.db);
+  const prior = await committedSenderRead(input.db, replay);
   if (prior) return prior;
   if (input.legacyKv && input.legacyScope) {
     let legacy: unknown;
@@ -191,12 +213,24 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
       const [message] = await tx.select().from(messages).where(and(eq(messages.id, result.id), eq(messages.workspaceId, input.workspaceId), eq(messages.agentId, input.agentId)));
       if (!message) throw unavailable();
       const [conversation] = await tx.select().from(dmConversations).where(eq(dmConversations.channelId, message.channelId));
-      if (!conversation) throw invalid(); // v3 qualifies DMs and DM replies only.
+      if (!conversation || conversation.dmType !== '1:1') throw invalid(); // OP intake is local one-to-one DM only.
       if (targetKind === 'parent' && (input.path !== `/v1/messages/${targetId}/replies` || message.replyToMessageId !== targetId)) throw invalid();
       if (targetKind === 'agent') {
         if (input.path !== '/v1/dm') throw invalid();
         const participants = await tx.select({ id: dmParticipants.agentId }).from(dmParticipants).where(eq(dmParticipants.conversationId, conversation.id));
         if (!participants.some((p) => p.id === targetId) || (targetId === input.agentId && participants.some((p) => p.id !== input.agentId))) throw invalid();
+      }
+      if (input.path !== '/v1/dm') {
+        const eventData = buildThreadReplyEventData(result, { channelName: typeof result.channel_name === 'string' ? result.channel_name : '', fromName: typeof result.agent_name === 'string' ? result.agent_name : 'unknown' });
+        const recipients = await tx.select({ agent_id: deliveries.agentId, agent_name: agents.name, delivery_id: deliveries.id, seq: deliveries.seq }).from(deliveries).innerJoin(agents, eq(agents.id, deliveries.agentId)).where(and(eq(deliveries.workspaceId, input.workspaceId), eq(deliveries.messageId, message.id)));
+        const webhookData = { ...eventData, recipients };
+        const payload = transformForClient({ type: 'thread.reply', workspace_id: input.workspaceId, data: eventData, timestamp: message.createdAt.toISOString() });
+        await tx.insert(pendingEvents).values({ id: message.id, workspaceId: input.workspaceId, eventType: 'thread.reply', payload: webhookData, maxAttempts: 32 });
+        const event = await seqLockedWrite(tx, { kind: 'workspace_event', workspaceId: input.workspaceId }, buildWorkspaceEventWrite(tx, input.workspaceId, { type: 'thread.reply', payload }));
+        const [row] = event as { seq: number }[];
+        if (!row) throw unavailable();
+        Object.assign(result, { _notifications_durable: true });
+        input.captureReplyEvent?.({ seq: row.seq, payload, webhookData, outboxId: message.id }); // capture only; transport waits for COMMIT.
       }
       const binding = { v: 3, workspace_id: input.workspaceId, agent_id: input.agentId, message_id: message.id, registration_epoch: epoch.id, approved_enrollment_ref: epoch.enrollmentRef, logical_runtime_id: epoch.logicalRuntimeId, accepted_at: message.createdAt.toISOString(), original_proof_sha256: originalFingerprint, accepted_request_sha256: bodyHash, accepted_text_sha256: await sha256Hex(message.body), enrollment_revision: authority.revision, observed_at: authority.observed_at, valid_until: authority.valid_until, proof_mode: input.translation ? 'gate' : 'direct' };
       await tx.update(directDmIdempotency).set({ messageId: message.id, response: result, senderBinding: binding }).where(eq(directDmIdempotency.id, claimId));
@@ -205,17 +239,19 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
       return { data: result, replayed: false };
     });
   } catch (error) {
-    const winner = await replay(input.db); if (winner) return winner;
+    const winner = await committedSenderRead(input.db, replay); if (winner) return winner;
     throw error;
   }
 }
 export async function senderOutcome(db: EngineDb, workspaceId: string, agentId: string, key: string, epochId: string, originalHash: string) {
-  const [row] = await db.select().from(directDmIdempotency).where(and(eq(directDmIdempotency.id, await senderRequestId(workspaceId, agentId, key)), eq(directDmIdempotency.workspaceId, workspaceId)));
-  if (!row) return { status: 'missing' };
-  if (!row.senderBinding || row.senderBinding.registration_epoch !== epochId || row.senderBinding.original_proof_sha256 !== originalHash) throw conflict();
-  const [message] = await db.select({ id: messages.id }).from(messages).where(and(eq(messages.workspaceId, workspaceId), eq(messages.agentId, agentId), eq(messages.id, row.messageId)));
-  if (!message) throw codedError('Original accepted message is unavailable', 'sender_original_unavailable', 410);
-  return { status: 'accepted', message_id: message.id, outcome: stripDeliveryInternals(row.response) };
+  return committedSenderRead(db, async (tx) => {
+    const [row] = await tx.select().from(directDmIdempotency).where(and(eq(directDmIdempotency.id, await senderRequestId(workspaceId, agentId, key)), eq(directDmIdempotency.workspaceId, workspaceId)));
+    if (!row) return { status: 'missing' };
+    if (!row.senderBinding || row.senderBinding.registration_epoch !== epochId || row.senderBinding.original_proof_sha256 !== originalHash) throw conflict();
+    const [message] = await tx.select({ id: messages.id }).from(messages).where(and(eq(messages.workspaceId, workspaceId), eq(messages.agentId, agentId), eq(messages.id, row.messageId)));
+    if (!message) throw codedError('Original accepted message is unavailable', 'sender_original_unavailable', 410);
+    return { status: 'accepted', message_id: message.id, outcome: stripDeliveryInternals(row.response) };
+  });
 }
 /** Unqualified keyed DM replies contend in the SAME durable actor/key namespace.
  * On adapters unable to qualify writes, retain the old route behavior after the

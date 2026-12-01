@@ -3,8 +3,9 @@ import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { createWorkspace, makeNodeStack, registerAgent, type TestStack } from './harness.js';
-import { agents, directDmIdempotency, messages, senderIncarnations } from '../../db/tables.js';
+import { agents, directDmIdempotency, messages, pendingEvents, senderIncarnations, workspaceEvents } from '../../db/tables.js';
 import { cleanupDirectDmIdempotency } from '../../engine/a2aEgress.js';
+import type { EngineDb, TransactionCapability } from '../../ports/database.js';
 import type { SenderEnrollmentQuery, SenderIncarnationConfig } from '../../ports/senderIncarnation.js';
 const vector = JSON.parse(readFileSync(new URL('../fixtures/op-sender-v3.json', import.meta.url), 'utf8'));
 const privateKey = createPrivateKey({ key: Buffer.from(vector.test_private_key_pkcs8, 'base64url'), type: 'pkcs8', format: 'der' });
@@ -145,6 +146,7 @@ describe('qualified OP sender admission', () => {
     const epoch = (await enroll()).json.data.sender_incarnation.id;
     const body = JSON.stringify({ to: 'bob', text: 'legacy operation' });
     expect((await request('/v1/dm', alice.token, body, { 'Relay-Sender-Incarnation': '' })).response.status).toBe(403);
+    expect((await request('/v1/dm', alice.token, '\uFEFF' + body, proofHeaders(epoch, body, 'bom-operation').headers)).response.status).toBe(403);
     const legacy = await request('/v1/dm', alice.token, body, { 'Idempotency-Key': 'legacy-key' });
     expect(legacy.response.status).toBe(201);
     expect((await request('/v1/dm', alice.token, body, proofHeaders(epoch, body, 'legacy-key').headers)).response.status).toBe(409);
@@ -168,6 +170,68 @@ describe('qualified OP sender admission', () => {
     await expect(stack.runtime.deps.db.update(directDmIdempotency).set({ fingerprint: 'changed' })).rejects.toThrow();
     await enroll('retire', epoch);
     await expect(stack.runtime.deps.db.update(senderIncarnations).set({ retiredAt: null }).where(eq(senderIncarnations.id, epoch))).rejects.toThrow();
+  });
+  it.each(['dm', 'reply'])('never exposes an uncommitted %s binding or durable effects before rollback', async (kind) => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const reader = await observer();
+    const parent = kind === 'reply' ? await request('/v1/dm', bob.token, { to: 'alice', text: 'committed reply parent' }) : undefined;
+    await stack.settle();
+    const path = parent ? `/v1/messages/${parent.json.data.id}/replies` : '/v1/dm';
+    const body = JSON.stringify({ ...(parent ? {} : { to: 'bob' }), text: 'must roll back with its durable effects' });
+    const frozen = proofHeaders(epoch, body, 'rollback-operation', path);
+    const baselineMessages = (await stack.runtime.deps.db.select().from(messages)).length;
+    const baselineEvents = (await stack.runtime.deps.db.select().from(workspaceEvents)).length;
+    const baselinePending = (await stack.runtime.deps.db.select().from(pendingEvents)).length;
+    let reached!: () => void, release!: () => void;
+    const afterBinding = new Promise<void>((resolve) => { reached = resolve; });
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const db = stack.runtime.deps.db as EngineDb & TransactionCapability;
+    const original = db.withTransaction.bind(db);
+    let paused = false;
+    const gatedStatement = (builder: any): any => new Proxy(builder, { get(target, property) {
+      if (property === 'then') return (resolve: any, reject: any) => Promise.resolve(target).then(async (result) => {
+        if (!paused) { paused = true; reached(); await held; throw new Error('forced rollback before commit'); }
+        return result;
+      }).then(resolve, reject);
+      const value = Reflect.get(target, property, target);
+      return typeof value === 'function' ? (...args: unknown[]) => { const next = value.apply(target, args); return next && typeof next === 'object' ? gatedStatement(next) : next; } : value;
+    } });
+    db.withTransaction = ((callback: any) => original(async (tx) => callback(new Proxy(tx, { get(target, property) {
+      if (property === 'update') return (table: unknown) => {
+        const builder = target.update(table as any);
+        if (table !== directDmIdempotency) return builder;
+        return new Proxy(builder, { get(stage, key) {
+          if (key === 'set') return (values: any) => values.senderBinding ? gatedStatement(stage.set(values)) : stage.set(values);
+          const value = Reflect.get(stage, key, stage); return typeof value === 'function' ? value.bind(stage) : value;
+        } });
+      };
+      const value = Reflect.get(target, property, target); return typeof value === 'function' ? value.bind(target) : value;
+    } })))) as TransactionCapability['withTransaction'];
+    try {
+      const first = request(path, alice.token, body, frozen.headers);
+      await Promise.race([afterBinding, new Promise((_, reject) => setTimeout(() => reject(new Error('binding barrier not reached')), 2000))]);
+      // Raw test instrumentation can see the shared connection's pending rows.
+      // Qualified public reads must wait for COMMIT/ROLLBACK instead.
+      const [ghost] = await db.select().from(directDmIdempotency);
+      expect(ghost?.senderBinding).toBeTruthy();
+      expect(await db.select().from(workspaceEvents)).toHaveLength(baselineEvents + 1);
+      expect(await db.select().from(pendingEvents)).toHaveLength(baselinePending + 1);
+      let settled = 0;
+      const replay = request(path, alice.token, body, frozen.headers).finally(() => { settled++; });
+      const outcome = request('/v1/agent/sender-incarnation/outcome', alice.token, { request_key: 'rollback-operation', incarnation_id: epoch, original_proof_sha256: frozen.originalHash }).finally(() => { settled++; });
+      const projection = request(`/v1/messages/${ghost!.messageId}/sender-incarnation`, reader).finally(() => { settled++; });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(settled).toBe(0);
+      controlDown = true; release();
+      expect((await first).response.status).toBeGreaterThanOrEqual(400);
+      expect((await replay).response.status).toBe(503);
+      expect((await outcome).json.data).toEqual({ status: 'missing' });
+      expect((await projection).response.status).toBe(404);
+      expect(await db.select().from(messages)).toHaveLength(baselineMessages);
+      expect(await db.select().from(directDmIdempotency)).toHaveLength(0);
+      expect(await db.select().from(workspaceEvents)).toHaveLength(baselineEvents);
+      expect(await db.select().from(pendingEvents)).toHaveLength(baselinePending);
+    } finally { release(); db.withTransaction = original; }
   });
   it('denies missing authority and distinguishes unknown legacy without liveness writes', async () => {
     controlDown = true;

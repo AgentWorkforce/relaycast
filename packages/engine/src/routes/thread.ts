@@ -1,3 +1,4 @@
+import { captureSenderBody } from '../middleware/senderBody.js';
 import { assertNoProtectedSenderClaim, protectedSenderSend, unqualifiedSenderReply } from '../engine/senderIncarnation.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -40,12 +41,14 @@ threadRoutes.post(
   requireAuth,
   hideDmMessageFromOutsiders,
   rateLimit,
+  captureSenderBody,
   admitMessage,
   async (c) => {
     try {
       const db = c.get('db');
       const workspace = c.get('workspace');
       const agent = c.get('agent');
+      const signedRawBody = c.get('senderRawBody');
       const parsed = await parseJsonBody(c, postReplySchema, 'invalid reply body');
       if (!parsed.ok) {
         return parsed.response;
@@ -77,9 +80,11 @@ threadRoutes.post(
         fromName: agent?.name ?? 'unknown',
       });
 
+      let capturedReplyEvent: { seq: number; payload: Record<string, unknown>; webhookData: Record<string, unknown>; outboxId: string } | undefined;
       const protectedResult = qualified ? await protectedSenderSend({
         db, config: c.get('engine').config.senderIncarnations, legacyKv: c.get('engine').kv, legacyScope: `thread-reply:${parentId}`, workspaceId: workspace.id, agentId,
-        path: c.req.path, rawBody, incarnation: incarnation!, proof: runtimeProof!, translation, requestKey: idempotencyKey,
+        captureReplyEvent: (event) => { capturedReplyEvent = event; },
+        path: c.req.path, rawBody: signedRawBody!, incarnation: incarnation!, proof: runtimeProof!, translation, requestKey: idempotencyKey,
         operation: (tx) => { assertMessageAdmitted(c); return threadEngine.postReply(tx, workspace.id, parentId, agentId, { text, blocks, data }, { mailbox, workspaceDeliveryPolicy }); },
       }) : undefined;
       const idempotent = protectedResult ? { ...protectedResult, status: 201 } : await runIdempotent({
@@ -110,7 +115,13 @@ threadRoutes.post(
         },
       });
 
-      if (protectedResult && !protectedResult.replayed) await sendWebhookEvent(c, { type: 'thread.reply', workspaceId: workspace.id, data: toThreadReplyEventData(protectedResult.data) }, protectedResult.data._deliveries);
+      const notificationsDurable = Boolean((idempotent.data as { _notifications_durable?: boolean })._notifications_durable);
+      if (protectedResult && !protectedResult.replayed && capturedReplyEvent) {
+        const event = capturedReplyEvent;
+        runInBackground(c, c.get('engine').realtime.publishToWorkspaceStream({ workspaceId: workspace.id, event: { ...event.payload, seq: event.seq } }), 'publish committed qualified reply');
+        runInBackground(c, c.get('engine').webhookQueue.send({ type: 'thread.reply', workspaceId: workspace.id, data: event.webhookData, outboxId: event.outboxId }), 'queue committed qualified reply');
+      }
+      if (protectedResult && !protectedResult.replayed && !notificationsDurable) await sendWebhookEvent(c, { type: 'thread.reply', workspaceId: workspace.id, data: toThreadReplyEventData(protectedResult.data) }, protectedResult.data._deliveries);
 
       if (!idempotent.replayed) {
         const {
@@ -123,7 +134,7 @@ threadRoutes.post(
           _delivery_rejections?: Parameters<typeof notifyDeliveryRejections>[2];
         };
         const eventData = toThreadReplyEventData(idempotent.data);
-        if (publicReplyData.channel_id) {
+        if (publicReplyData.channel_id && !notificationsDurable) {
           runInBackground(
             c,
             publishWorkspaceEvent(c, 'thread.reply', eventData, publicReplyData.channel_id),

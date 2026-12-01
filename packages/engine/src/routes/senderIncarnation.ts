@@ -8,7 +8,7 @@ import { jsonError, jsonNotFound, jsonOk, parseJsonBody } from '../lib/httpRespo
 import { errorResponse } from '../lib/httpError.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { agents, directDmIdempotency, messages } from '../db/tables.js';
-import { completeSenderEnrollment, createSenderChallenge, senderEpoch, senderOutcome } from '../engine/senderIncarnation.js';
+import { committedSenderRead, completeSenderEnrollment, createSenderChallenge, senderEpoch, senderOutcome } from '../engine/senderIncarnation.js';
 import { senderEnrollmentProofSchema, senderEnrollmentSchema, senderHash, senderId } from '../engine/senderProtocol.js';
 import { getMessageObserverResource, observerAllowsMessageResource } from '../engine/observerToken.js';
 
@@ -45,7 +45,8 @@ senderIncarnationRoutes.get('/messages/:id/sender-incarnation', requireWorkspace
     // Workspace administrators do not implicitly gain this purpose-specific read.
     const observer = c.get('observerToken');
     if (!observer) return jsonError(c, 'forbidden', 'Purpose-scoped observer required', 403);
-    const db = c.get('db'), workspaceId = c.get('workspace').id, id = c.req.param('id');
+    return await committedSenderRead(c.get('db'), async (db) => {
+    const workspaceId = c.get('workspace').id, id = c.req.param('id');
     const resource = await getMessageObserverResource(db, workspaceId, id);
     if (!resource || !resource.conversation_id || !observerAllowsMessageResource(observer, resource)) return jsonNotFound(c, 'message_not_found', 'Message not found');
     const [claim] = await db.select().from(directDmIdempotency).where(and(eq(directDmIdempotency.workspaceId, workspaceId), eq(directDmIdempotency.messageId, id), isNotNull(directDmIdempotency.senderBinding)));
@@ -64,6 +65,7 @@ senderIncarnationRoutes.get('/messages/:id/sender-incarnation', requireWorkspace
       accepted_at: binding.accepted_at, original_proof_sha256: binding.original_proof_sha256, accepted_request_sha256: binding.accepted_request_sha256,
       content: { accepted_text_sha256: binding.accepted_text_sha256, current_text_sha256: currentTextHash, unchanged: binding.accepted_text_sha256 === currentTextHash && binding.agent_id === resource.agent_id && binding.workspace_id === workspaceId },
       current: { local_observed_at: localObservedAt, local_epoch_active: !epoch.retiredAt && Boolean(actor && actor.status !== 'released'), retired_at: epoch.retiredAt?.toISOString() ?? null, enrollment_revision: epoch.enrollmentRevision, observed_at: epoch.observedAt.toISOString(), valid_until: epoch.validUntil.toISOString() },
+    });
     });
   } catch (error) { return errorResponse(c, error); }
 });

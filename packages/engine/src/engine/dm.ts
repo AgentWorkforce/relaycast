@@ -801,7 +801,7 @@ export async function sendDm(
     type: 'dm.received', workspace_id: workspaceId, data: eventData, timestamp: createdAt.toISOString(),
   });
   const directClaimId = directRequestId;
-  const notificationsDurable = Boolean(egressId || options.receivedA2aAgentId || inboundId || directClaimId);
+  const notificationsDurable = Boolean(options.senderQualified || egressId || options.receivedA2aAgentId || inboundId || directClaimId);
   // Webhook payload only. The subscription pre-filter sees the intended
   // recipient; the stored and delivered copies carry what the committed
   // delivery row says (none for a self-DM or a mailbox rejection).
