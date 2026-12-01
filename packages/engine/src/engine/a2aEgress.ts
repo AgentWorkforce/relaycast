@@ -148,6 +148,7 @@ export async function cleanupDirectDmIdempotency(
     .where(and(isNull(directDmIdempotency.senderBinding), lte(directDmIdempotency.createdAt, new Date(now.getTime() - A2A_EGRESS_RETRY_WINDOW_MS))))
     .orderBy(asc(directDmIdempotency.createdAt), asc(directDmIdempotency.id))
     .limit(directClaimBatchLimit(limit));
+  // Recheck eligibility after lock waits: a selected row may have been bound or recreated.
   const deleted = await db.delete(directDmIdempotency)
     .where(and(inArray(directDmIdempotency.id, expired), isNull(directDmIdempotency.senderBinding), lte(directDmIdempotency.createdAt, new Date(now.getTime() - A2A_EGRESS_RETRY_WINDOW_MS))))
     .returning({ id: directDmIdempotency.id });

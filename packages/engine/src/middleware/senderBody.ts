@@ -9,7 +9,8 @@ export function senderQualification(request: { header(name: string): string | un
   const proof = request.header('Relay-Sender-Proof');
   const translation = request.header('Relay-Sender-Translation');
   const qualified = incarnation !== undefined || proof !== undefined || translation !== undefined;
-  if (qualified && (!incarnation || !proof || translation === '')) throw codedError('Incomplete sender proof', 'sender_incarnation_invalid', 403);
+  if (qualified && (!incarnation || !proof)) throw codedError('Incomplete sender proof', 'sender_incarnation_invalid', 403);
+  if (translation === '') throw codedError('Empty sender translation', 'sender_incarnation_invalid', 403);
   if (qualified && (request.url.includes('?') || request.url.includes('#'))) throw codedError('Qualified send cannot include a query string or fragment', 'sender_incarnation_invalid', 403);
   return { incarnation, proof, translation, qualified };
 }

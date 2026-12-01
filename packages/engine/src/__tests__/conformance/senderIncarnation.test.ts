@@ -197,7 +197,9 @@ describe('qualified OP sender admission', () => {
     const epoch = (await enroll()).json.data.sender_incarnation.id;
     const raw = JSON.stringify({ to: 'bob', text: 'strict qualification' });
     const valid = proofHeaders(epoch, raw);
-    expect((await request('/v1/dm', alice.token, raw, { ...valid.headers, 'Relay-Sender-Translation': '' })).response.status).toBe(403);
+    const emptyTranslation = await request('/v1/dm', alice.token, raw, { ...valid.headers, 'Relay-Sender-Translation': '' });
+    expect(emptyTranslation.response.status).toBe(403);
+    expect(emptyTranslation.json.error).toMatchObject({ code: 'sender_incarnation_invalid', message: 'Empty sender translation' });
     expect((await request('/v1/dm?', alice.token, raw, valid.headers)).response.status).toBe(403);
     const body = JSON.stringify({ to: 'bob', text: 'legacy operation' });
     expect((await request('/v1/dm', alice.token, body, { 'Relay-Sender-Incarnation': '' })).response.status).toBe(403);

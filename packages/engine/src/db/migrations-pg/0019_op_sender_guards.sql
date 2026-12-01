@@ -31,7 +31,7 @@ FOR EACH ROW EXECUTE FUNCTION "public"."sender_binding_immutable"();
 CREATE FUNCTION "public"."agents_retire_sender_epoch"() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
- UPDATE "public"."sender_incarnations" SET retired_at = GREATEST(floor(extract(epoch FROM clock_timestamp())), issued_at), fence = fence + 1
+ UPDATE "public"."sender_incarnations" SET retired_at = GREATEST(floor(extract(epoch FROM statement_timestamp())), issued_at), fence = fence + 1
  WHERE workspace_id = NEW.workspace_id AND agent_id = NEW.id AND retired_at IS NULL;
  RETURN NEW;
 END;
@@ -45,7 +45,7 @@ EXECUTE FUNCTION "public"."agents_retire_sender_epoch"();
 CREATE FUNCTION "public"."agents_delete_retire_sender_epoch"() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
- UPDATE "public"."sender_incarnations" SET retired_at = GREATEST(floor(extract(epoch FROM clock_timestamp())), issued_at), fence = fence + 1
+ UPDATE "public"."sender_incarnations" SET retired_at = GREATEST(floor(extract(epoch FROM statement_timestamp())), issued_at), fence = fence + 1
  WHERE workspace_id = OLD.workspace_id AND agent_id = OLD.id AND retired_at IS NULL;
  RETURN OLD;
 END;
