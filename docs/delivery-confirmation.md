@@ -160,6 +160,9 @@ for it completed — not when it was dispatched.
 
 ### Per-delivery reports; a cumulative watermark only for older engines
 
+The SDK's first-arrival rule, minimum state and reconnect assumptions are
+derived in [the cumulative acknowledgement specification](design/cumulative-acknowledgements.md).
+
 Acceptance and consumption are reported **per delivery**. Both frames take
 either a cumulative `up_to_seq` or a single `delivery_id`:
 

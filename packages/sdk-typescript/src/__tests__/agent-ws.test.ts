@@ -844,6 +844,53 @@ describe('AgentClient WebSocket integration', () => {
     await settleDeliveries();
   });
 
+  it('withholds an id-less fallback ack behind the first arrival even on an ID-capable connection', async () => {
+    const agent = createAgent();
+    agent.on.dmReceived((event) => {
+      if (event.message.id === 'm_1') throw new Error('handler failed');
+    });
+    agent.connect();
+    const ws = await nextSocket();
+    await openRegistered(ws, ['delivery.ack.delivery_id']);
+    ws.simulateMessage(deliverFrame(1));
+    // The fleet schema requires an id, but the SDK has historically tolerated
+    // its absence. Starting the cumulative tracker here would ack the failed 1.
+    ws.simulateMessage({ ...deliverFrame(2), delivery_id: undefined });
+    await settleDeliveries();
+    expect(sentFrames(ws, 'delivery.ack')).toEqual([]);
+    ws.simulateMessage(deliverFrame(3));
+    await settleDeliveries();
+    expect(sentFrames(ws, 'delivery.ack')).toEqual([ack('worker', { delivery_id: 'del_3' })]);
+  });
+
+  it('drops an acceptance whose persistence hook finishes on the next connection', async () => {
+    let stored!: () => void;
+    const writing = new Promise<void>((resolve) => { stored = resolve; });
+    const persist = vi.fn().mockReturnValueOnce(writing);
+    const agent = createAgent({ ws: { autoAcceptDeliveries: true, acceptDelivery: persist } });
+    agent.connect();
+    const ws = await nextSocket();
+    const capabilities = ['delivery.accepted', 'delivery.ack.delivery_id'];
+    await openRegistered(ws, capabilities);
+    ws.simulateMessage(deliverFrame(1));
+    await settleDeliveries();
+    expect(persist).toHaveBeenCalledTimes(1);
+    ws.simulateClose();
+    await vi.advanceTimersByTimeAsync(1000);
+    const reopened = await nextSocket(1);
+    await openRegistered(reopened, capabilities);
+
+    stored();
+    await settleDeliveries();
+    expect(sentFrames(ws, 'delivery.accepted')).toEqual([]);
+    expect(sentFrames(reopened, 'delivery.accepted')).toEqual([]);
+    expect(sentFrames(reopened, 'delivery.ack')).toEqual([]);
+    reopened.simulateMessage(deliverFrame(1));
+    await settleDeliveries();
+    expect(sentFrames(reopened, 'delivery.accepted')).toEqual([accepted('worker', { delivery_id: 'del_1' })]);
+    expect(sentFrames(reopened, 'delivery.ack')).toEqual([ack('worker', { delivery_id: 'del_1' })]);
+  });
+
   it('drops confirmations from the previous connection after a reconnect instead of applying them to the new watermark', async () => {
     const calls: string[] = [];
     let release!: () => void;

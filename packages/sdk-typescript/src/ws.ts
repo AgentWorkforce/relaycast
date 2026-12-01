@@ -19,6 +19,7 @@ import {
 } from './origin.js';
 import { camelizeKeys, decamelizeKey } from './casing.js';
 import { stableRelaycastEventId } from './event-id.js';
+import { SeqWatermark } from './seq-watermark.js';
 import {
   PROVIDER_INSTANCE_CONFLICT_CLOSE_CODE,
   PROVIDER_INSTANCE_CONFLICT_CODE,
@@ -163,40 +164,6 @@ export interface AcceptedDelivery {
 }
 
 /**
- * A contiguous success watermark over a connection's `seq` stream, for the
- * cumulative `up_to_seq` form that older engines require. The first seq that
- * arrives anchors it just below; a success extends it only while every lower
- * seq since the anchor succeeded, so a cumulative `up_to_seq` is never
- * claimed across a failed (unpersisted / unconsumed) row. Out-of-order
- * successes are held and folded in once the gap closes. The anchor is not a
- * server cursor (this transport has no cursor handshake), so rows below the
- * first seq seen are outside what it can vouch for; that is why an engine
- * that accepts the per-delivery form is sent that form instead.
- */
-class SeqWatermark {
-  private high: number | null = null;
-  private readonly held = new Set<number>();
-
-  /** A seq arrived (whatever becomes of it): anchors the watermark on the first one. */
-  arrive(seq: number): void {
-    if (this.high === null) this.high = seq - 1;
-  }
-
-  /** Record a success; the new contiguous watermark when it moved, else `null` (a lower seq is still open). */
-  record(seq: number): number | null {
-    this.arrive(seq);
-    if (seq <= this.high!) return null;
-    this.held.add(seq);
-    if (seq !== this.high! + 1) return null;
-    while (this.held.has(this.high! + 1)) {
-      this.high! += 1;
-      this.held.delete(this.high!);
-    }
-    return this.high;
-  }
-}
-
-/**
  * Steps run one after another in push order. An idle queue starts a step
  * synchronously (so handlers see a delivery at once); a step that fails is
  * reported and never stalls the next one.
@@ -246,10 +213,9 @@ export class WsClient {
    */
   private dispatchQueues = new Map<string, SerialQueue>();
   /**
-   * Contiguous watermarks for `delivery.accepted` and `delivery.ack`, one per
-   * agent (the engine numbers `seq` per agent row) and per connection.
+   * Cumulative after-handlers acks, anchored on arrival for each agent on
+   * this connection. An acceptance always names its persisted delivery.
    */
-  private acceptWatermarks = new Map<string, SeqWatermark>();
   private ackWatermarks = new Map<string, SeqWatermark>();
   /**
    * Bumped on every socket open. A `deliver` frame is fenced to the generation
@@ -516,7 +482,6 @@ export class WsClient {
     // A new connection replays from the server's cursor: watermarks restart,
     // and deliveries still in flight from the previous one may not confirm.
     this.connectionGeneration += 1;
-    this.acceptWatermarks.clear();
     this.ackWatermarks.clear();
 
     if (this.nodeRegistration) {
@@ -826,9 +791,11 @@ export class WsClient {
         this.dispatchBestEffort(parsed);
         return true;
       }
-      if (typeof parsed.seq === 'number' && Number.isFinite(parsed.seq) && typeof parsed.agent === 'string') {
-        this.watermarkFor(this.acceptWatermarks, parsed.agent).arrive(parsed.seq);
-        this.watermarkFor(this.ackWatermarks, parsed.agent).arrive(parsed.seq);
+      if (
+        this.autoAckDeliveries && this.ackMode === 'after-handlers' &&
+        typeof parsed.seq === 'number' && Number.isFinite(parsed.seq) && typeof parsed.agent === 'string'
+      ) {
+        this.ackWatermarkFor(parsed.agent, parsed.seq);
       }
       this.queueDeliver(parsed);
       return true;
@@ -969,8 +936,11 @@ export class WsClient {
       }
       // Only the wire frame is gated on the capability: an older engine would
       // reject it (`invalid_message`), while the row above is stored either way.
-      if (this.engineCapabilities.has('delivery.accepted')) {
-        this.sendConfirmation('delivery.accepted', this.acceptWatermarks, generation, agent, deliveryId, seq);
+      if (
+        this.engineCapabilities.has('delivery.accepted') &&
+        this.canConfirm('delivery.accepted', generation, deliveryId, seq)
+      ) {
+        this.sendJson({ v: 1, type: 'delivery.accepted', agent, delivery_id: deliveryId });
       }
     }
 
@@ -1013,7 +983,7 @@ export class WsClient {
       this.warn('delivery handler failed; delivery left unconsumed for re-delivery', { deliveryId, seq, error: err });
       return;
     }
-    this.sendConfirmation('delivery.ack', this.ackWatermarks, generation, agent, deliveryId, seq);
+    this.sendAck(generation, agent, deliveryId, seq);
   }
 
   /** Hand a `deliver` frame's event to handlers; resolves once they all completed. */
@@ -1024,20 +994,29 @@ export class WsClient {
     return this.emitServerLikeEvent(payload.type, data, recipient);
   }
 
-  private watermarkFor(watermarks: Map<string, SeqWatermark>, agent: string): SeqWatermark {
-    let watermark = watermarks.get(agent);
+  private ackWatermarkFor(agent: string, seq: number): SeqWatermark {
+    let watermark = this.ackWatermarks.get(agent);
     if (watermark === undefined) {
-      watermark = new SeqWatermark();
-      watermarks.set(agent, watermark);
+      watermark = new SeqWatermark(seq);
+      this.ackWatermarks.set(agent, watermark);
     }
     return watermark;
   }
 
+  private canConfirm(
+    type: 'delivery.accepted' | 'delivery.ack',
+    generation: number,
+    deliveryId: string | null,
+    seq: number,
+  ): boolean {
+    if (generation === this.connectionGeneration) return true;
+    this.warn(`${type} dropped: delivery belongs to a previous connection and is replayed on this one`, { deliveryId, seq });
+    return false;
+  }
+
   /**
-   * Report one success on the wire. Per delivery (`delivery_id`) whenever the
-   * engine accepts that form (`delivery.accepted` is sent only to an engine
-   * that listed it; `delivery.ack` by id needs `delivery.ack.delivery_id`):
-   * it settles exactly the row this client handled. A cumulative `up_to_seq`
+   * Ack the handled row by ID when the engine lists `delivery.ack.delivery_id`
+   * and the frame carries an ID. A cumulative `up_to_seq`
    * would also settle every lower unsettled row on the engine, and this
    * transport cannot vouch for rows below the first seq it saw on a
    * connection: a live frame can reach a fresh socket before the reconnect
@@ -1050,28 +1029,22 @@ export class WsClient {
    * unacked rows are replayed on this one, and confirming a stale row here
    * (even by `delivery_id`) could race this connection's own dispatch of it.
    */
-  private sendConfirmation(
-    type: 'delivery.accepted' | 'delivery.ack',
-    watermarks: Map<string, SeqWatermark>,
+  private sendAck(
     generation: number,
     agent: string,
     deliveryId: string | null,
     seq: number,
   ): void {
-    if (generation !== this.connectionGeneration) {
-      this.warn(`${type} dropped: delivery belongs to a previous connection and is replayed on this one`, { deliveryId, seq });
+    if (!this.canConfirm('delivery.ack', generation, deliveryId, seq)) return;
+    if (this.engineCapabilities.has('delivery.ack.delivery_id') && deliveryId !== null) {
+      this.sendJson({ v: 1, type: 'delivery.ack', agent, delivery_id: deliveryId });
       return;
     }
-    const byId = type === 'delivery.accepted' || this.engineCapabilities.has('delivery.ack.delivery_id');
-    if (byId && deliveryId !== null) {
-      this.sendJson({ v: 1, type, agent, delivery_id: deliveryId });
-      return;
-    }
-    const upTo = this.watermarkFor(watermarks, agent).record(seq);
+    const upTo = this.ackWatermarkFor(agent, seq).record(seq);
     if (upTo !== null) {
-      this.sendJson({ v: 1, type, agent, up_to_seq: upTo });
+      this.sendJson({ v: 1, type: 'delivery.ack', agent, up_to_seq: upTo });
     } else {
-      this.warn(`${type} withheld: the engine accepts only the cumulative form and a lower seq on this connection is unconsumed; the row stays unacked until the gap below it closes or it is replayed`, { deliveryId, seq });
+      this.warn('delivery.ack withheld: the engine accepts only the cumulative form and a lower seq on this connection is unconsumed; the row stays unacked until the gap below it closes or it is replayed', { deliveryId, seq });
     }
   }
 
