@@ -53,3 +53,15 @@ $$;
 --> statement-breakpoint
 CREATE TRIGGER "agents_delete_retire_sender_epoch" AFTER DELETE ON "public"."agents"
 FOR EACH ROW EXECUTE FUNCTION "public"."agents_delete_retire_sender_epoch"();
+--> statement-breakpoint
+CREATE FUNCTION "public"."messages_scrub_sender_receipt"() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+ UPDATE "public"."direct_dm_idempotency" SET response = '{}'::jsonb
+ WHERE workspace_id = OLD.workspace_id AND message_id = OLD.id AND sender_binding IS NOT NULL;
+ RETURN OLD;
+END;
+$$;
+--> statement-breakpoint
+CREATE TRIGGER "messages_scrub_sender_receipt" AFTER DELETE ON "public"."messages"
+FOR EACH ROW EXECUTE FUNCTION "public"."messages_scrub_sender_receipt"();

@@ -100,6 +100,10 @@ describe('qualified OP sender admission', () => {
     expect((await request('/v1/dm', alice.token, body, frozen.headers)).json.data.id).toBe(first.json.data.id);
     await stack.runtime.deps.db.delete(messages).where(eq(messages.id, first.json.data.id));
     expect((await request('/v1/dm', alice.token, body, frozen.headers)).response.status).toBe(410);
+    const [tombstone] = await stack.runtime.deps.db.select().from(directDmIdempotency);
+    expect(tombstone.response).toEqual({});
+    expect(tombstone.senderBinding).toMatchObject({ registration_epoch: epoch });
+    expect(JSON.stringify(tombstone)).not.toContain('immutable approved content');
     expect((await stack.runtime.deps.db.select().from(directDmIdempotency)).length).toBe(1);
   });
   it('covers DM replies and filters purpose/actor/DM visibility before projection', async () => {
@@ -232,6 +236,23 @@ describe('qualified OP sender admission', () => {
       expect(await db.select().from(workspaceEvents)).toHaveLength(baselineEvents);
       expect(await db.select().from(pendingEvents)).toHaveLength(baselinePending);
     } finally { release(); db.withTransaction = original; }
+  });
+  it('scrubs copied qualified reply content at message deletion while retaining its no-reissue tombstone', async () => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const parent = await request('/v1/dm', bob.token, { to: 'alice', text: 'retained parent' });
+    const path = `/v1/messages/${parent.json.data.id}/replies`;
+    const body = JSON.stringify({ text: 'sensitive accepted reply', data: { marker: 'private reply metadata' } });
+    const frozen = proofHeaders(epoch, body, 'deleted-reply', path);
+    const first = await request(path, alice.token, body, frozen.headers);
+    expect(first.response.status).toBe(201);
+    const db = stack.runtime.deps.db;
+    await db.delete(messages).where(eq(messages.id, first.json.data.id));
+    const [tombstone] = await db.select().from(directDmIdempotency);
+    expect(tombstone.response).toEqual({});
+    expect(tombstone.senderBinding).toMatchObject({ registration_epoch: epoch });
+    expect(JSON.stringify(tombstone)).not.toContain('sensitive accepted reply');
+    expect(JSON.stringify(tombstone)).not.toContain('private reply metadata');
+    expect((await request(path, alice.token, body, frozen.headers)).response.status).toBe(410);
   });
   it('removes only one bounded batch of expired unused challenges and preserves exact retry witnesses', async () => {
     const accepted = await enroll();

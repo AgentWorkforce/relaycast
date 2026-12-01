@@ -928,7 +928,8 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
       "CREATE INDEX sender_challenges_workspace ON sender_challenges(workspace_id)",
       "CREATE INDEX sender_challenges_unused_expiry ON sender_challenges(expires_at,id) WHERE consumed_at IS NULL",
       "CREATE INDEX idx_direct_dm_unbound_retention ON direct_dm_idempotency(created_at,id) WHERE sender_binding IS NULL",
-      "CREATE TRIGGER agents_delete_retire_sender_epoch AFTER DELETE ON agents\nBEGIN UPDATE sender_incarnations SET retired_at = unixepoch(), fence = fence + 1\n WHERE workspace_id = OLD.workspace_id AND agent_id = OLD.id AND retired_at IS NULL; END"
+      "CREATE TRIGGER agents_delete_retire_sender_epoch AFTER DELETE ON agents\nBEGIN UPDATE sender_incarnations SET retired_at = unixepoch(), fence = fence + 1\n WHERE workspace_id = OLD.workspace_id AND agent_id = OLD.id AND retired_at IS NULL; END",
+      "CREATE TRIGGER messages_scrub_sender_receipt AFTER DELETE ON messages\nBEGIN UPDATE direct_dm_idempotency SET response = '{}'\n WHERE workspace_id = OLD.workspace_id AND message_id = OLD.id AND sender_binding IS NOT NULL; END"
     ]
   ]
 ];
