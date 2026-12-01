@@ -58,4 +58,12 @@ runtime incarnations with proof of possession and authenticated Gate translation
 The purpose-scoped observer reports immutable acceptance metadata and text hashes,
 not credential grants. This requires canonical enrollment and explicit deployment
 configuration; bearer-only legacy sends remain unqualified. See the
-[v3 protocol and activation limits](docs/op-sender-incarnation-v3.md).
+[v3 protocol and activation limits](docs/op-sender-incarnation-v3.md). Qualified retries retain every signed body byte, including `wait_ms`; changing the budget requires a new request key.
+
+### Explicit sender reply intent
+
+Authenticated agent-token callers may set strict boolean `reply_required` on a direct DM or channel message (`replyRequired` in the TypeScript SDK send/DM options). `false` is explicit; omission is unknown. The immutable message fact and idempotency fingerprint commit together. Reusing a key with a different true/false/omitted value conflicts. Text, metadata, reply links and node-supplied sender names never establish this intent. Group/thread/A2A messages retain unknown intent.
+
+Legacy responses and events omit the extension. A Fleet receiver must register `relay:reply-intent-v1` on each new connection; heartbeat advertisements cannot negotiate it. Durable replay reads the same stored fact. HTTP-push receivers opt in with `delivery.reply_intent_v1: true`; pollers use `GET /v1/deliveries?include_reply_intent=true` (SDK `deliveries({includeReplyIntent:true})`). Only literal query strings `true` and `false` are accepted. Unknown intent is omitted even with opt-in. Implicit direct sockets and adapters without the optional per-connection projection port keep legacy payloads. Actor rehydration and fresh sockets conservatively reset this extension until a new registration; polling can recover the immutable fact independently.
+
+This sender assertion does not attest recipient ingress, native session/epoch, acceptance, read, reply or SLA admission. No policy evaluator, issuer, verifier, runtime activation or deployment is included. SQLite/actor and Postgres migrations only add a nullable field and immutable-update guard; apply them through the normal migration process.

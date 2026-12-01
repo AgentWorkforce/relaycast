@@ -15,6 +15,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Prevent replay across sender generations.
 - Add a purpose-scoped historical observer for qualified sender metadata.
 
+- Optional authenticated sender `reply_required` intent for direct DM/channel sends, immutably persisted with idempotency conflict detection. Receivers explicitly opt in through Fleet `relay:reply-intent-v1`, HTTP delivery `reply_intent_v1`, or polling `include_reply_intent=true`; omission remains unknown and legacy payloads stay unchanged.
+
+### Fixed
+
+- Preserve channel context on qualified reply streams and durable replay.
+- Preserve current schema guards when an unfinished actor import crosses an upgrade.
+- Advertise sender challenge deadlines at their persisted second boundary.
 
 ## [12.16.0] - 2026-11-27
 

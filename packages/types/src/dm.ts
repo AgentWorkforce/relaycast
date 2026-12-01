@@ -28,6 +28,8 @@ export const DmInjectionModeSchema = MessageInjectionModeSchema;
 
 /** Exactly one of `to` (agent name) or `address` (`agent@machine`). */
 export const SendDmRequestSchema = z.object({
+  /** Explicit authenticated sender intent; omission remains unknown. */
+  reply_required: z.boolean().optional(),
   to: z.string().optional(),
   address: z.string().optional(),
   text: z.string(),

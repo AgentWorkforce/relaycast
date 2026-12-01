@@ -519,7 +519,7 @@ describe('atomic write paths', () => {
       expect(delivery.agentId).toBe(alice.agentId);
     });
 
-    it('markRead issues exactly one batch: receipt + pending-reply read + delivery transition + read cursors', async () => {
+    it('markRead issues exactly one batch: pending-reply lock read + receipt + delivery transition + read cursors', async () => {
       const { ws, alice, bob, channelId, db } = await seed();
       const sent = await postMessage(db, ws.workspaceId, channelId, alice.agentId, { text: 'hello' });
       const batches = attachFakeBatch(db);
@@ -528,9 +528,9 @@ describe('atomic write paths', () => {
 
       expect(batches).toHaveLength(1);
       expect(batches[0]).toHaveLength(5);
-      expectStatementOn(batches[0], 'insert', 'read_receipts');
-      // The rows whose pending reply link the transition stamps, read inside the batch.
-      expect(batches[0][1]).toMatch(/^select "id", "reply_message_id", "replied_at" from "deliveries"/);
+      // Lock the delivery before generating read evidence, matching legacy ACK.
+      expect(batches[0][0]).toMatch(/^select "id", "reply_message_id", "replied_at" from "deliveries"/);
+      expect(batches[0][1]).toMatch(/^insert into "read_receipts"/);
       expectStatementOn(batches[0], 'update', 'deliveries');
       expectStatementOn(batches[0], 'update', 'channel_members');
       expectStatementOn(batches[0], 'update', 'dm_participants');
@@ -550,6 +550,8 @@ describe('atomic write paths', () => {
 
       expect(acked?.changed).toBe(true);
       expect(batches).toHaveLength(1);
+      expect(batches[0][1]).toMatch(/^select "id", "reply_message_id", "replied_at" from "deliveries"/);
+      expect(batches[0][2]).toMatch(/^insert into "read_receipts"/);
       expectStatementOn(batches[0], 'update', 'deliveries');
       expectStatementOn(batches[0], 'update', 'dm_participants');
       const [cursor] = await db.select().from(dmParticipants).where(eq(dmParticipants.agentId, bob.agentId));

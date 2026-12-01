@@ -332,6 +332,7 @@ function buildDmMessageWrites(
     mode?: 'wait' | 'steer';
     data?: Record<string, unknown> | null;
     reply_to_message_id?: string;
+    reply_required?: boolean;
     owner_approval?: OwnerApproval | null;
   },
   attachments: AttachmentRow[],
@@ -352,6 +353,7 @@ function buildDmMessageWrites(
         workspaceId,
         channelId,
         replyToMessageId: data.reply_to_message_id ?? null,
+        replyRequired: data.reply_required ?? null,
         // NULL violates messages.agent_id inside the atomic write. A vanished,
         // reassigned registration or rotated caller token cannot silently make
         // the later counter UPDATE affect zero rows while the DM commits.
@@ -572,6 +574,7 @@ export async function sendDm(
     data?: Record<string, unknown> | null;
     /** The recipient's message this DM answers; must be theirs, in this conversation. */
     reply_to_message_id?: string;
+    reply_required?: boolean;
     owner_approval?: OwnerApproval | null;
   },
   options: SendDmOptions = {},
@@ -728,10 +731,15 @@ export async function sendDm(
     ? null
     : await a2aEngine.getA2aAgentByRelayName(db, workspaceId, toAgent.name);
   if (a2aTarget && options.senderQualified) throw codedError('Qualified sender requires a local DM recipient', 'sender_incarnation_invalid', 403);
-  // An external A2A agent has no relay node to ask Cloud for an attestation
+  // Reply intent is not negotiated on A2A. Refuse rather than claiming the
+  // external transport carries the sender fact. An external A2A agent also
+  // has no relay node to ask Cloud for an approval attestation
   // and no by-message proof route, so an approval sent there would be
   // reported as attached while the recipient never learns of it. Refuse it
   // before anything is written.
+  if (data.reply_required !== undefined && (a2aTarget || options.receivedA2aAgentId)) {
+    throw codedError('Explicit reply intent is not supported for A2A transport', 'reply_intent_not_allowed', 400);
+  }
   if (data.owner_approval && a2aTarget) {
     throw codedError('owner_approval cannot be sent to an external A2A agent', 'invalid_owner_approval', 400);
   }
@@ -958,7 +966,7 @@ export async function sendDm(
       ));
     }
     return writes;
-  }, { requireAtomic: Boolean(workspacePolicy || a2aTarget || options.receivedA2aAgentId || inboundId || directClaimId) });
+  }, { requireAtomic: Boolean(workspacePolicy || a2aTarget || options.receivedA2aAgentId || inboundId || directClaimId) || data.reply_required !== undefined });
   let admittedEventSeq: number | undefined;
   let repliedDeliveryIds: string[] | undefined;
   try {

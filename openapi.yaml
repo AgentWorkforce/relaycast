@@ -1485,6 +1485,157 @@ components:
           format: date-time
           nullable: true
 
+    DeliveryEvidenceInput:
+      type: object
+      description: Recipient-attested evidence. Opaque IDs and adapter names are limited to 256 UTF-8 bytes. Source time and authority must both be null or both be supplied.
+      required: [message_id, evidence_id, kind, adapter, session_id, turn_id, source_at, source_authority, observed_at]
+      properties:
+        kind:
+          type: string
+          enum: [native_accepted, explicit_consume]
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        evidence_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        adapter:
+          type: string
+          minLength: 1
+          maxLength: 256
+        session_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        turn_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        source_at:
+          type: string
+          format: date-time
+          nullable: true
+        source_authority:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        observed_at:
+          type: string
+          format: date-time
+    DeliverySettlementRequest:
+      type: object
+      additionalProperties: false
+      description: Recipient-attested evidence. Opaque IDs and adapter names are limited to 256 UTF-8 bytes. Source time and authority must both be null or both be supplied.
+      required: [message_id, evidence_id, kind, adapter, session_id, turn_id, source_at, source_authority, observed_at]
+      properties:
+        kind:
+          type: string
+          enum: [native_accepted]
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        evidence_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        adapter:
+          type: string
+          minLength: 1
+          maxLength: 256
+        session_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        turn_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        source_at:
+          type: string
+          format: date-time
+          nullable: true
+        source_authority:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        observed_at:
+          type: string
+          format: date-time
+
+    DeliveryConsumeRequest:
+      type: object
+      additionalProperties: false
+      description: Recipient-attested evidence. Opaque IDs and adapter names are limited to 256 UTF-8 bytes. Source time and authority must both be null or both be supplied.
+      required: [message_id, evidence_id, kind, adapter, session_id, turn_id, source_at, source_authority, observed_at]
+      properties:
+        kind:
+          type: string
+          enum: [explicit_consume]
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        evidence_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        adapter:
+          type: string
+          minLength: 1
+          maxLength: 256
+        session_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        turn_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        source_at:
+          type: string
+          format: date-time
+          nullable: true
+        source_authority:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        observed_at:
+          type: string
+          format: date-time
+        consume_turn_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Attested later turn in the session that accepted the original input.
+
+    RecordedDeliveryEvidence:
+      allOf:
+        - $ref: '#/components/schemas/DeliveryEvidenceInput'
+        - type: object
+          required: [delivery_id, recipient_agent_id, recorded_at]
+          properties:
+            delivery_id:
+              type: string
+            recipient_agent_id:
+              type: string
+            recorded_at:
+              type: string
+              format: date-time
+            consume_turn_id:
+              type: string
+              minLength: 1
+              maxLength: 256
+              description: Later turn in the original session, for explicit_consume only.
+
     MessageDeliveryReceipt:
       type: object
       description: One recipient's delivery and read state for a message, as its sender sees it.
@@ -1542,6 +1693,21 @@ components:
           format: date-time
           nullable: true
           description: When the recipient marked the message read. Acking a delivery also reads it.
+
+        settlement:
+          description: Native-acceptance evidence. Null when unavailable or withheld from observers.
+          anyOf:
+            - $ref: '#/components/schemas/RecordedDeliveryEvidence'
+            - type: object
+              nullable: true
+              enum: [null]
+        explicit_consume:
+          description: Separately attested consume evidence. Null when unavailable or withheld from observers.
+          anyOf:
+            - $ref: '#/components/schemas/RecordedDeliveryEvidence'
+            - type: object
+              nullable: true
+              enum: [null]
 
     MessageDeliveries:
       type: object
@@ -1771,6 +1937,9 @@ components:
                   description: Sender's `agent@machine` address at send time when the server recorded one, on direct messages and thread replies. Omitted when the sender has no location node.
                 text:
                   type: string
+                reply_required:
+                  type: boolean
+                  description: Immutable sender intent, present only for known boolean intent when include_reply_intent=true was requested. Omitted is unknown.
                 thread_id:
                   type: string
                   nullable: true
@@ -1879,6 +2048,9 @@ components:
             HTTP push receivers must authenticate that ack with the bound agent token. `on_2xx`
             acks on any 2xx HTTP response; `response` acks when the response body declares an ack,
             for example `{ "ack": true }`.
+        reply_intent_v1:
+          type: boolean
+          description: Explicit receiver compatibility opt-in for immutable reply_required on durable message delivery payloads. False or omitted preserves the legacy shape.
         use_proxy:
           type: boolean
           description: >
@@ -4728,6 +4900,9 @@ paths:
                   description: User metadata stored with the message. Internal `__relaycast_*` keys are stripped and cannot override sender identity.
                 content_type:
                   type: string
+                reply_required:
+                  type: boolean
+                  description: Explicit authenticated agent sender intent. Omission is unknown; false remains false. Immutable and bound to the Idempotency-Key. Node-token attribution, group DM and A2A do not authorize explicit intent.
                 mode:
                   type: string
                   enum: [wait, steer]
@@ -5196,7 +5371,7 @@ paths:
         - name: wait_ms
           in: query
           required: false
-          description: Query form of the body's `wait_ms`; the body wins when both are given.
+          description: Unqualified sends only. Query form of the body's `wait_ms`; the body wins when both are given. Qualified signed sends reject all query strings.
           schema:
             type: integer
             minimum: 0
@@ -5230,6 +5405,9 @@ paths:
                   description: >-
                     Public structured message metadata. For Ratify over A2A,
                     place the versioned envelope at `com.agentrelay.ratify`.
+                reply_required:
+                  type: boolean
+                  description: Explicit authenticated agent sender intent. Omission is unknown; false remains false. Immutable and bound to the Idempotency-Key. Node-token attribution, group DM and A2A do not authorize explicit intent.
                 mode:
                   type: string
                   enum: [wait, steer]
@@ -5258,8 +5436,11 @@ paths:
                     the row's `state`; when the budget ends first it answers
                     with the row as it stands (`state: queued`, even after a
                     socket write — raw `status: delivered`, `accepted_at:
-                    null`) while delivery continues. Not part of the idempotency fingerprint; a
-                    replay never parks. Hosts without a delivery waiter (the
+                    null`) while delivery continues. For unqualified sends, wait_ms is not
+                    part of the idempotency fingerprint. Qualified sender proofs freeze
+                    every raw body byte, including wait_ms; changing it on a retry
+                    conflicts (409). Qualified sends also forbid query strings.
+                    A replay never parks. Hosts without a delivery waiter (the
                     workspace actor) answer at once.
                 owner_approval:
                   description: Optional delegate owner approval claim; `null` is the same as omitting it.
@@ -6146,6 +6327,145 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
 
+  /deliveries/capabilities:
+    get:
+      summary: Discover durable delivery evidence capabilities
+      tags: [Deliveries]
+      security:
+        - agentToken: []
+      responses:
+        '200':
+          description: Supported capabilities for the serving adapter; an empty list selects legacy semantics.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                  data:
+                    type: object
+                    required: [capabilities]
+                    properties:
+                      capabilities:
+                        type: array
+                        items:
+                          type: string
+                          enum: [delivery.settle_without_read.v1]
+
+  /deliveries/{id}/settle:
+    post:
+      summary: Settle one delivery without read or cursor advancement
+      tags: [Deliveries]
+      security:
+        - agentToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeliverySettlementRequest'
+      responses:
+        '200':
+          description: Canonical evidence, including on identical retry.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/RecordedDeliveryEvidence'
+        '400':
+          description: Invalid evidence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Delivery missing or outside the authenticated recipient and message binding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Conflicting evidence, terminal delivery, or settlement required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: Adapter does not support this capability
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /deliveries/{id}/consume:
+    post:
+      summary: Record explicit consumption for an already settled delivery
+      tags: [Deliveries]
+      security:
+        - agentToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeliveryConsumeRequest'
+      responses:
+        '200':
+          description: Canonical evidence, including on identical retry.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/RecordedDeliveryEvidence'
+        '400':
+          description: Invalid evidence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Delivery missing or outside the authenticated recipient and message binding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Conflicting evidence, terminal delivery, or settlement required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: Adapter does not support this capability
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /deliveries:
     get:
       summary: List durable deliveries
@@ -6162,10 +6482,20 @@ paths:
       security:
         - agentToken: []
       parameters:
+        - name: include_reply_intent
+          in: query
+          required: false
+          description: Opt in to immutable sender intent in message.reply_required. Only literal true/false are accepted; false and omission preserve the legacy shape.
+          schema:
+            type: boolean
         - name: status
           in: query
           required: false
-          description: Filter by a single delivery status.
+          description: >-
+            Filter the recipient queue by stored legacy-compatible status.
+            `delivered` selects outstanding rows that have been handed off.
+            V1-settled rows are excluded from all queue filters. Their evidence
+            is available in the sender's message delivery snapshot.
           schema:
             type: string
             enum: [queued, delivered, acked, failed, dead_lettered]

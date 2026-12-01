@@ -911,6 +911,20 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
     ]
   ],
   [
+    "0091_delivery_settlement.sql",
+    [
+      "ALTER TABLE deliveries ADD COLUMN settlement text",
+      "ALTER TABLE deliveries ADD COLUMN explicit_consume text"
+    ]
+  ],
+  [
+    "0092_message_reply_intent.sql",
+    [
+      "ALTER TABLE messages ADD COLUMN reply_required INTEGER CHECK (reply_required IS NULL OR reply_required IN (0, 1))",
+      "CREATE TRIGGER messages_reply_required_immutable\nBEFORE UPDATE OF reply_required ON messages\nWHEN NEW.reply_required IS NOT OLD.reply_required\nBEGIN\n  SELECT RAISE(ABORT, 'reply_required is immutable');\nEND"
+    ]
+  ],
+  [
     "0093_op_sender_incarnation.sql",
     [
       "ALTER TABLE direct_dm_idempotency ADD COLUMN sender_binding TEXT",

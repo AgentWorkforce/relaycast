@@ -3424,6 +3424,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "settlement": {
+          "name": "settlement",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "explicit_consume": {
+          "name": "explicit_consume",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "acked_at": {
           "name": "acked_at",
           "type": "bigint",
@@ -6396,6 +6408,12 @@
         "reply_to_message_id": {
           "name": "reply_to_message_id",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "reply_required": {
+          "name": "reply_required",
+          "type": "boolean",
           "primaryKey": false,
           "notNull": false
         },

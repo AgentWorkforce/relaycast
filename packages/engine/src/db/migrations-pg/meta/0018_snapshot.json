@@ -1,6 +1,6 @@
 {
   "id": "1dbc076a-6d1c-4d1f-9e14-f089803bc85f",
-  "prevId": "1c651eaf-a1fd-4f2c-9fdd-f276f39b39c5",
+  "prevId": "3b742f8a-939c-4cd5-989d-2f154bd5a1bc",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -3275,15 +3275,15 @@
           "primaryKey": false,
           "notNull": true,
           "identity": {
-            "type": "always",
             "name": "deliveries_rowid_seq",
-            "schema": "public",
             "increment": "1",
-            "startWith": "1",
             "minValue": "1",
             "maxValue": "9223372036854775807",
+            "startWith": "1",
             "cache": "1",
-            "cycle": false
+            "cycle": false,
+            "schema": "public",
+            "type": "always"
           }
         },
         "id": {
@@ -3424,6 +3424,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "settlement": {
+          "name": "settlement",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "explicit_consume": {
+          "name": "explicit_consume",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "acked_at": {
           "name": "acked_at",
           "type": "bigint",
@@ -3498,9 +3510,9 @@
             }
           ],
           "isUnique": true,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         },
         "deliveries_message_agent_unique": {
           "name": "deliveries_message_agent_unique",
@@ -3519,9 +3531,9 @@
             }
           ],
           "isUnique": true,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         },
         "idx_deliveries_location_node_fk": {
           "name": "idx_deliveries_location_node_fk",
@@ -3534,10 +3546,10 @@
             }
           ],
           "isUnique": false,
-          "where": "\"deliveries\".\"location_node_id\" IS NOT NULL",
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "where": "\"deliveries\".\"location_node_id\" IS NOT NULL",
+          "concurrently": false
         },
         "idx_deliveries_route_node_fk": {
           "name": "idx_deliveries_route_node_fk",
@@ -3550,10 +3562,10 @@
             }
           ],
           "isUnique": false,
-          "where": "\"deliveries\".\"route_node_id\" IS NOT NULL",
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "where": "\"deliveries\".\"route_node_id\" IS NOT NULL",
+          "concurrently": false
         },
         "idx_deliveries_active_location_node": {
           "name": "idx_deliveries_active_location_node",
@@ -3566,10 +3578,10 @@
             }
           ],
           "isUnique": false,
-          "where": "\"deliveries\".\"status\" IN ('queued', 'delivered') AND \"deliveries\".\"location_node_id\" IS NOT NULL",
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "where": "\"deliveries\".\"status\" IN ('queued', 'delivered') AND \"deliveries\".\"location_node_id\" IS NOT NULL",
+          "concurrently": false
         },
         "idx_deliveries_id_lookup": {
           "name": "idx_deliveries_id_lookup",
@@ -3582,9 +3594,9 @@
             }
           ],
           "isUnique": true,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         },
         "deliveries_agent_seq_unique": {
           "name": "deliveries_agent_seq_unique",
@@ -3609,9 +3621,9 @@
             }
           ],
           "isUnique": true,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         },
         "idx_deliveries_agent": {
           "name": "idx_deliveries_agent",
@@ -3630,9 +3642,9 @@
             }
           ],
           "isUnique": false,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         },
         "idx_deliveries_agent_status_seq": {
           "name": "idx_deliveries_agent_status_seq",
@@ -3663,9 +3675,9 @@
             }
           ],
           "isUnique": false,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         },
         "idx_deliveries_agent_active_seq": {
           "name": "idx_deliveries_agent_active_seq",
@@ -3690,10 +3702,10 @@
             }
           ],
           "isUnique": false,
-          "where": "\"deliveries\".\"status\" IN ('queued', 'delivered')",
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "where": "\"deliveries\".\"status\" IN ('queued', 'delivered')",
+          "concurrently": false
         },
         "idx_deliveries_agent_active_expiry": {
           "name": "idx_deliveries_agent_active_expiry",
@@ -3718,10 +3730,10 @@
             }
           ],
           "isUnique": false,
-          "where": "\"deliveries\".\"status\" IN ('queued', 'delivered')",
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "where": "\"deliveries\".\"status\" IN ('queued', 'delivered')",
+          "concurrently": false
         },
         "idx_deliveries_settled_retention": {
           "name": "idx_deliveries_settled_retention",
@@ -3740,10 +3752,10 @@
             }
           ],
           "isUnique": false,
-          "where": "\"deliveries\".\"status\" IN ('acked', 'failed', 'dead_lettered')",
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "where": "\"deliveries\".\"status\" IN ('acked', 'failed', 'dead_lettered')",
+          "concurrently": false
         },
         "idx_deliveries_agent_active_created": {
           "name": "idx_deliveries_agent_active_created",
@@ -3774,10 +3786,10 @@
             }
           ],
           "isUnique": false,
-          "where": "\"deliveries\".\"status\" IN ('queued', 'delivered')",
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "where": "\"deliveries\".\"status\" IN ('queued', 'delivered')",
+          "concurrently": false
         },
         "idx_deliveries_expires": {
           "name": "idx_deliveries_expires",
@@ -3802,9 +3814,9 @@
             }
           ],
           "isUnique": false,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         },
         "idx_deliveries_active_expiry": {
           "name": "idx_deliveries_active_expiry",
@@ -3823,10 +3835,10 @@
             }
           ],
           "isUnique": false,
-          "where": "\"deliveries\".\"status\" IN ('queued', 'delivered') AND \"deliveries\".\"expires_at\" IS NOT NULL",
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "where": "\"deliveries\".\"status\" IN ('queued', 'delivered') AND \"deliveries\".\"expires_at\" IS NOT NULL",
+          "concurrently": false
         },
         "idx_deliveries_retry_due": {
           "name": "idx_deliveries_retry_due",
@@ -3857,10 +3869,10 @@
             }
           ],
           "isUnique": false,
-          "where": "\"deliveries\".\"next_attempt_at\" IS NOT NULL",
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "where": "\"deliveries\".\"next_attempt_at\" IS NOT NULL",
+          "concurrently": false
         },
         "idx_deliveries_node_initial": {
           "name": "idx_deliveries_node_initial",
@@ -3879,10 +3891,10 @@
             }
           ],
           "isUnique": false,
-          "where": "\"deliveries\".\"status\" = 'queued' AND \"deliveries\".\"route_node_kind\" IN ('http_push', 'ws', 'fleet_ws', 'direct_ws') AND \"deliveries\".\"next_attempt_at\" IS NULL",
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "where": "\"deliveries\".\"status\" = 'queued' AND \"deliveries\".\"route_node_kind\" IN ('http_push', 'ws', 'fleet_ws', 'direct_ws') AND \"deliveries\".\"next_attempt_at\" IS NULL",
+          "concurrently": false
         },
         "idx_deliveries_node_initial_workspace": {
           "name": "idx_deliveries_node_initial_workspace",
@@ -3907,10 +3919,10 @@
             }
           ],
           "isUnique": false,
-          "where": "\"deliveries\".\"status\" = 'queued' AND \"deliveries\".\"route_node_kind\" IN ('http_push', 'ws', 'fleet_ws', 'direct_ws') AND \"deliveries\".\"next_attempt_at\" IS NULL",
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "where": "\"deliveries\".\"status\" = 'queued' AND \"deliveries\".\"route_node_kind\" IN ('http_push', 'ws', 'fleet_ws', 'direct_ws') AND \"deliveries\".\"next_attempt_at\" IS NULL",
+          "concurrently": false
         },
         "idx_deliveries_node_retry": {
           "name": "idx_deliveries_node_retry",
@@ -3935,10 +3947,10 @@
             }
           ],
           "isUnique": false,
-          "where": "\"deliveries\".\"status\" = 'queued' AND \"deliveries\".\"route_node_kind\" IN ('http_push', 'ws', 'fleet_ws', 'direct_ws') AND \"deliveries\".\"next_attempt_at\" IS NOT NULL",
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "where": "\"deliveries\".\"status\" = 'queued' AND \"deliveries\".\"route_node_kind\" IN ('http_push', 'ws', 'fleet_ws', 'direct_ws') AND \"deliveries\".\"next_attempt_at\" IS NOT NULL",
+          "concurrently": false
         },
         "idx_deliveries_node_retry_workspace": {
           "name": "idx_deliveries_node_retry_workspace",
@@ -3969,10 +3981,10 @@
             }
           ],
           "isUnique": false,
-          "where": "\"deliveries\".\"status\" = 'queued' AND \"deliveries\".\"route_node_kind\" IN ('http_push', 'ws', 'fleet_ws', 'direct_ws') AND \"deliveries\".\"next_attempt_at\" IS NOT NULL",
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "where": "\"deliveries\".\"status\" = 'queued' AND \"deliveries\".\"route_node_kind\" IN ('http_push', 'ws', 'fleet_ws', 'direct_ws') AND \"deliveries\".\"next_attempt_at\" IS NOT NULL",
+          "concurrently": false
         },
         "idx_deliveries_status": {
           "name": "idx_deliveries_status",
@@ -3997,9 +4009,9 @@
             }
           ],
           "isUnique": false,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         },
         "idx_deliveries_agent_status_created": {
           "name": "idx_deliveries_agent_status_created",
@@ -4036,76 +4048,76 @@
             }
           ],
           "isUnique": false,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         }
       },
       "foreignKeys": {
         "deliveries_workspace_id_workspaces_id_fk": {
           "name": "deliveries_workspace_id_workspaces_id_fk",
           "tableFrom": "deliveries",
-          "tableTo": "workspaces",
           "columnsFrom": [
             "workspace_id"
           ],
+          "tableTo": "workspaces",
           "columnsTo": [
             "id"
           ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
+          "onUpdate": "no action",
+          "onDelete": "cascade"
         },
         "deliveries_message_id_messages_id_fk": {
           "name": "deliveries_message_id_messages_id_fk",
           "tableFrom": "deliveries",
-          "tableTo": "messages",
           "columnsFrom": [
             "message_id"
           ],
+          "tableTo": "messages",
           "columnsTo": [
             "id"
           ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
+          "onUpdate": "no action",
+          "onDelete": "cascade"
         },
         "deliveries_agent_id_agents_id_fk": {
           "name": "deliveries_agent_id_agents_id_fk",
           "tableFrom": "deliveries",
-          "tableTo": "agents",
           "columnsFrom": [
             "agent_id"
           ],
+          "tableTo": "agents",
           "columnsTo": [
             "id"
           ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
+          "onUpdate": "no action",
+          "onDelete": "cascade"
         },
         "deliveries_location_node_id_nodes_id_fk": {
           "name": "deliveries_location_node_id_nodes_id_fk",
           "tableFrom": "deliveries",
-          "tableTo": "nodes",
           "columnsFrom": [
             "location_node_id"
           ],
+          "tableTo": "nodes",
           "columnsTo": [
             "id"
           ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
+          "onUpdate": "no action",
+          "onDelete": "set null"
         },
         "deliveries_route_node_id_nodes_id_fk": {
           "name": "deliveries_route_node_id_nodes_id_fk",
           "tableFrom": "deliveries",
-          "tableTo": "nodes",
           "columnsFrom": [
             "route_node_id"
           ],
+          "tableTo": "nodes",
           "columnsTo": [
             "id"
           ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
+          "onUpdate": "no action",
+          "onDelete": "set null"
         }
       },
       "compositePrimaryKeys": {},
@@ -6352,15 +6364,15 @@
           "primaryKey": false,
           "notNull": true,
           "identity": {
-            "type": "always",
             "name": "messages_rowid_seq",
-            "schema": "public",
             "increment": "1",
-            "startWith": "1",
             "minValue": "1",
             "maxValue": "9223372036854775807",
+            "startWith": "1",
             "cache": "1",
-            "cycle": false
+            "cycle": false,
+            "schema": "public",
+            "type": "always"
           }
         },
         "id": {
@@ -6396,6 +6408,12 @@
         "reply_to_message_id": {
           "name": "reply_to_message_id",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "reply_required": {
+          "name": "reply_required",
+          "type": "boolean",
           "primaryKey": false,
           "notNull": false
         },
@@ -6463,30 +6481,30 @@
             }
           ],
           "isUnique": true,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         },
         "idx_messages_retention": {
           "name": "idx_messages_retention",
           "columns": [
             {
               "expression": "length(\"id\")",
-              "asc": true,
               "isExpression": true,
+              "asc": true,
               "nulls": "last"
             },
             {
               "expression": "\"id\" COLLATE \"C\"",
-              "asc": true,
               "isExpression": true,
+              "asc": true,
               "nulls": "last"
             }
           ],
           "isUnique": false,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         },
         "idx_messages_channel_length_id": {
           "name": "idx_messages_channel_length_id",
@@ -6499,21 +6517,21 @@
             },
             {
               "expression": "length(\"id\")",
-              "asc": true,
               "isExpression": true,
+              "asc": true,
               "nulls": "last"
             },
             {
               "expression": "\"id\" COLLATE \"C\"",
-              "asc": true,
               "isExpression": true,
+              "asc": true,
               "nulls": "last"
             }
           ],
           "isUnique": false,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         },
         "idx_messages_thread": {
           "name": "idx_messages_thread",
@@ -6532,9 +6550,9 @@
             }
           ],
           "isUnique": false,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         },
         "idx_messages_workspace": {
           "name": "idx_messages_workspace",
@@ -6553,9 +6571,9 @@
             }
           ],
           "isUnique": false,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         },
         "idx_messages_workspace_length_id": {
           "name": "idx_messages_workspace_length_id",
@@ -6568,21 +6586,21 @@
             },
             {
               "expression": "length(\"id\")",
-              "asc": true,
               "isExpression": true,
+              "asc": true,
               "nulls": "last"
             },
             {
               "expression": "\"id\" COLLATE \"C\"",
-              "asc": true,
               "isExpression": true,
+              "asc": true,
               "nulls": "last"
             }
           ],
           "isUnique": false,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         },
         "idx_messages_agent": {
           "name": "idx_messages_agent",
@@ -6595,9 +6613,9 @@
             }
           ],
           "isUnique": false,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         },
         "idx_messages_workspace_session": {
           "name": "idx_messages_workspace_session",
@@ -6616,75 +6634,75 @@
             },
             {
               "expression": "length(\"id\")",
-              "asc": true,
               "isExpression": true,
+              "asc": true,
               "nulls": "last"
             },
             {
               "expression": "\"id\" COLLATE \"C\"",
-              "asc": true,
               "isExpression": true,
+              "asc": true,
               "nulls": "last"
             }
           ],
           "isUnique": false,
-          "concurrently": false,
+          "with": {},
           "method": "btree",
-          "with": {}
+          "concurrently": false
         }
       },
       "foreignKeys": {
         "messages_workspace_id_workspaces_id_fk": {
           "name": "messages_workspace_id_workspaces_id_fk",
           "tableFrom": "messages",
-          "tableTo": "workspaces",
           "columnsFrom": [
             "workspace_id"
           ],
+          "tableTo": "workspaces",
           "columnsTo": [
             "id"
           ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
+          "onUpdate": "no action",
+          "onDelete": "cascade"
         },
         "messages_channel_id_channels_id_fk": {
           "name": "messages_channel_id_channels_id_fk",
           "tableFrom": "messages",
-          "tableTo": "channels",
           "columnsFrom": [
             "channel_id"
           ],
+          "tableTo": "channels",
           "columnsTo": [
             "id"
           ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
+          "onUpdate": "no action",
+          "onDelete": "cascade"
         },
         "messages_agent_id_agents_id_fk": {
           "name": "messages_agent_id_agents_id_fk",
           "tableFrom": "messages",
-          "tableTo": "agents",
           "columnsFrom": [
             "agent_id"
           ],
+          "tableTo": "agents",
           "columnsTo": [
             "id"
           ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
+          "onUpdate": "no action",
+          "onDelete": "no action"
         },
         "messages_thread_id_messages_id_fk": {
           "name": "messages_thread_id_messages_id_fk",
           "tableFrom": "messages",
-          "tableTo": "messages",
           "columnsFrom": [
             "thread_id"
           ],
+          "tableTo": "messages",
           "columnsTo": [
             "id"
           ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
+          "onUpdate": "no action",
+          "onDelete": "no action"
         }
       },
       "compositePrimaryKeys": {},

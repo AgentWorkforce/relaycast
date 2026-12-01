@@ -271,8 +271,9 @@ barrier, and no chart changes ship with this work. The intended shape is:
   transactional `CREATE INDEX` can otherwise block keyed DM writes for the
   duration of the index build; starting new pods after the Job does not drain
   old ones. This procedure accepts an explicit maintenance window, not live
-  writes with an assumed build-time/request-timeout budget. Reconcile the
-  currently provisional migration filenames before applying it.
+  writes with an assumed build-time/request-timeout budget. Verify the
+  reconciled migration sequence (0018 tables, 0019 guards and 0020 indexes after
+  0017) against the deployed predecessor before applying it.
 - **Migration Job:** an ordinary Kubernetes Job (not a Helm hook) whose name
   includes a hash of its rendered template, so each new image or
   configuration gets a new Job. It runs `relaycast-engine migrate` with its

@@ -150,6 +150,58 @@ describe('qualified OP sender admission', () => {
     expect((await request(projection, workspace.workspaceKey)).response.status).toBe(403);
     expect((await request(projection, bob.token)).response.status).toBe(401);
   });
+  it('keeps qualified reply channel context in committed events and live fanout exactly once', async () => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const parent = await request('/v1/dm', bob.token, { to: 'alice', text: 'parent' });
+    await stack.settle();
+    const stream = vi.spyOn(stack.runtime.deps.realtime, 'publishToWorkspaceStream');
+    try {
+      const path = `/v1/messages/${parent.json.data.id}/replies`;
+      const body = JSON.stringify({ text: 'context-preserving reply' });
+      const frozen = proofHeaders(epoch, body, 'channel-context', path);
+      const sent = await request(path, alice.token, body, frozen.headers);
+      expect(sent.response.status).toBe(201);
+      await stack.settle();
+      const channelId = sent.json.data.channel_id;
+      expect(channelId).toBeTypeOf('string');
+      const rows = (await stack.runtime.deps.db.select().from(workspaceEvents)).filter((row) => row.type === 'thread.reply');
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.channelId).toBe(channelId);
+      expect(JSON.parse(rows[0]!.payload)).toMatchObject({ type: 'thread.reply', channel_id: channelId });
+      expect(stream.mock.calls.filter(([q]) => q.event.type === 'thread.reply')).toHaveLength(1);
+      expect(stream.mock.calls.find(([q]) => q.event.type === 'thread.reply')![0].event).toMatchObject({ channel_id: channelId });
+      expect((await request(path, alice.token, body, frozen.headers)).json.data.id).toBe(sent.json.data.id);
+      await stack.settle();
+      expect(stream.mock.calls.filter(([q]) => q.event.type === 'thread.reply')).toHaveLength(1);
+    } finally { stream.mockRestore(); }
+  });
+  it('freezes qualified wait_ms bytes while exact replays recover the original request', async () => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const body = JSON.stringify({ to: 'bob', text: 'frozen wait budget', wait_ms: 0 });
+    const frozen = proofHeaders(epoch, body, 'wait-budget');
+    const first = await request('/v1/dm', alice.token, body, frozen.headers);
+    expect(first.response.status).toBe(201);
+    const changed = JSON.stringify({ to: 'bob', text: 'frozen wait budget', wait_ms: 1 });
+    expect((await request('/v1/dm', alice.token, changed, proofHeaders(epoch, changed, 'wait-budget').headers)).response.status).toBe(409);
+    expect((await request('/v1/dm', alice.token, body, frozen.headers)).json.data.id).toBe(first.json.data.id);
+    expect(await stack.runtime.deps.db.select().from(messages)).toHaveLength(1);
+  });
+  it('advertises the persisted whole-second challenge deadline, including its final fractional window', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Math.floor(Date.now() / 1000) * 1000 + 123);
+    try {
+      const input = { operation: 'enroll', enrollment_request_id: crypto.randomUUID(), approved_enrollment_ref: 'approved-test', runtime_public_key: pub(privateKey), expected_current_id: null };
+      const c = await request('/v1/agent/sender-incarnation/challenge', alice.token, input);
+      expect(c.response.status).toBe(200);
+      const d = c.json.data;
+      const [stored] = await stack.runtime.deps.db.select().from(senderChallenges).where(eq(senderChallenges.id, d.challenge_id));
+      expect(d.expires_at).toBe(stored!.expiresAt.toISOString());
+      expect(Date.parse(d.expires_at) % 1000).toBe(0);
+      clock.mockReturnValue(Date.parse(d.expires_at) - 1);
+      const transcript = JSON.stringify(['relaycast.op-sender.enrollment.v3', input.operation, d.workspace_id, d.agent_id, input.enrollment_request_id, 'approved-test', '', pub(privateKey), d.challenge_id, d.challenge]);
+      const result = await request('/v1/agent/sender-incarnation/enroll', alice.token, { ...input, challenge_id: d.challenge_id, signature: sign(null, Buffer.from(transcript), privateKey).toString('base64url') });
+      expect(result.response.status).toBe(200);
+    } finally { clock.mockRestore(); }
+  });
   it('fences retirement after external verification and rolls back the entire fresh admission', async () => {
     const epoch = (await enroll()).json.data.sender_incarnation.id;
     intercept = async (q) => { if (q.operation === 'send') await stack.runtime.deps.db.update(senderIncarnations).set({ retiredAt: new Date() }).where(eq(senderIncarnations.id, epoch)); };
@@ -245,20 +297,30 @@ describe('qualified OP sender admission', () => {
     const db = requireTransactionCapability(stack.runtime.deps.db);
     const original = db.withTransaction.bind(db);
     let paused = false;
-    const gatedStatement = (builder: any): any => new Proxy(builder, { get(target, property) {
+    let ghostMessageId: string | null = null;
+    const gatedStatement = (builder: any, tx: any): any => new Proxy(builder, { get(target, property) {
       if (property === 'then') return (resolve: any, reject: any) => Promise.resolve(target).then(async (result) => {
-        if (!paused) { paused = true; reached(); await held; throw new Error('forced rollback before commit'); }
+        if (!paused) {
+          paused = true;
+          // Inspect the owning transaction, never a separate PG connection.
+          const [ghost] = await tx.select().from(directDmIdempotency).where(isNotNull(directDmIdempotency.senderBinding));
+          expect(ghost?.senderBinding).toBeTruthy();
+          expect(await tx.select().from(workspaceEvents)).toHaveLength(baselineEvents + 1);
+          expect(await tx.select().from(pendingEvents)).toHaveLength(baselinePending + 1);
+          ghostMessageId = ghost.messageId;
+          reached(); await held; throw new Error('forced rollback before commit');
+        }
         return result;
       }).then(resolve, reject);
       const value = Reflect.get(target, property, target);
-      return typeof value === 'function' ? (...args: unknown[]) => { const next = value.apply(target, args); return next && typeof next === 'object' ? gatedStatement(next) : next; } : value;
+      return typeof value === 'function' ? (...args: unknown[]) => { const next = value.apply(target, args); return next && typeof next === 'object' ? gatedStatement(next, tx) : next; } : value;
     } });
     db.withTransaction = ((callback: any) => original(async (tx) => callback(new Proxy(tx, { get(target, property) {
       if (property === 'update') return (table: unknown) => {
         const builder = target.update(table as any);
         if (table !== directDmIdempotency) return builder;
         return new Proxy(builder, { get(stage, key) {
-          if (key === 'set') return (values: any) => values.senderBinding ? gatedStatement(stage.set(values)) : stage.set(values);
+          if (key === 'set') return (values: any) => values.senderBinding ? gatedStatement(stage.set(values), target) : stage.set(values);
           const value = Reflect.get(stage, key, stage); return typeof value === 'function' ? value.bind(stage) : value;
         } });
       };
@@ -267,18 +329,16 @@ describe('qualified OP sender admission', () => {
     try {
       const first = request(path, alice.token, body, frozen.headers);
       await Promise.race([afterBinding, new Promise((_, reject) => setTimeout(() => reject(new Error('binding barrier not reached')), 2000))]);
-      // Raw test instrumentation can see the shared connection's pending rows.
-      // Qualified public reads must wait for COMMIT/ROLLBACK instead.
-      const [ghost] = await db.select().from(directDmIdempotency).where(isNotNull(directDmIdempotency.senderBinding));
-      expect(ghost?.senderBinding).toBeTruthy();
-      expect(await db.select().from(workspaceEvents)).toHaveLength(baselineEvents + 1);
-      expect(await db.select().from(pendingEvents)).toHaveLength(baselinePending + 1);
-      let settled = 0;
-      const replay = request(path, alice.token, body, frozen.headers).finally(() => { settled++; });
-      const outcome = request('/v1/agent/sender-incarnation/outcome', alice.token, { request_key: 'rollback-operation', incarnation_id: epoch, original_proof_sha256: frozen.originalHash }).finally(() => { settled++; });
-      const projection = request(`/v1/messages/${ghost!.messageId}/sender-incarnation`, reader).finally(() => { settled++; });
+      // SQLite serializes public reads; PG may immediately return an isolated
+      // missing/404 snapshot. Either way, no uncommitted success may escape.
+      // A PG duplicate can resolve authority before waiting on the actor lock.
+      // Refuse fresh admission explicitly so a post-rollback new send cannot
+      // masquerade as the receipt recovery this test is inspecting.
+      intercept = async (q) => { if (q.operation === 'send') { await held; throw new Error('fixture refuses fresh admission'); } };
+      const replay = request(path, alice.token, body, frozen.headers);
+      const outcome = request('/v1/agent/sender-incarnation/outcome', alice.token, { request_key: 'rollback-operation', incarnation_id: epoch, original_proof_sha256: frozen.originalHash });
+      const projection = request(`/v1/messages/${ghostMessageId!}/sender-incarnation`, reader);
       await new Promise((resolve) => setTimeout(resolve, 25));
-      expect(settled).toBe(0);
       controlDown = true; release();
       expect((await first).response.status).toBeGreaterThanOrEqual(400);
       expect((await replay).response.status).toBe(503);

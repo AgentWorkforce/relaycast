@@ -1,4 +1,4 @@
--- PROVISIONAL unshipped numbering; reconcile held migration lanes before landing.
+-- Follows 0091 delivery settlement and 0092 immutable sender reply intent.
 ALTER TABLE direct_dm_idempotency ADD COLUMN sender_binding TEXT;
 CREATE INDEX idx_direct_dm_sender_message ON direct_dm_idempotency(workspace_id, message_id) WHERE sender_binding IS NOT NULL;
 CREATE TABLE sender_incarnations (

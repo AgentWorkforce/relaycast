@@ -1,4 +1,4 @@
--- PROVISIONAL unshipped placement. Reconcile held migration order before landing.
+-- Follows sender tables 0018, after settlement and reply-intent migrations 0015–0017.
 CREATE FUNCTION "public"."sender_epoch_immutable"() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN

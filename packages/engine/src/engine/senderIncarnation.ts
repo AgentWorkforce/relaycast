@@ -106,7 +106,9 @@ export async function createSenderChallenge(db: EngineDb, config: SenderIncarnat
   configured(config);
   const challengeId = `sc_${generateId()}`;
   const challenge = senderBase64(crypto.getRandomValues(new Uint8Array(32)));
-  const expiresAt = new Date(Date.now() + 60000);
+  // Both adapters persist these timestamps at whole-second precision. Advertise
+  // that exact boundary, rather than a later millisecond value that cannot enroll.
+  const expiresAt = new Date(Math.floor(Date.now() / 1000) * 1000 + 60000);
   return atomic(db, async (tx) => {
     // Consumed challenges remain as exact-retry signature witnesses. Expired
     // unused nonces have no accepted operation and can be removed in one batch.
@@ -300,9 +302,9 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
         const eventData = buildThreadReplyEventData(result, { channelName: typeof result.channel_name === 'string' ? result.channel_name : '', fromName: typeof result.agent_name === 'string' ? result.agent_name : 'unknown' });
         const recipients = await tx.select({ agent_id: deliveries.agentId, agent_name: agents.name, delivery_id: deliveries.id, seq: deliveries.seq }).from(deliveries).innerJoin(agents, eq(agents.id, deliveries.agentId)).where(and(eq(deliveries.workspaceId, input.workspaceId), eq(deliveries.messageId, message.id)));
         const webhookData = { ...eventData, recipients };
-        const payload = transformForClient({ type: 'thread.reply', workspace_id: input.workspaceId, data: eventData, timestamp: message.createdAt.toISOString() });
+        const payload = transformForClient({ type: 'thread.reply', workspace_id: input.workspaceId, channel_id: message.channelId, data: eventData, timestamp: message.createdAt.toISOString() });
         await tx.insert(pendingEvents).values({ id: message.id, workspaceId: input.workspaceId, eventType: 'thread.reply', payload: webhookData, maxAttempts: 32 });
-        const event = await seqLockedWrite(tx, { kind: 'workspace_event', workspaceId: input.workspaceId }, buildWorkspaceEventWrite(tx, input.workspaceId, { type: 'thread.reply', payload }));
+        const event = await seqLockedWrite(tx, { kind: 'workspace_event', workspaceId: input.workspaceId }, buildWorkspaceEventWrite(tx, input.workspaceId, { type: 'thread.reply', channelId: message.channelId, payload }));
         const [row] = event as { seq: number }[];
         if (!row) throw unavailable();
         Object.assign(result, { _notifications_durable: true });
