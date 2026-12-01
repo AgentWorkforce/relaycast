@@ -617,7 +617,7 @@ export function nextMaintenanceAt(sql: ActorSql): number | null {
       UNION ALL SELECT MIN(expires_at) / 1000 FROM _actor_kv
       UNION ALL SELECT MIN(created_at + ?) FROM a2a_egress WHERE status NOT IN ('pending', 'sending')
       UNION ALL SELECT MIN(created_at + ?) FROM a2a_inbound
-      UNION ALL SELECT MIN(created_at + ?) FROM direct_dm_idempotency
+      UNION ALL SELECT MIN(created_at + ?) FROM direct_dm_idempotency WHERE sender_binding IS NULL
       UNION ALL SELECT MIN(0) FROM _actor_outbound
     )`,
     Math.ceil(ACTION_DISPATCH_TIMEOUT_MS / 1000),

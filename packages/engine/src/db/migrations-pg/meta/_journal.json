@@ -127,6 +127,27 @@
       "when": 1796080969474,
       "tag": "0017_message_reply_intent_immutable",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1796116739301,
+      "tag": "0018_op_sender_incarnation",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1796116788292,
+      "tag": "0019_op_sender_guards",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1796119528786,
+      "tag": "0020_op_sender_feedback_indexes",
+      "breakpoints": true
     }
   ]
 }

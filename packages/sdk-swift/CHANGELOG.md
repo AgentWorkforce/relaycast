@@ -4,7 +4,11 @@ All notable changes to `relaycast-swift` will be documented in this file.
 
 See the [root changelog](../../CHANGELOG.md) for cross-package release highlights.
 
-## [Unreleased]
+## [Unreleased - Major]
+
+### Added
+
+- Support the purpose-specific `credential-intake:read` observer scope. This adds a public enum case; downstream exhaustive switches must handle it or include an appropriate fallback.
 
 ## [12.7.0] - 2026-11-03
 

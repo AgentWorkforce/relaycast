@@ -203,6 +203,9 @@ describe("loadBundledPostgresMigrations", () => {
       "0015_delivery_settlement.sql",
       "0016_message_reply_intent.sql",
       "0017_message_reply_intent_immutable.sql",
+      "0018_op_sender_incarnation.sql",
+      "0019_op_sender_guards.sql",
+      "0020_op_sender_feedback_indexes.sql",
     ]);
     expect(bundled.every((m) => m.statements.length > 0)).toBe(true);
   });

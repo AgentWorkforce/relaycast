@@ -42,6 +42,14 @@ const NON_SDK_OPENAPI_PATHS = new Set([
   // Observer-plane backfill: consumed by observer clients (agent-relay SDK
   // observer mode, pear) with observer tokens, not by the agent SDKs.
   '/v1/workspace/events',
+  // Opt-in credential runtime proof transport: Core/Gate consume enrollment
+  // and recovery, and the purpose-scoped Control verifier reads provenance.
+  // These protected adapters are not the general agent SDK surface.
+  '/v1/agent/sender-incarnation/challenge',
+  '/v1/agent/sender-incarnation/enroll',
+  '/v1/agent/sender-incarnation/outcome',
+  '/v1/agent/sender-incarnations/{param}',
+  '/v1/messages/{param}/sender-incarnation',
   // Node provider control: node-addressed invoke and provider removal. The
   // node-provider client that consumes these lands with the SDK step of the
   // node-providers work; the engine surface ships first.

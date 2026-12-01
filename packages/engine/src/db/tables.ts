@@ -48,6 +48,9 @@ type TableName =
   | 'channels'
   | 'channelMembers'
   | 'messages'
+  | 'senderIncarnations'
+  | 'senderChallenges'
+  | 'senderEnrollmentOperations'
   | 'directDmIdempotency'
   | 'messageSessions'
   | 'messageLogs'
@@ -182,6 +185,9 @@ export let certifications: EngineSchema['certifications'] = unbound('certificati
 export let channels: EngineSchema['channels'] = unbound('channels');
 export let channelMembers: EngineSchema['channelMembers'] = unbound('channelMembers');
 export let messages: EngineSchema['messages'] = unbound('messages');
+export let senderIncarnations: EngineSchema['senderIncarnations'] = unbound('senderIncarnations');
+export let senderChallenges: EngineSchema['senderChallenges'] = unbound('senderChallenges');
+export let senderEnrollmentOperations: EngineSchema['senderEnrollmentOperations'] = unbound('senderEnrollmentOperations');
 export let directDmIdempotency: EngineSchema['directDmIdempotency'] = unbound('directDmIdempotency');
 export let messageSessions: EngineSchema['messageSessions'] = unbound('messageSessions');
 export let messageLogs: EngineSchema['messageLogs'] = unbound('messageLogs');
@@ -231,6 +237,9 @@ function assign(s: EngineSchema): void {
   channels = s.channels;
   channelMembers = s.channelMembers;
   messages = s.messages;
+  senderIncarnations = s.senderIncarnations;
+  senderChallenges = s.senderChallenges;
+  senderEnrollmentOperations = s.senderEnrollmentOperations;
   directDmIdempotency = s.directDmIdempotency;
   messageSessions = s.messageSessions;
   messageLogs = s.messageLogs;

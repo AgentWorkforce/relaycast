@@ -141,7 +141,7 @@ function belowDepthCapSql(db: EngineDb, workspaceId: string, agentId: unknown, d
         AND d.status IN ('queued', 'delivered')
         AND d.expires_at > ${sqlx.now(db)}
       LIMIT ${depthCap}
-    )
+    ) AS active_deliveries
   ) < ${depthCap}`;
 }
 
