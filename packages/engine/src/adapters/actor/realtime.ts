@@ -208,9 +208,9 @@ export class ActorRealtime implements RealtimeBus, ConnectionRegistry, NodeConne
     return sent;
   }
 
-  async sendToProvider(workspaceId: string, nodeId: string, providerName: string, message: FleetRelaycastToBrokerMessage): Promise<boolean> {
+  async sendToProvider(workspaceId: string, nodeId: string, providerName: string, message: FleetRelaycastToBrokerMessage, projection?: { replyRequired?: boolean | null }): Promise<boolean> {
     const bound = this.inner.providerConnectionId(workspaceId, nodeId, providerName);
-    const sent = await this.inner.sendToProvider(workspaceId, nodeId, providerName, message);
+    const sent = await this.inner.sendToProvider(workspaceId, nodeId, providerName, message, projection);
     this.syncRows(bound === undefined ? [] : [bound]);
     return sent;
   }
@@ -305,6 +305,12 @@ export class ActorRealtime implements RealtimeBus, ConnectionRegistry, NodeConne
       this.table.delete(socketId);
       this.superseded.set(socketId, conn);
     }
+  }
+
+  setProviderReplyIntent(workspaceId: string, nodeId: string, providerName: string,
+    connectionId: string | undefined, enabled: boolean): void {
+    this.inner.setProviderReplyIntent(workspaceId, nodeId, providerName, connectionId, enabled);
+    this.syncRow(connectionId);
   }
 
   setProviderDeliveryReadiness(

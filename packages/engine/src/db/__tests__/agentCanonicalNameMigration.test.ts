@@ -39,6 +39,7 @@ describe('0089_agent_canonical_name migration', () => {
         '0089_agent_canonical_name.sql',
         '0090_messages_channel_length_id_index.sql',
         '0091_delivery_settlement.sql',
+        '0092_message_reply_intent.sql',
       ]);
 
       const rows = handle.sqlite

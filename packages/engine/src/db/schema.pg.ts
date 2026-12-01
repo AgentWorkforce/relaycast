@@ -876,6 +876,8 @@ export const messages = pgTable(
     // The message this one explicitly answers (DM `reply_to_message_id`, or a
     // thread reply's parent); drives the sender's `replied` delivery state.
     replyToMessageId: text('reply_to_message_id'),
+    /** Authenticated sender's immutable intent; null means unknown/legacy. */
+    replyRequired: boolean('reply_required'),
     body: text('body').notNull(),
     blocks: jsonb('blocks'),
     metadata: jsonb('metadata').$type<Record<string, unknown>>().default({}),

@@ -1,3 +1,4 @@
+import { replyIntentField } from './replyIntent.js';
 import { nodeLivenessAuthority } from './nodeLiveness.js';
 import { parseMessageMentions } from './mentions.js';
 import { eq, and, asc, exists, isNull, isNotNull, inArray, lt, ne, not, notInArray, lte, gt, sql, getTableColumns, type AnyColumn, type SQL } from 'drizzle-orm';
@@ -74,6 +75,8 @@ type PendingDeliveryRow = {
 };
 
 export interface RoutableDeliveryEvent {
+  /** Internal immutable fact sidecar; never part of the baseline public event. */
+  replyRequired?: boolean | null;
   workspaceId: string;
   delivery: DeliveryFanoutRecord;
   eventType: string;
@@ -137,7 +140,7 @@ export async function listDeliveries(
   db: Db,
   workspaceId: string,
   agentId: string,
-  opts: { status?: DeliveryStatus; limit?: number; after_seq?: number } = {},
+  opts: { status?: DeliveryStatus; limit?: number; after_seq?: number; include_reply_intent?: boolean } = {},
 ) {
   return withEngineOperation('deliveries.list', workspaceId, () => listDeliveriesUnlabeled(db, workspaceId, agentId, opts));
 }
@@ -146,7 +149,7 @@ async function listDeliveriesUnlabeled(
   db: Db,
   workspaceId: string,
   agentId: string,
-  opts: { status?: DeliveryStatus; limit?: number; after_seq?: number },
+  opts: { status?: DeliveryStatus; limit?: number; after_seq?: number; include_reply_intent?: boolean },
 ) {
   const limit = Math.min(Math.max(opts.limit ?? 100, 1), 200);
   const statusFilter = opts.status
@@ -193,6 +196,7 @@ async function listDeliveriesUnlabeled(
       createdAt: messages.createdAt,
       hasAttachments: messages.hasAttachments,
       hasOwnerApproval: messageHasOwnerApproval(),
+      replyRequired: messages.replyRequired,
     })
     .from(messages)
     .leftJoin(agents, eq(messages.agentId, agents.id))
@@ -223,6 +227,7 @@ async function listDeliveriesUnlabeled(
           created_at: msg.createdAt.toISOString(),
           attachments: attachmentsByMessageId.get(msg.id) ?? [],
           ...ownerApprovalFlag(msg.hasOwnerApproval),
+          ...replyIntentField(msg.replyRequired, opts.include_reply_intent === true),
         }
         : null,
     };
@@ -1652,6 +1657,7 @@ export async function fetchQueuedWsBacklogEvents(
     .select({
       delivery: deliveries,
       recipientAgentName: agents.name,
+      replyRequired: messages.replyRequired,
       body: messages.body,
       blocks: messages.blocks,
       metadata: messages.metadata,
@@ -1694,6 +1700,7 @@ export async function fetchQueuedWsBacklogEvents(
     );
     return {
       workspaceId,
+      replyRequired: row.replyRequired,
       delivery: fanoutRecordFromDeliveryRow(pendingRow),
       eventType,
       eventData,
@@ -1866,6 +1873,7 @@ async function replayPendingToNode(
         recipientProviderName: agents.providerName,
         ackSeq: agents.deliveryAckSeq,
         body: messages.body, blocks: messages.blocks, metadata: messages.metadata,
+        replyRequired: messages.replyRequired,
         hasAttachments: messages.hasAttachments, threadId: messages.threadId,
       replyToMessageId: messages.replyToMessageId,
         createdAt: messages.createdAt, channelId: messages.channelId,
@@ -1919,7 +1927,7 @@ async function replayPendingToNode(
           agent: row.recipientAgentName, msg_id: row.delivery.messageId,
           seq: row.delivery.seq, mode: wireMode(row.delivery.mode),
           payload: buildDeliverPayload(eventType, eventData),
-        }));
+        }), { replyRequired: row.replyRequired });
         // Never send a higher sequence past a failed lower one: a cumulative
         // ACK for it would make the unsent lower delivery replay-invisible.
         if (!sent) { interrupted = true; break; }

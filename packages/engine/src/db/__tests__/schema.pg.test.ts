@@ -149,6 +149,8 @@ describe('schema.pg.ts parity with the migrated SQLite database', () => {
    * CHECK, and why the Postgres DDL still enforces them.
    */
   const CHECK_EQUIVALENTS: Record<string, string> = {
+    // Nullable PostgreSQL boolean has exactly SQLite's NULL/0/1 domain.
+    'messages: reply_required is null or reply_required in(0,1)': 'nullable-boolean:messages.reply_required',
     // boolean NOT NULL admits exactly the two values SQLite's 0/1 domain does.
     'message_sessions: start_is_known in(0,1)': 'type:message_sessions.start_is_known boolean not null',
     // Implied by workspaces_usage_classification_source_check: each of its
@@ -272,6 +274,10 @@ describe('schema.pg.ts parity with the migrated SQLite database', () => {
         const [kind, ref] = equivalent.split(/:(.*)/s);
         if (kind === 'implied-by') {
           expect(config.checks.map((c) => c.name)).toContain(ref);
+        } else if (kind === 'nullable-boolean') {
+          const col = config.columns.find((c) => `${name}.${c.name}` === ref)!;
+          expect(col.getSQLType()).toBe('boolean');
+          expect(col.notNull).toBe(false);
         } else {
           const [, colName] = /^\S+\.(\S+) boolean not null$/.exec(ref)!;
           const col = config.columns.find((c) => c.name === colName)!;
