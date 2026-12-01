@@ -15,7 +15,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
-- In-order delivery acknowledgements use a single sequence cursor per recipient. The SDK allocates a set of pending sequences only when a cumulative acknowledgement encounters a gap.
+- The SDK uses less memory to acknowledge deliveries that arrive in sequence. If a delivery is missing, that recipient's cumulative acknowledgement waits for the gap to close.
 
 ### Fixed
 

@@ -846,8 +846,9 @@ describe('AgentClient WebSocket integration', () => {
 
   it('withholds an id-less fallback ack behind the first arrival even on an ID-capable connection', async () => {
     const agent = createAgent();
+    let failFirst = true;
     agent.on.dmReceived((event) => {
-      if (event.message.id === 'm_1') throw new Error('handler failed');
+      if (event.message.id === 'm_1' && failFirst) throw new Error('handler failed');
     });
     agent.connect();
     const ws = await nextSocket();
@@ -861,6 +862,14 @@ describe('AgentClient WebSocket integration', () => {
     ws.simulateMessage(deliverFrame(3));
     await settleDeliveries();
     expect(sentFrames(ws, 'delivery.ack')).toEqual([ack('worker', { delivery_id: 'del_3' })]);
+
+    failFirst = false;
+    ws.simulateMessage({ ...deliverFrame(1), delivery_id: undefined });
+    await settleDeliveries();
+    expect(sentFrames(ws, 'delivery.ack')).toEqual([
+      ack('worker', { delivery_id: 'del_3' }),
+      ack('worker', { up_to_seq: 2 }),
+    ]);
   });
 
   it('drops an acceptance whose persistence hook finishes on the next connection', async () => {
