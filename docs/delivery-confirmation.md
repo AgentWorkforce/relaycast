@@ -119,9 +119,10 @@ beyond the baseline in `data.capabilities` (`string[]`); this engine answers
 engine omits the field (or the entry) and would answer either frame with
 `error { code: invalid_message }` (its `delivery.ack` is strict and requires
 `up_to_seq`). Later frame types get their own entry. Re-read it on every
-connection because a reconnect may reach a different engine. On an admitted
-connection, the configured persistence hook runs before dispatch even if
-the engine omits the optional `delivery.accepted` capability.
+connection because a reconnect may reach a different engine. With
+`autoAcceptDeliveries: true`, the configured `acceptDelivery` hook runs
+before dispatch on an admitted connection even if the engine omits
+the optional `delivery.accepted` capability.
 
 ```json
 {"v":1,"type":"reply","id":"r1","ok":true,"data":{"provider":{"name":"default","instance_id":"…"},"accepted_capabilities":[],"capabilities":["delivery.accepted","delivery.ack.delivery_id"],"…":"…"}}
@@ -243,9 +244,8 @@ The TypeScript SDK sends `delivery.accepted` only when all three hold:
 deliveries durably before handlers run), an `acceptDelivery(delivery)`
 persistence hook is configured and has resolved for that frame, and the
 `node.register` reply listed the capability. The first two alone make the
-hook run, before any handler, for every frame: an engine that did not list
-the capability changes only whether the frame is sent, never whether the
-delivery is stored. A hook that throws or rejects
+hook run before any handler for each valid durable delivery on an admitted
+connection. A hook that throws or rejects
 stored nothing, so that delivery is neither accepted, dispatched nor acked:
 it stays unacked on the server and is re-delivered on reconnect, when the
 hook and the handlers run again. Later frames on the connection still flow

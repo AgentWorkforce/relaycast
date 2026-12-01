@@ -15,7 +15,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Breaking Changes
 
-- Upgrade self-hosted engines to 12.10.0 or later before upgrading the SDK. `AgentClient` realtime and node `WsClient` connections with `autoAckDeliveries: true` require `delivery.ack.delivery_id` on every registration. A missing capability emits `registration_rejected` with code `unsupported_engine_capability` and stops automatic retries. Both ack modes settle only the delivery named by the frame. A durable delivery missing its ID stays pending for replay.
+- Upgrade self-hosted engines to 12.10.0 or later before upgrading the SDK. `AgentClient` realtime and node `WsClient` connections with `autoAckDeliveries: true` require `delivery.ack.delivery_id` on every registration. A missing capability emits `registration_rejected` with code `unsupported_engine_capability` and stops automatic retries.
+- Both ack modes settle only the delivery named by the frame. Earlier unconsumed deliveries and durable frames missing their ID stay pending for replay.
 
 ### Fixed
 

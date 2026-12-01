@@ -20,7 +20,8 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Breaking Changes
 
-- TypeScript agent realtime now requires the engine to advertise `delivery.ack.delivery_id` (available since `@relaycast/engine` 12.10.0). Upgrade the engine before the SDK. Both automatic acknowledgement modes now settle one delivery by ID, so handling a later delivery after reconnect leaves earlier pending deliveries available for replay.
+- Upgrade engines serving TypeScript agent realtime to `@relaycast/engine` 12.10.0 or later before upgrading the SDK. Automatic acknowledgements require `delivery.ack.delivery_id`.
+- Both automatic acknowledgement modes settle one delivery by ID. Handling a later delivery after reconnect leaves earlier pending deliveries available for replay.
 
 ### Security
 
