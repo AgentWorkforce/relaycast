@@ -5,7 +5,7 @@ import { eq } from 'drizzle-orm';
 import { createWorkspace, makeNodeStack, registerAgent, type TestStack } from './harness.js';
 import { agents, directDmIdempotency, messages, pendingEvents, senderIncarnations, workspaceEvents } from '../../db/tables.js';
 import { cleanupDirectDmIdempotency } from '../../engine/a2aEgress.js';
-import type { EngineDb, TransactionCapability } from '../../ports/database.js';
+import { requireTransactionCapability, type TransactionCapability } from '../../ports/database.js';
 import type { SenderEnrollmentQuery, SenderIncarnationConfig } from '../../ports/senderIncarnation.js';
 const vector = JSON.parse(readFileSync(new URL('../fixtures/op-sender-v3.json', import.meta.url), 'utf8'));
 const privateKey = createPrivateKey({ key: Buffer.from(vector.test_private_key_pkcs8, 'base64url'), type: 'pkcs8', format: 'der' });
@@ -185,7 +185,7 @@ describe('qualified OP sender admission', () => {
     let reached!: () => void, release!: () => void;
     const afterBinding = new Promise<void>((resolve) => { reached = resolve; });
     const held = new Promise<void>((resolve) => { release = resolve; });
-    const db = stack.runtime.deps.db as EngineDb & TransactionCapability;
+    const db = requireTransactionCapability(stack.runtime.deps.db);
     const original = db.withTransaction.bind(db);
     let paused = false;
     const gatedStatement = (builder: any): any => new Proxy(builder, { get(target, property) {
