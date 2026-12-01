@@ -138,15 +138,21 @@ describe('qualified OP sender admission', () => {
     const frozen = proofHeaders(epoch, original, 'gate-operation');
     const now = Date.now();
     const t = { v: 3, translator_id: 'gate-test', key_id: 'key-test', audience: 'https://engine.example', purpose: 'op-sender:attest', issued_at: new Date(now).toISOString(), expires_at: new Date(now + 25000).toISOString(), original_proof_sha256: frozen.originalHash, final_path: '/v1/dm', final_body_sha256: digest(final), target_kind: 'agent', target_id: bob.agentId, mapping_revision: 'policy-1-target-bob' };
-    const translation = (target: string) => {
-      const tr = { ...t, target_id: target };
-      const tuple = JSON.stringify(['relaycast.op-sender.translation.v3', tr.translator_id, tr.key_id, tr.audience, tr.purpose, tr.issued_at, tr.expires_at, workspace.workspaceId, alice.agentId, epoch, 'gate-operation', tr.original_proof_sha256, 'POST', tr.final_path, tr.final_body_sha256, tr.target_kind, tr.target_id, tr.mapping_revision]);
+    const translation = (target: string, expired = false, requestKey = 'gate-operation', originalHash = frozen.originalHash) => {
+      const tr = { ...t, target_id: target, original_proof_sha256: originalHash, ...(expired ? { issued_at: new Date(now - 60000).toISOString(), expires_at: new Date(now - 35000).toISOString() } : {}) };
+      const tuple = JSON.stringify(['relaycast.op-sender.translation.v3', tr.translator_id, tr.key_id, tr.audience, tr.purpose, tr.issued_at, tr.expires_at, workspace.workspaceId, alice.agentId, epoch, requestKey, tr.original_proof_sha256, 'POST', tr.final_path, tr.final_body_sha256, tr.target_kind, tr.target_id, tr.mapping_revision]);
       return encode({ ...tr, signature: createHmac('sha256', Buffer.from(vector.translation_key, 'base64url')).update(tuple).digest('base64url') });
     };
     expect((await request('/v1/dm', alice.token, final, frozen.headers)).response.status).toBe(403);
     expect((await request('/v1/dm', alice.token, final, { ...frozen.headers, 'Relay-Sender-Translation': translation(alice.agentId) })).response.status).toBe(403);
     const accepted = await request('/v1/dm', alice.token, final, { ...frozen.headers, 'Relay-Sender-Translation': translation(bob.agentId) });
     expect(accepted.response.status).toBe(201);
+    controlDown = true;
+    const replay = await request('/v1/dm', alice.token, final, { ...frozen.headers, 'Relay-Sender-Translation': translation(bob.agentId, true) });
+    expect(replay.response.status).toBe(201); expect(replay.json.data.id).toBe(accepted.json.data.id);
+    expect(replay.response.headers.get('Idempotency-Replayed')).toBe('true');
+    const fresh = proofHeaders(epoch, original, 'expired-new-operation');
+    expect((await request('/v1/dm', alice.token, final, { ...fresh.headers, 'Relay-Sender-Translation': translation(bob.agentId, true, 'expired-new-operation', fresh.originalHash) })).response.status).toBe(403);
     expect((await stack.runtime.deps.db.select().from(messages))).toHaveLength(1);
   });
   it('rejects empty proof headers and legacy-to-qualified key upgrades', async () => {

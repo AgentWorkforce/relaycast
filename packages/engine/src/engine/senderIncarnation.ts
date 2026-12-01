@@ -217,7 +217,7 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
       const tr = senderHeader(input.translation, senderTranslationSchema);
       const translator = config.translators?.find((key) => key.id === tr.translator_id && key.keyId === tr.key_id && key.workspaceIds.includes(input.workspaceId));
       const now = Date.now(), start = senderIso(tr.issued_at), end = senderIso(tr.expires_at);
-      if (!translator || tr.audience !== config.audience || new URL(config.audience).origin !== config.audience || tr.original_proof_sha256 !== originalFingerprint || tr.final_body_sha256 !== bodyHash || tr.final_path !== input.path || tr.translator_id !== epoch.allowedTranslatorId || start > now || end <= now || end - start > 30000 || end <= start || !await verifySenderTranslation(translator.keyBase64url, tr.signature, senderTranslationTranscript(tr, proof))) throw invalid();
+      if (!translator || tr.audience !== config.audience || new URL(config.audience).origin !== config.audience || tr.original_proof_sha256 !== originalFingerprint || tr.final_body_sha256 !== bodyHash || tr.final_path !== input.path || tr.translator_id !== epoch.allowedTranslatorId || start > now || end - start > 30000 || end <= start || !await verifySenderTranslation(translator.keyBase64url, tr.signature, senderTranslationTranscript(tr, proof))) throw invalid();
       targetKind = tr.target_kind; targetId = tr.target_id; translationExpiresAt = end;
       stableTranslation = [tr.translator_id, tr.target_kind, tr.target_id, tr.mapping_revision];
     } catch { throw invalid(); }
@@ -237,7 +237,8 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
     return { data: prior.response as T, replayed: true };
   }
   const prior = await committedSenderRead(input.db, replay);
-  if (prior) return prior;
+  if (prior) return prior; // Verified historical receipt, never a fresh grant.
+  if (translationExpiresAt !== undefined && translationExpiresAt <= Date.now()) throw invalid();
   if (input.legacyKv && input.legacyScope) {
     let legacy: unknown;
     try { legacy = await input.legacyKv.get(await buildIdempotencyStorageKey(input.workspaceId, input.agentId, input.legacyScope, input.requestKey)); }
