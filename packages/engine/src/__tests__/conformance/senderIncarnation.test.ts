@@ -155,6 +155,16 @@ describe('qualified OP sender admission', () => {
     expect((await request('/v1/dm', alice.token, final, { ...fresh.headers, 'Relay-Sender-Translation': translation(bob.agentId, true, 'expired-new-operation', fresh.originalHash) })).response.status).toBe(403);
     expect((await stack.runtime.deps.db.select().from(messages))).toHaveLength(1);
   });
+  it('reports invalid capture proofs as expected client refusals without unhandled error logs', async () => {
+    const logs: Array<{ level: string; message: string }> = [];
+    stack.runtime.deps.config.logExport = (record) => { logs.push(record); };
+    const rejected = await request('/v1/dm', alice.token, { to: 'bob', text: 'must not become a server error' }, { 'Relay-Sender-Proof': 'incomplete' });
+    expect(rejected.response.status).toBe(403);
+    expect(rejected.json.error.code).toBe('sender_incarnation_invalid');
+    await stack.settle();
+    expect(logs.some((record) => record.message === 'Unhandled request error')).toBe(false);
+    expect(logs.some((record) => record.level === 'error')).toBe(false);
+  });
   it('rejects empty proof headers and legacy-to-qualified key upgrades', async () => {
     const epoch = (await enroll()).json.data.sender_incarnation.id;
     const raw = JSON.stringify({ to: 'bob', text: 'strict qualification' });
