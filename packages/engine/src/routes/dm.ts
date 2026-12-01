@@ -167,10 +167,11 @@ dmRoutes.post(
               trackDmSent(data);
       };
       let capturedAdmission: Parameters<AdmissionHandler> | undefined;
-      const qualifiedPolicy = qualified ? await resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace) : undefined;
+      let qualifiedPolicy: Awaited<ReturnType<typeof resolveWorkspaceDeliveryPolicyFor>>;
       const protectedResult = qualified ? await protectedSenderSend({
         db, config: c.get('engine').config.senderIncarnations, legacyKv: c.get('engine').kv, legacyScope: 'dm:direct', workspaceId: workspace.id, agentId: agent!.id,
         path: c.req.path, rawBody: signedRawBody!, incarnation: incarnation!, proof: runtimeProof!, translation, requestKey: idempotencyKey,
+        prepareFresh: async () => { qualifiedPolicy = await resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace); },
         recipientIds: async (tx) => {
           const recipient = await dmEngine.resolveDirectRecipient(tx, workspace.id, agent!.id, to, address);
           if (!recipient) return [];
@@ -274,12 +275,13 @@ dmRoutes.post(
       // row was created (a rejected delivery). Replays read `_delivery` back
       // from the idempotency record — KV or the durable claim the admission
       // batch stamped — so a replayed response carries the same `delivery`
-      // and never parks. A fresh send with `wait_ms` parks for the row's
+      // and never parks. Qualified initial responses use that same immutable
+      // admission receipt, regardless of wait_ms. An unsigned fresh send parks for the row's
       // acceptance and answers with its state then.
       const sentDelivery = effectiveIdempotent.data._delivery;
       const delivery = !sentDelivery
         ? null
-        : effectiveIdempotent.replayed
+        : qualified || effectiveIdempotent.replayed
           ? sentDmDeliveryReceipt(sentDelivery)
           : withoutRecipient((await awaitSentDeliveries(c, workspace.id, [sentDelivery], wait.waitMs))[0]!);
       return jsonIdempotentOk(c, {

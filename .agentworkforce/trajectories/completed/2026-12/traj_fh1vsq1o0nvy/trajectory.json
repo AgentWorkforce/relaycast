@@ -46,12 +46,17 @@
     "approach": "Added true/false/omission source-composition regression first, then matched the existing ordinary payload spread; SQLite57/57, isolated strict-role TLS PostgreSQL3/3 and typecheck passed. No live runtime, publication or authority changes.",
     "confidence": 0.98
   },
-  "commits": [],
-  "filesChanged": [],
+  "commits": [
+    "c61c1d207ef783303f74f7cba9440b7d4dc0fd00"
+  ],
+  "filesChanged": [
+    "packages/engine/src/routes/dm.ts",
+    "packages/engine/src/__tests__/conformance/senderIncarnation.test.ts"
+  ],
   "projectId": "AgentWorkforce/relaycast",
   "tags": [],
   "_trace": {
     "startRef": "4c1324fc2c025c835f94e16d9ce5748e6080e0c3",
-    "endRef": "4c1324fc2c025c835f94e16d9ce5748e6080e0c3"
+    "endRef": "c61c1d207ef783303f74f7cba9440b7d4dc0fd00"
   }
 }

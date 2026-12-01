@@ -19,6 +19,8 @@
  *   which maps `Date` <-> seconds exactly like drizzle's SQLite timestamp mode,
  *   so the stored values and engine semantics are unchanged. The SQLite default
  *   `(unixepoch())` becomes `floor(extract(epoch from statement_timestamp()))`.
+ *   Sender authority observation endpoints alone use timestamp_ms/epochMilliseconds;
+ *   their SQL integer/bigint values preserve the canonical millisecond ordering.
  * - Plain integers: `integer` (int4) only for small, bounded values (enums,
  *   levels, priorities, positions, retry/attempt counters, agent counts, test
  *   counts, HTTP statuses, minute/second intervals). Everything that can grow
@@ -108,6 +110,13 @@ export const epochSeconds = customType<{ data: Date; driverData: number | string
   fromDriver(value: number | string): Date {
     return new Date(Number(value) * 1000);
   },
+});
+
+/** Exact millisecond authority observations; no SQL arithmetic uses these fields. */
+export const epochMilliseconds = customType<{ data: Date; driverData: number | string }>({
+  dataType() { return 'bigint'; },
+  toDriver(value: Date): number { return value.getTime(); },
+  fromDriver(value: number | string): Date { return new Date(Number(value)); },
 });
 
 /** SQL default equivalent to SQLite `(unixepoch())`. */
@@ -1798,8 +1807,8 @@ export const senderIncarnations = pgTable('sender_incarnations', {
     allowedTranslatorId: text('allowed_translator_id'),
     previousId: text('previous_id'),
     issuedAt: epochSeconds('issued_at').notNull(),
-    observedAt: epochSeconds('observed_at').notNull(),
-    validUntil: epochSeconds('valid_until').notNull(),
+    observedAt: epochMilliseconds('observed_at').notNull(),
+    validUntil: epochMilliseconds('valid_until').notNull(),
     retiredAt: epochSeconds('retired_at'),
     fence: bigint('fence', { mode: 'number' }).notNull().default(0),
   }, (table) => [

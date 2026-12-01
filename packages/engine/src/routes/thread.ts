@@ -67,10 +67,10 @@ threadRoutes.post(
 
       const { incarnation, proof: runtimeProof, translation, qualified } = senderQualification(c.req);
       if (!qualified) await assertNoProtectedSenderClaim(db, workspace.id, agentId, idempotencyKey);
-      const rawBody = await c.req.text();
+      const fingerprint = JSON.stringify({ parentId: c.req.param('id'), text, blocks, data });
       const parentId = c.req.param('id');
       const mailbox = resolveMailboxConfig(c.get('engine').config, workspace.id);
-      const workspaceDeliveryPolicy = await resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace);
+      let workspaceDeliveryPolicy = qualified ? undefined : await resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace);
       const toThreadReplyEventData = (data: Awaited<ReturnType<typeof threadEngine.postReply>>) => buildThreadReplyEventData(data, {
         channelName: data.channel_name ?? '',
         fromName: agent?.name ?? 'unknown',
@@ -79,6 +79,7 @@ threadRoutes.post(
       let capturedReplyEvent: { seq: number; payload: Record<string, unknown>; webhookData: Record<string, unknown>; outboxId: string } | undefined;
       const protectedResult = qualified ? await protectedSenderSend({
         db, config: c.get('engine').config.senderIncarnations, legacyKv: c.get('engine').kv, legacyScope: `thread-reply:${parentId}`, workspaceId: workspace.id, agentId,
+        prepareFresh: async () => { workspaceDeliveryPolicy = await resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace); },
         captureReplyEvent: (event) => { capturedReplyEvent = event; },
         path: c.req.path, rawBody: signedRawBody!, incarnation: incarnation!, proof: runtimeProof!, translation, requestKey: idempotencyKey,
         operation: (tx) => { assertMessageAdmitted(c); return threadEngine.postReply(tx, workspace.id, parentId, agentId, { text, blocks, data }, { mailbox, workspaceDeliveryPolicy }); },
@@ -90,11 +91,11 @@ threadRoutes.post(
         key: idempotencyKey,
         status: 201,
         ttlSecondsForResult: (result) => (result as { _idempotency_ttl_seconds?: number })._idempotency_ttl_seconds,
-        fingerprint: JSON.stringify({ parentId, text, blocks, data }),
+        fingerprint,
         kv: c.get('engine').kv,
         operation: () => {
           assertMessageAdmitted(c);
-          return unqualifiedSenderReply(db, workspace.id, agentId, idempotencyKey, c.req.path, rawBody, (tx) => threadEngine.postReply(
+          return unqualifiedSenderReply(db, workspace.id, agentId, idempotencyKey, c.req.path, fingerprint, (tx) => threadEngine.postReply(
             tx,
             workspace.id,
             parentId,

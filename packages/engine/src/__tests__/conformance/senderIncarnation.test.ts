@@ -3,9 +3,12 @@ import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eq, isNotNull } from 'drizzle-orm';
 import { createWorkspace, makeNodeStack, registerAgent, type TestStack } from './harness.js';
-import { agents, directDmIdempotency, messages, pendingEvents, senderIncarnations, senderChallenges, workspaceEvents } from '../../db/tables.js';
+import { a2aAgents, agents, deliveries, directDmIdempotency, messages, pendingEvents, senderIncarnations, senderChallenges, workspaceEvents } from '../../db/tables.js';
 import { cleanupDirectDmIdempotency } from '../../engine/a2aEgress.js';
 import * as dmEngine from '../../engine/dm.js';
+import * as sendWait from '../../routes/sendWait.js';
+import { buildIdempotencyStorageKey } from '../../middleware/idempotency.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { requireTransactionCapability, type TransactionCapability } from '../../ports/database.js';
 import type { SenderEnrollmentQuery, SenderIncarnationConfig } from '../../ports/senderIncarnation.js';
 const vector = JSON.parse(readFileSync(new URL('../fixtures/op-sender-v3.json', import.meta.url), 'utf8'));
@@ -219,7 +222,9 @@ describe('qualified OP sender admission', () => {
     expect(await stack.runtime.deps.db.select().from(messages)).toHaveLength(1);
   });
   it('advertises the persisted whole-second challenge deadline, including its final fractional window', async () => {
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(Math.floor(Date.now() / 1000) * 1000 + 123);
+    const start = Math.floor(Date.now() / 1000) * 1000 + 123;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(start));
     try {
       const input = { operation: 'enroll', enrollment_request_id: crypto.randomUUID(), approved_enrollment_ref: 'approved-test', runtime_public_key: pub(privateKey), expected_current_id: null };
       const c = await request('/v1/agent/sender-incarnation/challenge', alice.token, input);
@@ -228,11 +233,18 @@ describe('qualified OP sender admission', () => {
       const [stored] = await stack.runtime.deps.db.select().from(senderChallenges).where(eq(senderChallenges.id, d.challenge_id));
       expect(d.expires_at).toBe(stored!.expiresAt.toISOString());
       expect(Date.parse(d.expires_at) % 1000).toBe(0);
-      clock.mockReturnValue(Date.parse(d.expires_at) - 1);
+      const secondInput = { ...input, enrollment_request_id: crypto.randomUUID() };
+      const unused = (await request('/v1/agent/sender-incarnation/challenge', alice.token, secondInput)).json.data;
+      vi.setSystemTime(new Date(Date.parse(d.expires_at) - 1));
       const transcript = JSON.stringify(['relaycast.op-sender.enrollment.v3', input.operation, d.workspace_id, d.agent_id, input.enrollment_request_id, 'approved-test', '', pub(privateKey), d.challenge_id, d.challenge]);
       const result = await request('/v1/agent/sender-incarnation/enroll', alice.token, { ...input, challenge_id: d.challenge_id, signature: sign(null, Buffer.from(transcript), privateKey).toString('base64url') });
       expect(result.response.status).toBe(200);
-    } finally { clock.mockRestore(); }
+      vi.setSystemTime(new Date(Date.parse(unused.expires_at)));
+      const expiredTranscript = JSON.stringify(['relaycast.op-sender.enrollment.v3', secondInput.operation, unused.workspace_id, unused.agent_id, secondInput.enrollment_request_id, 'approved-test', '', pub(privateKey), unused.challenge_id, unused.challenge]);
+      const expired = await request('/v1/agent/sender-incarnation/enroll', alice.token, { ...secondInput, challenge_id: unused.challenge_id, signature: sign(null, Buffer.from(expiredTranscript), privateKey).toString('base64url') });
+      expect(expired.response.status).toBe(403);
+      expect((await stack.runtime.deps.db.select().from(senderChallenges).where(eq(senderChallenges.id, unused.challenge_id)))[0].consumedAt).toBeNull();
+    } finally { vi.useRealTimers(); }
   });
   it('fences retirement after external verification and rolls back the entire fresh admission', async () => {
     const epoch = (await enroll()).json.data.sender_incarnation.id;
@@ -257,6 +269,10 @@ describe('qualified OP sender admission', () => {
     };
     expect((await request('/v1/dm', alice.token, final, frozen.headers)).response.status).toBe(403);
     expect((await request('/v1/dm', alice.token, final, { ...frozen.headers, 'Relay-Sender-Translation': translation(alice.agentId) })).response.status).toBe(403);
+    const tampered = JSON.parse(Buffer.from(translation(bob.agentId), 'base64url').toString());
+    tampered.expires_at = new Date(now + 24000).toISOString(); // Still fresh, but no new HMAC.
+    expect((await request('/v1/dm', alice.token, final, { ...frozen.headers, 'Relay-Sender-Translation': encode(tampered) })).response.status).toBe(403);
+    expect(await stack.runtime.deps.db.select().from(messages)).toHaveLength(0);
     const accepted = await request('/v1/dm', alice.token, final, { ...frozen.headers, 'Relay-Sender-Translation': translation(bob.agentId) });
     expect(accepted.response.status).toBe(201);
     controlDown = true;
@@ -328,6 +344,14 @@ describe('qualified OP sender admission', () => {
     const held = new Promise<void>((resolve) => { release = resolve; });
     const db = requireTransactionCapability(stack.runtime.deps.db);
     const original = db.withTransaction.bind(db);
+    const readerContext = new AsyncLocalStorage<string>();
+    const readerSignals = new Map<string, () => void>();
+    const readersEntered = Promise.all(['replay', 'outcome', 'projection'].map(label => new Promise<void>(resolve => readerSignals.set(label, resolve))));
+    const observedTransaction: typeof original = (callback) => {
+      const label = readerContext.getStore();
+      if (label) readerSignals.get(label)?.(); // Before SQLite's gate wait or PG's isolated transaction.
+      return original(callback);
+    };
     let paused = false;
     let ghostMessageId: string | null = null;
     const gatedStatement = (builder: any, tx: any): any => new Proxy(builder, { get(target, property) {
@@ -347,7 +371,7 @@ describe('qualified OP sender admission', () => {
       const value = Reflect.get(target, property, target);
       return typeof value === 'function' ? (...args: unknown[]) => { const next = value.apply(target, args); return next && typeof next === 'object' ? gatedStatement(next, tx) : next; } : value;
     } });
-    db.withTransaction = ((callback: any) => original(async (tx) => callback(new Proxy(tx, { get(target, property) {
+    db.withTransaction = ((callback: any) => observedTransaction(async (tx) => callback(new Proxy(tx, { get(target, property) {
       if (property === 'update') return (table: unknown) => {
         const builder = target.update(table as any);
         if (table !== directDmIdempotency) return builder;
@@ -367,10 +391,10 @@ describe('qualified OP sender admission', () => {
       // Refuse fresh admission explicitly so a post-rollback new send cannot
       // masquerade as the receipt recovery this test is inspecting.
       intercept = async (q) => { if (q.operation === 'send') { await held; throw new Error('fixture refuses fresh admission'); } };
-      const replay = request(path, alice.token, body, frozen.headers);
-      const outcome = request('/v1/agent/sender-incarnation/outcome', alice.token, { request_key: 'rollback-operation', incarnation_id: epoch, original_proof_sha256: frozen.originalHash });
-      const projection = request(`/v1/messages/${ghostMessageId!}/sender-incarnation`, reader);
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      const replay = readerContext.run('replay', () => request(path, alice.token, body, frozen.headers));
+      const outcome = readerContext.run('outcome', () => request('/v1/agent/sender-incarnation/outcome', alice.token, { request_key: 'rollback-operation', incarnation_id: epoch, original_proof_sha256: frozen.originalHash }));
+      const projection = readerContext.run('projection', () => request(`/v1/messages/${ghostMessageId!}/sender-incarnation`, reader));
+      await Promise.race([readersEntered, new Promise((_, reject) => setTimeout(() => reject(new Error('reader gates not entered while binding held')), 2000))]);
       controlDown = true; release();
       expect((await first).response.status).toBeGreaterThanOrEqual(400);
       expect((await replay).response.status).toBe(503);
@@ -526,6 +550,125 @@ describe('qualified OP sender admission', () => {
       expect(qualified.response.status).toBe(201); expect(qualified.json.data.id).not.toBe(legacy.json.data.id);
       expect((await request(`/v1/messages/${legacy.json.data.id}/sender-incarnation`, await observer())).json.data.status).toBe('unknown');
     } finally { kv.get = originalGet; }
+  });
+  it('recovers semantically identical unsigned replies from SQL after losing the KV receipt', async () => {
+    const parent = await request('/v1/dm', bob.token, { to: 'alice', text: 'parent' });
+    const id = parent.json.data.id, path = `/v1/messages/${id}/replies`, key = 'unsigned-json-parity';
+    const headers = { 'Idempotency-Key': key };
+    const first = await request(path, alice.token, '{"text":"same","data":{"n":1}}', headers);
+    expect(first.response.status).toBe(201);
+    const kvKey = await buildIdempotencyStorageKey(workspace.workspaceId, alice.agentId, `thread-reply:${id}`, key);
+    await stack.runtime.deps.kv.delete(kvKey);
+    await stack.runtime.deps.kv.delete(`${kvKey}:lock`);
+    const recovered = await request(path, alice.token, '{ "data": {"n":1}, "text": "same" }', headers);
+    expect(recovered.response.status).toBe(201);
+    expect(recovered.json.data.id).toBe(first.json.data.id);
+    await stack.runtime.deps.kv.delete(kvKey);
+    await stack.runtime.deps.kv.delete(`${kvKey}:lock`);
+    expect((await request(path, alice.token, { text: 'changed', data: { n: 1 } }, headers)).response.status).toBe(409);
+    expect(await stack.runtime.deps.db.select().from(messages)).toHaveLength(2);
+  });
+  it.each(['dm', 'reply'])('recovers a verified qualified %s receipt without resolving fresh delivery policy', async (kind) => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const parent = kind === 'reply' ? await request('/v1/dm', bob.token, { to: 'alice', text: 'parent' }) : undefined;
+    const path = parent ? `/v1/messages/${parent.json.data.id}/replies` : '/v1/dm';
+    const body = JSON.stringify({ ...(parent ? {} : { to: 'bob' }), text: 'policy-protected receipt' });
+    const frozen = proofHeaders(epoch, body, 'policy-replay', path);
+    const first = await request(path, alice.token, body, frozen.headers);
+    expect(first.response.status).toBe(201);
+    const resolve = vi.fn().mockRejectedValue(new Error('fixture policy unavailable'));
+    stack.runtime.deps.config.workspaceDelivery = { resolve };
+    const recovered = await request(path, alice.token, body, frozen.headers);
+    expect(recovered.response.status).toBe(201);
+    expect(recovered.json.data.id).toBe(first.json.data.id);
+    expect(resolve).not.toHaveBeenCalled();
+    const fresh = await request(path, alice.token, body, proofHeaders(epoch, body, 'fresh-policy-required', path).headers);
+    expect(fresh.response.status).toBeGreaterThanOrEqual(400);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(await stack.runtime.deps.db.select().from(messages)).toHaveLength(parent ? 2 : 1);
+  });
+  it('recovers a matching concurrent winner when the waiting Control resolution fails', async () => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const body = JSON.stringify({ to: 'bob', text: 'concurrent authority failure' });
+    const frozen = proofHeaders(epoch, body, 'control-race');
+    let entered!: () => void, release!: () => void;
+    const waiting = new Promise<void>(r => { entered = r; }), held = new Promise<void>(r => { release = r; });
+    let first = true;
+    intercept = async q => { if (q.operation === 'send' && first) { first = false; entered(); await held; throw new Error('fixture delayed authority failure'); } };
+    const delayed = request('/v1/dm', alice.token, body, frozen.headers);
+    try {
+      await waiting;
+      const winner = await request('/v1/dm', alice.token, body, frozen.headers);
+      expect(winner.response.status).toBe(201);
+      release();
+      const recovered = await delayed;
+      expect(recovered.response.status).toBe(201);
+      expect(recovered.json.data.id).toBe(winner.json.data.id);
+      controlDown = true;
+      expect((await request('/v1/dm', alice.token, body, proofHeaders(epoch, body, 'no-winner').headers)).response.status).toBe(503);
+      expect(await stack.runtime.deps.db.select().from(messages)).toHaveLength(1);
+    } finally { release(); }
+  });
+  it.each(['sender', 'recipient'])('refuses a qualified reply when its %s participant is an external proxy', async (participant) => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const parent = await request('/v1/dm', bob.token, { to: 'alice', text: 'existing conversation' });
+    await stack.runtime.deps.db.insert(a2aAgents).values({ id: 'external-fixture', workspaceId: workspace.workspaceId, relayAgentId: participant === 'sender' ? alice.agentId : bob.agentId, externalUrl: 'https://fixture.invalid/a2a' });
+    const path = `/v1/messages/${parent.json.data.id}/replies`, body = JSON.stringify({ text: 'must stay local' });
+    const result = await request(path, alice.token, body, proofHeaders(epoch, body, 'external-reply', path).headers);
+    expect(result.response.status).toBe(403);
+    expect(await stack.runtime.deps.db.select().from(messages)).toHaveLength(1);
+    expect(await stack.runtime.deps.db.select().from(directDmIdempotency).where(isNotNull(directDmIdempotency.senderBinding))).toHaveLength(0);
+  });
+  it('keeps qualified admission receipts stable instead of applying unsigned live wait enrichment', async () => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const body = JSON.stringify({ to: 'bob', text: 'stable admission receipt', wait_ms: 1000 });
+    const frozen = proofHeaders(epoch, body, 'stable-wait-receipt');
+    const wait = vi.spyOn(sendWait, 'awaitSentDeliveries').mockRejectedValue(new Error('qualified receipt must not use live wait enrichment'));
+    try {
+      const first = await request('/v1/dm', alice.token, body, frozen.headers);
+      expect(first.response.status).toBe(201);
+      expect(first.json.data.delivery.accepted_at).toBeNull();
+      expect(wait).not.toHaveBeenCalled();
+      await stack.runtime.deps.db.update(deliveries).set({ acceptedAt: new Date(), status: 'acked' }).where(eq(deliveries.messageId, first.json.data.id));
+      const replay = await request('/v1/dm', alice.token, body, frozen.headers);
+      const outcome = await request('/v1/agent/sender-incarnation/outcome', alice.token, { request_key: 'stable-wait-receipt', incarnation_id: epoch, original_proof_sha256: frozen.originalHash });
+      expect(replay.json.data).toEqual(first.json.data);
+      expect(outcome.json.data.outcome).toEqual(first.json.data);
+      expect(await stack.runtime.deps.db.select().from(messages)).toHaveLength(1);
+    } finally { wait.mockRestore(); }
+  });
+  it('preserves exact same-revision observation order and positive subsecond windows', async () => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const db = stack.runtime.deps.db, cfg = stack.runtime.deps.config.senderIncarnations!;
+    const base = await cfg.resolveEnrollment({ purpose: 'op-runtime-enrollment:resolve', operation: 'send', approved_enrollment_ref: 'approved-test', workspace_id: workspace.workspaceId, agent_id: alice.agentId, runtime_public_key: vector.public_key, sender_incarnation_id: epoch });
+    const second = Math.floor(Date.now() / 1000) * 1000 - 4000;
+    const observation = (offset: number, lifetime: number) => ({ ...base, observed_at: new Date(second + offset).toISOString(), valid_until: new Date(second + offset + lifetime).toISOString() });
+    await db.update(senderIncarnations).set({ enrollmentRevision: base.revision, observedAt: new Date(second), validUntil: new Date(second + 45000) }).where(eq(senderIncarnations.id, epoch));
+    cfg.resolveEnrollment = async () => observation(900, 45000);
+    expect((await enroll('renew', epoch)).response.status).toBe(200);
+    const [newer] = await db.select().from(senderIncarnations).where(eq(senderIncarnations.id, epoch));
+    expect(newer.observedAt.getTime()).toBe(second + 900);
+    cfg.resolveEnrollment = async () => observation(100, 40000);
+    expect((await enroll('renew', epoch)).response.status).toBe(200);
+    expect((await db.select().from(senderIncarnations).where(eq(senderIncarnations.id, epoch)))[0]).toEqual(newer);
+    cfg.resolveEnrollment = async () => observation(950, 46000);
+    expect((await enroll('renew', epoch)).response.status).toBe(200);
+    const [latest] = await db.select().from(senderIncarnations).where(eq(senderIncarnations.id, epoch));
+    expect(latest.observedAt.getTime()).toBe(second + 950);
+    cfg.resolveEnrollment = async () => observation(950, 47000);
+    expect((await enroll('renew', epoch)).response.status).toBe(409);
+    expect((await db.select().from(senderIncarnations).where(eq(senderIncarnations.id, epoch)))[0]).toEqual(latest);
+    // Persist a currently fresh window contained within one second, without truncating it to zero.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date(second + 10000 + 500));
+      cfg.resolveEnrollment = async () => ({ ...base, observed_at: new Date(second + 10000 + 100).toISOString(), valid_until: new Date(second + 10000 + 900).toISOString() });
+      expect((await enroll('renew', epoch)).response.status).toBe(200);
+      const [short] = await db.select().from(senderIncarnations).where(eq(senderIncarnations.id, epoch));
+      expect(short.observedAt.getTime()).toBe(second + 10100);
+      expect(short.validUntil.getTime()).toBe(second + 10900);
+      expect(short.validUntil.getTime()).toBeGreaterThan(short.observedAt.getTime());
+    } finally { vi.useRealTimers(); }
   });
   it('does not regress opaque authority revisions or observation metadata after timestamp truncation', async () => {
     const epoch = (await enroll()).json.data.sender_incarnation.id;

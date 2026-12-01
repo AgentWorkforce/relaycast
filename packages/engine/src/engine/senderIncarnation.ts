@@ -7,7 +7,7 @@ import type { EngineDb } from '../ports/database.js';
 import { DEADLOCK_RETRIES, hasTransactionCapability, isDeadlockError, runAtomic } from '../ports/database.js';
 import type { SenderIncarnationConfig, SenderEnrollmentResolution } from '../ports/senderIncarnation.js';
 import { senderEnrollmentResolutionSchema } from '../ports/senderIncarnation.js';
-import { agents, directDmIdempotency, deliveries, dmConversations, dmParticipants, messages, pendingEvents, senderChallenges, senderEnrollmentOperations, senderIncarnations } from '../db/tables.js';
+import { a2aAgents, agents, directDmIdempotency, deliveries, dmConversations, dmParticipants, messages, pendingEvents, senderChallenges, senderEnrollmentOperations, senderIncarnations } from '../db/tables.js';
 import { codedError } from '../lib/httpError.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { generateId } from './snowflake.js';
@@ -90,12 +90,12 @@ async function resolution(config: SenderIncarnationConfig, input: SenderEnrollme
   } catch { throw unavailable(); }
 }
 /** Revisions are opaque. Only canonical observation time orders snapshots.
- * Storage is second precision: a different revision in the same stored second
- * is ambiguous and fails closed, rather than guessing lexical revision order. */
+ * Exact milliseconds order observations of one revision. A different revision
+ * within the same second remains ambiguous; never guess lexical revision order. */
 function adoptObservation(current: Epoch, incoming: SenderEnrollmentResolution): boolean {
-  const observed = Math.floor(senderIso(incoming.observed_at) / 1000) * 1000;
-  const stored = current.observedAt.getTime();
-  if (incoming.revision !== current.enrollmentRevision && observed <= stored) throw stale();
+  const observed = senderIso(incoming.observed_at), stored = current.observedAt.getTime();
+  if (incoming.revision !== current.enrollmentRevision && Math.floor(observed / 1000) <= Math.floor(stored / 1000)) throw stale();
+  if (observed === stored && senderIso(incoming.valid_until) !== current.validUntil.getTime()) throw stale();
   return observed >= stored;
 }
 function fresh(result: SenderEnrollmentResolution): void {
@@ -180,6 +180,8 @@ export async function qualifiedSenderBody(request: { arrayBuffer(): Promise<Arra
 export interface SenderSendInput<T extends Record<string, unknown>> {
   db: EngineDb; config?: SenderIncarnationConfig; legacyKv?: KeyValueStore; legacyScope?: string; workspaceId: string; agentId: string;
   path: string; rawBody: string; incarnation: string; proof: string; translation?: string; requestKey?: string;
+  /** Fresh admission preparation only, after verified replay and outside SQL. */
+  prepareFresh?: () => Promise<void>;
   operation: (tx: EngineDb) => Promise<T>;
   /** Resolve the same pinned DM target as the write, before acquiring agent locks. */
   recipientIds?: (tx: EngineDb) => Promise<string[]>;
@@ -247,8 +249,9 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
     catch { throw unavailable(); }
     if (legacy !== null && legacy !== undefined) throw conflict(); // Never upgrade a cached legacy success.
   }
-  const authority = await resolution(config, { operation: 'renew', enrollment_request_id: input.requestKey, approved_enrollment_ref: epoch.enrollmentRef, runtime_public_key: epoch.publicKey, expected_current_id: epoch.id }, input.workspaceId, input.agentId, 'send', epoch.id);
   try {
+    await input.prepareFresh?.();
+    const authority = await resolution(config, { operation: 'renew', enrollment_request_id: input.requestKey, approved_enrollment_ref: epoch.enrollmentRef, runtime_public_key: epoch.publicKey, expected_current_id: epoch.id }, input.workspaceId, input.agentId, 'send', epoch.id);
     return await atomic(input.db, async (tx) => {
       const namespace = await lockSenderNamespace(tx, input.workspaceId, input.agentId, input.requestKey!);
       await tx.delete(directDmIdempotency).where(and(eq(directDmIdempotency.id, claimId), isNull(directDmIdempotency.senderBinding), lte(directDmIdempotency.createdAt, new Date(Date.now() - UNSIGNED_REPLY_TTL_MS))));
@@ -266,6 +269,8 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
           .where(and(eq(messages.workspaceId, input.workspaceId), eq(messages.id, parentId), eq(dmConversations.dmType, '1:1')));
         recipientIds = rows.map((row) => row.agentId);
         if (!recipientIds.includes(input.agentId)) throw invalid();
+        const [external] = await tx.select({ id: a2aAgents.id }).from(a2aAgents).where(and(eq(a2aAgents.workspaceId, input.workspaceId), inArray(a2aAgents.relayAgentId, recipientIds))).limit(1);
+        if (external) throw invalid(); // Thread fanout cannot attest external A2A transport.
       }
       // Delivery allocation takes these same agent locks in ID order. Taking
       // the sender alone first can deadlock opposite-direction PostgreSQL DMs.
@@ -338,11 +343,11 @@ export async function senderOutcome(db: EngineDb, workspaceId: string, agentId: 
 /** Enabled qualification keeps an actor/key fence while unsigned receipts
  * preserve legacy parent scopes and 24-hour TTL. Disabled/unsupported adapters
  * retain the original KV route behavior after the protected-claim check. */
-export async function unqualifiedSenderReply<T extends Record<string, unknown>>(db: EngineDb, workspaceId: string, agentId: string, key: string | undefined, path: string, rawBody: string, operation: (tx: EngineDb) => Promise<T>, enabled = false): Promise<T> {
+export async function unqualifiedSenderReply<T extends Record<string, unknown>>(db: EngineDb, workspaceId: string, agentId: string, key: string | undefined, path: string, parsedFingerprint: string, operation: (tx: EngineDb) => Promise<T>, enabled = false): Promise<T> {
   await assertNoProtectedSenderClaim(db, workspaceId, agentId, key);
   if (!enabled || !key || !hasTransactionCapability(db)) return operation(db);
   const id = `sreply_${await sha256Hex(JSON.stringify([workspaceId, agentId, path, key]))}`;
-  const fingerprint = await sha256Hex(JSON.stringify(['unsigned-reply.v3', path, rawBody]));
+  const fingerprint = await sha256Hex(JSON.stringify(['unsigned-reply.v3', path, parsedFingerprint]));
   return atomic(db, async (tx) => {
     const namespace = await lockSenderNamespace(tx, workspaceId, agentId, key);
     await assertNoProtectedSenderClaim(tx, workspaceId, agentId, key);

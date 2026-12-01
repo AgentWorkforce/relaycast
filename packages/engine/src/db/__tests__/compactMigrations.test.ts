@@ -356,7 +356,7 @@ describe('compact maintenance migration path', () => {
         name, 0, createHash('sha256').update('[]').digest('hex'),
       ]);
       expect(handle.sqlite.pragma(`foreign_key_list(${name})`)).toContainEqual(
-        expect.objectContaining({ table: 'workspaces', from: 'workspace_id', on_delete: 'CASCADE' }),
+        expect.objectContaining({ table: 'workspaces', from: 'workspace_id', to: 'id', on_delete: 'CASCADE' }),
       );
     }
     expect(handle.sqlite.pragma('foreign_key_list(webhook_deliveries)')).toEqual(expect.arrayContaining([
@@ -374,17 +374,17 @@ describe('compact maintenance migration path', () => {
       expect.objectContaining({ name: 'idx_webhook_deliveries_subscription', unique: 0 }),
     ]));
     expect(handle.sqlite.pragma('foreign_key_list(a2a_inbound)')).toEqual(expect.arrayContaining([
-      expect.objectContaining({ table: 'workspaces', from: 'workspace_id', on_delete: 'CASCADE' }),
+      expect.objectContaining({ table: 'workspaces', from: 'workspace_id', to: 'id', on_delete: 'CASCADE' }),
       expect.objectContaining({ table: 'messages', from: 'message_id', on_delete: 'SET NULL' }),
     ]));
     expect(handle.sqlite.pragma('foreign_key_list(a2a_egress_context)')).toContainEqual(
       expect.objectContaining({ table: 'a2a_egress', from: 'id', on_delete: 'CASCADE' }),
     );
     expect(handle.sqlite.pragma('foreign_key_list(a2a_egress)')).toContainEqual(
-      expect.objectContaining({ table: 'workspaces', from: 'workspace_id', on_delete: 'CASCADE' }),
+      expect.objectContaining({ table: 'workspaces', from: 'workspace_id', to: 'id', on_delete: 'CASCADE' }),
     );
     expect(handle.sqlite.pragma('foreign_key_list(direct_dm_idempotency)')).toContainEqual(
-      expect.objectContaining({ table: 'workspaces', from: 'workspace_id', on_delete: 'CASCADE' }),
+      expect.objectContaining({ table: 'workspaces', from: 'workspace_id', to: 'id', on_delete: 'CASCADE' }),
     );
     expect(handle.sqlite.pragma('table_info(direct_dm_idempotency)')).toContainEqual(
       expect.objectContaining({ name: 'id', notnull: 1, pk: 1 }),

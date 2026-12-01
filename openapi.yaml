@@ -5439,7 +5439,9 @@ paths:
                     null`) while delivery continues. For unqualified sends, wait_ms is not
                     part of the idempotency fingerprint. Qualified sender proofs freeze
                     every raw body byte, including wait_ms; changing it on a retry
-                    conflicts (409). Qualified sends also forbid query strings.
+                    conflicts (409). Qualified sends do not park or overlay live
+                    state: their initial response, retry and outcome lookup return
+                    the same admission-time receipt. Qualified sends also forbid query strings.
                     A replay never parks. Hosts without a delivery waiter (the
                     workspace actor) answer at once.
                 owner_approval:

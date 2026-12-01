@@ -232,7 +232,7 @@ describe('workspace actor import', () => {
     expect(guard()).toHaveLength(1);
   });
 
-  it('preserves upgraded sender guards across a pre-0093 import abort and later import/open', async () => {
+  it.each(['in_progress', 'verified'])('preserves upgraded sender guards across a pre-0093 %s import abort and later import/open', async (phase) => {
     const sql = new FakeActorDatabase();
     try {
       sql.exec(`CREATE TABLE ${ACTOR_MIGRATIONS_TABLE} (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`);
@@ -256,7 +256,7 @@ describe('workspace actor import', () => {
       const exported = await exportFrom(empty);
       // Finish must preserve a new activation's same-name definition rather
       // than reinstall the obsolete begin snapshot or fail on duplicate names.
-      expect((await importer.run({ op: 'finish', run_id: RUN, manifest: exported.manifest }, tag)).status).toBe(200);
+      if (phase === 'verified') expect((await importer.run({ op: 'finish', run_id: RUN, manifest: exported.manifest }, tag)).status).toBe(200);
       expect((await importer.run({ op: 'abort', run_id: RUN }, tag)).status).toBe(200);
       const guards = ['sender_epoch_immutable', 'sender_binding_immutable', 'agents_retire_sender_epoch', 'agents_delete_retire_sender_epoch', 'messages_scrub_sender_receipt'];
       const installed = () => (sql.exec(`SELECT name FROM sqlite_master WHERE type='trigger'`) as {name:string}[]).map((row) => row.name);

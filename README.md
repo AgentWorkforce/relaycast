@@ -58,7 +58,7 @@ runtime incarnations with proof of possession and authenticated Gate translation
 The purpose-scoped observer reports immutable acceptance metadata and text hashes,
 not credential grants. This requires canonical enrollment and explicit deployment
 configuration; bearer-only legacy sends remain unqualified. See the
-[v3 protocol and activation limits](docs/op-sender-incarnation-v3.md). Qualified retries retain every signed body byte, including `wait_ms`; changing the budget requires a new request key.
+[v3 protocol and activation limits](docs/op-sender-incarnation-v3.md). Qualified initial sends, retries and outcome lookup return one immutable admission receipt without live wait enrichment. In this mode `wait_ms` does not park, but every signed body byte remains bound; changing that field requires a new request key.
 
 ### Explicit sender reply intent
 

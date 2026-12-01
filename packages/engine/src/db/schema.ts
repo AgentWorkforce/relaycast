@@ -1578,8 +1578,8 @@ export const senderIncarnations = sqliteTable('sender_incarnations', {
     allowedTranslatorId: text('allowed_translator_id'),
     previousId: text('previous_id'),
     issuedAt: integer('issued_at', { mode: 'timestamp' }).notNull(),
-    observedAt: integer('observed_at', { mode: 'timestamp' }).notNull(),
-    validUntil: integer('valid_until', { mode: 'timestamp' }).notNull(),
+    observedAt: integer('observed_at', { mode: 'timestamp_ms' }).notNull(),
+    validUntil: integer('valid_until', { mode: 'timestamp_ms' }).notNull(),
     retiredAt: integer('retired_at', { mode: 'timestamp' }),
     fence: integer('fence').notNull().default(0),
   }, (table) => [
