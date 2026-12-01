@@ -739,6 +739,8 @@ export const messages = sqliteTable(
     // The message this one explicitly answers (DM `reply_to_message_id`, or a
     // thread reply's parent); drives the sender's `replied` delivery state.
     replyToMessageId: text('reply_to_message_id'),
+    /** Authenticated sender's immutable intent; null means unknown/legacy. */
+    replyRequired: integer('reply_required', { mode: 'boolean' }),
     body: text('body').notNull(),
     blocks: text('blocks', { mode: 'json' }),
     metadata: text('metadata', { mode: 'json' }).$type<Record<string, unknown>>().default({}),
@@ -1366,6 +1368,8 @@ export const deliveries = sqliteTable(
     deliveredAt: integer('delivered_at', { mode: 'timestamp' }),
     // The receiving software's acceptance (`delivery.accepted` / http_push 2xx).
     acceptedAt: integer('accepted_at', { mode: 'timestamp' }),
+    settlement: text('settlement'),
+    explicitConsume: text('explicit_consume'),
     ackedAt: integer('acked_at', { mode: 'timestamp' }),
     // The recipient's DM reply in the same conversation (DMs only).
     repliedAt: integer('replied_at', { mode: 'timestamp' }),

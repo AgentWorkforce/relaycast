@@ -1,10 +1,11 @@
+import { replyIntentField } from './replyIntent.js';
 import { nodeLivenessAuthority } from './nodeLiveness.js';
 import { parseMessageMentions } from './mentions.js';
 import { eq, and, asc, exists, isNull, isNotNull, inArray, lt, ne, not, notInArray, lte, gt, sql, getTableColumns, type AnyColumn, type SQL } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { deliveries, messages, agents, nodes, readReceipts, channelMembers, channels, dmConversations } from '../db/tables.js';
-import type { DeliveryState, DeliveryStatus } from '@relaycast/types';
-import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
+import type { DeliveryEvidenceRequest, DeliveryState, DeliveryStatus, RecordedDeliveryEvidence } from '@relaycast/types';
+import { requireTransactionCapability, runAtomic, runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import type { EngineUpdateSet } from '../ports/engineDb.js';
 import type { NodeConnectionRegistry } from '../ports/realtime.js';
 import { isProviderAgentDeliveryReady } from '../ports/realtime.js';
@@ -74,6 +75,8 @@ type PendingDeliveryRow = {
 };
 
 export interface RoutableDeliveryEvent {
+  /** Internal immutable fact sidecar; never part of the baseline public event. */
+  replyRequired?: boolean | null;
   workspaceId: string;
   delivery: DeliveryFanoutRecord;
   eventType: string;
@@ -87,13 +90,19 @@ const TERMINAL_SUCCESS_STATUS = 'acked';
 // A larger backlog drains oldest-first across subsequent inbox/delivery reads.
 export const DELIVERY_EXPIRY_BATCH_SIZE = 50;
 
+// V1 uses the existing replay-terminal storage status so retention, dispatch
+// and legacy ACK all exclude it. Only legacy ACK has an ACK timestamp.
+function projectedDeliveryStatus(row: { status: string; settlement: string | null }): DeliveryStatus {
+  return row.settlement ? 'delivered' : row.status as DeliveryStatus;
+}
+
 function serializeDelivery(row: DeliveryRow & { channelId?: string }) {
   return {
     id: row.id,
     message_id: row.messageId,
     channel_id: row.channelId ?? '',
     agent_id: row.agentId,
-    status: row.status as DeliveryStatus,
+    status: projectedDeliveryStatus(row),
     seq: row.seq,
     location_type: row.locationType,
     location_node_id: row.locationNodeId,
@@ -131,7 +140,7 @@ export async function listDeliveries(
   db: Db,
   workspaceId: string,
   agentId: string,
-  opts: { status?: DeliveryStatus; limit?: number; after_seq?: number } = {},
+  opts: { status?: DeliveryStatus; limit?: number; after_seq?: number; include_reply_intent?: boolean } = {},
 ) {
   return withEngineOperation('deliveries.list', workspaceId, () => listDeliveriesUnlabeled(db, workspaceId, agentId, opts));
 }
@@ -140,14 +149,14 @@ async function listDeliveriesUnlabeled(
   db: Db,
   workspaceId: string,
   agentId: string,
-  opts: { status?: DeliveryStatus; limit?: number; after_seq?: number },
+  opts: { status?: DeliveryStatus; limit?: number; after_seq?: number; include_reply_intent?: boolean },
 ) {
   const limit = Math.min(Math.max(opts.limit ?? 100, 1), 200);
   const statusFilter = opts.status
-    ? eq(deliveries.status, opts.status)
+    ? and(eq(deliveries.status, opts.status), isNull(deliveries.settlement))
     // Keep the default active predicate literal so SQLite can use the partial
     // idx_deliveries_agent_active_created index. Explicit status queries
-    // intentionally continue to reflect durable stored state.
+    // reflect legacy queue states. V1 evidence is exposed through sender snapshots.
     : sql`${deliveries.status} IN ('queued', 'delivered')`;
   // A bounded workspace sweep may spend its batch on another agent's older
   // backlog. Never expose this agent's still-unswept expired rows through the
@@ -187,6 +196,7 @@ async function listDeliveriesUnlabeled(
       createdAt: messages.createdAt,
       hasAttachments: messages.hasAttachments,
       hasOwnerApproval: messageHasOwnerApproval(),
+      replyRequired: messages.replyRequired,
     })
     .from(messages)
     .leftJoin(agents, eq(messages.agentId, agents.id))
@@ -217,6 +227,7 @@ async function listDeliveriesUnlabeled(
           created_at: msg.createdAt.toISOString(),
           attachments: attachmentsByMessageId.get(msg.id) ?? [],
           ...ownerApprovalFlag(msg.hasOwnerApproval),
+          ...replyIntentField(msg.replyRequired, opts.include_reply_intent === true),
         }
         : null,
     };
@@ -550,11 +561,11 @@ async function ackRows(
         })
         .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, agentId))),
     ];
-    for (const row of rows) writes.push(...readCursorWrites(tx, workspaceId, agentId, row));
     if (ids.length > 0) {
       // Lock the rows and read their links just before the ack, so the
       // links seen pending are exactly the ones it applies.
       writes.push(lockReplyLinks(tx, scope));
+      for (const row of rows) writes.push(...readCursorWrites(tx, workspaceId, agentId, row));
       writes.push(tx
         .update(deliveries)
         .set({
@@ -574,10 +585,10 @@ async function ackRows(
     return writes;
   });
   if (ids.length === 0) return { rows: [], repliedIds: [] };
-  // The status update is the last statement, so its RETURNING rows are last;
-  // the locked link read immediately precedes it.
+  // Lock before the legacy read writes so concurrent settlement cannot race
+  // their eligibility check. The final result is the status update.
   const updated = results[results.length - 1] as DeliveryRow[];
-  const locked = results[results.length - 2] as ReplyLinkState[];
+  const locked = results[1] as ReplyLinkState[];
   return { rows: updated, repliedIds: appliedReplyLinks(locked, updated) };
 }
 
@@ -846,6 +857,70 @@ export async function acceptDeliveries(
   return { agent_id: agent.id, agent_name: agent.name, accepted_delivery_ids: accepted, replied_delivery_ids: replied };
 }
 
+type EvidenceConflict = 'evidence_conflict' | 'delivery_terminal' | 'settlement_required';
+type EvidenceWriteResult =
+  | { evidence: RecordedDeliveryEvidence; changed: boolean; replied: boolean }
+  | { error: EvidenceConflict }
+  | null;
+
+function parseRecordedEvidence(value: string | null): RecordedDeliveryEvidence | null {
+  return value === null ? null : JSON.parse(value) as RecordedDeliveryEvidence;
+}
+
+export async function recordDeliveryEvidence(
+  db: Db,
+  workspaceId: string,
+  agentId: string,
+  deliveryId: string,
+  request: DeliveryEvidenceRequest,
+): Promise<EvidenceWriteResult> {
+  const scope = and(
+    eq(deliveries.workspaceId, workspaceId),
+    eq(deliveries.agentId, agentId),
+    eq(deliveries.id, deliveryId),
+    eq(deliveries.messageId, request.message_id),
+  );
+  return runAtomic(requireTransactionCapability(db), async (tx) => {
+    const [row] = await sqlx.lockSelectedRows(tx, tx.select().from(deliveries).where(scope));
+    if (!row) return null;
+
+    const settlement = parseRecordedEvidence(row.settlement);
+    const consuming = request.kind === 'explicit_consume';
+    const existing = consuming ? parseRecordedEvidence(row.explicitConsume) : settlement;
+    if (existing) {
+      const { delivery_id: _deliveryId, recipient_agent_id: _recipientId, recorded_at: _recordedAt, ...stored } = existing;
+      const matches = Object.keys(request).length === Object.keys(stored).length
+        && Object.entries(request).every(([key, value]) => stored[key as keyof typeof stored] === value);
+      return matches ? { evidence: existing, changed: false, replied: false } : { error: 'evidence_conflict' };
+    }
+    if (consuming) {
+      if (!settlement) return { error: 'settlement_required' };
+      if (request.evidence_id === settlement.evidence_id
+          || request.adapter !== settlement.adapter
+          || request.session_id !== settlement.session_id || request.turn_id !== settlement.turn_id) {
+        return { error: 'evidence_conflict' };
+      }
+    } else if (!ACTIVE_DELIVERY_STATUSES.some((status) => status === row.status)) {
+      return { error: 'delivery_terminal' };
+    }
+
+    const now = new Date();
+    const evidence = { ...request, delivery_id: deliveryId, recipient_agent_id: agentId, recorded_at: now.toISOString() };
+    await tx.update(deliveries).set(consuming
+      ? { explicitConsume: JSON.stringify(evidence), updatedAt: now }
+      : {
+          settlement: JSON.stringify(evidence),
+          status: TERMINAL_SUCCESS_STATUS,
+          acceptedAt: sql`coalesce(${deliveries.acceptedAt}, ${sqlx.now(tx)})`,
+          nextAttemptAt: null,
+          lastDispatchError: null,
+          repliedAt: repliedAtOnTransition(tx),
+          updatedAt: now,
+        }).where(scope);
+    return { evidence, changed: true, replied: !consuming && row.replyMessageId !== null && row.repliedAt === null };
+  });
+}
+
 /** The current sender-facing state of each of `deliveryIds`, read in D1-safe chunks. */
 export async function readDeliveryStates(
   db: Db,
@@ -868,6 +943,8 @@ export async function readDeliveryStates(
       id: deliveries.id,
       agentId: deliveries.agentId,
       status: deliveries.status,
+      settlement: deliveries.settlement,
+      explicitConsume: deliveries.explicitConsume,
       acceptedAt: deliveries.acceptedAt,
       repliedAt: deliveries.repliedAt,
       replyMessageId: deliveries.replyMessageId,
@@ -879,7 +956,7 @@ export async function readDeliveryStates(
   return new Map(rows.map((row) => [row.id, {
     id: row.id,
     agentId: row.agentId,
-    status: row.status as DeliveryStatus,
+    status: projectedDeliveryStatus(row),
     state: deliveryStateOf(row),
     acceptedAt: row.acceptedAt,
     repliedAt: row.repliedAt,
@@ -997,6 +1074,8 @@ export async function getMessageDeliveries(
     dead_lettered_at: string | null;
     error: string | null;
     read_at: string | null;
+    settlement: RecordedDeliveryEvidence | null;
+    explicit_consume: RecordedDeliveryEvidence | null;
   }>;
 } | null> {
   const [message] = await db
@@ -1011,6 +1090,8 @@ export async function getMessageDeliveries(
       agentId: deliveries.agentId,
       agentName: agents.name,
       status: deliveries.status,
+      settlement: deliveries.settlement,
+      explicitConsume: deliveries.explicitConsume,
       createdAt: deliveries.createdAt,
       deliveredAt: deliveries.deliveredAt,
       acceptedAt: deliveries.acceptedAt,
@@ -1038,7 +1119,7 @@ export async function getMessageDeliveries(
       id: row.id,
       agent_id: row.agentId,
       agent_name: row.agentName,
-      status: row.status as DeliveryStatus,
+      status: projectedDeliveryStatus(row),
       state: deliveryStateOf(row),
       created_at: toIso(row.createdAt) ?? new Date(0).toISOString(),
       delivered_at: toIso(row.deliveredAt),
@@ -1050,6 +1131,8 @@ export async function getMessageDeliveries(
       dead_lettered_at: toIso(row.deadLetteredAt),
       error: row.error,
       read_at: toIso(row.readAt),
+      settlement: parseRecordedEvidence(row.settlement),
+      explicit_consume: parseRecordedEvidence(row.explicitConsume),
     })),
   };
 }
@@ -1574,6 +1657,7 @@ export async function fetchQueuedWsBacklogEvents(
     .select({
       delivery: deliveries,
       recipientAgentName: agents.name,
+      replyRequired: messages.replyRequired,
       body: messages.body,
       blocks: messages.blocks,
       metadata: messages.metadata,
@@ -1616,6 +1700,7 @@ export async function fetchQueuedWsBacklogEvents(
     );
     return {
       workspaceId,
+      replyRequired: row.replyRequired,
       delivery: fanoutRecordFromDeliveryRow(pendingRow),
       eventType,
       eventData,
@@ -1788,6 +1873,7 @@ async function replayPendingToNode(
         recipientProviderName: agents.providerName,
         ackSeq: agents.deliveryAckSeq,
         body: messages.body, blocks: messages.blocks, metadata: messages.metadata,
+        replyRequired: messages.replyRequired,
         hasAttachments: messages.hasAttachments, threadId: messages.threadId,
       replyToMessageId: messages.replyToMessageId,
         createdAt: messages.createdAt, channelId: messages.channelId,
@@ -1841,7 +1927,7 @@ async function replayPendingToNode(
           agent: row.recipientAgentName, msg_id: row.delivery.messageId,
           seq: row.delivery.seq, mode: wireMode(row.delivery.mode),
           payload: buildDeliverPayload(eventType, eventData),
-        }));
+        }), { replyRequired: row.replyRequired });
         // Never send a higher sequence past a failed lower one: a cumulative
         // ACK for it would make the unsent lower delivery replay-invisible.
         if (!sent) { interrupted = true; break; }

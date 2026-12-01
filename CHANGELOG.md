@@ -18,6 +18,11 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ## [Unreleased - Minor]
 
+### Added
+
+- Transactional engine adapters support recipient-authenticated settlement without marking a message read. Sender delivery snapshots expose native acceptance and separately attested explicit consumption.
+- Optional authenticated sender `reply_required` intent for direct DM/channel sends, immutably persisted with idempotency conflict detection. Receivers explicitly opt in through Fleet `relay:reply-intent-v1`, HTTP delivery `reply_intent_v1`, or polling `include_reply_intent=true`; omission remains unknown and legacy payloads stay unchanged.
+
 ### Fixed
 
 - Marking a message read (`POST /v1/messages/:id/read`) now sends the sender `delivery.acked` and answers a send waiting with `wait_ms`, like acknowledging the delivery directly. Before, the read consumed the delivery without telling the sender, and a waiting send ran out its full budget.

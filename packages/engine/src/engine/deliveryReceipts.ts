@@ -52,6 +52,7 @@ export async function notifySenderDeliveryReceipts(
       recipientId: deliveries.agentId,
       recipientName: agents.name,
       status: deliveries.status,
+      settlement: deliveries.settlement,
       deliveredAt: deliveries.deliveredAt,
       acceptedAt: deliveries.acceptedAt,
       ackedAt: deliveries.ackedAt,
@@ -69,7 +70,8 @@ export async function notifySenderDeliveryReceipts(
   const fallbackAt = new Date().toISOString();
   const events = rows
     .filter((row) => row.messageAgentId !== null && row.messageAgentId !== row.recipientId)
-    .filter((row) => status !== 'delivered' || (row.status === 'delivered' && (opts.accepted || row.acceptedAt === null)))
+    .filter((row) => status !== 'delivered' || ((row.status === 'delivered' || (opts.accepted && row.settlement !== null))
+      && (opts.accepted || row.acceptedAt === null)))
     // A reply link recorded while the row was queued is pending, not a reply.
     .filter((row) => status !== 'replied' || (row.repliedAt !== null && row.replyMessageId !== null))
     .map((row) => ({

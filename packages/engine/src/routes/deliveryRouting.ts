@@ -1,3 +1,4 @@
+import { replyIntentField } from '../engine/replyIntent.js';
 import type { Context } from 'hono';
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { AppEnv, EngineRuntime } from '../env.js';
@@ -8,7 +9,7 @@ import type {
   DeliveryFanoutRecord,
   DeliveryRejectionRecord,
 } from '../engine/deliveryWrites.js';
-import { agents, agentNodeBindings, deliveries as deliveryRows, nodes } from '../db/tables.js';
+import { agents, agentNodeBindings, deliveries as deliveryRows, nodes, messages } from '../db/tables.js';
 import { buildHttpPushHeaders, postHttpPush, resolveHttpPushProxy } from '../engine/httpPushDispatch.js';
 import { isSafeExternalUrl } from '../lib/ssrf.js';
 import { settlePool } from '../lib/settlePool.js';
@@ -232,6 +233,7 @@ async function dispatchHttpPush(args: {
   eventData: Record<string, unknown>;
   /** Collects rows whose pending reply link a receiver ack applied. */
   repliedIds: string[];
+  replyRequired?: boolean | null;
 }): Promise<'delivered' | 'acked' | 'resent' | 'failed'> {
   const config = args.target.deliveryConfig ?? {};
   const url = typeof config.url === 'string' ? config.url : null;
@@ -263,6 +265,7 @@ async function dispatchHttpPush(args: {
     ? config.ack_mode
     : 'manual';
   const timestamp = new Date().toISOString();
+  const { reply_required: _legacy, ...baselineData } = args.eventData;
   const body = JSON.stringify({
     type: args.eventType,
     workspace_id: args.ctx.workspaceId,
@@ -273,7 +276,7 @@ async function dispatchHttpPush(args: {
     seq: args.delivery.seq,
     mode: wireMode(args.delivery.mode),
     timestamp,
-    data: args.eventData,
+    data: { ...baselineData, ...replyIntentField(args.replyRequired, config.reply_intent_v1 === true) },
   });
 
   try {
@@ -451,6 +454,7 @@ async function routeOneDeliveryOutcome(
   eventData: Record<string, unknown>,
   /** Collects rows whose pending reply link this transition applied. */
   repliedIds: string[],
+  replyRequired?: boolean | null,
 ): Promise<DeliveryDispatchOutcome> {
   const recordedTarget = recordedTargets.get(delivery.id);
   const liveLocation = liveLocations.get(delivery.agentId);
@@ -492,7 +496,7 @@ async function routeOneDeliveryOutcome(
       seq: delivery.seq,
       mode: wireMode(delivery.mode),
       payload: buildDeliverPayload(eventType, eventData),
-    }));
+    }), { replyRequired });
     if (sent) {
       const transitioned = await deliveryEngine.markDeliveriesDelivered(ctx.db, ctx.workspaceId, [delivery.id]);
       repliedIds.push(...transitioned.replied);
@@ -516,7 +520,7 @@ async function routeOneDeliveryOutcome(
   }
 
   if (locationType === 'via_node' && locationNodeId && nodeKind === 'http_push' && target) {
-    const result = await dispatchHttpPush({ ctx, delivery, target, eventType, eventData, repliedIds });
+    const result = await dispatchHttpPush({ ctx, delivery, target, eventType, eventData, repliedIds, replyRequired });
     if (result === 'delivered') {
       // A 2xx is the receiving software's own answer, not a socket write: it
       // counts as acceptance (`accepted_at`), so a parked send is answered
@@ -543,11 +547,20 @@ async function routeDeliveryOutcomesForContext(
 ): Promise<void> {
   if (deliveries.length === 0) return;
 
+  // Read the immutable message fact, scoped by the already-authorized delivery.
+  // Do not infer it from event data, body, sender name or reply correlation.
+  const messageIds = [...new Set(deliveries.map(delivery => delivery.messageId))];
+  const intents = new Map<string, boolean | null>();
+  for (let offset = 0; offset < messageIds.length; offset += 50) {
+    const rows = await ctx.db.select({ id: messages.id, intent: messages.replyRequired }).from(messages)
+      .where(and(eq(messages.workspaceId, ctx.workspaceId), inArray(messages.id, messageIds.slice(offset, offset + 50))));
+    for (const row of rows) intents.set(row.id, row.intent);
+  }
   const liveLocations = await resolveLiveLocations(ctx, deliveries);
   const recordedTargets = await resolveRecordedTargets(ctx, deliveries);
   const repliedIds: string[] = [];
   const settled = await Promise.allSettled(deliveries.map((delivery) => (
-    routeOneDeliveryOutcome(ctx, liveLocations, recordedTargets, delivery, eventType, eventData, repliedIds)
+    routeOneDeliveryOutcome(ctx, liveLocations, recordedTargets, delivery, eventType, eventData, repliedIds, intents.get(delivery.messageId))
   )));
   await notifySendersForOutcomes(ctx, settled.flatMap((result, index) => (
     result.status === 'fulfilled' ? [{ deliveryId: deliveries[index]!.id, outcome: result.value }] : []
@@ -658,6 +671,7 @@ async function redriveWsBacklogForAgent(
         event.eventType,
         event.eventData,
         repliedIds,
+        event.replyRequired,
       );
       outcomes.push({ deliveryId: event.delivery.id, outcome });
       if (outcome !== 'delivered' && outcome !== 'accepted' && outcome !== 'resent') break;

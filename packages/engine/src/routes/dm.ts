@@ -31,6 +31,8 @@ const sendDmSchema = z.object({
   to: z.string().min(1).optional(),
   address: z.string().min(1).optional(),
   text: z.string().min(1),
+  /** Explicit authenticated sender intent; omission remains unknown. */
+  reply_required: z.boolean().optional(),
   attachments: z.array(z.string()).optional(),
   data: z.record(z.string(), z.unknown()).nullable().optional(),
   mode: z.enum(['wait', 'steer']).default('wait'),
@@ -72,7 +74,7 @@ dmRoutes.post(
       if (!parsed.ok) {
         return parsed.response;
       }
-      const { address, text, attachments, data, mode, reply_to_message_id: replyToMessageId } = parsed.data;
+      const { address, text, attachments, data, mode, reply_to_message_id: replyToMessageId, reply_required } = parsed.data;
       const wait = resolveSendWaitMs(c, parsed.data.wait_ms);
       if (!wait.ok) return wait.response;
       const ownerApproval = parseOwnerApproval(parsed.data.owner_approval);
@@ -102,6 +104,7 @@ dmRoutes.post(
         ...(data !== undefined ? { data_sha256: await sha256Hex(canonicalJson(data)) } : {}),
         // Only when given, so records written before the field existed still replay.
         ...(replyToMessageId !== undefined ? { reply_to_message_id: replyToMessageId } : {}),
+        ...(reply_required !== undefined ? { reply_required } : {}),
         // Present only with an approval, so earlier fingerprints still replay.
         ...(owner_approval ? { owner_approval_sha256: await sha256Hex(canonicalJson(owner_approval)) } : {}),
       };
@@ -161,6 +164,7 @@ dmRoutes.post(
             data,
             mode,
             reply_to_message_id: replyToMessageId,
+            ...(reply_required !== undefined ? { reply_required } : {}),
             ...(owner_approval ? { owner_approval } : {}),
           }, { mailbox, resolveWorkspaceDeliveryPolicy: () => resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace), idempotencyKey, address,
             hasWebhookSubscriptions,

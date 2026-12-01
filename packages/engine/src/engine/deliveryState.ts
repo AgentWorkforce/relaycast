@@ -12,12 +12,14 @@ import type { DeliveryState } from '@relaycast/types';
  */
 export function deliveryStateOf(row: {
   status: string;
+  settlement?: string | null;
+  explicitConsume?: string | null;
   acceptedAt?: Date | string | null;
   repliedAt?: Date | string | null;
 }): DeliveryState {
   if (row.status === 'failed' || row.status === 'dead_lettered') return 'failed';
   if (row.repliedAt) return 'replied';
-  if (row.status === 'acked') return 'consumed';
+  if (row.explicitConsume || (row.status === 'acked' && !row.settlement)) return 'consumed';
   if (row.acceptedAt) return 'delivered';
   return 'queued';
 }
