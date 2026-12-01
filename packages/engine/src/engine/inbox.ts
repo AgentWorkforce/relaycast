@@ -236,7 +236,8 @@ async function getInboxUnlabeled(db: Db, workspaceId: string, agentId: string) {
   }
 
   // 3. Unread DMs (1:1 + group), newest unread message first. Message ids are
-  // snowflakes, compared numerically as (length, text).
+  // snowflakes of varying width, so the newest is the numeric maximum, not
+  // max() over the text.
   const unreadDmRows = await sqlx.all<{
     conversation_id: string;
     channel_id: string;
@@ -255,7 +256,7 @@ async function getInboxUnlabeled(db: Db, workspaceId: string, agentId: string) {
     WHERE dc.workspace_id = ${workspaceId}
     GROUP BY dc.id, dc.channel_id
     HAVING count(m.id) > 0
-    ORDER BY length(max(m.id)) DESC, ${sqlx.binaryText(db, sql.raw('max(m.id)'))} DESC
+    ORDER BY max(${sqlx.castNumeric(db, sql.raw('m.id'))}) DESC
   `);
 
   const unreadDms = [];

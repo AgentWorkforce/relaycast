@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { eq, inArray } from 'drizzle-orm';
-import { agents, reactions } from '../../db/tables.js';
+import { and, eq, inArray } from 'drizzle-orm';
+import { agents, dmConversations, dmParticipants, messages, reactions } from '../../db/tables.js';
 import { createWorkspace, makeNodeStack, registerAgent, type TestStack } from './harness.js';
 
 /**
@@ -100,6 +100,47 @@ describe('deterministic list order', () => {
 
     const inbox = await ok<{ unread_dms: Array<{ from: string }> }>(request(reader.token, 'GET', '/v1/inbox'));
     expect(inbox.unread_dms.map((row) => row.from)).toEqual(['dot', 'cal', 'ben', 'ann']);
+  });
+
+  it('orders inbox unread_dms by the numerically newest unread id across a width change', async () => {
+    const db = stack.runtime.deps.db;
+    const ws = await createWorkspace(stack.app, 'order-unread-dms-width');
+    const reader = await registerAgent(stack.app, ws.workspaceKey, 'reader');
+    const ann = await registerAgent(stack.app, ws.workspaceKey, 'ann');
+    const ben = await registerAgent(stack.app, ws.workspaceKey, 'ben');
+    await ok(request(ann.token, 'POST', '/v1/dm', { to: 'reader', text: 'seed' }), 201);
+    await ok(request(ben.token, 'POST', '/v1/dm', { to: 'reader', text: 'seed' }), 201);
+
+    // Mark each seed message read, so only the ids inserted below are unread.
+    const conversationOf = async (agentId: string) => {
+      const [row] = await db.select({ id: dmConversations.id, channelId: dmConversations.channelId })
+        .from(dmConversations)
+        .innerJoin(dmParticipants, eq(dmParticipants.conversationId, dmConversations.id))
+        .where(eq(dmParticipants.agentId, agentId));
+      const [seed] = await db.select({ id: messages.id }).from(messages).where(eq(messages.channelId, row.channelId));
+      await db.update(dmParticipants).set({ lastReadId: seed.id })
+        .where(and(eq(dmParticipants.conversationId, row.id), eq(dmParticipants.agentId, reader.agentId)));
+      return row.channelId;
+    };
+    const annChannel = await conversationOf(ann.agentId);
+    const benChannel = await conversationOf(ben.agentId);
+
+    // ann's unread ids span a digit-width change and include the newest
+    // message; ben's falls between them. As text, max() picks ann's older id.
+    const createdAt = new Date(Math.floor(Date.now() / 1_000) * 1_000);
+    const message = (id: string, channelId: string, agentId: string) => ({
+      id, workspaceId: ws.workspaceId, channelId, agentId, body: id, createdAt,
+    });
+    await db.insert(messages).values([
+      message('999999999999999999', annChannel, ann.agentId),
+      message('1000000000000000002', annChannel, ann.agentId),
+      message('1000000000000000001', benChannel, ben.agentId),
+    ]);
+
+    const inbox = await ok<{ unread_dms: Array<{ from: string; unread_count: number }> }>(
+      request(reader.token, 'GET', '/v1/inbox'),
+    );
+    expect(inbox.unread_dms.map((row) => [row.from, row.unread_count])).toEqual([['ann', 2], ['ben', 1]]);
   });
 
   it('orders GET /v1/agents by creation', async () => {
