@@ -1,3 +1,4 @@
+import { assertNoProtectedSenderClaim, protectedSenderSend } from '../engine/senderIncarnation.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppEnv } from '../env.js';
@@ -125,6 +126,12 @@ dmRoutes.post(
         return jsonError(c, 'invalid_idempotency_key', idempotencyError, 400);
       }
 
+      const incarnation = c.req.header('Relay-Sender-Incarnation');
+      const runtimeProof = c.req.header('Relay-Sender-Proof');
+      const translation = c.req.header('Relay-Sender-Translation');
+      const qualified = incarnation !== undefined || runtimeProof !== undefined || translation !== undefined;
+      if (qualified && (!incarnation || !runtimeProof || new URL(c.req.url).search)) return jsonError(c, 'sender_incarnation_invalid', 'Incomplete sender proof', 403);
+      if (!qualified) await assertNoProtectedSenderClaim(db, workspace.id, agent!.id, idempotencyKey);
       const mailbox = resolveMailboxConfig(c.get('engine').config, workspace.id);
       const toDmReceivedEventData = (data: Awaited<ReturnType<typeof dmEngine.sendDm>>) => buildDmReceivedEventData(data, {
         fromName: agent!.name,
@@ -138,7 +145,16 @@ dmRoutes.post(
         to_agent_name: data.to ?? to,
       });
 
-      const idempotent = await runIdempotent({
+      const qualifiedPolicy = qualified ? await resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace) : undefined;
+      const protectedResult = qualified ? await protectedSenderSend({
+        db, config: c.get('engine').config.senderIncarnations, legacyKv: c.get('engine').kv, legacyScope: 'dm:direct', workspaceId: workspace.id, agentId: agent!.id,
+        path: c.req.path, rawBody: await c.req.text(), incarnation: incarnation!, proof: runtimeProof!, translation, requestKey: idempotencyKey,
+        operation: (tx) => {
+          assertMessageAdmitted(c);
+          return dmEngine.sendDm(tx, workspace.id, agent!.id, { to, text, attachments: normalizedAttachments, data, mode, reply_to_message_id: replyToMessageId, ...(owner_approval ? { owner_approval } : {}) }, { mailbox, address, workspaceDeliveryPolicy: qualifiedPolicy, senderQualified: true });
+        },
+      }) : undefined;
+      const idempotent = protectedResult ? { ...protectedResult, status: 201 } : await runIdempotent({
         workspaceId: workspace.id,
         actorId: agent!.id,
         scope: 'dm:direct',
@@ -193,6 +209,8 @@ dmRoutes.post(
           }, data._delivery ? [data._delivery] : []);
         },
       });
+
+      if (protectedResult && !protectedResult.replayed) await sendWebhookEvent(c, { type: 'dm.received', workspaceId: workspace.id, data: toDmReceivedEventData(protectedResult.data) }, protectedResult.data._delivery ? [protectedResult.data._delivery] : []);
 
       const effectiveIdempotent = idempotent.data._idempotency_replayed && !idempotent.replayed
         ? { ...idempotent, replayed: true }

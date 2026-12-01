@@ -52,3 +52,10 @@ or `{"reset":true}` clears); a workspace key, agent token or node token reads
 `GET /v1/workspace/leaders` → `{"leaders":[{"name","agent_id"}],"patterns":[...]}`,
 the registered agents currently matching, sorted by name
 (SDK: `workspace.getLeaders()` / `workspace.setLeaders({ patterns })`).
+
+Opt-in deployments can bind original DMs and DM replies to approved logical
+runtime incarnations with proof of possession and authenticated Gate translation.
+The purpose-scoped observer reports immutable acceptance metadata and text hashes,
+not credential grants. This requires canonical enrollment and explicit deployment
+configuration; bearer-only legacy sends remain unqualified. See the
+[v3 protocol and activation limits](docs/op-sender-incarnation-v3.md).

@@ -1,3 +1,4 @@
+import { assertNoProtectedSenderClaim, protectedSenderSend, unqualifiedSenderReply } from '../engine/senderIncarnation.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppEnv } from '../env.js';
@@ -61,6 +62,13 @@ threadRoutes.post(
         return jsonError(c, 'agent_token_required', 'Agent token required to post replies', 403);
       }
 
+      const incarnation = c.req.header('Relay-Sender-Incarnation');
+      const runtimeProof = c.req.header('Relay-Sender-Proof');
+      const translation = c.req.header('Relay-Sender-Translation');
+      const qualified = incarnation !== undefined || runtimeProof !== undefined || translation !== undefined;
+      if (qualified && (!incarnation || !runtimeProof || new URL(c.req.url).search)) return jsonError(c, 'sender_incarnation_invalid', 'Incomplete sender proof', 403);
+      if (!qualified) await assertNoProtectedSenderClaim(db, workspace.id, agentId, idempotencyKey);
+      const rawBody = await c.req.text();
       const parentId = c.req.param('id');
       const mailbox = resolveMailboxConfig(c.get('engine').config, workspace.id);
       const workspaceDeliveryPolicy = await resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace);
@@ -69,7 +77,12 @@ threadRoutes.post(
         fromName: agent?.name ?? 'unknown',
       });
 
-      const idempotent = await runIdempotent({
+      const protectedResult = qualified ? await protectedSenderSend({
+        db, config: c.get('engine').config.senderIncarnations, legacyKv: c.get('engine').kv, legacyScope: `thread-reply:${parentId}`, workspaceId: workspace.id, agentId,
+        path: c.req.path, rawBody, incarnation: incarnation!, proof: runtimeProof!, translation, requestKey: idempotencyKey,
+        operation: (tx) => { assertMessageAdmitted(c); return threadEngine.postReply(tx, workspace.id, parentId, agentId, { text, blocks, data }, { mailbox, workspaceDeliveryPolicy }); },
+      }) : undefined;
+      const idempotent = protectedResult ? { ...protectedResult, status: 201 } : await runIdempotent({
         workspaceId: workspace.id,
         actorId: agentId,
         scope: `thread-reply:${parentId}`,
@@ -79,14 +92,14 @@ threadRoutes.post(
         kv: c.get('engine').kv,
         operation: () => {
           assertMessageAdmitted(c);
-          return threadEngine.postReply(
-            db,
+          return unqualifiedSenderReply(db, workspace.id, agentId, idempotencyKey, c.req.path, rawBody, (tx) => threadEngine.postReply(
+            tx,
             workspace.id,
             parentId,
             agentId,
             { text, blocks, data },
             { mailbox, workspaceDeliveryPolicy },
-          );
+          ));
         },
         afterOperation: async (data) => {
           await sendWebhookEvent(c, {
@@ -96,6 +109,8 @@ threadRoutes.post(
           }, data._deliveries);
         },
       });
+
+      if (protectedResult && !protectedResult.replayed) await sendWebhookEvent(c, { type: 'thread.reply', workspaceId: workspace.id, data: toThreadReplyEventData(protectedResult.data) }, protectedResult.data._deliveries);
 
       if (!idempotent.replayed) {
         const {

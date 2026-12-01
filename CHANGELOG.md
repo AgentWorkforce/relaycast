@@ -16,7 +16,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased - Patch]
+## [Unreleased - Minor]
+
+### Added
+
+- Opt-in, proof-of-possession sender incarnations for DMs and DM replies, durable cross-generation replay protection and a purpose-scoped historical observer; requires independent canonical enrollment and explicit deployment configuration.
+
 
 ### Security
 

@@ -63,6 +63,8 @@ type Db = ReturnType<typeof getDb>;
 const DIRECT_DM_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 interface SendDmOptions {
+  /** Qualified local admission cannot dispatch external effects before its outer commit. */
+  senderQualified?: boolean;
   skipA2aIntercept?: boolean;
   /** Stable request identity for resuming already admitted outbound A2A. */
   idempotencyKey?: string;
@@ -580,6 +582,7 @@ export async function sendDm(
     : [];
   if (
     acceptedDirect
+    && !acceptedDirect.senderBinding
     && acceptedDirect.createdAt.getTime() + DIRECT_DM_IDEMPOTENCY_TTL_MS <= idempotencyNow.getTime()
   ) {
     await db.delete(directDmIdempotency).where(and(
@@ -718,6 +721,7 @@ export async function sendDm(
   const a2aTarget = options.skipA2aIntercept
     ? null
     : await a2aEngine.getA2aAgentByRelayName(db, workspaceId, toAgent.name);
+  if (a2aTarget && options.senderQualified) throw codedError('Qualified sender requires a local DM recipient', 'sender_incarnation_invalid', 403);
   // An external A2A agent has no relay node to ask Cloud for an attestation
   // and no by-message proof route, so an approval sent there would be
   // reported as attached while the recipient never learns of it. Refuse it

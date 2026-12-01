@@ -932,6 +932,7 @@ export const directDmIdempotency = pgTable(
     workspaceId: text('workspace_id')
       .notNull()
       .references(() => workspaces.id, { onDelete: 'cascade' }),
+    senderBinding: jsonb('sender_binding').$type<Record<string, unknown>>(),
     messageId: text('message_id').notNull(),
     fingerprint: text('fingerprint').notNull(),
     response: jsonb('response').$type<Record<string, unknown>>().notNull(),
@@ -940,6 +941,7 @@ export const directDmIdempotency = pgTable(
   (table) => [
     uniqueIndex('direct_dm_idempotency_rowid_unique').on(table.rowid),
     index('idx_direct_dm_idempotency_workspace_created').on(table.workspaceId, table.createdAt),
+    index('idx_direct_dm_sender_message').on(table.workspaceId, table.messageId).where(sql`${table.senderBinding} IS NOT NULL`),
     index('idx_direct_dm_idempotency_retention').on(table.createdAt, table.id),
   ],
 );
@@ -1775,3 +1777,50 @@ export const a2aInbound = pgTable('a2a_inbound', {
   response: json('response').$type<import('../engine/dm.js').AcceptedDmResult>(),
   createdAt: epochSeconds('created_at').notNull().default(epochNow),
 }, table => [uniqueIndex('a2a_inbound_rowid_unique').on(table.rowid), index('idx_a2a_inbound_workspace').on(table.workspaceId), index('idx_a2a_inbound_message').on(table.messageId), index('idx_a2a_inbound_retention').on(table.createdAt, table.id)]);
+
+// OP sender lifecycle facts only. Control retains canonical enrollment/grants.
+export const senderIncarnations = pgTable('sender_incarnations', {
+    rowid: rowid(),
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id').notNull(),
+    publicKey: text('public_key').notNull(),
+    enrollmentRef: text('enrollment_ref').notNull(),
+    enrollmentRevision: text('enrollment_revision').notNull(),
+    logicalRuntimeId: text('logical_runtime_id').notNull(),
+    allowedTranslatorId: text('allowed_translator_id'),
+    previousId: text('previous_id'),
+    issuedAt: epochSeconds('issued_at').notNull(),
+    observedAt: epochSeconds('observed_at').notNull(),
+    validUntil: epochSeconds('valid_until').notNull(),
+    retiredAt: epochSeconds('retired_at'),
+    fence: bigint('fence', { mode: 'number' }).notNull().default(0),
+  }, (table) => [
+    uniqueIndex('sender_incarnations_rowid_unique').on(table.rowid),
+    uniqueIndex('sender_incarnations_key_unique').on(table.workspaceId, table.agentId, table.publicKey),
+    uniqueIndex('sender_incarnations_active_unique').on(table.workspaceId, table.agentId).where(sql`${table.retiredAt} IS NULL`),
+  ]);
+export const senderChallenges = pgTable('sender_challenges', {
+    rowid: rowid(),
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id').notNull(),
+    fingerprint: text('fingerprint').notNull(),
+    challenge: text('challenge').notNull(),
+    expiresAt: epochSeconds('expires_at').notNull(),
+    consumedAt: epochSeconds('consumed_at'),
+  }, (table) => [
+    uniqueIndex('sender_challenges_rowid_unique').on(table.rowid),
+    index('sender_challenges_expiry').on(table.expiresAt),
+  ]);
+export const senderEnrollmentOperations = pgTable('sender_enrollment_operations', {
+    rowid: rowid(),
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id').notNull(),
+    fingerprint: text('fingerprint').notNull(),
+    response: jsonb('response').$type<Record<string, unknown>>().notNull(),
+  }, (table) => [
+    uniqueIndex('sender_enrollment_operations_rowid_unique').on(table.rowid),
+    index('sender_enrollment_operations_actor').on(table.workspaceId, table.agentId),
+  ]);

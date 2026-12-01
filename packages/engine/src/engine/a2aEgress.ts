@@ -1,4 +1,4 @@
-import { and, eq, or, sql, lte, inArray, asc } from 'drizzle-orm';
+import { and, eq, or, sql, lte, inArray, asc, isNull } from 'drizzle-orm';
 import { a2aAgents, a2aEgress, a2aInbound, directDmIdempotency, messages, agents } from '../db/tables.js';
 import { runAtomicWrites, type EngineDb } from '../ports/database.js';
 import { randomUuid } from '../lib/crypto.js';
@@ -143,7 +143,7 @@ export async function cleanupDirectDmIdempotency(
 ): Promise<number> {
   const expired = db.select({ id: directDmIdempotency.id })
     .from(directDmIdempotency)
-    .where(lte(directDmIdempotency.createdAt, new Date(now.getTime() - A2A_EGRESS_RETRY_WINDOW_MS)))
+    .where(and(isNull(directDmIdempotency.senderBinding), lte(directDmIdempotency.createdAt, new Date(now.getTime() - A2A_EGRESS_RETRY_WINDOW_MS))))
     .orderBy(asc(directDmIdempotency.createdAt), asc(directDmIdempotency.id))
     .limit(directClaimBatchLimit(limit));
   const deleted = await db.delete(directDmIdempotency)

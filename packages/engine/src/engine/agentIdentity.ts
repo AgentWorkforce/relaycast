@@ -1,6 +1,6 @@
-import { and, eq, ne, sql } from 'drizzle-orm';
+import { and, eq, ne, sql, isNull, exists } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
-import { agentIdentityAudit, agentRecoveryCredentials, agents } from '../db/tables.js';
+import { agentIdentityAudit, agentRecoveryCredentials, agents, senderIncarnations } from '../db/tables.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
 import { runAtomicWrites } from '../ports/database.js';
@@ -170,6 +170,10 @@ export async function rotateAgentIdentity(
       nodeId: audit.nodeId ?? null,
       originActor: audit.originActor,
     }),
+    writeDb.update(senderIncarnations).set({ retiredAt: new Date(), fence: sql`${senderIncarnations.fence} + 1` }).where(and(
+      eq(senderIncarnations.workspaceId, target.workspaceId), eq(senderIncarnations.agentId, target.agentId), isNull(senderIncarnations.retiredAt),
+      exists(writeDb.select({ id: agents.id }).from(agents).where(and(targetPredicate(target), eq(agents.tokenHash, tokenHash)))),
+    )),
   ] as const;
   let results: unknown[];
   if (options.alreadyAtomic) {
@@ -233,6 +237,10 @@ export async function revokeAgentIdentityTokens(
       nodeId: audit.nodeId ?? null,
       originActor: audit.originActor,
     }),
+    writeDb.update(senderIncarnations).set({ retiredAt: new Date(), fence: sql`${senderIncarnations.fence} + 1` }).where(and(
+      eq(senderIncarnations.workspaceId, target.workspaceId), eq(senderIncarnations.agentId, target.agentId), isNull(senderIncarnations.retiredAt),
+      exists(writeDb.select({ id: agents.id }).from(agents).where(and(targetPredicate(target), eq(agents.tokenHash, replacementHash)))),
+    )),
   ], { requireAtomic: true });
 
   if (!firstReturnedRow<{ id: string }>(results[0])) {
