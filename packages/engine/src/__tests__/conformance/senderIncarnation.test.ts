@@ -175,6 +175,38 @@ describe('qualified OP sender admission', () => {
       expect(stream.mock.calls.filter(([q]) => q.event.type === 'thread.reply')).toHaveLength(1);
     } finally { stream.mockRestore(); }
   });
+  it.each([true, false, undefined])('preserves qualified reply intent %s through storage, projection and exact retry', async (replyRequired) => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const input = { to: 'bob', text: 'signed reply intent', ...(replyRequired === undefined ? {} : { reply_required: replyRequired }) };
+    const body = JSON.stringify(input);
+    const frozen = proofHeaders(epoch, body, 'qualified-reply-intent');
+    const sent = await request('/v1/dm', alice.token, body, frozen.headers);
+    expect(sent.response.status).toBe(201);
+    const id = sent.json.data.id;
+    const facts = () => stack.runtime.deps.db.select({ id: messages.id, replyRequired: messages.replyRequired }).from(messages);
+    expect(await facts()).toEqual([{ id, replyRequired: replyRequired ?? null }]);
+    expect(sent.json.data).not.toHaveProperty('reply_required');
+    await stack.settle();
+    const legacy = await request('/v1/deliveries', bob.token);
+    expect(legacy.response.status).toBe(200);
+    expect(legacy.json.data).toHaveLength(1);
+    expect(legacy.json.data[0].message).not.toHaveProperty('reply_required');
+    const projected = await request('/v1/deliveries?include_reply_intent=true', bob.token);
+    expect(projected.response.status).toBe(200);
+    expect(projected.json.data).toHaveLength(1);
+    expect(projected.json.data[0].message.id).toBe(id);
+    if (replyRequired === undefined) expect(projected.json.data[0].message).not.toHaveProperty('reply_required');
+    else expect(projected.json.data[0].message).toHaveProperty('reply_required', replyRequired);
+    const replay = await request('/v1/dm', alice.token, body, frozen.headers);
+    expect(replay.response.status).toBe(201);
+    expect(replay.json.data.id).toBe(id);
+    for (const changed of [true, false, undefined].filter(value => value !== replyRequired)) {
+      const changedBody = JSON.stringify({ to: 'bob', text: 'signed reply intent', ...(changed === undefined ? {} : { reply_required: changed }) });
+      const conflict = await request('/v1/dm', alice.token, changedBody, proofHeaders(epoch, changedBody, 'qualified-reply-intent').headers);
+      expect(conflict.response.status).toBe(409);
+    }
+    expect(await facts()).toEqual([{ id, replyRequired: replyRequired ?? null }]);
+  });
   it('freezes qualified wait_ms bytes while exact replays recover the original request', async () => {
     const epoch = (await enroll()).json.data.sender_incarnation.id;
     const body = JSON.stringify({ to: 'bob', text: 'frozen wait budget', wait_ms: 0 });
