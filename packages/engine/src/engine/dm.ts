@@ -1087,7 +1087,10 @@ export async function listConversations(
     })
     .from(dmParticipants)
     .innerJoin(agents, eq(dmParticipants.agentId, agents.id))
-    .where(inArray(dmParticipants.conversationId, ids)));
+    .where(inArray(dmParticipants.conversationId, ids))
+    // Participants are listed by agent id (numeric snowflake order), the same
+    // on SQLite and PostgreSQL (#654).
+    .orderBy(sql`length(${dmParticipants.agentId})`, sqlx.binaryText(db, dmParticipants.agentId)));
 
   const counts = await queryInChunks(channelIds, (ids) => db
     .select({ channelId: messages.channelId, count: sql<number>`count(*)` })

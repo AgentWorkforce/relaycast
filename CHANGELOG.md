@@ -23,6 +23,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - Transactional engine adapters support recipient-authenticated settlement without marking a message read. Sender delivery snapshots expose native acceptance and separately attested explicit consumption.
 - Optional authenticated sender `reply_required` intent for direct DM/channel sends, immutably persisted with idempotency conflict detection. Receivers explicitly opt in through Fleet `relay:reply-intent-v1`, HTTP delivery `reply_intent_v1`, or polling `include_reply_intent=true`; omission remains unknown and legacy payloads stay unchanged.
 
+### Fixed
+
+- The inbox (`unread_channels`, `unread_dms`, `recent_reactions`), DM conversation participants (including the workspace-wide DM list) and the agent list now come back in the same order on PostgreSQL and SQLite, so responses compare equal across backends and across a migration between them.
+
 ### Security
 
 - Updated the HTTP server, outbound HTTP client, request validation, MCP SDK and observer dashboard dependencies to patched releases, including the self-host image.
