@@ -1570,6 +1570,8 @@ export const deliveries = pgTable(
     deliveredAt: epochSeconds('delivered_at'),
     // The receiving software's acceptance (`delivery.accepted` / http_push 2xx).
     acceptedAt: epochSeconds('accepted_at'),
+    settlement: text('settlement'),
+    explicitConsume: text('explicit_consume'),
     ackedAt: epochSeconds('acked_at'),
     // The recipient's DM reply in the same conversation (DMs only).
     repliedAt: epochSeconds('replied_at'),

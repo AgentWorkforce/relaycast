@@ -98,15 +98,15 @@ export async function markReadAndApplyReplies(
   // The three read-state writes (receipt + delivery transition + lastReadId)
   // run as one atomic unit when the adapter supports it.
   const results = await runAtomicWrites(db, (writeDb) => [
+    // Match the ACK lock order: lock deliveries before writing read receipts.
+    // The locked reply-link state also identifies links this transition applies.
+    lockReplyLinks(writeDb, scope),
+
     // Upsert read receipt (idempotent)
     writeDb
       .insert(readReceipts)
       .values({ messageId, agentId })
       .onConflictDoNothing(),
-
-    // Lock the row and read its link just before the transition, so a link
-    // seen pending is exactly one the transition applies.
-    lockReplyLinks(writeDb, scope),
 
     // Transition delivery status to acked. Reading consumes the message, so
     // clear any in-flight mailbox state; otherwise a delivery would linger in
@@ -145,7 +145,7 @@ export async function markReadAndApplyReplies(
       ),
     );
 
-  const locked = results[1] as ReplyLinkState[];
+  const locked = results[0] as ReplyLinkState[];
   const transitioned = results[2] as { id: string; repliedAt: Date | null }[];
   return {
     receipt: {
