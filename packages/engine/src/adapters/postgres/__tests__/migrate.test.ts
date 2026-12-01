@@ -200,6 +200,8 @@ describe("loadBundledPostgresMigrations", () => {
       "0012_agent_canonical_name_backfill.sql",
       "0013_agent_canonical_name_unique.sql",
       "0014_messages_channel_length_id.sql",
+      "0018_op_sender_incarnation.sql",
+      "0019_op_sender_guards.sql",
     ]);
     expect(bundled.every((m) => m.statements.length > 0)).toBe(true);
   });
