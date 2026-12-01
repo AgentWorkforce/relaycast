@@ -26,7 +26,7 @@ import { serializeNodeOp } from '../../engine/nodeLock.js';
 import { DEFAULT_PROVIDER_NAME } from '../../engine/nodeProvider.js';
 import { providerAttachDecision } from '../../engine/placement.js';
 import { drainNodeInvocations } from '../../engine/action.js';
-import { observerAllowsEvent } from '../../engine/observerToken.js';
+import { observerAllowsEvent, type ObserverEventMessage } from '../../engine/observerToken.js';
 import type { InvocationCompletionDeps } from '../../engine/invocationCompletion.js';
 import type { AdmissionHooks } from '../../ports/admission.js';
 import { createRegistrationAdmission } from '../../engine/registrationAdmission.js';
@@ -246,7 +246,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     return [...providers.keys()][0];
   }
 
-  async publishToWorkspaceStream(args: { workspaceId: string; event: EngineEvent }): Promise<void> {
+  async publishToWorkspaceStream(args: { workspaceId: string; event: EngineEvent; observerMessage?: ObserverEventMessage }): Promise<void> {
     const set = this.workspaceSockets.get(args.workspaceId);
     if (!set || set.size === 0) return;
     const data = JSON.stringify(args.event);
@@ -275,7 +275,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
           // next event rather than dropping a legitimate observer.
         }
       }
-      if (!observerAllowsEvent(conn.observerToken, args.event)) continue;
+      if (!observerAllowsEvent(conn.observerToken, args.event, args.observerMessage)) continue;
       try {
         conn.socket.send(data);
       } catch {

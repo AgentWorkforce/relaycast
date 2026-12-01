@@ -34,7 +34,7 @@ import type { InvocationCompletionDeps } from '../../engine/invocationCompletion
 import type { FleetRelaycastToBrokerMessage } from '@relaycast/types';
 import { InProcessRealtime, loadActiveObserverToken, type EngineSocket, type SocketHandle } from '../node/realtime.js';
 import { getNodeById } from '../../engine/node.js';
-import { hasObserverScope } from '../../engine/observerToken.js';
+import { hasObserverScope, type ObserverEventMessage } from '../../engine/observerToken.js';
 import { getWorkspaceExpiry } from '../../engine/workspace.js';
 import { isWorkspaceExpired } from '../../auth/workspaceExpiry.js';
 import { SOCKET_GRANT_MAX_AGE_MS, SocketPrincipalSchema, signSocketPrincipal, socketGrantResponse, verifySocketPrincipal, type SocketPrincipal } from './socket-grant.js';
@@ -172,7 +172,7 @@ export class ActorRealtime implements RealtimeBus, ConnectionRegistry, NodeConne
   setPresenceTracker(presence: PresenceTracker): void { this.inner.setPresenceTracker(presence); }
   setNodeCompletionDeps(deps: InvocationCompletionDeps): void { this.inner.setNodeCompletionDeps(deps); }
 
-  publishToWorkspaceStream(args: { workspaceId: string; event: EngineEvent }): Promise<void> {
+  publishToWorkspaceStream(args: { workspaceId: string; event: EngineEvent; observerMessage?: ObserverEventMessage }): Promise<void> {
     return this.inner.publishToWorkspaceStream(args);
   }
 

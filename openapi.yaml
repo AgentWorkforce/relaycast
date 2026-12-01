@@ -5829,7 +5829,9 @@ paths:
         Mark a message as read for the authenticated agent. Reading consumes the
         agent's own `queued` or `delivered` delivery of the message (`acked`): the
         sender receives `delivery.acked` and a send waiting on it (`wait_ms`) is
-        answered, as with `POST /v1/deliveries/{id}/ack`. A repeated read reports nothing.
+        answered, as with `POST /v1/deliveries/{id}/ack`. Unlike an ack, a read
+        does not stamp `accepted_at`: it stays null if the receiving software
+        never accepted the row. A repeated read reports nothing.
       tags:
         - Read Receipts
       security:
@@ -5895,7 +5897,9 @@ paths:
         each naming the message's `channel_id` / `channel` or DM
         `conversation_id` so observer channel and DM filters apply (a receipt
         without that context reaches only observers admitted to every channel
-        and DM);
+        and DM); observer `agent_ids` and `created_after` filters match the
+        message's author and creation time, as here, not the recipient named
+        in the receipt;
         `delivery.failed` already reports rejected, expired and unreachable
         rows. A send's `message.id` and `delivery.id` are the lookup keys here;
         the send's `Idempotency-Key` is the dedupe handle for retries.

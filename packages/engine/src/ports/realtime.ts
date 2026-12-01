@@ -18,6 +18,7 @@
 
 import type { FleetRelaycastToBrokerMessage } from '@relaycast/types';
 import type { ObserverToken } from './auth.js';
+import type { ObserverEventMessage } from '../engine/observerToken.js';
 
 /** A client-facing event payload, already passed through `transformForClient`. */
 export type EngineEvent = Record<string, unknown>;
@@ -30,6 +31,11 @@ export interface RealtimeBus {
   publishToWorkspaceStream(args: {
     workspaceId: string;
     event: EngineEvent;
+    /**
+     * The message a sender delivery receipt describes, which observer filters
+     * match it by. Filter-only: never sent to subscribers.
+     */
+    observerMessage?: ObserverEventMessage;
   }): Promise<void>;
 
 }

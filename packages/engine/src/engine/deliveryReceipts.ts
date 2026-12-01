@@ -3,6 +3,7 @@ import { agents, channels, deliveries, dmConversations, messages } from '../db/t
 import { queryInChunks } from '../lib/queryChunks.js';
 import { toIso } from '../lib/serialize.js';
 import { publishEventsToAgents, type EventDispatchDeps } from './eventDispatch.js';
+import { messageObserverColumns, messageObserverEventContext, observerEventMessage } from './observerToken.js';
 
 /** The delivery transitions a sender is told about. */
 export type SenderDeliveryReceiptStatus = 'delivered' | 'acked' | 'replied';
@@ -22,7 +23,9 @@ export type SenderDeliveryReceiptStatus = 'delivered' | 'acked' | 'replied';
  * self-addressed rows are skipped. Each event names the message's channel
  * (`channel_id`, `channel`) or DM conversation (`conversation_id`), so observer
  * channel and DM filters apply to it as they do to the message itself (a
- * receipt without that context would skip them). A host-side `delivered`
+ * receipt without that context would skip them), and observer `agent_ids` and
+ * `created_after` filters match the message's author and creation time, never
+ * the recipient the receipt names. A host-side `delivered`
  * receipt is dropped for a row that has already left `delivered`, or that the
  * receiving software has already accepted, by the time the batch is read: a
  * routing pass reports its batch only after every recipient settles, and a
@@ -48,17 +51,13 @@ export async function notifySenderDeliveryReceipts(
       messageId: deliveries.messageId,
       recipientId: deliveries.agentId,
       recipientName: agents.name,
-      senderId: messages.agentId,
       status: deliveries.status,
       deliveredAt: deliveries.deliveredAt,
       acceptedAt: deliveries.acceptedAt,
       ackedAt: deliveries.ackedAt,
       repliedAt: deliveries.repliedAt,
       replyMessageId: deliveries.replyMessageId,
-      channelId: channels.id,
-      channelName: channels.name,
-      channelType: channels.channelType,
-      conversationId: dmConversations.id,
+      ...messageObserverColumns(),
     })
     .from(deliveries)
     .innerJoin(messages, eq(deliveries.messageId, messages.id))
@@ -69,22 +68,21 @@ export async function notifySenderDeliveryReceipts(
 
   const fallbackAt = new Date().toISOString();
   const events = rows
-    .filter((row) => row.senderId !== null && row.senderId !== row.recipientId)
+    .filter((row) => row.messageAgentId !== null && row.messageAgentId !== row.recipientId)
     .filter((row) => status !== 'delivered' || (row.status === 'delivered' && (opts.accepted || row.acceptedAt === null)))
     // A reply link recorded while the row was queued is pending, not a reply.
     .filter((row) => status !== 'replied' || (row.repliedAt !== null && row.replyMessageId !== null))
     .map((row) => ({
       workspaceId,
-      agentId: row.senderId!,
+      agentId: row.messageAgentId!,
       type: `delivery.${status}`,
+      observerMessage: observerEventMessage(row),
       data: {
         delivery_id: row.id,
         message_id: row.messageId,
         agent_id: row.recipientId,
         agent_name: row.recipientName,
-        ...(row.channelType === 0
-          ? { channel_id: row.channelId, channel: row.channelName }
-          : (row.conversationId ? { conversation_id: row.conversationId } : {})),
+        ...messageObserverEventContext(row),
         status,
         ...(status === 'delivered' ? { accepted: row.acceptedAt !== null } : {}),
         ...(status === 'replied' ? { reply_message_id: row.replyMessageId } : {}),

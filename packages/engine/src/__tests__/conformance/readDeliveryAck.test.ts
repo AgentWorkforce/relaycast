@@ -64,7 +64,7 @@ describe('mark read as a delivery ack', () => {
   async function receipt(token: string, messageId: string, deliveryId: string) {
     const res = await stack.app.request(`/v1/messages/${messageId}/deliveries`, authed(token));
     expect(res.status).toBe(200);
-    const { deliveries } = ((await res.json()) as { data: { deliveries: Array<{ id: string; status: string; state: string }> } }).data;
+    const { deliveries } = ((await res.json()) as { data: { deliveries: Array<{ id: string; status: string; state: string; accepted_at: string | null }> } }).data;
     return deliveries.find((row) => row.id === deliveryId);
   }
 
@@ -98,7 +98,8 @@ describe('mark read as a delivery ack', () => {
       ]);
       expect(contextUpdatesOfType(aliceSock, 'delivery.acked').filter((frame) => (frame.data as { delivery_id: string }).delivery_id === sent.delivery.id))
         .toHaveLength(1);
-      expect(await receipt(alice.token, sent.id, sent.delivery.id)).toMatchObject({ status: 'acked', state: 'consumed' });
+      // Unlike an ack, a read does not stamp `accepted_at` (neither row was accepted).
+      expect(await receipt(alice.token, sent.id, sent.delivery.id)).toMatchObject({ status: 'acked', state: 'consumed', accepted_at: null });
 
       // Reading again transitions nothing, so nothing is reported again.
       expect(await read(reader.token, sent.id)).toBe(200);
@@ -418,5 +419,123 @@ describe('mark read as a delivery ack', () => {
     // The sender is still told.
     expect(contextUpdatesOfType(aliceSock, 'delivery.acked')).toHaveLength(1);
     expect(await receipt(alice.token, sent.id, sent.delivery.id)).toMatchObject({ status: 'acked', state: 'consumed' });
+  });
+
+  /** Wait until the clock has passed `iso` by at least a millisecond, so a later write is strictly newer. */
+  async function clockPast(iso: string) {
+    const target = new Date(iso).getTime() + 1;
+    while (Date.now() <= target) await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+
+  const plusMs = (iso: string, ms: number) => new Date(new Date(iso).getTime() + ms).toISOString();
+
+  it('authorizes a channel receipt by its message author and creation time, not its recipient, live and replayed', async () => {
+    const ws = await createWorkspace(stack.app, 'read-ack-observer-author');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    expect((await stack.app.request('/v1/channels', authed(alice.token, { method: 'POST', body: JSON.stringify({ name: 'team' }) }))).status).toBe(201);
+    expect((await stack.app.request('/v1/channels/team/join', authed(bob.token, { method: 'POST' }))).status).toBeLessThan(300);
+    const post = await stack.app.request('/v1/channels/team/messages', authed(alice.token, { method: 'POST', body: JSON.stringify({ text: 'standup' }) }));
+    expect(post.status).toBe(201);
+    const message = ((await post.json()) as { data: { id: string; created_at: string; deliveries: Array<{ id: string; agent_id: string }> } }).data;
+    const bobRow = message.deliveries.find((row) => row.agent_id === bob.agentId)!;
+    await stack.settle();
+
+    const observers = {
+      author: await observerStream(ws.workspaceId, ws.workspaceKey, 'author', { scopes: deliveryScopes, filters: { agent_ids: [alice.agentId] } }),
+      recipient: await observerStream(ws.workspaceId, ws.workspaceKey, 'recipient', { scopes: deliveryScopes, filters: { agent_ids: [bob.agentId] } }),
+      authorOtherChannel: await observerStream(ws.workspaceId, ws.workspaceKey, 'author-other-channel', { scopes: deliveryScopes, filters: { agent_ids: [alice.agentId], channel_names: ['general'] } }),
+      authorThisChannel: await observerStream(ws.workspaceId, ws.workspaceKey, 'author-this-channel', { scopes: deliveryScopes, filters: { agent_ids: [alice.agentId], channel_names: ['team'] } }),
+      createdAtCutoff: await observerStream(ws.workspaceId, ws.workspaceKey, 'created-at-cutoff', { scopes: deliveryScopes, filters: { created_after: message.created_at } }),
+      createdAfterCutoff: await observerStream(ws.workspaceId, ws.workspaceKey, 'created-after-cutoff', { scopes: deliveryScopes, filters: { created_after: plusMs(message.created_at, 1) } }),
+    };
+    // The ack happens strictly after the cutoff that excludes the message.
+    await clockPast(message.created_at);
+    expect(await read(bob.token, message.id)).toBe(200);
+
+    const admitted = ['author', 'authorThisChannel', 'createdAtCutoff'];
+    for (const [name, observer] of Object.entries(observers)) {
+      const expected = admitted.includes(name) ? [bobRow.id] : [];
+      expect.soft({ name, live: observer.sock.ofType('delivery.acked').map((event) => event.delivery_id) }).toEqual({ name, live: expected });
+      expect.soft({ name, replay: (await replayedAcks(observer.token)).map((event) => event.payload.delivery_id) }).toEqual({ name, replay: expected });
+    }
+    // The receipt still names its recipient.
+    expect(observers.author.sock.ofType('delivery.acked')[0]).toMatchObject({ agent_id: bob.agentId, agent_name: 'bob', channel: 'team' });
+  });
+
+  it('authorizes DM acked and replied receipts by the message author and creation time, not the recipient', async () => {
+    const ws = await createWorkspace(stack.app, 'read-ack-observer-dm-author');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const dmScopes = [...deliveryScopes, 'dms:read'];
+
+    const question = await sendDm(alice.token, { to: 'bob', text: 'question' });
+    const { conversation_id: conversationId, created_at: createdAt } = question as unknown as { conversation_id: string; created_at: string };
+    await stack.settle();
+    const observers = {
+      author: await observerStream(ws.workspaceId, ws.workspaceKey, 'author', { scopes: dmScopes, filters: { include_dms: true, agent_ids: [alice.agentId] } }),
+      authorThisDm: await observerStream(ws.workspaceId, ws.workspaceKey, 'author-this-dm', { scopes: dmScopes, filters: { include_dms: true, agent_ids: [alice.agentId], dm_conversation_ids: [conversationId] } }),
+      recipient: await observerStream(ws.workspaceId, ws.workspaceKey, 'recipient', { scopes: dmScopes, filters: { include_dms: true, agent_ids: [bob.agentId] } }),
+      authorOtherDm: await observerStream(ws.workspaceId, ws.workspaceKey, 'author-other-dm', { scopes: dmScopes, filters: { include_dms: true, agent_ids: [alice.agentId], dm_conversation_ids: ['dm_other'] } }),
+      authorNoDmAccess: await observerStream(ws.workspaceId, ws.workspaceKey, 'author-no-dm', { scopes: deliveryScopes, filters: { agent_ids: [alice.agentId] } }),
+      createdAtCutoff: await observerStream(ws.workspaceId, ws.workspaceKey, 'created-at-cutoff', { scopes: dmScopes, filters: { include_dms: true, created_after: createdAt } }),
+      createdAfterCutoff: await observerStream(ws.workspaceId, ws.workspaceKey, 'created-after-cutoff', { scopes: dmScopes, filters: { include_dms: true, created_after: plusMs(createdAt, 1) } }),
+    };
+    await clockPast(createdAt);
+    // bob polls, so his answer is held as a pending link until the read.
+    await sendDm(bob.token, { to: 'alice', text: 'answer', reply_to_message_id: question.id });
+    await stack.settle();
+    expect(await read(bob.token, question.id)).toBe(200);
+
+    const receiptsFor = (sock: FakeSocket) => sock.received
+      .filter((event) => event.delivery_id === question.delivery.id && (event.type === 'delivery.acked' || event.type === 'delivery.replied'))
+      .map((event) => event.type);
+    const admitted = ['author', 'authorThisDm', 'createdAtCutoff'];
+    for (const [name, observer] of Object.entries(observers)) {
+      const expected = admitted.includes(name) ? ['delivery.acked', 'delivery.replied'] : [];
+      expect.soft({ name, live: receiptsFor(observer.sock) }).toEqual({ name, live: expected });
+      const replayed = (await replayedAcks(observer.token)).map((event) => event.payload.delivery_id);
+      expect.soft({ name, replay: replayed }).toEqual({ name, replay: admitted.includes(name) ? [question.delivery.id] : [] });
+    }
+    expect(observers.author.sock.ofType('delivery.replied')[0]).toMatchObject({ agent_id: bob.agentId, conversation_id: conversationId });
+  });
+
+  it('authorizes historical receipts by their message author and creation time on replay, with or without channel context', async () => {
+    const ws = await createWorkspace(stack.app, 'read-ack-legacy-author');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    expect((await stack.app.request('/v1/channels', authed(alice.token, { method: 'POST', body: JSON.stringify({ name: 'team' }) }))).status).toBe(201);
+    const post = await stack.app.request('/v1/channels/team/messages', authed(alice.token, { method: 'POST', body: JSON.stringify({ text: 'team post' }) }));
+    const message = ((await post.json()) as { data: { id: string; created_at: string; channel_id: string } }).data;
+    const team = ((await (await stack.app.request('/v1/channels/team', authed(alice.token))).json()) as { data: { id: string } }).data;
+    await stack.settle();
+
+    const observers = {
+      author: await observerStream(ws.workspaceId, ws.workspaceKey, 'author', { scopes: deliveryScopes, filters: { agent_ids: [alice.agentId] } }),
+      recipient: await observerStream(ws.workspaceId, ws.workspaceKey, 'recipient', { scopes: deliveryScopes, filters: { agent_ids: [bob.agentId] } }),
+      createdAtCutoff: await observerStream(ws.workspaceId, ws.workspaceKey, 'created-at-cutoff', { scopes: deliveryScopes, filters: { created_after: message.created_at } }),
+      createdAfterCutoff: await observerStream(ws.workspaceId, ws.workspaceKey, 'created-after-cutoff', { scopes: deliveryScopes, filters: { created_after: plusMs(message.created_at, 1) } }),
+    };
+    await clockPast(message.created_at);
+    // Receipts as logged without their message's author: one already carrying
+    // channel context, one bare, one whose message does not exist.
+    const receipt = (messageId: string, deliveryId: string, context: Record<string, string> = {}) => ({
+      workspaceId: ws.workspaceId, agentId: alice.agentId, type: 'delivery.acked',
+      data: { delivery_id: deliveryId, message_id: messageId, agent_id: bob.agentId, agent_name: 'bob', ...context, status: 'acked', at: new Date().toISOString() },
+    });
+    await publishEventsToAgents({ db: stack.runtime.deps.db, engine: stack.runtime.deps }, [
+      receipt(message.id, 'del_hist_context', { channel_id: team.id, channel: 'team' }),
+      receipt(message.id, 'del_hist_bare'),
+      receipt('msg_missing', 'del_hist_missing'),
+    ]);
+    await stack.settle();
+
+    const admitted = ['author', 'createdAtCutoff'];
+    for (const [name, observer] of Object.entries(observers)) {
+      const replayed = (await replayedAcks(observer.token)).map((event) => event.payload.delivery_id);
+      expect.soft({ name, replay: replayed }).toEqual({ name, replay: admitted.includes(name) ? ['del_hist_context', 'del_hist_bare'] : [] });
+      // Published without its message's author or creation time, a receipt fails closed live for these filters.
+      expect.soft({ name, live: observer.sock.ofType('delivery.acked') }).toEqual({ name, live: [] });
+    }
   });
 });

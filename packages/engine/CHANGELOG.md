@@ -11,12 +11,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
-- `POST /v1/messages/:id/read` now tells the sender `delivery.acked` (workspace stream and the sender's node `context.update`) for each of the reader's deliveries the read moved from `queued` or `delivered` to `acked`, and wakes a send parked on that row with `wait_ms`, as `POST /v1/deliveries/:id/ack` does. Previously the row was consumed silently: the sender's live view stayed at `delivered` and a parked send ran out its whole budget. `markReadAndApplyReplies` also returns `ackedDeliveryIds`. A repeated read, or a row already settled, reports nothing; a reply applied by the same read still follows as `delivery.replied`.
+- `POST /v1/messages/:id/read` now sends the sender `delivery.acked` and wakes a send waiting with `wait_ms` for each delivery the read moves to `acked`. Previously the sender's view stayed at `delivered` and the send ran out its full budget.
+- A repeated read sends no duplicate notification; a reply applied by the same read still sends `delivery.replied`, even if sending `delivery.acked` failed.
 
 ### Security
 
 - Sender delivery receipts (`delivery.delivered`, `delivery.acked`, `delivery.replied`) now carry the message's `channel_id` and `channel` (channel posts) or `conversation_id` (DMs), so observer-token channel and DM filters apply to them on the live workspace stream and in `GET /v1/workspace/events`. Previously these receipts had no channel or conversation context, so an observer limited to other channels, or without DM access, still received the message id, delivery id, recipient and timing for every delivery in the workspace. This affects every ack path (`POST /v1/deliveries/:id/ack`, `POST /v1/messages/:id/read`, node `delivery.ack`, `http_push` ack modes) and the delivered and replied receipts.
-- A sender delivery receipt without channel or conversation context (logged before the change above, or a DM whose conversation row is gone, which now omits `conversation_id` instead of sending `null`) fails closed in `observerAllowsEvent`: only an observer admitted to every channel and every DM sees it. `GET /v1/workspace/events` looks up the context of such a receipt by `message_id` within the workspace before filtering, so historical receipts still reach the observers their message admits.
+- Sender delivery receipts without channel or DM context are visible only to observers with access to every channel and DM. Older receipts are matched to their message's channel or DM on `GET /v1/workspace/events`.
+- Observer `agent_ids` and `created_after` filters match a sender delivery receipt by its message's author and creation time, not the recipient in its `agent_id` or the receipt's time, on the live stream and on `GET /v1/workspace/events`. `observerAllowsEvent` takes that message as an optional third argument (`{ agent_id, created_at }`), and `RealtimeBus.publishToWorkspaceStream` receives it as the optional, never-published `observerMessage`; without it, those filters reject the receipt.
 
 ## [12.16.0] - 2026-11-27
 

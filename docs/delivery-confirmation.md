@@ -239,8 +239,13 @@ Sender-side events (workspace stream + the sender's node `context.update`):
 Each receipt names the message's DM conversation (`conversation_id`) or, for
 a channel post, its channel (`channel_id`, `channel`), so an observer token's
 channel and DM filters apply to receipts as they do to the message itself.
-A receipt with neither (one logged before receipts carried it, or a DM whose
-conversation row is gone) reaches only observers admitted to every channel and
+Its `agent_id` names the recipient, but observer `agent_ids` and
+`created_after` filters match the message's author and creation time, as for
+`GET /v1/messages/:id/deliveries`; the live stream carries those beside the
+frame (never in it) and `GET /v1/workspace/events` looks them up by
+`message_id`, so a receipt whose message cannot be resolved fails closed for
+those filters. A receipt with neither (one logged before receipts carried
+it, or a DM whose conversation row is gone) reaches only observers admitted to every channel and
 every DM; `GET /v1/workspace/events` first looks the context up by
 `message_id`, so older receipts keep reaching the observers their message
 admits.
@@ -249,6 +254,10 @@ admits.
 `POST /v1/messages/:id/read`, which consumes the reader's own `queued` or
 `delivered` row; a row already settled reports nothing again. A reply the
 reader sent while that row was still queued follows as `delivery.replied`.
+The acks (`POST /v1/deliveries/:id/ack`, node `delivery.ack` with or without
+`up_to_seq`, and the `http_push` ack modes) also stamp `accepted_at` if the
+receiver never sent `delivery.accepted`; a read does not, so a row consumed
+by a read without an acceptance keeps `accepted_at: null`.
 
 A ws socket write emits `delivery.delivered` with `accepted: false` (kept
 for #620 consumers; the row's `state` is still `queued`); the acceptance
