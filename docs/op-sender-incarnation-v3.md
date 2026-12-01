@@ -10,7 +10,7 @@ This opt-in source feature binds original local DMs and DM replies to a Control-
 - A raw body is the exact received UTF-8 JSON, before parsing or reserialization. Signed-body middleware rejects a UTF-8 BOM and malformed UTF-8 before admission parsing. Proof-bearing sends do not accept query strings. An explicitly present empty proof header is an invalid qualified request; it cannot fall back to legacy admission.
 - `packages/engine/src/__tests__/fixtures/op-sender-v3.json` contains fixed, public-test-key cryptographic vectors. Its fixed timestamps test serialization and signatures, not current admission. End-to-end admission tests create and sign fresh timestamped translations.
 
-All HTTP routes use the existing `{ok:true,data:...}` or `{ok:false,error:{code,message}}` envelope. Field names below are snake_case.
+All Engine HTTP routes use the existing `{ok:true,data:...}` or `{ok:false,error:{code,message}}` envelope. Field names below are snake_case.
 
 ## Enrollment HTTP
 
@@ -110,7 +110,7 @@ The strict request is:
  sender_incarnation_id:string|null}
 ```
 
-The strict response is:
+The protected Control response is a raw strict object, without the Engine HTTP envelope:
 
 ```text
 {active:true,enrollment_ref,revision,workspace_id,agent_id,
