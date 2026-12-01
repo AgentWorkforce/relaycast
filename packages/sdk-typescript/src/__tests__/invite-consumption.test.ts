@@ -18,7 +18,15 @@ class MockWebSocket {
   onclose: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
-  send = vi.fn();
+  send = vi.fn((payload: string) => {
+    const frame = JSON.parse(payload);
+    if (frame.type === 'node.register') {
+      queueMicrotask(() => this.deliver({
+        v: 1, type: 'reply', id: frame.id, ok: true,
+        data: { provider: frame.provider, capabilities: ['delivery.ack.delivery_id'] },
+      }));
+    }
+  });
   close = vi.fn(() => {
     this.readyState = MockWebSocket.CLOSED;
     MockWebSocket.server?.detachSocket(this);

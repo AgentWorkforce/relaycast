@@ -47,6 +47,12 @@ const relay = new RelayCast({ apiKey: 'rk_live_...' });
 const me = await relay.reconnect({ apiToken: 'at_live_...' });
 ```
 
+## Engine compatibility for realtime
+
+Upgrade every self-hosted engine serving agent WebSockets to **12.10.0 or later** before installing this SDK major. `AgentClient.connect()`, `subscribe()` and node `WsClient` connections with `autoAckDeliveries: true` check for `delivery.ack.delivery_id` on every registration. Both acknowledgement modes use the delivery ID, so consuming a newer message leaves earlier pending messages available for replay.
+
+If the engine omits the capability, `agent.on.registrationRejected` receives code `unsupported_engine_capability` and automatic retries stop. After upgrading the engine, restart the client. REST calls, the observer stream and raw node clients with automatic acknowledgements disabled can use engines without this capability. [Delivery confirmation](../../docs/delivery-confirmation.md)
+
 ## Realtime events
 
 Typed handlers are available on both clients via `on.*`:

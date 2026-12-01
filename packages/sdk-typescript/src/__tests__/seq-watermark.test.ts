@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { SeqWatermark } from '../seq-watermark.js';
+import { SeqWatermark } from './legacy-seq-watermark.js';
 
 // Independent finite specification: bit i means sequence i+1 is covered.
 const width = 6;

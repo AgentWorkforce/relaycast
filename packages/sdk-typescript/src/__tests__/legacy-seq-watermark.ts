@@ -1,5 +1,5 @@
 /**
- * Cumulative acknowledgements for one agent on one connection. The first
+ * Historical model of the removed cumulative fallback. The first
  * arrival sets the floor, even if its handler subsequently fails. Only
  * successes beyond the first gap need storage.
  */

@@ -103,7 +103,9 @@ info:
     leaves the agent's `delivery_ack_seq` cursor untouched, so lower
     unacknowledged rows are still replayed, whereas the cumulative
     `delivery.ack { agent, up_to_seq }` settles every lower unsettled row. Older
-    engines accept only `up_to_seq` and reject the named frame.
+    engines accept only `up_to_seq` and reject the named frame. The TypeScript SDK
+    requires `delivery.ack.delivery_id` on each node registration when automatic
+    acknowledgements are enabled in either mode (engine support began in 12.10.0).
 
     Node action capabilities negotiate authenticated caller provenance with
     capability metadata `{ "relay.action-caller": "v1" }`. Only an exact

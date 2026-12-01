@@ -584,7 +584,8 @@ export class AgentClient {
       this.ensureWs().on('permanently_disconnected', (e: WsClientEvent) =>
         handler((e as WsPermanentlyDisconnectedEvent).attempt)),
     /**
-     * The engine refused this client's direct-node registration. For
+     * Direct-node registration failed. A missing required capability gives
+     * `unsupported_engine_capability` and stops automatic retries. For
      * `provider_instance_conflict` (another live client holds this agent's
      * direct node) `retryAfterMs` is the wait before the next attach (>= 30 s);
      * no `connected` event fires for a refused attach.

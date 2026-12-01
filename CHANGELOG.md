@@ -16,7 +16,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased - Patch]
+## [Unreleased - Major]
+
+### Breaking Changes
+
+- TypeScript agent realtime now requires the engine to advertise `delivery.ack.delivery_id` (available since `@relaycast/engine` 12.10.0). Upgrade the engine before the SDK. Both automatic acknowledgement modes now settle one delivery by ID, so handling a later delivery after reconnect leaves earlier pending deliveries available for replay.
 
 ### Security
 

@@ -414,8 +414,8 @@ export const WsPermanentlyDisconnectedEventSchema = z.object({
 });
 export type WsPermanentlyDisconnectedEvent = z.infer<typeof WsPermanentlyDisconnectedEventSchema>;
 
-// Emitted by WsClient (node transport) when the server refuses its
-// `node.register`. `retry_after_ms` is the minimum wait before the next attach
+// Emitted when the server refuses node.register or WsClient cannot use the
+// negotiated capabilities. `retry_after_ms` is the minimum wait before the next attach
 // (set for `provider_instance_conflict`, null otherwise).
 export const WsRegistrationRejectedEventSchema = z.object({
   type: z.literal('registration_rejected'),
