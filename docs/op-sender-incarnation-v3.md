@@ -151,4 +151,6 @@ Expected errors are `sender_incarnation_unavailable` (503), `sender_incarnation_
 
 This branch's SQLite and PostgreSQL migration filenames and journal placement are provisional and unreserved until reconciled with held migration lanes. Verify the final merged upgrade order before landing or deployment. Source review and fake-backed tests are not an activated credential service.
 
+The PostgreSQL feedback-index upgrade requires the explicit writer drain and maintenance window in [the deploy ordering runbook](self-host-postgres.md#deploy-ordering). Its transactional index builds must not run alongside old servers still accepting writes.
+
 Protected operator enrollment, service credentials, translator custody, actual installed-mode verification, reviewed deployment and positive/negative canaries remain required before activation. No OP token is stored in this repository. The final credential broker remains disabled until its independent authority and protected bootstrap prerequisites are complete.

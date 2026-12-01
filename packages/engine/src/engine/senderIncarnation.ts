@@ -283,11 +283,18 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
       if (!message) throw unavailable();
       const [conversation] = await tx.select().from(dmConversations).where(eq(dmConversations.channelId, message.channelId));
       if (!conversation || conversation.dmType !== '1:1') throw invalid(); // OP intake is local one-to-one DM only.
+      let directParticipants: string[] | undefined;
+      if (input.path === '/v1/dm') {
+        directParticipants = (await tx.select({ id: dmParticipants.agentId }).from(dmParticipants).where(eq(dmParticipants.conversationId, conversation.id))).map((p) => p.id);
+        const planned = new Set([input.agentId, ...recipientIds]);
+        // A mutable name can resolve differently after lock planning. Never
+        // commit a conversation whose participants were outside that lock set.
+        if (directParticipants.length !== planned.size || directParticipants.some((id) => !planned.has(id))) throw invalid();
+      }
       if (targetKind === 'parent' && (input.path !== `/v1/messages/${targetId}/replies` || message.replyToMessageId !== targetId)) throw invalid();
       if (targetKind === 'agent') {
-        if (input.path !== '/v1/dm') throw invalid();
-        const participants = await tx.select({ id: dmParticipants.agentId }).from(dmParticipants).where(eq(dmParticipants.conversationId, conversation.id));
-        if (!participants.some((p) => p.id === targetId) || (targetId === input.agentId && participants.some((p) => p.id !== input.agentId))) throw invalid();
+        if (!directParticipants) throw invalid();
+        if (!directParticipants.includes(targetId!) || (targetId === input.agentId && directParticipants.some((id) => id !== input.agentId))) throw invalid();
       }
       if (input.path !== '/v1/dm') {
         const eventData = buildThreadReplyEventData(result, { channelName: typeof result.channel_name === 'string' ? result.channel_name : '', fromName: typeof result.agent_name === 'string' ? result.agent_name : 'unknown' });

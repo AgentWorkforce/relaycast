@@ -1,10 +1,11 @@
 import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eq, isNotNull } from 'drizzle-orm';
 import { createWorkspace, makeNodeStack, registerAgent, type TestStack } from './harness.js';
 import { agents, directDmIdempotency, messages, pendingEvents, senderIncarnations, senderChallenges, workspaceEvents } from '../../db/tables.js';
 import { cleanupDirectDmIdempotency } from '../../engine/a2aEgress.js';
+import * as dmEngine from '../../engine/dm.js';
 import { requireTransactionCapability, type TransactionCapability } from '../../ports/database.js';
 import type { SenderEnrollmentQuery, SenderIncarnationConfig } from '../../ports/senderIncarnation.js';
 const vector = JSON.parse(readFileSync(new URL('../fixtures/op-sender-v3.json', import.meta.url), 'utf8'));
@@ -88,6 +89,33 @@ describe('qualified OP sender admission', () => {
     expect((await request('/v1/dm', alice.token, body, proofHeaders(freshEpoch, body, 'fixed-operation', '/v1/dm', next).headers)).response.status).toBe(409);
     expect((await request('/v1/dm', alice.token, body, frozen.headers)).json.data.id).toBe(first.json.data.id);
     expect((await enroll('enroll', freshEpoch)).response.status).toBe(409); // retired key cannot revive.
+  });
+  it('rolls back a direct qualified DM when name reuse changes the planned recipient', async () => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const replacement = await registerAgent(stack.app, workspace.workspaceKey, 'replacement');
+    await stack.settle();
+    const priorEvents = await stack.runtime.deps.db.select().from(workspaceEvents);
+    const resolve = dmEngine.resolveDirectRecipient;
+    const spy = vi.spyOn(dmEngine, 'resolveDirectRecipient').mockImplementationOnce(async (...args) => {
+      const planned = await resolve(...args);
+      const tx = args[0];
+      // Deterministically model the mapping changing between lock planning and
+      // sendDm's second resolution; the new holder must never be committed.
+      await tx.update(agents).set({ name: 'retired-bob' }).where(eq(agents.id, bob.agentId));
+      await tx.update(agents).set({ name: 'bob' }).where(eq(agents.id, replacement.agentId));
+      return planned;
+    });
+    const body = JSON.stringify({ to: 'bob', text: 'must not reach replacement' });
+    try {
+      const result = await request('/v1/dm', alice.token, body, proofHeaders(epoch, body, 'recipient-reused').headers);
+      expect(result.response.status).toBe(403);
+      expect(result.json.error.code).toBe('sender_incarnation_invalid');
+      await stack.settle();
+      expect(await stack.runtime.deps.db.select().from(messages)).toHaveLength(0);
+      expect(await stack.runtime.deps.db.select().from(pendingEvents)).toHaveLength(0);
+      expect(await stack.runtime.deps.db.select().from(workspaceEvents)).toEqual(priorEvents);
+      expect(await stack.runtime.deps.db.select().from(directDmIdempotency)).toHaveLength(0);
+    } finally { spy.mockRestore(); }
   });
   it('retains replay/tombstone beyond generic TTL and rejects unsigned downgrade and edited content', async () => {
     const epoch = (await enroll()).json.data.sender_incarnation.id;
