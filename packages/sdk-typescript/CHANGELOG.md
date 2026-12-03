@@ -9,6 +9,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased - Minor]
 
+### Fixed
+
+- `registerOrRotate` names `agents.recover()` when the server returns `agent_already_exists`. It still does not rotate a token. Any other 409 keeps the server message.
+- `decamelizeKeys` rejects a body that sends both casings of one field.
+
 ### Added
 
 - `send`, `dm` and `sendTo` accept explicit `replyRequired` true/false; `deliveries` accepts `includeReplyIntent` to opt into known persisted intent. Omission remains unknown and preserves legacy wire shapes.
