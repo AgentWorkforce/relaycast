@@ -259,6 +259,7 @@ export const OBSERVER_SCOPES = [
   'agents:read',
   'nodes:read',
   'deliveries:read',
+  'credential-intake:read',
   'activity:read',
   'files:read',
   'reactions:read',

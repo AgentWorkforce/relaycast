@@ -88,6 +88,7 @@ function snapshot(handle: SqliteDbHandle) {
         const {
           reply_to_message_id: _replyToMessageId,
           owner_approval: _ownerApproval,
+          reply_required: _replyRequired,
           ...existing
         } = row as Record<string, unknown>;
         return JSON.stringify(existing);
@@ -97,6 +98,8 @@ function snapshot(handle: SqliteDbHandle) {
           accepted_at: _acceptedAt,
           replied_at: _repliedAt,
           reply_message_id: _replyMessageId,
+          settlement: _settlement,
+          explicit_consume: _explicitConsume,
           ...existing
         } = row as Record<string, unknown>;
         return JSON.stringify(existing);
@@ -148,6 +151,9 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
       'credential_upgrades',
       'direct_dm_idempotency',
       'webhook_deliveries',
+      'sender_challenges',
+      'sender_enrollment_operations',
+      'sender_incarnations',
     ].includes(table.name) && !table.name.startsWith('messages_mention_fts')
   ) || before.some(original => original.name === table.name))
     .map(table => {
@@ -228,7 +234,7 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
       if (table.name === 'messages') {
         table = {
           ...table,
-          sql: table.sql.replace(', reply_to_message_id TEXT', '').replace(', owner_approval TEXT', ''),
+          sql: table.sql.replace(', reply_to_message_id TEXT', '').replace(', owner_approval TEXT', '').replace(', reply_required INTEGER CHECK (reply_required IS NULL OR reply_required IN (0, 1))', ''),
         };
       }
       if (table.name === 'deliveries') {
@@ -237,7 +243,9 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
           sql: table.sql
             .replace(', accepted_at INTEGER', '')
             .replace(', replied_at INTEGER', '')
-            .replace(', reply_message_id TEXT', ''),
+            .replace(', reply_message_id TEXT', '')
+            .replace(', settlement text', '')
+            .replace(', explicit_consume text', ''),
         };
       }
       if (table.name === 'nodes') {
@@ -287,7 +295,15 @@ describe('compact maintenance migration path', () => {
     const before = snapshot(handle);
     const beforeConstraints = constraints(handle);
     expect(runMigrations(handle).applied).toEqual(files.filter(name => name >= replacement));
+    expect(handle.sqlite.pragma('table_info(deliveries)')).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'settlement', type: 'TEXT', notnull: 0, dflt_value: null }),
+      expect.objectContaining({ name: 'explicit_consume', type: 'TEXT', notnull: 0, dflt_value: null }),
+    ]));
+    expect(handle.sqlite.prepare('SELECT COUNT(*) AS count FROM deliveries WHERE settlement IS NOT NULL OR explicit_consume IS NOT NULL')
+      .get()).toEqual({ count: 0 });
     const after = snapshot(handle);
+    expect(handle.sqlite.prepare('SELECT COUNT(*) AS n FROM messages WHERE reply_required IS NOT NULL').get()).toEqual({ n: 0 });
+    expect(handle.sqlite.prepare("SELECT type, \"notnull\" AS required, dflt_value FROM pragma_table_info('messages') WHERE name = 'reply_required'").get()).toEqual({ type: 'INTEGER', required: 0, dflt_value: null });
     expect(handle.sqlite.prepare('SELECT status_before_liveness_loss FROM agents').all())
       .toEqual([{ status_before_liveness_loss: null }]);
     // Remote-DM, direct-idempotency and credential-upgrade migrations add empty tables; every
@@ -301,6 +317,9 @@ describe('compact maintenance migration path', () => {
       'credential_upgrades',
       'direct_dm_idempotency',
       'webhook_deliveries',
+      'sender_challenges',
+      'sender_enrollment_operations',
+      'sender_incarnations',
     ].includes(String(name)) && !String(name).startsWith('messages_mention_fts'))).toEqual(before);
     // An edit of a not-yet-indexed historical row must not corrupt the FTS
     // index, and replaying the same cursor page must not throw or duplicate.
@@ -332,6 +351,14 @@ describe('compact maintenance migration path', () => {
     expect(after.find(([name]) => name === 'webhook_deliveries')).toEqual([
       'webhook_deliveries', 0, createHash('sha256').update('[]').digest('hex'),
     ]);
+    for (const name of ['sender_challenges', 'sender_enrollment_operations', 'sender_incarnations']) {
+      expect(after.find(([table]) => table === name)).toEqual([
+        name, 0, createHash('sha256').update('[]').digest('hex'),
+      ]);
+      expect(handle.sqlite.pragma(`foreign_key_list(${name})`)).toContainEqual(
+        expect.objectContaining({ table: 'workspaces', from: 'workspace_id', to: 'id', on_delete: 'CASCADE' }),
+      );
+    }
     expect(handle.sqlite.pragma('foreign_key_list(webhook_deliveries)')).toEqual(expect.arrayContaining([
       expect.objectContaining({ table: 'pending_events', from: 'event_id', on_delete: 'CASCADE' }),
       expect.objectContaining({ table: 'event_subscriptions', from: 'subscription_id', on_delete: 'CASCADE' }),
@@ -347,17 +374,17 @@ describe('compact maintenance migration path', () => {
       expect.objectContaining({ name: 'idx_webhook_deliveries_subscription', unique: 0 }),
     ]));
     expect(handle.sqlite.pragma('foreign_key_list(a2a_inbound)')).toEqual(expect.arrayContaining([
-      expect.objectContaining({ table: 'workspaces', from: 'workspace_id', on_delete: 'CASCADE' }),
+      expect.objectContaining({ table: 'workspaces', from: 'workspace_id', to: 'id', on_delete: 'CASCADE' }),
       expect.objectContaining({ table: 'messages', from: 'message_id', on_delete: 'SET NULL' }),
     ]));
     expect(handle.sqlite.pragma('foreign_key_list(a2a_egress_context)')).toContainEqual(
       expect.objectContaining({ table: 'a2a_egress', from: 'id', on_delete: 'CASCADE' }),
     );
     expect(handle.sqlite.pragma('foreign_key_list(a2a_egress)')).toContainEqual(
-      expect.objectContaining({ table: 'workspaces', from: 'workspace_id', on_delete: 'CASCADE' }),
+      expect.objectContaining({ table: 'workspaces', from: 'workspace_id', to: 'id', on_delete: 'CASCADE' }),
     );
     expect(handle.sqlite.pragma('foreign_key_list(direct_dm_idempotency)')).toContainEqual(
-      expect.objectContaining({ table: 'workspaces', from: 'workspace_id', on_delete: 'CASCADE' }),
+      expect.objectContaining({ table: 'workspaces', from: 'workspace_id', to: 'id', on_delete: 'CASCADE' }),
     );
     expect(handle.sqlite.pragma('table_info(direct_dm_idempotency)')).toContainEqual(
       expect.objectContaining({ name: 'id', notnull: 1, pk: 1 }),

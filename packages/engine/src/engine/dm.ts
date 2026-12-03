@@ -63,6 +63,8 @@ type Db = ReturnType<typeof getDb>;
 const DIRECT_DM_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 interface SendDmOptions {
+  /** Qualified local admission cannot dispatch external effects before its outer commit. */
+  senderQualified?: boolean;
   skipA2aIntercept?: boolean;
   /** Stable request identity for resuming already admitted outbound A2A. */
   idempotencyKey?: string;
@@ -330,6 +332,7 @@ function buildDmMessageWrites(
     mode?: 'wait' | 'steer';
     data?: Record<string, unknown> | null;
     reply_to_message_id?: string;
+    reply_required?: boolean;
     owner_approval?: OwnerApproval | null;
   },
   attachments: AttachmentRow[],
@@ -350,6 +353,7 @@ function buildDmMessageWrites(
         workspaceId,
         channelId,
         replyToMessageId: data.reply_to_message_id ?? null,
+        replyRequired: data.reply_required ?? null,
         // NULL violates messages.agent_id inside the atomic write. A vanished,
         // reassigned registration or rotated caller token cannot silently make
         // the later counter UPDATE affect zero rows while the DM commits.
@@ -540,6 +544,24 @@ async function replayAcceptedA2aEgress(db: Db, id: string): Promise<void> {
   }
 }
 
+/** Shared exact recipient resolution for admission lock planning and the write. */
+export async function resolveDirectRecipient(db: Db, workspaceId: string, fromAgentId: string, to: string, address?: string) {
+  const recipientQuery = db
+    .select({ agent: agents, node: addressNodeSelection() })
+    .from(agents)
+    .leftJoin(nodes, eq(nodes.id, agents.locationNodeId));
+  const [recipient] = address !== undefined
+    ? [selectAddressedRecipient(address, await recipientQuery.where(and(
+      eq(agents.workspaceId, workspaceId),
+      inArray(agents.name, addressSplits(address).map((split) => split.agent)),
+    )))]
+    : await recipientQuery.where(and(
+      eq(agents.workspaceId, workspaceId),
+      to === '@self' ? eq(agents.id, fromAgentId) : eq(agents.name, to),
+    ));
+  return recipient;
+}
+
 export async function sendDm(
   db: Db,
   workspaceId: string,
@@ -552,6 +574,7 @@ export async function sendDm(
     data?: Record<string, unknown> | null;
     /** The recipient's message this DM answers; must be theirs, in this conversation. */
     reply_to_message_id?: string;
+    reply_required?: boolean;
     owner_approval?: OwnerApproval | null;
   },
   options: SendDmOptions = {},
@@ -580,6 +603,7 @@ export async function sendDm(
     : [];
   if (
     acceptedDirect
+    && !acceptedDirect.senderBinding
     && acceptedDirect.createdAt.getTime() + DIRECT_DM_IDEMPOTENCY_TTL_MS <= idempotencyNow.getTime()
   ) {
     await db.delete(directDmIdempotency).where(and(
@@ -677,19 +701,7 @@ export async function sendDm(
   const workspacePolicy = options.resolveWorkspaceDeliveryPolicy
     ? await options.resolveWorkspaceDeliveryPolicy() : options.workspaceDeliveryPolicy;
 
-  const recipientQuery = db
-    .select({ agent: agents, node: addressNodeSelection() })
-    .from(agents)
-    .leftJoin(nodes, eq(nodes.id, agents.locationNodeId));
-  const [recipient] = options.address !== undefined
-    ? [selectAddressedRecipient(options.address, await recipientQuery.where(and(
-      eq(agents.workspaceId, workspaceId),
-      inArray(agents.name, addressSplits(options.address).map((split) => split.agent)),
-    )))]
-    : await recipientQuery.where(and(
-      eq(agents.workspaceId, workspaceId),
-      data.to === '@self' ? eq(agents.id, fromAgentId) : eq(agents.name, data.to),
-    ));
+  const recipient = await resolveDirectRecipient(db, workspaceId, fromAgentId, data.to, options.address);
   const addressedRecipient = options.address !== undefined && recipient?.agent.locationNodeId
     ? {
       agentId: recipient.agent.id,
@@ -718,10 +730,16 @@ export async function sendDm(
   const a2aTarget = options.skipA2aIntercept
     ? null
     : await a2aEngine.getA2aAgentByRelayName(db, workspaceId, toAgent.name);
-  // An external A2A agent has no relay node to ask Cloud for an attestation
+  if (a2aTarget && options.senderQualified) throw codedError('Qualified sender requires a local DM recipient', 'sender_incarnation_invalid', 403);
+  // Reply intent is not negotiated on A2A. Refuse rather than claiming the
+  // external transport carries the sender fact. An external A2A agent also
+  // has no relay node to ask Cloud for an approval attestation
   // and no by-message proof route, so an approval sent there would be
   // reported as attached while the recipient never learns of it. Refuse it
   // before anything is written.
+  if (data.reply_required !== undefined && (a2aTarget || options.receivedA2aAgentId)) {
+    throw codedError('Explicit reply intent is not supported for A2A transport', 'reply_intent_not_allowed', 400);
+  }
   if (data.owner_approval && a2aTarget) {
     throw codedError('owner_approval cannot be sent to an external A2A agent', 'invalid_owner_approval', 400);
   }
@@ -797,7 +815,7 @@ export async function sendDm(
     type: 'dm.received', workspace_id: workspaceId, data: eventData, timestamp: createdAt.toISOString(),
   });
   const directClaimId = directRequestId;
-  const notificationsDurable = Boolean(egressId || options.receivedA2aAgentId || inboundId || directClaimId);
+  const notificationsDurable = Boolean(options.senderQualified || egressId || options.receivedA2aAgentId || inboundId || directClaimId);
   // Webhook payload only. The subscription pre-filter sees the intended
   // recipient; the stored and delivered copies carry what the committed
   // delivery row says (none for a self-DM or a mailbox rejection).
@@ -948,7 +966,7 @@ export async function sendDm(
       ));
     }
     return writes;
-  }, { requireAtomic: Boolean(workspacePolicy || a2aTarget || options.receivedA2aAgentId || inboundId || directClaimId) });
+  }, { requireAtomic: Boolean(workspacePolicy || a2aTarget || options.receivedA2aAgentId || inboundId || directClaimId) || data.reply_required !== undefined });
   let admittedEventSeq: number | undefined;
   let repliedDeliveryIds: string[] | undefined;
   try {

@@ -38,6 +38,7 @@ import { agentRoutes } from './routes/agent.js';
 import { channelRoutes } from './routes/channel.js';
 import { messageRoutes } from './routes/message.js';
 import { threadRoutes } from './routes/thread.js';
+import { senderIncarnationRoutes } from './routes/senderIncarnation.js';
 import { dmRoutes } from './routes/dm.js';
 import { groupDmRoutes } from './routes/groupDm.js';
 import { reactionRoutes } from './routes/reaction.js';
@@ -244,6 +245,7 @@ export function createEngine(deps: EngineDeps): Hono<AppEnv> {
   v1.route('/', agentRoutes);
   v1.route('/', channelRoutes);
   v1.route('/', messageRoutes);
+  v1.route('/', senderIncarnationRoutes);
   v1.route('/', threadRoutes);
   v1.route('/', dmRoutes);
   v1.route('/', groupDmRoutes);

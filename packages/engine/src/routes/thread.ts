@@ -1,3 +1,5 @@
+import { captureSenderBody, senderQualification } from '../middleware/senderBody.js';
+import { assertNoProtectedSenderClaim, protectedSenderSend, unqualifiedSenderReply } from '../engine/senderIncarnation.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppEnv } from '../env.js';
@@ -39,12 +41,14 @@ threadRoutes.post(
   requireAuth,
   hideDmMessageFromOutsiders,
   rateLimit,
+  captureSenderBody,
   admitMessage,
   async (c) => {
     try {
       const db = c.get('db');
       const workspace = c.get('workspace');
       const agent = c.get('agent');
+      const signedRawBody = c.get('senderRawBody');
       const parsed = await parseJsonBody(c, postReplySchema, 'invalid reply body');
       if (!parsed.ok) {
         return parsed.response;
@@ -61,34 +65,47 @@ threadRoutes.post(
         return jsonError(c, 'agent_token_required', 'Agent token required to post replies', 403);
       }
 
+      const { incarnation, proof: runtimeProof, translation, qualified } = senderQualification(c.req);
+      if (!qualified) await assertNoProtectedSenderClaim(db, workspace.id, agentId, idempotencyKey);
+      const fingerprint = JSON.stringify({ parentId: c.req.param('id'), text, blocks, data });
       const parentId = c.req.param('id');
       const mailbox = resolveMailboxConfig(c.get('engine').config, workspace.id);
-      const workspaceDeliveryPolicy = await resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace);
+      let workspaceDeliveryPolicy = qualified ? undefined : await resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace);
       const toThreadReplyEventData = (data: Awaited<ReturnType<typeof threadEngine.postReply>>) => buildThreadReplyEventData(data, {
         channelName: data.channel_name ?? '',
         fromName: agent?.name ?? 'unknown',
       });
 
-      const idempotent = await runIdempotent({
+      let capturedReplyEvent: { seq: number; payload: Record<string, unknown>; webhookData: Record<string, unknown>; outboxId: string } | undefined;
+      const protectedResult = qualified ? await protectedSenderSend({
+        db, config: c.get('engine').config.senderIncarnations, legacyKv: c.get('engine').kv, legacyScope: `thread-reply:${parentId}`, workspaceId: workspace.id, agentId,
+        prepareFresh: async () => { workspaceDeliveryPolicy = await resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace); },
+        captureReplyEvent: (event) => { capturedReplyEvent = event; },
+        path: c.req.path, rawBody: signedRawBody!, incarnation: incarnation!, proof: runtimeProof!, translation, requestKey: idempotencyKey,
+        operation: (tx) => { assertMessageAdmitted(c); return threadEngine.postReply(tx, workspace.id, parentId, agentId, { text, blocks, data }, { mailbox, workspaceDeliveryPolicy }); },
+      }) : undefined;
+      const idempotent = protectedResult ? { ...protectedResult, status: 201 } : await runIdempotent({
         workspaceId: workspace.id,
         actorId: agentId,
         scope: `thread-reply:${parentId}`,
         key: idempotencyKey,
         status: 201,
-        fingerprint: JSON.stringify({ parentId, text, blocks, data }),
+        ttlSecondsForResult: (result) => (result as { _idempotency_ttl_seconds?: number })._idempotency_ttl_seconds,
+        fingerprint,
         kv: c.get('engine').kv,
         operation: () => {
           assertMessageAdmitted(c);
-          return threadEngine.postReply(
-            db,
+          return unqualifiedSenderReply(db, workspace.id, agentId, idempotencyKey, c.req.path, fingerprint, (tx) => threadEngine.postReply(
+            tx,
             workspace.id,
             parentId,
             agentId,
             { text, blocks, data },
             { mailbox, workspaceDeliveryPolicy },
-          );
+          ), Boolean(c.get('engine').config.senderIncarnations));
         },
         afterOperation: async (data) => {
+          if ((data as { _idempotency_replayed?: boolean })._idempotency_replayed) return;
           await sendWebhookEvent(c, {
             type: 'thread.reply',
             workspaceId: workspace.id,
@@ -97,7 +114,17 @@ threadRoutes.post(
         },
       });
 
-      if (!idempotent.replayed) {
+      const effectiveIdempotent = (idempotent.data as { _idempotency_replayed?: boolean })._idempotency_replayed
+        ? { ...idempotent, replayed: true } : idempotent;
+      const notificationsDurable = Boolean((idempotent.data as { _notifications_durable?: boolean })._notifications_durable);
+      if (protectedResult && !protectedResult.replayed && capturedReplyEvent) {
+        const event = capturedReplyEvent;
+        runInBackground(c, c.get('engine').realtime.publishToWorkspaceStream({ workspaceId: workspace.id, event: { ...event.payload, seq: event.seq } }), 'publish committed qualified reply');
+        runInBackground(c, c.get('engine').webhookQueue.send({ type: 'thread.reply', workspaceId: workspace.id, data: event.webhookData, outboxId: event.outboxId }), 'queue committed qualified reply');
+      }
+      if (protectedResult && !protectedResult.replayed && !notificationsDurable) await sendWebhookEvent(c, { type: 'thread.reply', workspaceId: workspace.id, data: toThreadReplyEventData(protectedResult.data) }, protectedResult.data._deliveries);
+
+      if (!effectiveIdempotent.replayed) {
         const {
           _deliveries,
           _delivery_rejections,
@@ -108,7 +135,7 @@ threadRoutes.post(
           _delivery_rejections?: Parameters<typeof notifyDeliveryRejections>[2];
         };
         const eventData = toThreadReplyEventData(idempotent.data);
-        if (publicReplyData.channel_id) {
+        if (publicReplyData.channel_id && !notificationsDurable) {
           runInBackground(
             c,
             publishWorkspaceEvent(c, 'thread.reply', eventData, publicReplyData.channel_id),
@@ -144,7 +171,7 @@ threadRoutes.post(
         });
       }
 
-      return jsonIdempotentOk(c, idempotent);
+      return jsonIdempotentOk(c, effectiveIdempotent);
     } catch (err: unknown) {
       return errorResponse(c, err);
     }

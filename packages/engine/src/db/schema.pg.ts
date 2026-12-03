@@ -19,6 +19,8 @@
  *   which maps `Date` <-> seconds exactly like drizzle's SQLite timestamp mode,
  *   so the stored values and engine semantics are unchanged. The SQLite default
  *   `(unixepoch())` becomes `floor(extract(epoch from statement_timestamp()))`.
+ *   Sender authority observation endpoints alone use timestamp_ms/epochMilliseconds;
+ *   their SQL integer/bigint values preserve the canonical millisecond ordering.
  * - Plain integers: `integer` (int4) only for small, bounded values (enums,
  *   levels, priorities, positions, retry/attempt counters, agent counts, test
  *   counts, HTTP statuses, minute/second intervals). Everything that can grow
@@ -108,6 +110,13 @@ export const epochSeconds = customType<{ data: Date; driverData: number | string
   fromDriver(value: number | string): Date {
     return new Date(Number(value) * 1000);
   },
+});
+
+/** Exact millisecond authority observations; no SQL arithmetic uses these fields. */
+export const epochMilliseconds = customType<{ data: Date; driverData: number | string }>({
+  dataType() { return 'bigint'; },
+  toDriver(value: Date): number { return value.getTime(); },
+  fromDriver(value: number | string): Date { return new Date(Number(value)); },
 });
 
 /** SQL default equivalent to SQLite `(unixepoch())`. */
@@ -876,6 +885,8 @@ export const messages = pgTable(
     // The message this one explicitly answers (DM `reply_to_message_id`, or a
     // thread reply's parent); drives the sender's `replied` delivery state.
     replyToMessageId: text('reply_to_message_id'),
+    /** Authenticated sender's immutable intent; null means unknown/legacy. */
+    replyRequired: boolean('reply_required'),
     body: text('body').notNull(),
     blocks: jsonb('blocks'),
     metadata: jsonb('metadata').$type<Record<string, unknown>>().default({}),
@@ -932,6 +943,7 @@ export const directDmIdempotency = pgTable(
     workspaceId: text('workspace_id')
       .notNull()
       .references(() => workspaces.id, { onDelete: 'cascade' }),
+    senderBinding: jsonb('sender_binding').$type<Record<string, unknown>>(),
     messageId: text('message_id').notNull(),
     fingerprint: text('fingerprint').notNull(),
     response: jsonb('response').$type<Record<string, unknown>>().notNull(),
@@ -940,7 +952,9 @@ export const directDmIdempotency = pgTable(
   (table) => [
     uniqueIndex('direct_dm_idempotency_rowid_unique').on(table.rowid),
     index('idx_direct_dm_idempotency_workspace_created').on(table.workspaceId, table.createdAt),
+    index('idx_direct_dm_sender_message').on(table.workspaceId, table.messageId).where(sql`${table.senderBinding} IS NOT NULL`),
     index('idx_direct_dm_idempotency_retention').on(table.createdAt, table.id),
+    index('idx_direct_dm_unbound_retention').on(table.createdAt, table.id).where(sql`${table.senderBinding} IS NULL`),
   ],
 );
 
@@ -1570,6 +1584,8 @@ export const deliveries = pgTable(
     deliveredAt: epochSeconds('delivered_at'),
     // The receiving software's acceptance (`delivery.accepted` / http_push 2xx).
     acceptedAt: epochSeconds('accepted_at'),
+    settlement: text('settlement'),
+    explicitConsume: text('explicit_consume'),
     ackedAt: epochSeconds('acked_at'),
     // The recipient's DM reply in the same conversation (DMs only).
     repliedAt: epochSeconds('replied_at'),
@@ -1775,3 +1791,54 @@ export const a2aInbound = pgTable('a2a_inbound', {
   response: json('response').$type<import('../engine/dm.js').AcceptedDmResult>(),
   createdAt: epochSeconds('created_at').notNull().default(epochNow),
 }, table => [uniqueIndex('a2a_inbound_rowid_unique').on(table.rowid), index('idx_a2a_inbound_workspace').on(table.workspaceId), index('idx_a2a_inbound_message').on(table.messageId), index('idx_a2a_inbound_retention').on(table.createdAt, table.id)]);
+
+// OP sender lifecycle facts only. Control retains canonical enrollment/grants.
+// No agent FK: historical epochs and request tombstones survive hard deletion.
+// An agent DELETE trigger terminally retires its remaining epochs.
+export const senderIncarnations = pgTable('sender_incarnations', {
+    rowid: rowid(),
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id').notNull(),
+    publicKey: text('public_key').notNull(),
+    enrollmentRef: text('enrollment_ref').notNull(),
+    enrollmentRevision: text('enrollment_revision').notNull(),
+    logicalRuntimeId: text('logical_runtime_id').notNull(),
+    allowedTranslatorId: text('allowed_translator_id'),
+    previousId: text('previous_id'),
+    issuedAt: epochSeconds('issued_at').notNull(),
+    observedAt: epochMilliseconds('observed_at').notNull(),
+    validUntil: epochMilliseconds('valid_until').notNull(),
+    retiredAt: epochSeconds('retired_at'),
+    fence: bigint('fence', { mode: 'number' }).notNull().default(0),
+  }, (table) => [
+    uniqueIndex('sender_incarnations_rowid_unique').on(table.rowid),
+    uniqueIndex('sender_incarnations_key_unique').on(table.workspaceId, table.agentId, table.publicKey),
+    uniqueIndex('sender_incarnations_active_unique').on(table.workspaceId, table.agentId).where(sql`${table.retiredAt} IS NULL`),
+  ]);
+export const senderChallenges = pgTable('sender_challenges', {
+    rowid: rowid(),
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id').notNull(),
+    fingerprint: text('fingerprint').notNull(),
+    challenge: text('challenge').notNull(),
+    expiresAt: epochSeconds('expires_at').notNull(),
+    consumedAt: epochSeconds('consumed_at'),
+  }, (table) => [
+    uniqueIndex('sender_challenges_rowid_unique').on(table.rowid),
+    index('sender_challenges_expiry').on(table.expiresAt),
+    index('sender_challenges_workspace').on(table.workspaceId),
+    index('sender_challenges_unused_expiry').on(table.expiresAt, table.id).where(sql`${table.consumedAt} IS NULL`),
+  ]);
+export const senderEnrollmentOperations = pgTable('sender_enrollment_operations', {
+    rowid: rowid(),
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id').notNull(),
+    fingerprint: text('fingerprint').notNull(),
+    response: jsonb('response').$type<Record<string, unknown>>().notNull(),
+  }, (table) => [
+    uniqueIndex('sender_enrollment_operations_rowid_unique').on(table.rowid),
+    index('sender_enrollment_operations_actor').on(table.workspaceId, table.agentId),
+  ]);

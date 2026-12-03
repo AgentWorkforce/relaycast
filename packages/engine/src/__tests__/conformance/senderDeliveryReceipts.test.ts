@@ -148,6 +148,7 @@ describe('sender-side delivery receipts', () => {
         id: deliveryId, agent_id: bob.agentId, agent_name: 'bob', status: 'delivered', state: 'queued',
         created_at: expect.any(String), delivered_at: expect.any(String), accepted_at: null, acked_at: null,
         replied_at: null, reply_message_id: null, dead_lettered_at: null, error: null, read_at: null,
+        settlement: null, explicit_consume: null,
       }],
     });
 

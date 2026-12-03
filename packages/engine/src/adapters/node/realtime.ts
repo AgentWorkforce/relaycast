@@ -1,3 +1,4 @@
+import { withReplyIntentPayload } from '../../engine/replyIntent.js';
 import type {
   RealtimeBus,
   ConnectionRegistry,
@@ -26,7 +27,7 @@ import { serializeNodeOp } from '../../engine/nodeLock.js';
 import { DEFAULT_PROVIDER_NAME } from '../../engine/nodeProvider.js';
 import { providerAttachDecision } from '../../engine/placement.js';
 import { drainNodeInvocations } from '../../engine/action.js';
-import { observerAllowsEvent } from '../../engine/observerToken.js';
+import { observerAllowsEvent, type ObserverEventMessage } from '../../engine/observerToken.js';
 import type { InvocationCompletionDeps } from '../../engine/invocationCompletion.js';
 import type { AdmissionHooks } from '../../ports/admission.js';
 import { createRegistrationAdmission } from '../../engine/registrationAdmission.js';
@@ -67,6 +68,7 @@ interface NodeConn {
   deliveryReadyAgentIds?: Set<string> | null;
   /** Exact actions that negotiated authenticated caller provenance on this socket. */
   callerAwareActions?: ReadonlySet<string>;
+  replyIntent?: boolean;
   lastSeen: number;
   /** Accepted `node.register` frames on this socket (each binds the provider). */
   attaches: number;
@@ -87,6 +89,7 @@ export interface NodeConnectionState {
   readonly instanceId?: string;
   readonly deliveryReadyAgentIds: readonly string[] | null | undefined;
   readonly callerAwareActions: readonly string[];
+  readonly replyIntent?: boolean;
   readonly lastSeen: number;
 }
 
@@ -246,7 +249,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     return [...providers.keys()][0];
   }
 
-  async publishToWorkspaceStream(args: { workspaceId: string; event: EngineEvent }): Promise<void> {
+  async publishToWorkspaceStream(args: { workspaceId: string; event: EngineEvent; observerMessage?: ObserverEventMessage }): Promise<void> {
     const set = this.workspaceSockets.get(args.workspaceId);
     if (!set || set.size === 0) return;
     const data = JSON.stringify(args.event);
@@ -275,7 +278,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
           // next event rather than dropping a legitimate observer.
         }
       }
-      if (!observerAllowsEvent(conn.observerToken, args.event)) continue;
+      if (!observerAllowsEvent(conn.observerToken, args.event, args.observerMessage)) continue;
       try {
         conn.socket.send(data);
       } catch {
@@ -314,8 +317,9 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     nodeId: string,
     providerName: string,
     message: FleetRelaycastToBrokerMessage,
+    projection?: { replyRequired?: boolean | null },
   ): Promise<boolean> {
-    return this.sendToProviderUnchecked(workspaceId, nodeId, providerName, message);
+    return this.sendToProviderUnchecked(workspaceId, nodeId, providerName, message, projection);
   }
 
   async sendAuthorizedActionToProvider(
@@ -600,6 +604,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     nodeId: string,
     providerName: string,
     message: FleetRelaycastToBrokerMessage,
+    projection?: { replyRequired?: boolean | null },
   ): Promise<boolean> {
     const nodeKey = this.nodeKey(workspaceId, nodeId);
     if (
@@ -612,7 +617,9 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     if (socket) {
       let socketAccepted = false;
       try {
-        socket.send(JSON.stringify(message));
+        const conn = this.providerConnection(nodeKey, providerName);
+        const projected = message.type === 'deliver' ? { ...message, payload: withReplyIntentPayload(message.payload, projection?.replyRequired, conn?.replyIntent === true) } : message;
+        socket.send(JSON.stringify(projected));
         socketAccepted = true;
       } catch {
         this.detachProvider(workspaceId, nodeId, providerName);
@@ -680,6 +687,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
       instanceId: conn.instanceId,
       deliveryReadyAgentIds: conn.deliveryReadyAgentIds instanceof Set ? [...conn.deliveryReadyAgentIds] : conn.deliveryReadyAgentIds,
       callerAwareActions: conn.callerAwareActions ? [...conn.callerAwareActions] : [],
+      replyIntent: conn.replyIntent === true,
       lastSeen: conn.lastSeen,
     };
   }
@@ -702,6 +710,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
         this.markProviderAgentsDeliveryReady(workspaceId, nodeId, state.providerName, connectionId, state.deliveryReadyAgentIds);
       }
     }
+    conn.replyIntent = state.replyIntent === true;
     conn.lastSeen = state.lastSeen;
   }
 
@@ -794,8 +803,18 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     conn.attaches += 1;
     conn.instanceId = instanceId;
     conn.callerAwareActions = new Set(callerAwareActions);
+    // Re-register always renegotiates; a new connection never inherits database capabilities.
+    conn.replyIntent = false;
     conn.lastSeen = Date.now();
     providers.set(providerName, connectionId);
+  }
+
+  setProviderReplyIntent(workspaceId: string, nodeId: string, providerName: string,
+    connectionId: string | undefined, enabled: boolean): void {
+    if (!connectionId) return;
+    const conn = this.providerConnection(this.nodeKey(workspaceId, nodeId), providerName);
+    if (conn && this.providerConnectionId(workspaceId, nodeId, providerName) === connectionId
+        && conn.providerName === providerName) conn.replyIntent = enabled === true;
   }
 
   setProviderDeliveryReadiness(

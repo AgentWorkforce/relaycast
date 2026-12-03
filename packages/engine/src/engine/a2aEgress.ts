@@ -1,4 +1,4 @@
-import { and, eq, or, sql, lte, inArray, asc } from 'drizzle-orm';
+import { and, eq, or, sql, lte, inArray, asc, isNull } from 'drizzle-orm';
 import { a2aAgents, a2aEgress, a2aInbound, directDmIdempotency, messages, agents } from '../db/tables.js';
 import { runAtomicWrites, type EngineDb } from '../ports/database.js';
 import { randomUuid } from '../lib/crypto.js';
@@ -134,7 +134,9 @@ export async function expireA2aEgressForReuse(
 }
 
 /** Bounded cleanup for transport-independent DM request claims. Once the
- * 24-hour replay window ends, the same caller key is intentionally fresh.
+ * 24-hour replay window ends, the same caller key is intentionally fresh for
+ * unbound claims. Protected sender-bound claims are excluded and retained until
+ * workspace deletion.
  */
 export async function cleanupDirectDmIdempotency(
   db: EngineDb,
@@ -143,11 +145,12 @@ export async function cleanupDirectDmIdempotency(
 ): Promise<number> {
   const expired = db.select({ id: directDmIdempotency.id })
     .from(directDmIdempotency)
-    .where(lte(directDmIdempotency.createdAt, new Date(now.getTime() - A2A_EGRESS_RETRY_WINDOW_MS)))
+    .where(and(isNull(directDmIdempotency.senderBinding), lte(directDmIdempotency.createdAt, new Date(now.getTime() - A2A_EGRESS_RETRY_WINDOW_MS))))
     .orderBy(asc(directDmIdempotency.createdAt), asc(directDmIdempotency.id))
     .limit(directClaimBatchLimit(limit));
+  // Recheck eligibility after lock waits: a selected row may have been bound or recreated.
   const deleted = await db.delete(directDmIdempotency)
-    .where(inArray(directDmIdempotency.id, expired))
+    .where(and(inArray(directDmIdempotency.id, expired), isNull(directDmIdempotency.senderBinding), lte(directDmIdempotency.createdAt, new Date(now.getTime() - A2A_EGRESS_RETRY_WINDOW_MS))))
     .returning({ id: directDmIdempotency.id });
   return deleted.length;
 }

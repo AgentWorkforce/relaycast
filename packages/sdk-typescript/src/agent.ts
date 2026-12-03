@@ -1,3 +1,4 @@
+import { DeliveryCapabilitiesSchema, RecordedDeliveryEvidenceSchema } from '@relaycast/types';
 import type {
   PostMessageRequest,
   OwnerApproval,
@@ -65,6 +66,11 @@ import type {
   Delivery,
   DeliveryItem,
   DeliveryStatus,
+  DeliveryCapabilities,
+  SettleDeliveryEvidence,
+  ConsumeDeliveryEvidence,
+  RecordedSettlement,
+  RecordedConsume,
   FailDeliveryRequest,
   DeferDeliveryRequest,
   DeliveryAcceptedEvent,
@@ -107,6 +113,8 @@ interface DeliveryConfirmationOption {
 }
 
 export interface SendDmOptions extends IdempotencyOption, DeliveryConfirmationOption {
+  /** Explicit sender intent; omitted means unknown, not false. */
+  replyRequired?: boolean;
   mode?: 'wait' | 'steer';
   attachments?: string[];
   data?: Record<string, unknown> | null;
@@ -120,6 +128,8 @@ export interface SendDmOptions extends IdempotencyOption, DeliveryConfirmationOp
 }
 
 export interface SendMessageOptions extends IdempotencyOption, DeliveryConfirmationOption {
+  /** Explicit sender intent; omitted means unknown, not false. */
+  replyRequired?: boolean;
   attachments?: string[];
   blocks?: MessageBlock[];
   data?: Record<string, unknown> | null;
@@ -136,6 +146,9 @@ interface FileListOptions {
   uploadedBy?: string;
   limit?: number;
 }
+
+const recordedSettlementSchema = RecordedDeliveryEvidenceSchema.refine((record) => record.kind === 'native_accepted');
+const recordedConsumeSchema = RecordedDeliveryEvidenceSchema.refine((record) => record.kind === 'explicit_consume');
 
 /**
  * Bound on the SDK's own background presence requests (auto heartbeat and the
@@ -630,6 +643,7 @@ export class AgentClient {
       ...(opts?.blocks ? { blocks: opts.blocks } : {}),
       ...(opts?.data !== undefined ? { data: opts.data } : {}),
       ...(opts?.ownerApproval ? { ownerApproval: opts.ownerApproval } : {}),
+      ...(opts?.replyRequired !== undefined ? { replyRequired: opts.replyRequired } : {}),
       mode: opts?.mode ?? 'wait',
       ...(opts?.waitMs != null ? { waitMs: opts.waitMs } : {}),
     };
@@ -721,6 +735,7 @@ export class AgentClient {
       ...(opts?.attachments ? { attachments: opts.attachments } : {}),
       ...(opts?.data !== undefined ? { data: opts.data } : {}),
       ...(opts?.ownerApproval ? { ownerApproval: opts.ownerApproval } : {}),
+      ...(opts?.replyRequired !== undefined ? { replyRequired: opts.replyRequired } : {}),
       mode: opts?.mode ?? 'wait',
       ...(opts?.replyTo ? { replyToMessageId: opts.replyTo } : {}),
       ...(opts?.waitMs != null ? { waitMs: opts.waitMs } : {}),
@@ -740,6 +755,7 @@ export class AgentClient {
       ...(opts?.attachments ? { attachments: opts.attachments } : {}),
       ...(opts?.data !== undefined ? { data: opts.data } : {}),
       ...(opts?.ownerApproval ? { ownerApproval: opts.ownerApproval } : {}),
+      ...(opts?.replyRequired !== undefined ? { replyRequired: opts.replyRequired } : {}),
       mode: opts?.mode ?? 'wait',
       ...(opts?.replyTo ? { replyToMessageId: opts.replyTo } : {}),
       ...(opts?.waitMs != null ? { waitMs: opts.waitMs } : {}),
@@ -1014,13 +1030,37 @@ export class AgentClient {
    * arrives or the wait expires. A connected agent (`connect()`) receives
    * deliveries over its socket and needs no polling at all.
    */
-  async deliveries(options?: { status?: DeliveryStatus; limit?: number; waitMs?: number; afterSeq?: number }): Promise<DeliveryItem[]> {
+  async deliveries(options?: { status?: DeliveryStatus; limit?: number; waitMs?: number; afterSeq?: number; includeReplyIntent?: boolean }): Promise<DeliveryItem[]> {
     const params: Record<string, string> = {};
     if (options?.status) params.status = options.status;
     if (options?.limit != null) params.limit = String(options.limit);
     if (options?.waitMs != null) params.wait = String(options.waitMs);
     if (options?.afterSeq != null) params.after_seq = String(options.afterSeq);
+    if (options?.includeReplyIntent !== undefined) params.include_reply_intent = String(options.includeReplyIntent);
     return this.client.get('/v1/deliveries', params);
+  }
+
+  /** Discover settlement support for this origin and recipient credential. */
+  async deliveryCapabilities(): Promise<DeliveryCapabilities> {
+    return this.client.get('/v1/deliveries/capabilities', undefined, { schema: DeliveryCapabilitiesSchema });
+  }
+
+  /** Record native acceptance and settle this exact delivery without writing read evidence. */
+  async settleDelivery(deliveryId: string, evidence: SettleDeliveryEvidence): Promise<RecordedSettlement> {
+    return this.client.post(
+      `/v1/deliveries/${encodeURIComponent(deliveryId)}/settle`,
+      { ...evidence, kind: 'native_accepted' },
+      { schema: recordedSettlementSchema },
+    );
+  }
+
+  /** Record separately attested consumption in the original settlement adapter and session. */
+  async consumeDelivery(deliveryId: string, evidence: ConsumeDeliveryEvidence): Promise<RecordedConsume> {
+    return this.client.post(
+      `/v1/deliveries/${encodeURIComponent(deliveryId)}/consume`,
+      { ...evidence, kind: 'explicit_consume' },
+      { schema: recordedConsumeSchema },
+    );
   }
 
   /** Idempotently acknowledge a delivery, transitioning it to `acked`. */
