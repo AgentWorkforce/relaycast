@@ -14,14 +14,10 @@ Before this change the delivery row had three signals:
 | `delivered` | `markDeliveriesDelivered` after `nodeConnections.sendToProvider` returned `true` (a ws socket write accepted by the host) or an `http_push` 2xx | for ws: the host wrote bytes to a socket. Nothing about the receiver. |
 | `acked` | `POST /v1/deliveries/:id/ack`, `POST /v1/messages/:id/read`, the node frame `delivery.ack { up_to_seq }` (cumulative), `http_push` `on_2xx` / `response` ack modes | the recipient acknowledged |
 
-**When the TypeScript SDK sends `delivery.ack`.** `WsClient.handleNodeMessage`
-dispatches the `deliver` frame's payload to the user's handlers synchronously
-(`emitServerLikeEvent` → `emit`), then sends `delivery.ack { up_to_seq: seq }`
-in the same tick. Handlers run first, but an async handler's promise is not
-awaited, so the ack lands right after dispatch — on receipt from the
-sender's point of view. It therefore meant "dispatched to handlers", not "the
-model answered". It keeps that role as the **consumed** signal; the new
-`delivery.accepted` frame is sent *before* dispatch and is the receipt.
+Originally the TypeScript SDK sent a cumulative ack as soon as it dispatched
+a delivery. A handler could still be running when the sender saw the message
+as consumed. The current SDK's default waits for all handlers to succeed and
+acknowledges the individual delivery. [TypeScript acknowledgement contract](#typescript-automatic-acknowledgements)
 
 **What the hosted NodeDO does with inbound frames.** relaycast-cloud's
 `NodeDO.webSocketMessage` hands the raw frame string to the engine's
@@ -123,10 +119,10 @@ beyond the baseline in `data.capabilities` (`string[]`); this engine answers
 engine omits the field (or the entry) and would answer either frame with
 `error { code: invalid_message }` (its `delivery.ack` is strict and requires
 `up_to_seq`). Later frame types get their own entry. Re-read it on every
-connection: a reconnect may land on a different engine. The gate is on the
-wire frame only: the client's own durability (the `acceptDelivery` hook)
-runs for every frame whatever the engine lists, so an older engine never
-causes an unstored frame to reach the handlers; it just is not told.
+connection because a reconnect may reach a different engine. With
+`autoAcceptDeliveries: true`, the configured `acceptDelivery` hook runs
+before dispatch on an admitted connection even if the engine omits
+the optional `delivery.accepted` capability.
 
 ```json
 {"v":1,"type":"reply","id":"r1","ok":true,"data":{"provider":{"name":"default","instance_id":"…"},"accepted_capabilities":[],"capabilities":["delivery.accepted","delivery.ack.delivery_id"],"…":"…"}}
@@ -158,66 +154,30 @@ after workspace expiry, like `delivery.ack`.
 Then send `delivery.ack` once the delivery was **consumed** — every handler
 for it completed — not when it was dispatched.
 
-### Per-delivery reports; a cumulative watermark only for older engines
+### TypeScript automatic acknowledgements
 
-Acceptance and consumption are reported **per delivery**. Both frames take
-either a cumulative `up_to_seq` or a single `delivery_id`:
+Upgrade every self-hosted instance serving node sockets to `@relaycast/engine`
+12.10.0 or later before upgrading to the new SDK major. On every connection,
+`AgentClient` and node `WsClient` with `autoAckDeliveries: true` require
+`delivery.ack.delivery_id` in the successful reply to their own
+`node.register`. If it is missing, the SDK emits `registration_rejected`
+with code `unsupported_engine_capability`, closes the socket and stops retrying.
+After upgrading the engine, restart the client. A raw node `WsClient` with
+automatic acknowledgements disabled can register with an older engine.
 
-- `delivery_id` given → the engine applies the frame to that row only and
-  **ignores `up_to_seq`**. Rows are marked individually and may arrive out of
-  order (N+1 before N); nothing is ever inferred by range from a named row.
-- bare `up_to_seq` → every unsettled row with `seq <= up_to_seq` (acceptance),
-  or the cumulative ack cursor (consumption, as before). Note that this
-  settles every unsettled row below, whether or not the client ever saw it.
+Both modes send `delivery.ack { agent, delivery_id }`. The default
+`after-handlers` waits for all handlers to succeed. `on-receipt` sends
+immediately after dispatch, so a subsequent handler failure can still leave
+that individual row acknowledged. A failed persistence hook prevents dispatch
+and acknowledgement in both modes. A durable frame without a nonempty ID
+stays unhandled and unacknowledged. Ephemeral frames (`seq: 0`) receive no ack.
 
-The TypeScript SDK sends the `delivery_id` form whenever the engine accepts
-it: `delivery.accepted` only goes to an engine that listed it, and
-`delivery.ack` names its row when the reply listed `delivery.ack.delivery_id`.
-Each confirmation then settles exactly the row this client persisted,
-respectively handled. Persistence failing for N but succeeding for N+1 yields
-`{"type":"delivery.accepted","agent":"bob","delivery_id":"<N+1>"}` and
-nothing for N; a handler failure at N leaves N unacked on the server (it is
-re-delivered and the handlers run again) while N+1 is acked on its own. The
-engine's cumulative cursor does not move for such a client; replay and
-expiry go by row status, so nothing depends on it.
-
-Why not cumulative: this transport has no cursor handshake (`delivery_ack_seq`
-is handed only to cursor-aware providers in the `agent.register` /
-`agent.recover` replies), so the only anchor a client could use is the first
-`seq` it sees on a connection, which proves nothing about the rows below it.
-The engine marks a reconnecting node delivery-ready before it replays that
-node's older unacked rows, so a live frame can reach the fresh socket first;
-a cumulative `up_to_seq` for it would settle the older rows on the engine
-before they were ever delivered here, and the replay would then skip them.
-The pre-12.8 ack and `ackMode: 'on-receipt'` send `up_to_seq: seq` for every
-frame and have exactly that exposure.
-
-Against an older engine, whose `node.register` reply lists neither
-capability, `delivery.accepted` is not sent at all (the persistence hook
-still runs before the handlers, and its failure still withholds dispatch and
-ack) and `delivery.ack` must be cumulative (its strict schema requires
-`up_to_seq`). For that case the SDK
-keeps one contiguous watermark per agent (the engine numbers `seq` per agent
-row, so a client hosting several agents sees one independent stream each),
-per connection, anchored just below the first `seq` it receives for that
-agent on that connection, and sends `up_to_seq` only when every lower seq
-since the anchor was consumed: a handler failure at N holds the watermark
-below N even if N+1 succeeded; N+1 is withheld (logged) and reported by
-`up_to_seq` once N is re-delivered and consumed, or replayed on the next
-connection and deduped there (its handlers do not run again). It never acks
-across the gap, but it carries the anchor exposure above. A new connection
-starts fresh watermarks; a delivery still being handled when the socket
-dropped sends no confirmation at all on the new connection, since the server
-replays it there and the stale frame's success could otherwise anchor the
-fresh watermark above an unconsumed lower seq.
-
-TS SDK behaviour (`ws.ts`): with `autoAckDeliveries`, `delivery.ack` is sent
-only after every handler for the delivery returned and every promise it
-returned resolved (`ackMode: 'after-handlers'`, the default); a handler that
-throws or rejects leaves the delivery unacked (logged) and later deliveries
-keep flowing. With a persistence hook configured, a hook failure means
-neither accept, dispatch nor ack. `ackMode: 'on-receipt'` restores the
-earlier synchronous ack-after-dispatch for clients that accept the loss.
+For example, row 1 can remain unconsumed on a dropped connection and row 2
+can arrive first on its replacement. A cumulative ack through 2 can consume
+both rows. A named ack for 2 settles only row 2, leaves the recipient's
+`delivery_ack_seq` cursor untouched and preserves row 1 for replay.
+The engine also accepts cumulative frames from clients that manage their own
+cursor. [Counterexample and proof](design/cumulative-acknowledgements.md)
 
 Intake and handler completion are separate stages. Intake (parse, the
 persistence hook, `delivery.accepted`) runs in arrival order and never waits
@@ -272,7 +232,7 @@ Neither SDK sends the acceptance frame yet; the engine treats them as legacy rec
 remember `data.capabilities` from the `node.register` reply; if it contains
 `"delivery.accepted"`, then on receipt of a `deliver` frame, after storing it
 and before invoking the handler, write the first JSON above with the frame's
-`agent` and `delivery_id` (no `up_to_seq`: see "Why not cumulative" above);
+`agent` and `delivery_id`;
 keep `delivery.ack` after the handler, and name its `delivery_id` too when
 the reply listed `delivery.ack.delivery_id`. The Relay Desktop probe can assert the order on the socket:
 `node.register` reply lists the capability, `deliver` in,
@@ -308,9 +268,8 @@ The TypeScript SDK sends `delivery.accepted` only when all three hold:
 deliveries durably before handlers run), an `acceptDelivery(delivery)`
 persistence hook is configured and has resolved for that frame, and the
 `node.register` reply listed the capability. The first two alone make the
-hook run, before any handler, for every frame: an engine that did not list
-the capability changes only whether the frame is sent, never whether the
-delivery is stored. A hook that throws or rejects
+hook run before any handler for each valid durable delivery on an admitted
+connection. A hook that throws or rejects
 stored nothing, so that delivery is neither accepted, dispatched nor acked:
 it stays unacked on the server and is re-delivered on reconnect, when the
 hook and the handlers run again. Later frames on the connection still flow

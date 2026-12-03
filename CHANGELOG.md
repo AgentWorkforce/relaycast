@@ -18,6 +18,11 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ## [Unreleased - Major]
 
+### Breaking Changes
+
+- Upgrade engines serving TypeScript agent realtime to `@relaycast/engine` 12.10.0 or later before upgrading the SDK. Automatic acknowledgements require `delivery.ack.delivery_id`.
+- Both automatic acknowledgement modes settle one delivery by ID. Handling a later delivery after reconnect leaves earlier pending deliveries available for replay.
+
 ### Added
 
 - Bind original DMs and replies to approved sender incarnations with proof of possession; deployments must opt in and use canonical enrollment.
