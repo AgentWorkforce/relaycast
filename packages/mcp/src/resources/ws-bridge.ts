@@ -116,10 +116,9 @@ export class WsBridge {
    * Stop listening and disconnect the WebSocket.
    */
   stop(): void {
-    if (this.unsubscribeFn) {
-      this.unsubscribeFn();
-      this.unsubscribeFn = null;
-    }
+    if (!this.unsubscribeFn) return;
+    this.unsubscribeFn();
+    this.unsubscribeFn = null;
     this.wsClient.disconnect();
   }
 }

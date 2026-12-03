@@ -28,6 +28,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Fixed
 
+- MCP resource WebSocket connections and subscriptions close with their owning MCP session.
 - Marking a message read (`POST /v1/messages/:id/read`) now sends the sender `delivery.acked` and answers a send waiting with `wait_ms`, like acknowledging the delivery directly. Before, the read consumed the delivery without telling the sender, and a waiting send ran out its full budget.
 
 ### Security
