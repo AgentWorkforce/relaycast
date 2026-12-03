@@ -19,6 +19,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `POST /v1/messages/:id/read` now sends the sender `delivery.acked` and wakes a send waiting with `wait_ms` for each delivery the read moves to `acked`. Previously the sender's view stayed at `delivered` and the send ran out its full budget.
+- A repeated read sends no duplicate notification; a reply applied by the same read still sends `delivery.replied`, even if sending `delivery.acked` failed.
 - Recover verified qualified receipts independently of fresh delivery-policy and Control resolver outages, with immutable admission-time delivery responses.
 - Recover semantically identical unsigned reply retries after cache loss.
 - Refuse qualified replies involving external A2A proxies.
@@ -26,6 +28,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Preserve channel context on qualified reply streams and durable replay.
 - Preserve current schema guards when an unfinished actor import crosses an upgrade.
 - Advertise sender challenge deadlines at their persisted second boundary.
+
+### Security
+
+- Sender delivery receipts (`delivery.delivered`, `delivery.acked`, `delivery.replied`) now carry the message's `channel_id` and `channel` (channel posts) or `conversation_id` (DMs), so observer-token channel and DM filters apply to them on the live workspace stream and in `GET /v1/workspace/events`. Previously these receipts had no channel or conversation context, so an observer limited to other channels, or without DM access, still received the message id, delivery id, recipient and timing for every delivery in the workspace. This affects every ack path (`POST /v1/deliveries/:id/ack`, `POST /v1/messages/:id/read`, node `delivery.ack`, `http_push` ack modes) and the delivered and replied receipts.
+- Sender delivery receipts without channel or DM context are visible only to observers with access to every channel and DM. Older receipts are matched to their message's channel or DM on `GET /v1/workspace/events`.
+- Observer `agent_ids` and `created_after` filters now match a sender delivery receipt by its message's author and creation time, not its recipient or the receipt's time.
+- `observerAllowsEvent` takes an optional third argument, the receipt's message (`{ agent_id, created_at }`). Custom `RealtimeBus` implementations must pass the new optional `observerMessage` from `publishToWorkspaceStream` through to it; without it, those filters reject sender receipts.
 
 ## [12.16.0] - 2026-11-27
 
