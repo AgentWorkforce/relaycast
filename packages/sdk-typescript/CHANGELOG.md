@@ -21,6 +21,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- Superseded WebSocket token lookups can no longer open a stale socket or emit an error after `reconnect()` or `disconnect()` starts a new connection lifecycle.
 - `disconnect()` no longer hangs forever when an auto heartbeat never gets a response. The SDK's own auto-heartbeat and `disconnect()` requests now time out after 30 seconds, so `disconnect()` still sends `/v1/agents/disconnect`.
 - A WebSocket event listener that throws (including an `on.any` listener that throws on a lifecycle event) no longer stops the client from reconnecting, skips the other listeners for that event, or skips the post-reconnect resubscribe and `resync`. The throw is logged and dispatch continues.
 
