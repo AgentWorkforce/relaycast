@@ -168,6 +168,29 @@ export function createRelayMcpServer(options: McpServerOptions): McpServer {
     },
   );
 
+  let closed = false;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    session.wsBridge?.stop();
+    session.subscriptions?.clear();
+    session.wsBridge = null;
+    session.subscriptions = null;
+  };
+  const previousOnClose = mcpServer.server.onclose;
+  mcpServer.server.onclose = () => {
+    cleanup();
+    previousOnClose?.();
+  };
+  const originalClose = mcpServer.close.bind(mcpServer);
+  mcpServer.close = async () => {
+    try {
+      await originalClose();
+    } finally {
+      cleanup();
+    }
+  };
+
   telemetry.capture('relaycast_mcp_server_started', {
     source_surface: 'mcp',
     transport: options.telemetryTransport ?? 'unknown',
@@ -231,6 +254,7 @@ export function createRelayMcpServer(options: McpServerOptions): McpServer {
   };
 
   const setSession = (partial: Partial<SessionState>) => {
+    if (closed) return;
     const switchingWorkspace = partial.workspaceKey !== undefined && partial.workspaceKey !== session.workspaceKey;
     const changingToken = partial.agentToken !== undefined && partial.agentToken !== session.agentToken;
 
@@ -274,6 +298,11 @@ export function createRelayMcpServer(options: McpServerOptions): McpServer {
           },
         );
         wsBridge.start();
+        if (closed) {
+          wsBridge.stop();
+          subscriptions.clear();
+          return;
+        }
         session.wsBridge = wsBridge;
         session.subscriptions = subscriptions;
         session.wsInitAttempted = true;
