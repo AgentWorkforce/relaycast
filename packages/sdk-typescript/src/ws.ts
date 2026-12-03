@@ -266,6 +266,8 @@ export class WsClient {
   private engineCapabilities = new Set<string>();
   private ws: WebSocket | null = null;
   private connecting = false;
+  /** Invalidates async token lookups from earlier connect attempts. */
+  private connectionAttempt = 0;
   private handlers: Map<string, Set<EventHandler>> = new Map();
   /**
    * `'open'` has been emitted for the current socket. On the node transport
@@ -374,10 +376,11 @@ export class WsClient {
     this.closed = false;
     this.permanentlyDisconnected = false;
     this.connecting = true;
+    const attempt = ++this.connectionAttempt;
 
-    void this.openSocket().catch((err) => {
+    void this.openSocket(attempt).catch((err) => {
+      if (attempt !== this.connectionAttempt || this.closed) return;
       this.connecting = false;
-      if (this.closed) return;
       if (this.debug) {
         console.warn('[relaycast] Failed to open WebSocket:', err);
       }
@@ -386,12 +389,9 @@ export class WsClient {
     });
   }
 
-  private async openSocket(): Promise<void> {
+  private async openSocket(attempt: number): Promise<void> {
     const token = typeof this.token === 'function' ? await this.token() : this.token;
-    if (this.closed) {
-      this.connecting = false;
-      return;
-    }
+    if (attempt !== this.connectionAttempt || this.closed) return;
 
     const wsUrl = new URL(this.path, `${this.baseUrl}/`);
     wsUrl.searchParams.set('token', token);
@@ -673,6 +673,7 @@ export class WsClient {
   }
 
   disconnect(): void {
+    this.connectionAttempt += 1;
     this.closed = true;
     this.isOpen = false;
     this.connecting = false;
@@ -700,6 +701,7 @@ export class WsClient {
   }
 
   reconnect(): void {
+    this.connectionAttempt += 1;
     this.closed = false;
     this.isOpen = false;
     this.connecting = false;
