@@ -6,7 +6,11 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 
 The format is based on Keep a Changelog, and this project follows Semantic Versioning.
 
-## [Unreleased]
+## [Unreleased - Major]
+
+### Added
+
+- Support the purpose-specific `credential-intake:read` observer scope. This adds a public enum case; downstream exhaustive switches must handle it or include an appropriate fallback.
 
 ### Fixed
 

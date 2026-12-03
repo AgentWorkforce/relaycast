@@ -523,3 +523,22 @@ describe('AgentClient', () => {
     });
   });
 });
+
+
+describe('explicit sender reply intent', () => {
+  it('uses the real HTTP serializer for true/false and omits unknown', async () => {
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(() => mockResponse({ id: 'm_intent' }));
+    const client = new AgentClient(new HttpClient({ apiKey: 'at_live_fixture' }));
+    await client.send('general', 'channel', { replyRequired: false });
+    await client.dm('bob', 'dm', { replyRequired: true });
+    await client.sendTo('bob@machine', 'address', { replyRequired: false });
+    await client.dm('bob', 'unknown');
+    const bodies = mockFetch.mock.calls.map(call => JSON.parse(call[1].body));
+    expect(bodies[0]).toHaveProperty('reply_required', false);
+    expect(bodies[1]).toHaveProperty('reply_required', true);
+    expect(bodies[2]).toHaveProperty('reply_required', false);
+    expect(bodies[3]).not.toHaveProperty('reply_required');
+    expect(bodies.every(body => !Object.hasOwn(body, 'replyRequired'))).toBe(true);
+  });
+});

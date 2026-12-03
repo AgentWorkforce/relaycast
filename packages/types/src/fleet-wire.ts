@@ -31,6 +31,8 @@ export type FleetDeliveryMode = z.infer<typeof FleetDeliveryModeSchema>;
  * invokable action.
  */
 export const FLEET_DELIVERY_CURSOR_CAPABILITY = 'relay:delivery-cursor-v1';
+/** Connection-negotiated additive sender reply-intent in delivery payloads. */
+export const FLEET_REPLY_INTENT_CAPABILITY = 'relay:reply-intent-v1';
 
 /**
  * Capability metadata opt-in for authenticated caller provenance on
@@ -486,7 +488,7 @@ export const NODE_CAPABILITY_DELIVERY_ACCEPTED = 'delivery.accepted' as const;
  * form and reject the frame outright.
  */
 export const NODE_CAPABILITY_DELIVERY_ACK_BY_ID = 'delivery.ack.delivery_id' as const;
-export const NODE_CAPABILITIES = [NODE_CAPABILITY_DELIVERY_ACCEPTED, NODE_CAPABILITY_DELIVERY_ACK_BY_ID] as const;
+export const NODE_CAPABILITIES = [NODE_CAPABILITY_DELIVERY_ACCEPTED, NODE_CAPABILITY_DELIVERY_ACK_BY_ID, FLEET_REPLY_INTENT_CAPABILITY] as const;
 export type NodeCapability = (typeof NODE_CAPABILITIES)[number];
 
 export const NodeRegisterReplyDataSchema = z

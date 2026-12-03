@@ -1,0 +1,71 @@
+import { and, eq, gt, inArray, lte, or, sql } from 'drizzle-orm';
+import { agents, deliveries } from '../db/tables.js';
+import type { EngineDb } from '../ports/database.js';
+import type { DurableDeliveryBatchResult, DurableDeliveryFrame } from '../ports/realtime.js';
+import { markDeliveriesDelivered } from './delivery.js';
+import { serializeNodeDeliveryOp } from './deliveryLock.js';
+
+/** Shared owner implementation for local adapters and out-of-process owners. */
+export function sendDurableDeliveryBatch(
+  db: EngineDb,
+  workspaceId: string,
+  nodeId: string,
+  providerName: string,
+  frames: readonly DurableDeliveryFrame[],
+  write: (item: DurableDeliveryFrame) => Promise<boolean>,
+): Promise<DurableDeliveryBatchResult> {
+  if (frames.length > 50) throw new Error('durable delivery page exceeds 50 frames');
+  const ids = new Set<string>();
+  for (const { frame } of frames) {
+    if (frame.type !== 'deliver' || !frame.delivery_id || !frame.agent_id || !frame.msg_id
+      || !Number.isSafeInteger(frame.seq) || frame.seq <= 0 || ids.has(frame.delivery_id)) {
+      throw new Error('invalid durable delivery page');
+    }
+    ids.add(frame.delivery_id);
+  }
+  return serializeNodeDeliveryOp(workspaceId, nodeId, async () => {
+    const sent: string[] = [];
+    let interrupted = false;
+    for (const item of frames) {
+      const frame = item.frame;
+      const ownership = and(
+        eq(deliveries.workspaceId, workspaceId), eq(deliveries.id, frame.delivery_id),
+        eq(deliveries.agentId, frame.agent_id), eq(deliveries.messageId, frame.msg_id),
+        eq(deliveries.seq, frame.seq), eq(agents.name, frame.agent),
+        item.route === 'recorded'
+          ? eq(deliveries.routeNodeId, nodeId)
+          : and(eq(agents.locationType, 'via_node'), eq(agents.locationNodeId, nodeId)),
+        sql`COALESCE(${agents.providerName}, 'default') = ${providerName}`,
+        sql`(${deliveries.expiresAt} IS NULL OR ${deliveries.expiresAt} > ${Math.floor(Date.now() / 1000)})`,
+      );
+      const [current] = await db.select({ id: deliveries.id }).from(deliveries)
+        .innerJoin(agents, and(eq(agents.id, deliveries.agentId), eq(agents.workspaceId, deliveries.workspaceId)))
+        .where(and(ownership,
+          inArray(deliveries.status, ['queued', 'delivered', 'acked']),
+          or(gt(deliveries.seq, agents.deliveryAckSeq), eq(deliveries.status, 'acked')),
+        )).limit(1);
+      if (!current) {
+        // A fresh cursor may cover an active row after replay hydration. Skip
+        // ONLY that exact, still-owned unexpired row and continue this page.
+        // Missing/changed identity, status, route or expiry still interrupts.
+        // Explicit live recorded-route retries keep their existing behavior;
+        // already-acked resends remain accepted by the current predicate above.
+        const [covered] = item.route === 'recorded' ? [] : await db.select({ id: deliveries.id }).from(deliveries)
+          .innerJoin(agents, and(eq(agents.id, deliveries.agentId), eq(agents.workspaceId, deliveries.workspaceId)))
+          .where(and(ownership, inArray(deliveries.status, ['queued', 'delivered']),
+            lte(deliveries.seq, agents.deliveryAckSeq),
+          )).limit(1);
+        if (covered) continue;
+        interrupted = true; break;
+      }
+      // The adapter retains its readiness, liveness, projection and actual
+      // selected-socket checks. It must not enter the node-control queue here.
+      if (!await write(item)) { interrupted = true; break; }
+      sent.push(frame.delivery_id);
+    }
+    // Keep the barrier until this commit settles. An exception preserves the
+    // existing sent-but-uncommitted replay uncertainty; it is not a success.
+    const changed = await markDeliveriesDelivered(db, workspaceId, sent);
+    return { sent, delivered: changed.delivered, replied: changed.replied, interrupted };
+  });
+}

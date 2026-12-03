@@ -4,7 +4,8 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { getSqliteDb, runMigrations, type SqliteDbHandle } from '../../adapters/node/database.js';
 import * as schema from '../../db/tables.js';
 import type { EngineDb } from '../../ports/database.js';
-import type { NodeConnectionRegistry } from '../../ports/realtime.js';
+import type { DurableDeliveryFrame, NodeConnectionRegistry } from '../../ports/realtime.js';
+import { sendDurableDeliveryBatch } from '../deliverySocket.js';
 import { acceptDeliveries, deliverPendingToNode, fetchDueNodeDeliveryEvents } from '../delivery.js';
 import { pruneExpired } from '../retention.js';
 import { reconcileInventory } from '../node.js';
@@ -43,7 +44,13 @@ function fixture(history = 10_000, active = 125) {
   const frames: { seq: number }[] = [];
   const send = vi.fn(async (_ws, _node, _provider, frame) => { frames.push(frame); return true; });
   const ready = vi.fn(() => true);
-  const registry = { sendToProvider: send, isProviderAgentDeliveryReady: ready } as unknown as NodeConnectionRegistry;
+  const registry = {
+    sendToProvider: send, isProviderAgentDeliveryReady: ready,
+    // Exercise the actual owner validation/mark/barrier, retaining each test's
+    // controlled socket callback and its failure/handoff/cursor mutations.
+    sendDurableDeliveryBatchToProvider: (workspace: string, node: string, provider: string, frames: readonly DurableDeliveryFrame[]) =>
+      sendDurableDeliveryBatch(db, workspace, node, provider, frames, ({ frame }) => send(workspace, node, provider, frame)),
+  } as unknown as NodeConnectionRegistry;
   return { db, sqlite, queries, registry, send, ready, frames };
 }
 

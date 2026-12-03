@@ -140,7 +140,7 @@ describe('AgentClient direct-node attach refusal', () => {
     const register = ws.register();
     ws.simulateMessage({
       v: 1, id: register.id, type: 'reply', ok: true,
-      data: { provider: register.provider, accepted_capabilities: [] },
+      data: { provider: register.provider, accepted_capabilities: [], capabilities: ['delivery.ack.delivery_id'] },
     });
   }
 

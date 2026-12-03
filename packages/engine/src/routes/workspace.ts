@@ -25,6 +25,8 @@ import {
   filterObserverSearchResults,
   getObserverTokenFromContext,
   observerAllowsConversation,
+  getMessageObserverEventContexts,
+  isSenderDeliveryReceipt,
   observerAllowsEvent,
   observerAllowsMessage,
   normalizeObserverFilters,
@@ -391,7 +393,15 @@ workspaceRoutes.get(
  * it would not have seen live (per-event-type scopes, `event_types`,
  * `created_after`, channel and DM filters). Channel names are looked up so
  * `channel_names` filters apply; rows without channel or conversation context
- * pass the channel leg but still face the scope checks.
+ * pass the channel leg but still face the scope checks. A sender delivery
+ * receipt is matched against the message it describes, looked up by
+ * `message_id` within the workspace: its author and creation time drive
+ * `agent_ids` and `created_after`, and a receipt logged before receipts
+ * carried their message's channel or DM takes that context from the lookup.
+ * When the message cannot be resolved, `agent_ids` and `created_after` reject
+ * the receipt; channel and DM filters still apply to any channel or
+ * conversation context the receipt itself carries, and a receipt with none
+ * reaches only observers admitted to every channel and DM.
  */
 async function filterObserverWorkspaceEvents(
   c: Context<AppEnv>,
@@ -411,15 +421,31 @@ async function filterObserverWorkspaceEvents(
     for (const row of rows) channelsById.set(row.id, { name: row.name, channel_type: row.channel_type });
   }
 
+  const payloadOf = (event: WorkspaceEventRecord) => (event.payload && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>;
+  const receiptMessageId = (event: WorkspaceEventRecord, payload: Record<string, unknown>) => (
+    typeof payload.message_id === 'string' && isSenderDeliveryReceipt({ ...payload, type: event.type })
+      ? payload.message_id
+      : null
+  );
+  const lacksMessageContext = (event: WorkspaceEventRecord, payload: Record<string, unknown>) => !event.channel_id
+    && ![payload.channel_id, payload.channel, payload.conversation_id].some((value) => typeof value === 'string');
+  const receiptMessages = await getMessageObserverEventContexts(c.get('db'), workspaceId, events.flatMap((event) => {
+    const messageId = receiptMessageId(event, payloadOf(event));
+    return messageId ? [messageId] : [];
+  }));
+
   return events.filter((event) => {
-    const payload = (event.payload && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>;
+    const payload = payloadOf(event);
     const channel = event.channel_id ? channelsById.get(event.channel_id) : undefined;
+    const messageId = receiptMessageId(event, payload);
+    const receipt = messageId ? receiptMessages.get(messageId) : undefined;
     return observerAllowsEvent(observer, {
       ...payload,
+      ...(receipt && lacksMessageContext(event, payload) ? receipt.context : {}),
       type: event.type,
       ...(event.channel_id ? { channel_id: event.channel_id } : {}),
       ...(channel?.name && typeof payload.channel !== 'string' ? { channel: channel.name } : {}),
-    });
+    }, receipt?.message);
   });
 }
 

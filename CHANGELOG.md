@@ -16,14 +16,34 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased - Patch]
+## [Unreleased - Major]
+
+### Breaking Changes
+
+- Custom durable WebSocket adapters must implement the socket-owner delivery batch port with the matching Engine update. Downlevel adapters leave durable work queued; hosted deployments need the matching NodeDO companion.
+- Upgrade engines serving TypeScript agent realtime to `@relaycast/engine` 12.10.0 or later before upgrading the SDK. Automatic acknowledgements require `delivery.ack.delivery_id`.
+- Both automatic acknowledgement modes settle one delivery by ID. Handling a later delivery after reconnect leaves earlier pending deliveries available for replay.
+
+### Added
+
+- Bind original DMs and replies to approved sender incarnations with proof of possession; deployments must opt in and use canonical enrollment.
+- Prevent replay across sender generations.
+- Add a purpose-scoped historical observer for qualified sender metadata.
+- Transactional engine adapters support recipient-authenticated settlement without marking a message read. Sender delivery snapshots expose native acceptance and separately attested explicit consumption.
+- Optional authenticated sender `reply_required` intent for direct DM/channel sends, immutably persisted with idempotency conflict detection. Receivers explicitly opt in through Fleet `relay:reply-intent-v1`, HTTP delivery `reply_intent_v1`, or polling `include_reply_intent=true`; omission remains unknown and legacy payloads stay unchanged.
 
 ### Fixed
 
-- A bare node `delivery.ack { up_to_seq }` now consumes only the contiguous prefix of rows already written to the socket. A `queued` or `failed` row, or a missing seq, stops the prefix, and `delivery_ack_seq` does not move past that hole. The Rust and Swift SDKs send `delivery.ack { delivery_id }` when the `node.register` reply lists `delivery.ack.delivery_id`, and keep `up_to_seq` for older engines.
+- Marking a message read (`POST /v1/messages/:id/read`) now sends the sender `delivery.acked` and answers a send waiting with `wait_ms`, like acknowledging the delivery directly. Before, the read consumed the delivery without telling the sender, and a waiting send ran out its full budget.
+
+### Fixed
+
+- A bare node `delivery.ack { up_to_seq }` consumes eligible rows already written to the socket. A `queued` or unknown row blocks later consumption. A retained `failed` row stays failed and pins `delivery_ack_seq`, while higher eligible delivered rows may still be consumed. Allocated sequences removed by retention may be crossed; unallocated future sequences never advance the cursor. The Rust and Swift SDKs send `delivery.ack { delivery_id }` when the `node.register` reply lists `delivery.ack.delivery_id`, and keep `up_to_seq` for older engines.
 
 ### Security
 
+- Observer tokens limited to certain channels, or without DM access, no longer receive sender delivery receipts (the sender-side `delivery.delivered`, `delivery.acked` and `delivery.replied`) for messages outside those channels or for DMs. Receipts now include the message's channel (`channel_id`, `channel`) or DM conversation (`conversation_id`); older receipts in the workspace event log are checked against their message's channel or DM on replay.
+- Observer `agent_ids` and `created_after` filters now match sender delivery receipts by the original message's author and creation time, live and on replay, instead of the recipient named in the receipt and the receipt's own time.
 - Updated the HTTP server, outbound HTTP client, request validation, MCP SDK and observer dashboard dependencies to patched releases, including the self-host image.
 
 ## [12.16.0] - 2026-11-27

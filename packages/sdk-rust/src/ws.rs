@@ -648,7 +648,7 @@ fn register_reply_acks_by_delivery_id(register_id: &str, value: &serde_json::Val
     if value.get("type")?.as_str()? != "reply" || value.get("id")?.as_str()? != register_id {
         return None;
     }
-    if value.get("ok")?.as_bool()? != true {
+    if !value.get("ok")?.as_bool()? {
         return None;
     }
     let listed = value

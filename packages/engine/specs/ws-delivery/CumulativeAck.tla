@@ -1,11 +1,14 @@
 ---- MODULE CumulativeAck ----
 \* Implicit machine behind ws-node delivery consumption.
 \*
-\* Send(s) is a socket write of one still-queued seq (routeOneDeliveryOutcome
-\* or replayPendingToNode). Any queued seq can be written first.
+\* Send(s) abstracts the socket write AND delivered-state commit as one
+\* atomic step. Runtime route/replay awaits between them are not modeled.
+\* Any queued seq can be written first.
 \*
 \* Ack(s) is handleNodeControlMessage case 'delivery.ack'.
-\*   Cumulative /\ Guarded  — ackDeliveriesUpToSeq / cumulativeAckCursor.
+\*   Cumulative /\ Guarded — ackDeliveriesUpToSeq restricted to these states.
+\*     cumulativeAckCursor is the pure abstraction; runtime adds allocation,
+\*     retention and atomic-write predicates in cumulativeAckPlan/settlement.
 \*     The contiguous prefix of rows already written ("sent"), crossing rows
 \*     already acked. A queued hole stops the prefix. The cursor moves only
 \*     to the end of the prefix. MaxSeq is 3, so the prefix is unrolled.
@@ -15,8 +18,10 @@
 \*   ~Cumulative — delivery.ack {delivery_id} / ackNodeDelivery. That row
 \*     only. The cursor stays.
 \*
-\* Promise: a row recorded acked was written to the socket, and the cursor
-\* never moves past a seq that was not. Replay reads seq > delivery_ack_seq,
+\* Model-only promise: a row recorded acked was written to the socket, and
+\* the cursor never moves past a seq that was not. Failed, dead-lettered,
+\* pruned and concurrently deferred rows are outside this state space.
+\* Replay reads seq > delivery_ack_seq,
 \* and the sweep only redrives status = 'queued'.
 \*
 \* Bounds: MaxSeq = 3.

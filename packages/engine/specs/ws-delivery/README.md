@@ -13,11 +13,11 @@ npx everystate -config packages/engine/specs/ws-delivery/LiveGap.ordered.cfg pac
 
 ## CumulativeAck
 
-`Send` is a socket write of one still-queued seq (`routeOneDeliveryOutcome`, or `replayPendingToNode`). Any queued seq can go first.
+`Send` abstracts a socket write and its delivered-state database commit as one atomic step. Any queued seq can go first. The runtime awaits between those operations; this model does not establish their synchronization.
 
-`Ack` with `Cumulative /\ Guarded` is `ackDeliveriesUpToSeq` / `cumulativeAckCursor`. `Cumulative /\ ~Guarded` is that function with the hole stop removed. `~Cumulative` is `ackNodeDelivery`.
+`Ack` with `Cumulative /\ Guarded` abstracts `ackDeliveriesUpToSeq` in this fixed, fully allocated state space. `cumulativeAckCursor` retains the pure contiguous abstraction; runtime uses `cumulativeAckPlan` and fresh atomic write guards. `Cumulative /\ ~Guarded` removes the queued-hole stop. `~Cumulative` is `ackNodeDelivery`.
 
-Bounds: `MaxSeq = 3`. Promise: a row recorded `acked` was written to the socket, and `delivery_ack_seq` never moves past a seq that was not.
+Bounds: `MaxSeq = 3`, with only `queued`, `sent` and `acked` states. Within that state space, a row recorded `acked` was written to the socket, and `delivery_ack_seq` never moves past a seq that was not. The runtime can cross a dead-lettered row that was never written, so the cursor portion of this invariant is not a claim about every runtime terminal status. Failed rows, retention gaps and concurrent deferral also need separate runtime controls.
 
 | Config | Result |
 | --- | --- |
@@ -27,7 +27,7 @@ Bounds: `MaxSeq = 3`. Promise: a row recorded `acked` was written to the socket,
 
 The unguarded failure: seq 2 is written while seq 1 is still queued; `up_to_seq: 2` marks seq 1 consumed and advances the cursor to 2. Replay (`seq > delivery_ack_seq`) and the sweep (`status = 'queued'` only) both skip it.
 
-Rust `node_delivery_ack` and Swift `nodeDeliveryAckFrame` send `delivery_id` when the `node.register` reply lists `delivery.ack.delivery_id`. The TypeScript SDK already did. Older engines, `ackMode: 'on-receipt'`, and the legacy `SeqWatermark` still send `up_to_seq`, which now stops at a queued hole. A lower row already marked `delivered` on an earlier socket is still inside the prefix.
+Rust `node_delivery_ack` and Swift `nodeDeliveryAckFrame` send `delivery_id` when the `node.register` reply lists `delivery.ack.delivery_id`, retaining a cumulative fallback for older engines. The current TypeScript SDK requires that capability and names the row in both `after-handlers` and `on-receipt` modes; its old `SeqWatermark` remains only as a test model. Other clients can still send bare `up_to_seq`. A lower row already marked `delivered` on an earlier socket can remain inside that cumulative prefix.
 
 ## LiveGap
 
