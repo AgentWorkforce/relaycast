@@ -28,6 +28,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - Guarded direct DMs can require an immutable recipient agent ID at admission through `POST /v1/dm/guarded`. Exact retries bind the ID; older engines reject the distinct path instead of silently ignoring the constraint. TypeScript, Rust and Swift SDKs expose guarded sends.
 - Per-device person tokens: the workspace key mints (`POST /v1/agents/:name/device-tokens`) and revokes (`DELETE /v1/agents/:name/device-tokens/:device_id`) a token per device for a person (`type: human`) agent. What a device token sends carries the server-stamped `agent_device` (`{ id, name, kind }`) next to `agent_address` on DMs, group DMs, channel posts, thread replies, deliveries and events, so receivers see which device a person spoke from. A caller cannot set it. A node token minted with a device token dies with that device.
 
+### Fixed
+
+- TypeScript SDK reconnects ignore stale asynchronous token lookups so superseded attempts cannot replace the active WebSocket or trigger a reconnect.
+
 ## [14.1.0] - 2026-12-17
 
 ### Added
