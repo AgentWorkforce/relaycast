@@ -1,3 +1,5 @@
+import type { SenderIncarnationConfig } from './senderIncarnation.js';
+export * from './senderIncarnation.js';
 export type { NodeLivenessAuthority, NodeLivenessSnapshot } from './nodeLiveness.js';
 import type { NodeLivenessAuthority } from './nodeLiveness.js';
 export type { DeliveryWaiters, DeliveryWaitArgs, DeliveryStateWaitArgs } from './deliveryWaiters.js';
@@ -135,6 +137,8 @@ export interface EngineDeps extends EnginePorts, EngineProviders {
 }
 
 export interface EngineConfig {
+  /** Disabled without an explicit canonical enrollment authority. */
+  senderIncarnations?: SenderIncarnationConfig;
   environment?: string;
   /**
    * The credential family this deployment mints. `legacy` (the default) mints

@@ -56,6 +56,7 @@ it('upgrades existing actions and results additively, preserving rows and every 
       '0090_messages_channel_length_id_index.sql',
       '0091_delivery_settlement.sql',
       '0092_message_reply_intent.sql',
+      '0093_op_sender_incarnation.sql',
     ]);
     for (const table of before) {
       const columns = db.pragma(`table_info(${table.name})`) as { name: string }[];

@@ -11,12 +11,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Bind original DMs and replies to approved sender incarnations with proof of possession; deployments must opt in and use canonical enrollment.
+- Prevent replay across sender generations.
+- Add a purpose-scoped historical observer for qualified sender metadata.
+
 - Optional authenticated sender `reply_required` intent for direct DM/channel sends, immutably persisted with idempotency conflict detection. Receivers explicitly opt in through Fleet `relay:reply-intent-v1`, HTTP delivery `reply_intent_v1`, or polling `include_reply_intent=true`; omission remains unknown and legacy payloads stay unchanged.
 
 ### Fixed
 
 - `POST /v1/messages/:id/read` now sends the sender `delivery.acked` and wakes a send waiting with `wait_ms` for each delivery the read moves to `acked`. Previously the sender's view stayed at `delivered` and the send ran out its full budget.
 - A repeated read sends no duplicate notification; a reply applied by the same read still sends `delivery.replied`, even if sending `delivery.acked` failed.
+- Recover verified qualified receipts independently of fresh delivery-policy and Control resolver outages, with immutable admission-time delivery responses.
+- Recover semantically identical unsigned reply retries after cache loss.
+- Refuse qualified replies involving external A2A proxies.
+- Retain millisecond authority observations and positive subsecond lifetimes without regressing an older same-revision snapshot.
+- Preserve channel context on qualified reply streams and durable replay.
+- Preserve current schema guards when an unfinished actor import crosses an upgrade.
+- Advertise sender challenge deadlines at their persisted second boundary.
 
 ### Security
 

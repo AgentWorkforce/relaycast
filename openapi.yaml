@@ -215,6 +215,72 @@ components:
             $ref: '#/components/schemas/ErrorResponse'
 
   schemas:
+    SenderEnrollment:
+      type: object
+      additionalProperties: false
+      required: [operation, enrollment_request_id, approved_enrollment_ref, runtime_public_key, expected_current_id]
+      properties:
+        operation:
+          type: string
+          enum: [enroll, renew, retire]
+        enrollment_request_id:
+          type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
+        approved_enrollment_ref:
+          type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
+        runtime_public_key:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: Unpadded base64url raw Ed25519 public key, 32 bytes
+        expected_current_id:
+          type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
+          nullable: true
+    SenderEnrollmentProof:
+      type: object
+      additionalProperties: false
+      required: [operation, enrollment_request_id, approved_enrollment_ref, runtime_public_key, expected_current_id, challenge_id, signature]
+      properties:
+        operation:
+          type: string
+          enum: [enroll, renew, retire]
+        enrollment_request_id:
+          type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
+        approved_enrollment_ref:
+          type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
+        runtime_public_key:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: Unpadded base64url raw Ed25519 public key, 32 bytes
+        expected_current_id:
+          type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
+          nullable: true
+        challenge_id:
+          type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
+        signature:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{86}$'
+          description: Unpadded base64url Ed25519 signature, 64 bytes
+
     WorkspaceProvenanceInput:
       type: object
       description: >-
@@ -2177,6 +2243,7 @@ components:
               - agents:read
               - nodes:read
               - deliveries:read
+              - credential-intake:read
               - activity:read
               - files:read
               - reactions:read
@@ -2610,6 +2677,110 @@ components:
           $ref: '#/components/schemas/Error'
 
 paths:
+  /agent/sender-incarnation/challenge:
+    post:
+      summary: Create an OP runtime possession challenge
+      description: Opt-in agent-authenticated challenge. Requires a configured canonical enrollment resolver. No workspace/node credential fallback. See docs/op-sender-incarnation-v3.md for exact proof transcripts.
+      security:
+        - agentToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SenderEnrollment'
+      responses:
+        '200':
+          description: Challenge ID, nonce, expiry and exact Engine workspace/actor under data
+        '403':
+          description: Invalid possession or principal
+        '503':
+          description: Canonical enrollment authority unavailable or disabled
+  /agent/sender-incarnation/enroll:
+    post:
+      summary: Enroll, renew or retire an approved logical runtime incarnation
+      description: Requires a single-use challenge signed by the runtime key and independent Control approval. Expected-current CAS and stable enrollment request IDs prevent replacement races and replay. Renewal preserves the current epoch; replacement never revives an old key.
+      security:
+        - agentToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SenderEnrollmentProof'
+      responses:
+        '200':
+          description: Original public sender_incarnation result; exact retry does not revive retirement
+        '403':
+          description: Possession proof refused
+        '409':
+          description: Enrollment/request identity conflict
+        '503':
+          description: Authority or transactional adapter unavailable
+  /agent/sender-incarnations/{id}:
+    get:
+      summary: Read this actor's public runtime verification key
+      security:
+        - agentToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Public immutable incarnation/key and retirement state; no enrollment or grant authority
+        '403':
+          description: Another actor or unknown incarnation
+  /agent/sender-incarnation/outcome:
+    post:
+      summary: Recover an exact original qualified send outcome
+      description: Authenticated immutable actor lookup. A newer credential can recover an old outcome without performing a new send or regranting permission.
+      security:
+        - agentToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [request_key, incarnation_id, original_proof_sha256]
+              properties:
+                request_key:
+                  type: string
+                incarnation_id:
+                  type: string
+                original_proof_sha256:
+                  type: string
+                  pattern: '^[a-f0-9]{64}$'
+      responses:
+        '200':
+          description: Missing or accepted original message ID and raw public receipt under data.outcome
+        '409':
+          description: Changed epoch or original intent
+        '410':
+          description: Deleted original with retained no-reissue claim
+  /messages/{id}/sender-incarnation:
+    get:
+      summary: Observe original OP sender incarnation metadata
+      description: Observer token only; requires credential-intake:read AND dms:read with include_dms enabled and all actor/conversation/date filters. Returns unknown for legacy messages. Bound metadata contains accepted/current text digests and independent local lifecycle/as-of Control observations, never message text or a grant. Final Control verification must enforce current canonical authority and exact accepted request content.
+      security:
+        - observerToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Unknown or immutable sender binding plus bounded current observations
+        '403':
+          description: Missing purpose scope or non-observer credential
+        '404':
+          description: Message absent or outside permitted DM/filter scope
   /health:
     get:
       summary: Health check
@@ -4956,6 +5127,21 @@ paths:
       security:
         - agentToken: []
       parameters:
+        - name: Relay-Sender-Incarnation
+          in: header
+          description: Optional qualified runtime epoch. Presence requires complete v3 proof, Idempotency-Key and no query parameters; never an authenticator alone.
+          schema:
+            type: string
+        - name: Relay-Sender-Proof
+          in: header
+          description: Unpadded base64url v3 JSON original-intent proof with Ed25519 signature; see protocol for exact transcript.
+          schema:
+            type: string
+        - name: Relay-Sender-Translation
+          in: header
+          description: Purpose-scoped Gate HMAC assertion of original intent and final accepted bytes/target. Caller assertions cannot substitute for authenticated Gate translation.
+          schema:
+            type: string
         - name: id
           in: path
           required: true
@@ -5163,6 +5349,21 @@ paths:
       security:
         - agentToken: []
       parameters:
+        - name: Relay-Sender-Incarnation
+          in: header
+          description: Optional qualified runtime epoch. Presence requires complete v3 proof, Idempotency-Key and no query parameters; never an authenticator alone.
+          schema:
+            type: string
+        - name: Relay-Sender-Proof
+          in: header
+          description: Unpadded base64url v3 JSON original-intent proof with Ed25519 signature; see protocol for exact transcript.
+          schema:
+            type: string
+        - name: Relay-Sender-Translation
+          in: header
+          description: Purpose-scoped Gate HMAC assertion of original intent and final accepted bytes/target. Caller assertions cannot substitute for authenticated Gate translation.
+          schema:
+            type: string
         - name: Idempotency-Key
           in: header
           schema:
@@ -5170,7 +5371,7 @@ paths:
         - name: wait_ms
           in: query
           required: false
-          description: Query form of the body's `wait_ms`; the body wins when both are given.
+          description: Unqualified sends only. Query form of the body's `wait_ms`; the body wins when both are given. Qualified signed sends reject all query strings.
           schema:
             type: integer
             minimum: 0
@@ -5235,8 +5436,13 @@ paths:
                     the row's `state`; when the budget ends first it answers
                     with the row as it stands (`state: queued`, even after a
                     socket write — raw `status: delivered`, `accepted_at:
-                    null`) while delivery continues. Not part of the idempotency fingerprint; a
-                    replay never parks. Hosts without a delivery waiter (the
+                    null`) while delivery continues. For unqualified sends, wait_ms is not
+                    part of the idempotency fingerprint. Qualified sender proofs freeze
+                    every raw body byte, including wait_ms; changing it on a retry
+                    conflicts (409). Qualified sends do not park or overlay live
+                    state: their initial response, retry and outcome lookup return
+                    the same admission-time receipt. Qualified sends also forbid query strings.
+                    A replay never parks. Hosts without a delivery waiter (the
                     workspace actor) answer at once.
                 owner_approval:
                   description: Optional delegate owner approval claim; `null` is the same as omitting it.
