@@ -39,14 +39,23 @@ receiptRoutes.post(
         return jsonNotFound(c, 'message_not_found', 'Message not found');
       }
       const result = marked.receipt;
-      // Reading consumes the row (`acked`); that same write applied a reply
-      // the reader sent while it was still queued, so the sender hears
-      // `delivery.replied`.
-      const replied = marked.repliedDeliveryIds;
+      // Reading consumes the row (`acked`), as `POST /v1/deliveries/:id/ack`
+      // does: the sender hears `delivery.acked` and a send parked on the row
+      // wakes. That same write applied a reply the reader sent while the row
+      // was still queued, so `delivery.replied` follows once the ack attempt
+      // settles, whether or not it succeeded; each failure is logged under
+      // its own label.
+      const { ackedDeliveryIds: acked, repliedDeliveryIds: replied } = marked;
+      const receiptDeps = { db, engine: c.get('engine') };
+      const ackAttempt = acked.length > 0
+        ? notifySenderDeliveryReceipts(receiptDeps, workspace.id, acked, 'acked')
+        : Promise.resolve();
+      if (acked.length > 0) runInBackground(c, ackAttempt, 'notify sender delivery.acked');
       if (replied.length > 0) {
+        const settled = () => undefined;
         runInBackground(
           c,
-          notifySenderDeliveryReceipts({ db, engine: c.get('engine') }, workspace.id, replied, 'replied'),
+          ackAttempt.then(settled, settled).then(() => notifySenderDeliveryReceipts(receiptDeps, workspace.id, replied, 'replied')),
           'notify sender delivery.replied',
         );
       }

@@ -12,7 +12,7 @@ Before this change the delivery row had three signals:
 | --- | --- | --- |
 | `queued` | the send's admission write | the row exists; delivery continues |
 | `delivered` | `markDeliveriesDelivered` after `nodeConnections.sendToProvider` returned `true` (a ws socket write accepted by the host) or an `http_push` 2xx | for ws: the host wrote bytes to a socket. Nothing about the receiver. |
-| `acked` | `POST /v1/deliveries/:id/ack`, the node frame `delivery.ack { up_to_seq }` (cumulative), `http_push` `on_2xx` / `response` ack modes | the recipient acknowledged |
+| `acked` | `POST /v1/deliveries/:id/ack`, `POST /v1/messages/:id/read`, the node frame `delivery.ack { up_to_seq }` (cumulative), `http_push` `on_2xx` / `response` ack modes | the recipient acknowledged |
 
 **When the TypeScript SDK sends `delivery.ack`.** `WsClient.handleNodeMessage`
 dispatches the `deliver` frame's payload to the user's handlers synchronously
@@ -86,7 +86,7 @@ Decisions:
 | --- | --- | --- |
 | `failed` | `status` in `failed`, `dead_lettered` | not delivered; `error` says why |
 | `replied` | `replied_at` set | the recipient explicitly answered it: a DM with `reply_to_message_id`, or a thread reply (`reply_message_id`) |
-| `consumed` | `status = acked` | the recipient acknowledged (REST ack, node `delivery.ack`, `http_push` ack modes) |
+| `consumed` | `status = acked` | the recipient acknowledged (REST ack or read, node `delivery.ack`, `http_push` ack modes) |
 | `delivered` | `accepted_at` set | the receiving software durably holds it (`delivery.accepted`, or an `http_push` 2xx) |
 | `queued` | otherwise — including raw `status = delivered` with `accepted_at: null` | the row exists; delivery continues. A host-side socket write is not a receipt |
 
@@ -231,10 +231,33 @@ frames, and never another agent hosted on the same client.
 Sender-side events (workspace stream + the sender's node `context.update`):
 
 ```json
-{"type":"delivery.delivered","delivery_id":"del_…","message_id":"msg_…","agent_id":"agt_…","agent_name":"bob","status":"delivered","accepted":true,"at":"2026-11-04T04:00:00.000Z"}
-{"type":"delivery.acked","delivery_id":"del_…","message_id":"msg_…","agent_id":"agt_…","agent_name":"bob","status":"acked","at":"…"}
-{"type":"delivery.replied","delivery_id":"del_…","message_id":"msg_…","agent_id":"agt_…","agent_name":"bob","status":"replied","reply_message_id":"msg_…","at":"…"}
+{"type":"delivery.delivered","delivery_id":"del_…","message_id":"msg_…","agent_id":"agt_…","agent_name":"bob","conversation_id":"…","status":"delivered","accepted":true,"at":"2026-11-04T04:00:00.000Z"}
+{"type":"delivery.acked","delivery_id":"del_…","message_id":"msg_…","agent_id":"agt_…","agent_name":"bob","conversation_id":"…","status":"acked","at":"…"}
+{"type":"delivery.replied","delivery_id":"del_…","message_id":"msg_…","agent_id":"agt_…","agent_name":"bob","conversation_id":"…","status":"replied","reply_message_id":"msg_…","at":"…"}
 ```
+
+Each receipt names the message's DM conversation (`conversation_id`) or, for
+a channel post, its channel (`channel_id`, `channel`), so an observer token's
+channel and DM filters apply to receipts as they do to the message itself.
+Its `agent_id` names the recipient, but observer `agent_ids` and
+`created_after` filters match the message's author and creation time, as for
+`GET /v1/messages/:id/deliveries`; the live stream carries those beside the
+frame (never in it) and `GET /v1/workspace/events` looks them up by
+`message_id`, so a receipt whose message cannot be resolved fails closed for
+those filters. A receipt with neither (one logged before receipts carried
+it, or a DM whose conversation row is gone) reaches only observers admitted to every channel and
+every DM; `GET /v1/workspace/events` first looks the context up by
+`message_id`, so older receipts keep reaching the observers their message
+admits.
+
+`delivery.acked` is sent for every row an ack path moves to `acked`, including
+`POST /v1/messages/:id/read`, which consumes the reader's own `queued` or
+`delivered` row; a row already settled reports nothing again. A reply the
+reader sent while that row was still queued follows as `delivery.replied`.
+The acks (`POST /v1/deliveries/:id/ack`, node `delivery.ack` with or without
+`up_to_seq`, and the `http_push` ack modes) also stamp `accepted_at` if the
+receiver never sent `delivery.accepted`; a read does not, so a row consumed
+by a read without an acceptance keeps `accepted_at: null`.
 
 A ws socket write emits `delivery.delivered` with `accepted: false` (kept
 for #620 consumers; the row's `state` is still `queued`); the acceptance
@@ -269,7 +292,8 @@ short enough to sit inside a tool call.
   (no transaction is held while parked) and parks again on the ones still
   short. It returns once every row is accepted or settled (consumed, replied,
   failed), or when the budget ends — then with the rows as they stand.
-- Wakes come from: `delivery.accepted`, every ack path, `http_push` 2xx, the
+- Wakes come from: `delivery.accepted`, every ack path (including
+  `POST /v1/messages/:id/read`), `http_push` 2xx, the
   REST fail route, and the host-side socket write (which re-reads and keeps
   waiting, since it is not an acceptance).
 - Idempotent replays never park and repeat the stored receipt (`queued`).

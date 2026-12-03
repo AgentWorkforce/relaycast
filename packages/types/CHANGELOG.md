@@ -12,10 +12,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - Dedicated `credential-intake:read` observer scope for qualified sender metadata; DM access still requires `dms:read` and explicit DM filters.
-
-
-### Added
-
+- `DeliveryDeliveredEventSchema` (sender-side), `DeliveryAckedEventSchema` and `DeliveryRepliedEventSchema` accept the optional `channel_id` and `channel` (channel posts) or `conversation_id` (DMs) the engine now sends on sender delivery receipts.
 - Optional authenticated sender `reply_required` intent for direct DM/channel sends, immutably persisted with idempotency conflict detection. Receivers explicitly opt in through Fleet `relay:reply-intent-v1`, HTTP delivery `reply_intent_v1`, or polling `include_reply_intent=true`; omission remains unknown and legacy payloads stay unchanged.
 
 ## [12.16.0] - 2026-11-27

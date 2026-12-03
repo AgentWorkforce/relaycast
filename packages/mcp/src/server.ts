@@ -177,10 +177,15 @@ export function createRelayMcpServer(options: McpServerOptions): McpServer {
     session.wsBridge = null;
     session.subscriptions = null;
   };
-  const previousOnClose = mcpServer.server.onclose;
-  mcpServer.server.onclose = () => {
-    cleanup();
-    previousOnClose?.();
+  const originalConnect = mcpServer.server.connect.bind(mcpServer.server);
+  mcpServer.server.connect = async (transport) => {
+    // The SDK preserves this handler when it attaches its own protocol close handler.
+    const previousOnClose = transport.onclose;
+    transport.onclose = () => {
+      cleanup();
+      previousOnClose?.();
+    };
+    await originalConnect(transport);
   };
   const originalClose = mcpServer.close.bind(mcpServer);
   mcpServer.close = async () => {

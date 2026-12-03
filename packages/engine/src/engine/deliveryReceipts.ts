@@ -1,8 +1,9 @@
 import { and, eq, inArray } from 'drizzle-orm';
-import { agents, deliveries, messages } from '../db/tables.js';
+import { agents, channels, deliveries, dmConversations, messages } from '../db/tables.js';
 import { queryInChunks } from '../lib/queryChunks.js';
 import { toIso } from '../lib/serialize.js';
 import { publishEventsToAgents, type EventDispatchDeps } from './eventDispatch.js';
+import { messageObserverColumns, messageObserverEventContext, observerEventMessage } from './observerToken.js';
 
 /** The delivery transitions a sender is told about. */
 export type SenderDeliveryReceiptStatus = 'delivered' | 'acked' | 'replied';
@@ -19,13 +20,18 @@ export type SenderDeliveryReceiptStatus = 'delivered' | 'acked' | 'replied';
  * One read resolves every row in the batch (sender, recipient name and the
  * transition timestamp), chunked under D1's bound-parameter cap; nothing is
  * read per row. Rows with no sender agent (workspace-key or system posts) and
- * self-addressed rows are skipped. A host-side `delivered` receipt is dropped
- * for a row that has already left `delivered`, or that the receiving software
- * has already accepted, by the time the batch is read: a routing pass reports
- * its batch only after every recipient settles, and a fast recipient can
- * accept or ack in between, so the late `delivered` would land after the
- * sender's stronger receipt and roll its view back. Best-effort: a failure
- * here never fails the transition that triggered it.
+ * self-addressed rows are skipped. Each event names the message's channel
+ * (`channel_id`, `channel`) or DM conversation (`conversation_id`), so observer
+ * channel and DM filters apply to it as they do to the message itself (a
+ * receipt without that context would skip them), and observer `agent_ids` and
+ * `created_after` filters match the message's author and creation time, never
+ * the recipient the receipt names. A host-side `delivered`
+ * receipt is dropped for a row that has already left `delivered`, or that the
+ * receiving software has already accepted, by the time the batch is read: a
+ * routing pass reports its batch only after every recipient settles, and a
+ * fast recipient can accept or ack in between, so the late `delivered` would
+ * land after the sender's stronger receipt and roll its view back.
+ * Best-effort: a failure here never fails the transition that triggered it.
  *
  * A send parked on these rows (`wait_ms`) is woken first, whatever `status`.
  */
@@ -45,7 +51,6 @@ export async function notifySenderDeliveryReceipts(
       messageId: deliveries.messageId,
       recipientId: deliveries.agentId,
       recipientName: agents.name,
-      senderId: messages.agentId,
       status: deliveries.status,
       settlement: deliveries.settlement,
       deliveredAt: deliveries.deliveredAt,
@@ -53,28 +58,33 @@ export async function notifySenderDeliveryReceipts(
       ackedAt: deliveries.ackedAt,
       repliedAt: deliveries.repliedAt,
       replyMessageId: deliveries.replyMessageId,
+      ...messageObserverColumns(),
     })
     .from(deliveries)
     .innerJoin(messages, eq(deliveries.messageId, messages.id))
     .innerJoin(agents, eq(deliveries.agentId, agents.id))
+    .innerJoin(channels, eq(messages.channelId, channels.id))
+    .leftJoin(dmConversations, eq(dmConversations.channelId, channels.id))
     .where(and(eq(deliveries.workspaceId, workspaceId), inArray(deliveries.id, chunk))));
 
   const fallbackAt = new Date().toISOString();
   const events = rows
-    .filter((row) => row.senderId !== null && row.senderId !== row.recipientId)
+    .filter((row) => row.messageAgentId !== null && row.messageAgentId !== row.recipientId)
     .filter((row) => status !== 'delivered' || ((row.status === 'delivered' || (opts.accepted && row.settlement !== null))
       && (opts.accepted || row.acceptedAt === null)))
     // A reply link recorded while the row was queued is pending, not a reply.
     .filter((row) => status !== 'replied' || (row.repliedAt !== null && row.replyMessageId !== null))
     .map((row) => ({
       workspaceId,
-      agentId: row.senderId!,
+      agentId: row.messageAgentId!,
       type: `delivery.${status}`,
+      observerMessage: observerEventMessage(row),
       data: {
         delivery_id: row.id,
         message_id: row.messageId,
         agent_id: row.recipientId,
         agent_name: row.recipientName,
+        ...messageObserverEventContext(row),
         status,
         ...(status === 'delivered' ? { accepted: row.acceptedAt !== null } : {}),
         ...(status === 'replied' ? { reply_message_id: row.replyMessageId } : {}),
