@@ -107,7 +107,7 @@ describe('mainline replay scope and handoff guards', () => {
     expect(f.frames.map(frame => frame.seq)).toEqual([1, 4]);
   });
 
-  it.each(['provider', 'location', 'status', 'message', 'unexpired-dead-lettered', 'unknown-expiry-dead-lettered'] as const)('does not treat an expired covered row with changed %s as skippable replay work', async change => {
+  it.each(['provider', 'location', 'status', 'message', 'unexpired-dead-lettered', 'unknown-expiry-dead-lettered'] as const)('does not treat a covered row with changed %s as skippable replay work', async change => {
     const f = fixture(0, 4);
     f.send.mockImplementation(async (_ws, _node, _provider, frame) => {
       f.frames.push(frame);
