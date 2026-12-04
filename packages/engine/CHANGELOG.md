@@ -11,7 +11,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Breaking Changes
 
-- Durable WebSocket adapters must implement `sendDurableDeliveryBatchToProvider` on the actual socket owner. It writes at most 50 frames and commits their delivered state under the owner's cumulative-ACK barrier. Without the port, work stays queued; there is no split send/mark fallback. Out-of-process owners use the new `sendDurableDeliveryBatch` node-control export and must expose the current `providerConnectionId` to accept bare cumulative ACKs. Hosts retrying a logical control frame must retain its opaque `createNodeControlFrameContext` across attempts so a bare ACK cannot switch recipient generations. Deploy the matching hosted adapter with the Engine update.
+- Custom durable WebSocket adapters must implement `sendDurableDeliveryBatchToProvider` on the actual socket owner; otherwise durable work stays queued, with no split send/mark fallback.
+- Out-of-process socket owners must use the `sendDurableDeliveryBatch` node-control export and keep writes and delivered-state commits inside their cumulative-ACK barrier. Callers must chunk pages: more than 50 frames is rejected.
+- Connection-scoped bare cumulative ACKs require the actual current `providerConnectionId`. Missing owner identity keeps these ACKs closed; a supersession flag alone is insufficient.
+- Hosts retrying one logical control frame must retain its opaque `createNodeControlFrameContext` across attempts, preventing recipient-generation changes.
+- Upgrade the matching hosted adapter with Engine. Cloud must pin an actually compatible published Engine dependency and verify its exports, entrypoint and migrations before landing.
 
 ### Added
 

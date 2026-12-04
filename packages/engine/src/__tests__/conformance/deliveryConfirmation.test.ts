@@ -768,7 +768,7 @@ describe('delivery confirmation', () => {
     expect(pendingLink(first.deliveryId)).toEqual({ reply_message_id: first.answerId, replied_at: expect.any(Number) });
     expect(pendingLink(second.deliveryId)).toEqual({ reply_message_id: second.answerId, replied_at: null });
 
-    // The rows were forced back to queued so the link is still pending. A bare
+    // The rows were marked delivered so the reply link stays pending. A bare
     // up_to_seq consumes only rows recorded as written, so mark that write
     // without applying the link. One chunk, one deliveries write: `first`
     // (already replied) is acked without a second reply; `second`'s link applies.

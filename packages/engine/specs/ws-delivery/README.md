@@ -31,14 +31,14 @@ Rust `node_delivery_ack` and Swift `nodeDeliveryAckFrame` send `delivery_id` whe
 
 ## LiveGap
 
-`LiveSend` is the same socket write, then `markDeliveriesDelivered`. The broker injects a frame only when `seq = received_up_to_seq + 1` (`deliveryRouting.ts`). `Buffer` keeps a gap frame until the hole fills on that connection. `Ordered` is the sweep's lowest-seq rule. The live path has no such rule.
+`LiveSend` abstracts a socket write, then `markDeliveriesDelivered`. The drop variant assumes the receiver injects only when `seq = received_up_to_seq + 1`; it models the gap concern described in `deliveryRouting.ts` comments, not verified deployed broker behavior. `Buffer` is a hypothetical variant that retains a gap until the hole fills on that connection. `Ordered` models the sweep's lowest-seq rule. Disconnects are not modeled.
 
-Bounds: `MaxSeq = 3`. Promise: once every lower seq has also been written, a `delivered` seq was injected. The sweep will not resend a `delivered` row, and `expireDueDeliveryBatch` dead-letters `delivered` rows at the mailbox TTL.
+Bounds: `MaxSeq = 3`. Promise: once every lower seq has also been written to this connection, a `delivered` seq was injected. The sweep will not resend a `delivered` row, and `expireDueDeliveryBatch` dead-letters `delivered` rows at the mailbox TTL.
 
 | Config | Result |
 | --- | --- |
 | `LiveGap.drop.cfg` (live path, gap dropped) | invariant `NoStranded` fails. 7 distinct states. |
-| `LiveGap.hold.cfg` (live path, gap buffered) | holds. 8 distinct states. |
+| `LiveGap.hold.cfg` (hypothetical buffered variant) | holds. 8 distinct states. |
 | `LiveGap.ordered.cfg` (drop, but sends stay in order) | holds. 4 distinct states. |
 
 Shortest failure under drop: seq 2 is written first and marked `delivered` without being injected; seq 1 is written next and injected. Seq 2 stays uninjected for the life of the socket.

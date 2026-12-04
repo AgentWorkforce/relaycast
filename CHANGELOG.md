@@ -36,9 +36,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - Marking a message read (`POST /v1/messages/:id/read`) now sends the sender `delivery.acked` and answers a send waiting with `wait_ms`, like acknowledging the delivery directly. Before, the read consumed the delivery without telling the sender, and a waiting send ran out its full budget.
 
-### Fixed
-
-- A bare node `delivery.ack { up_to_seq }` consumes eligible rows already written to the socket. A `queued` or unknown row blocks later consumption. A retained `failed` row stays failed and pins `delivery_ack_seq`, while higher eligible delivered rows may still be consumed. Allocated sequences removed by retention may be crossed; unallocated future sequences never advance the cursor. The Rust and Swift SDKs send `delivery.ack { delivery_id }` when the `node.register` reply lists `delivery.ack.delivery_id`, and keep `up_to_seq` for older engines.
+- Bare cumulative delivery acknowledgements no longer consume queued or failed deliveries, keeping unfinished work available for replay.
 
 ### Security
 

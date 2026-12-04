@@ -13,7 +13,7 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 ### Fixed
 
 - A node WebSocket client sends `delivery.ack { delivery_id }` after the `node.register` reply lists `delivery.ack.delivery_id`. Older engines, and frames with no `delivery_id`, still get `delivery.ack { up_to_seq }`.
-- A stale receive loop cannot change a replacement connection's ACK mode or tear it down. Delivery acknowledgements use the socket that received the frame, even if a reconnect races the send.
+- Reconnect races no longer let an old connection disrupt the replacement connection's delivery acknowledgements.
 
 ## [12.7.0] - 2026-11-03
 

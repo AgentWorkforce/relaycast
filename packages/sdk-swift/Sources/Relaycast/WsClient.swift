@@ -316,7 +316,7 @@ public final class WsClient: @unchecked Sendable {
         }
 
         guard let data else { return }
-        if let registration = options.nodeRegistration,
+        if let registration = lock.withLock({ options.nodeRegistration }),
            let enabled = deliveryAckById(fromRegisterReply: data, registerId: "register-\(registration.nodeId)") {
             lock.withLock { deliveryAckState.registerReply(enabled: enabled, from: ObjectIdentifier(task)) }
         }

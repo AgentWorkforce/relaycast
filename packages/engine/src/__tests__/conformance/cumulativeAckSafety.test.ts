@@ -96,7 +96,7 @@ describe('cumulative ACK durable safety', () => {
     } finally { await f.stack.close(); }
   });
 
-  it.each(['queued', 'retried', 'missing'] as const)('never rebinds a %s cumulative frame to a recreated same-name agent', async mode => {
+  it.each(['queued', 'retried', 'missing'] as const)('never rebinds a %s logical cumulative ACK to a recreated same-name agent', async mode => {
     const f = await fixture();
     const release = latch(); const entered = latch(); const captured = latch();
     let held: Promise<unknown> | undefined;
@@ -150,6 +150,9 @@ describe('cumulative ACK durable safety', () => {
         ack = receive();
         await vi.waitFor(() => expect(captured.done).toBe(true), { timeout: 2000 });
       } else {
+        // `retried` means a second attempt of THIS logical ACK/context, not a
+        // failed delivery row. Its first real execution settles the old row;
+        // retrying that same frame after replacement must not adopt the new ID.
         await receive();
         expect(captured.done).toBe(true);
         expect((await f.row(oldMessage.delivery.id)).status).toBe(mode === 'missing' ? 'delivered' : 'acked');
@@ -500,4 +503,97 @@ describe('cumulative ACK durable safety', () => {
       restoreOwner?.(); await f.stack.close();
     }
   });
+  it.each(['queued', 'delivered'] as const)('continues actual replay past an exact %s row that expires while an earlier socket write is held', async status => {
+    const f = await fixture();
+    const entered = latch(); const release = latch();
+    let replay: Promise<number> | undefined;
+    let restoreOwner: (() => void) | undefined;
+    try {
+      const first = await f.send('first real wire');
+      const middle = await f.send('middle expires after hydration');
+      const last = await f.send('live suffix');
+      await f.stack.settle();
+      expect(f.socket.ofType('deliver')).toHaveLength(3);
+      // Explicit active-row fixture state, before real replay hydration.
+      await f.db.update(deliveries).set({ status }).where(eq(deliveries.id, middle.delivery.id));
+      const baseline = f.socket.ofType('deliver').length;
+      const registry = f.stack.runtime.realtime;
+      const actualWrite = registry.sendToProvider.bind(registry);
+      const connection = registry.providerConnectionId(f.ws.workspaceId, f.nodeId, f.provider);
+      expect(connection).toBeDefined();
+      const owner = vi.spyOn(registry, 'sendDurableDeliveryBatchToProvider').mockImplementation((ws, node, provider, frames) =>
+        sendDurableDeliveryBatch(f.db, ws, node, provider, frames, async item => {
+          if (registry.providerConnectionId(ws, node, provider) !== connection) return false;
+          const written = await actualWrite(ws, node, provider, item.frame, item.projection);
+          if (item.frame.delivery_id === first.delivery.id) { entered.resolve(); await release.promise; }
+          return written;
+        }));
+      restoreOwner = () => owner.mockRestore();
+      replay = delivery.deliverPendingToNode(f.db, registry, f.ws.workspaceId, f.nodeId);
+      await vi.waitFor(() => {
+        expect(entered.done).toBe(true);
+        expect(f.socket.ofType('deliver').slice(baseline).map(frame => frame.delivery_id)).toEqual([first.delivery.id]);
+      }, { timeout: 2000 });
+      await f.db.update(deliveries).set({ expiresAt: new Date(0) }).where(eq(deliveries.id, middle.delivery.id));
+      const expired = await f.row(middle.delivery.id);
+      expect(expired.status).toBe(status);
+      release.resolve();
+      expect(await replay).toBe(2);
+      expect(f.socket.ofType('deliver').slice(baseline).map(frame => frame.delivery_id)).toEqual([first.delivery.id, last.delivery.id]);
+      expect(await f.row(middle.delivery.id)).toEqual(expired); // no invented write, mark, failure or ACK
+      expect(await f.cursor()).toBe(0);
+      expect(await f.db.select().from(readReceipts).where(and(eq(readReceipts.agentId, f.bob.agent_id), eq(readReceipts.messageId, middle.id)))).toEqual([]);
+      restoreOwner(); restoreOwner = undefined;
+      const frame = f.socket.ofType('deliver').find(value => value.delivery_id === middle.delivery.id) as unknown as DurableDeliveryFrame['frame'];
+      const tail = f.socket.ofType('deliver').find(value => value.delivery_id === last.delivery.id) as unknown as DurableDeliveryFrame['frame'];
+      for (const recorded of [false, true]) {
+        const route = recorded ? { route: 'recorded' as const } : {};
+        expect(await registry.sendDurableDeliveryBatchToProvider(f.ws.workspaceId, f.nodeId, f.provider,
+          [{ frame, ...route }, { frame: tail, ...route }]))
+          .toMatchObject({ sent: [], delivered: [], replied: [], interrupted: true });
+        expect(await registry.sendDurableDeliveryBatchToProvider(f.ws.workspaceId, f.nodeId, f.provider,
+          [{ frame, ...route, replay: true }, { frame: tail, ...route, replay: true }]))
+          .toMatchObject({ sent: [last.delivery.id], delivered: [], replied: [], interrupted: false });
+      }
+      expect(f.socket.ofType('deliver').slice(baseline).map(value => value.delivery_id))
+        .toEqual([first.delivery.id, last.delivery.id, last.delivery.id, last.delivery.id]);
+      expect(await f.row(middle.delivery.id)).toEqual(expired);
+    } finally {
+      release.resolve(); await Promise.allSettled([replay].filter(work => work !== undefined));
+      restoreOwner?.(); await f.stack.close();
+    }
+  });
+
+  it('keeps bare ACKs closed without current-provider identity while preserving named ACKs and a verified current-owner positive', async () => {
+    const f = await fixture();
+    try {
+      const first = await f.send('missing owner identity first');
+      const second = await f.send('missing owner identity second');
+      await f.stack.settle();
+      expect(f.socket.ofType('deliver')).toHaveLength(2);
+      const registry = new Proxy(f.stack.runtime.realtime, {
+        get(target, key) {
+          if (key === 'providerConnectionId') return undefined;
+          const value = Reflect.get(target, key, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      const receive = (body: object) => handleNodeControlMessage({ db: f.db, registry,
+        workspaceId: f.ws.workspaceId, nodeId: f.nodeId, socket: f.socket,
+        connectionId: f.handle.connectionId, raw: JSON.stringify(body) });
+      await receive({ v: 1, type: 'delivery.ack', agent: 'bob', up_to_seq: 2 });
+      expect((await f.row(first.delivery.id)).status).toBe('delivered');
+      expect((await f.row(second.delivery.id)).status).toBe('delivered');
+      expect(await f.cursor()).toBe(0);
+      expect(await f.db.select().from(readReceipts).where(eq(readReceipts.agentId, f.bob.agent_id))).toEqual([]);
+      await receive({ v: 1, type: 'delivery.ack', agent: 'bob', delivery_id: first.delivery.id });
+      expect((await f.row(first.delivery.id)).status).toBe('acked');
+      expect((await f.row(second.delivery.id)).status).toBe('delivered');
+      expect(await f.cursor()).toBe(0);
+      await f.handle.handleMessage(JSON.stringify({ v: 1, type: 'delivery.ack', agent: 'bob', up_to_seq: 2 }));
+      expect((await f.row(second.delivery.id)).status).toBe('acked');
+      expect(await f.cursor()).toBe(2);
+    } finally { await f.stack.close(); }
+  });
+
 });

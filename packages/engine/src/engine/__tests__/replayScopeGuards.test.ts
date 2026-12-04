@@ -107,16 +107,16 @@ describe('mainline replay scope and handoff guards', () => {
     expect(f.frames.map(frame => frame.seq)).toEqual([1, 4]);
   });
 
-  it.each(['provider', 'location', 'status', 'expiry', 'message'] as const)('does not treat a covered row with changed %s as skippable replay work', async change => {
+  it.each(['provider', 'location', 'status', 'message'] as const)('does not treat an expired covered row with changed %s as skippable replay work', async change => {
     const f = fixture(0, 4);
     f.send.mockImplementation(async (_ws, _node, _provider, frame) => {
       f.frames.push(frame);
       if (frame.seq === 1) {
         f.sqlite.exec("UPDATE agents SET delivery_ack_seq = 3 WHERE id = 'agent'");
+        f.sqlite.exec("UPDATE deliveries SET expires_at = 1 WHERE seq = 2");
         if (change === 'provider') f.sqlite.exec("UPDATE agents SET provider_name = 'replacement' WHERE id = 'agent'");
         else if (change === 'location') f.sqlite.exec("UPDATE agents SET location_type = 'self_connected' WHERE id = 'agent'");
         else if (change === 'status') f.sqlite.exec("UPDATE deliveries SET status = 'failed' WHERE seq = 2");
-        else if (change === 'expiry') f.sqlite.exec("UPDATE deliveries SET expires_at = 1 WHERE seq = 2");
         else f.sqlite.exec(`
           INSERT INTO messages(id,workspace_id,channel_id,agent_id,body)
             VALUES ('9999999999','ws','channel','agent','replacement body');
@@ -186,6 +186,19 @@ describe('mainline replay scope and handoff guards', () => {
     `);
     expect(await deliverPendingToNode(f.db, f.registry, 'ws', 'node', { agentIds: ['a-z', 'a-rocket'] })).toBe(2);
     expect(f.frames.map(frame => (frame as { agent: string }).agent)).toEqual(['Ｚ', '🚀']);
+  });
+
+  it('stops replay on an actual refused write without marking it or truncating ownership checks', async () => {
+    const f = fixture(0, 3);
+    f.send.mockImplementation(async (_ws, _node, _provider, frame) => {
+      if (frame.seq === 2) return false;
+      f.frames.push(frame); return true;
+    });
+    expect(await deliverPendingToNode(f.db, f.registry, 'ws', 'node')).toBe(1);
+    expect(f.send.mock.calls.map(call => call[3].seq)).toEqual([1, 2]);
+    expect(f.frames.map(frame => frame.seq)).toEqual([1]);
+    expect(f.sqlite.prepare('SELECT seq, status FROM deliveries ORDER BY seq').all())
+      .toEqual([{ seq: 1, status: 'delivered' }, { seq: 2, status: 'queued' }, { seq: 3, status: 'queued' }]);
   });
 
 });

@@ -154,7 +154,7 @@ export interface DurableDeliveryFrame {
   projection?: { replyRequired?: boolean | null };
   /** Live fanout may use the exact route_node_id recorded on this durable row. */
   route?: 'recorded';
-  /** Replay skips exact rows already ACKed after hydration; live resends do not. */
+  /** Replay skips exact owned rows ACKed or expired after hydration; live resends do not. */
   replay?: true;
 }
 
@@ -199,8 +199,9 @@ export interface NodeConnectionRegistry {
   ): Promise<boolean>;
 
   /**
-   * Write at most 50 durable frames and commit their delivered state in the
-   * actual socket owner's ACK barrier. The owner revalidates each exact row and
+   * Write a page of at most 50 durable frames and commit their delivered state
+   * in the actual socket owner's ACK barrier. Larger pages are rejected, not
+   * partially written; callers must chunk them. The owner revalidates each exact row and
    * current agent route after waiting. Remote adapters implement this on their
    * socket owner; an engine-worker lock cannot provide this guarantee.
    *
@@ -268,7 +269,12 @@ export interface NodeConnectionRegistry {
    */
   isConnectionSuperseded?(connectionId: string): boolean;
 
-  /** Exact currently bound socket, used to fence legacy cumulative ACKs. */
+  /**
+   * Exact currently bound socket, required for connection-scoped bare cumulative
+   * ACKs. Optional only for source compatibility: absence keeps those ACKs
+   * closed. Supersession flags alone do not prove the current provider owner.
+   * Named delivery-ID ACKs retain their independent in-flight settlement rules.
+   */
   providerConnectionId?(workspaceId: string, nodeId: string, providerName: string): string | undefined;
 
   /**

@@ -37,7 +37,9 @@ export function sendDurableDeliveryBatch(
           : and(eq(agents.locationType, 'via_node'), eq(agents.locationNodeId, nodeId)),
         sql`COALESCE(${agents.providerName}, 'default') = ${providerName}`,
       );
-      const unexpired = sql`(${deliveries.expiresAt} IS NULL OR ${deliveries.expiresAt} > ${Math.floor(Date.now() / 1000)})`;
+      const now = Math.floor(Date.now() / 1000);
+      const unexpired = sql`(${deliveries.expiresAt} IS NULL OR ${deliveries.expiresAt} > ${now})`;
+      const expired = sql`${deliveries.expiresAt} IS NOT NULL AND ${deliveries.expiresAt} <= ${now}`;
       const [current] = await db.select({ id: deliveries.id }).from(deliveries)
         .innerJoin(agents, and(eq(agents.id, deliveries.agentId), eq(agents.workspaceId, deliveries.workspaceId)))
         .where(and(ownership, unexpired,
@@ -45,15 +47,17 @@ export function sendDurableDeliveryBatch(
           or(gt(deliveries.seq, agents.deliveryAckSeq), eq(deliveries.status, 'acked')),
         )).limit(1);
       if (!current) {
-        // A fresh cursor may cover an active row after replay hydration. Skip
-        // ONLY that exact, still-owned unexpired row and continue this page.
-        // Missing/changed identity, status, route or expiry still interrupts.
+        // Replay hydration may precede an ACK or TTL expiry. Skip those exact,
+        // still-owned rows and continue the suffix without writing/marking them.
+        // Missing/changed identity or route and unsupported statuses interrupt.
+        // The existing covered-active rule still requires an unexpired row.
         // Explicit live recorded-route retries keep their existing behavior;
         // already-acked resends remain accepted by the current predicate above.
         const skippable = or(
           // An exact ACK is already terminal even when its TTL has elapsed.
           // Only replay skips it; explicit live resends remain supported.
           item.replay ? eq(deliveries.status, 'acked') : undefined,
+          item.replay ? and(expired, inArray(deliveries.status, ['queued', 'delivered'])) : undefined,
           item.route === 'recorded' ? undefined : and(unexpired,
             inArray(deliveries.status, ['queued', 'delivered']),
             lte(deliveries.seq, agents.deliveryAckSeq)),
