@@ -14,6 +14,7 @@ import {
   FakeSocket,
   makeNodeStack,
   registerAgent,
+  injectUpdateFailure,
   type TestStack,
 } from './harness.js';
 import { sweepExpiredDeliveries } from '../../routes/deliveryRouting.js';
@@ -1216,4 +1217,65 @@ describe('delivery confirmation', () => {
     // Never `delivered`: the client never said it held the row.
     expect(stream.ofType('delivery.delivered').filter((event) => event.accepted === true)).toEqual([]);
   });
+
+  it.skipIf(!!conformancePgDb()).each(['cursor', 'later-page'] as const)(
+    'publishes committed ACK and reply receipts when the %s database unit fails, then still reports the original failure', async mode => {
+      const ws = await createWorkspace(stack.app, `partial-ack-${mode}`);
+      const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+      const { sock: aliceSock } = await attachDirectNodeSocket(stack, ws.workspaceId, alice);
+      const node = await enrollBrokerNode(ws);
+      const bob = await registerViaNode(node, 'bob');
+      const stream = new FakeSocket();
+      stack.runtime.realtime.attachWorkspaceSocket(ws.workspaceId, stream);
+      const first = await pendingLinkedDm(alice, bob, 'first pending reply');
+      const count = mode === 'cursor' ? 1 : deliveryEngine.DELIVERY_EXPIRY_BATCH_SIZE + 1;
+      for (let n = 1; n < count; n++) {
+        const sent = await sendDm(alice.token, { to: 'bob', text: `question-${n}` });
+        expect(sent.status).toBe(201);
+      }
+      await stack.settle();
+      // Preserve the existing pending-link fixture: emulate a completed wire
+      // mark without applying the link before the ACK statement under test.
+      stack.runtime.handle.sqlite.prepare("UPDATE deliveries SET status='delivered' WHERE agent_id=?").run(bob.agentId);
+      const before = stack.runtime.handle.sqlite.prepare('SELECT id,seq,status FROM deliveries WHERE agent_id=? ORDER BY seq')
+        .all(bob.agentId) as { id: string; seq: number; status: string }[];
+      expect(before).toHaveLength(count);
+      expect(before.every(row => row.status === 'delivered')).toBe(true);
+      expect(pendingLink(first.deliveryId)).toEqual({ reply_message_id: first.answerId, replied_at: null });
+      expect(stream.ofType('delivery.replied')).toEqual([]);
+      const db = stack.runtime.handle.db;
+      const fault = `injected-${mode}-after-committed-ack`;
+      // One agent touch in the page, then cursor touch, then cursor UPDATE.
+      // Later-page: all50 first-page DM cursor writes succeed, then row51 fails.
+      const restore = injectUpdateFailure(db, mode === 'cursor' ? agents : dmParticipants, fault,
+        { skip: mode === 'cursor' ? 2 : deliveryEngine.DELIVERY_EXPIRY_BATCH_SIZE, times: 1 });
+      try {
+        await node.handle.handleMessage(JSON.stringify({ v: 1, id: 'partial-ack-fault', type: 'delivery.ack', agent: 'bob', up_to_seq: count }));
+      } finally { restore(); }
+      await stack.settle();
+      const expected = before.slice(0, mode === 'cursor' ? 1 : deliveryEngine.DELIVERY_EXPIRY_BATCH_SIZE).map(row => row.id);
+      const after = stack.runtime.handle.sqlite.prepare('SELECT id,status,replied_at FROM deliveries WHERE agent_id=? ORDER BY seq')
+        .all(bob.agentId) as { id: string; status: string; replied_at: number | null }[];
+      expect(after.filter(row => row.status === 'acked').map(row => row.id)).toEqual(expected);
+      if (mode === 'later-page') expect(after.at(-1)!.status).toBe('delivered');
+      expect(pendingLink(first.deliveryId)).toEqual({ reply_message_id: first.answerId, replied_at: expect.any(Number) });
+      expect((stack.runtime.handle.sqlite.prepare('SELECT delivery_ack_seq AS n FROM agents WHERE id=?').get(bob.agentId) as { n: number }).n).toBe(0);
+      expect(stream.ofType('delivery.acked').map(event => event.delivery_id).sort()).toEqual([...expected].sort());
+      expect(contextUpdatesOfType(aliceSock, 'delivery.acked').map(frame => (frame.data as Record<string, unknown>).delivery_id).sort())
+        .toEqual([...expected].sort());
+      expect(stream.ofType('delivery.replied').map(event => event.delivery_id)).toEqual([first.deliveryId]);
+      expect(contextUpdatesOfType(aliceSock, 'delivery.replied').map(frame => (frame.data as Record<string, unknown>).delivery_id))
+        .toEqual([first.deliveryId]);
+      expect(receiptEvents(stream, first.deliveryId).filter(event => ['delivery.acked', 'delivery.replied'].includes(String(event.type)))
+        .map(event => event.type)).toEqual(['delivery.acked', 'delivery.replied']);
+      expect(node.sock.ofType('error').at(-1)).toMatchObject({ id: 'partial-ack-fault', code: 'node_control_failed', message: fault });
+      const errors = node.sock.ofType('error').length;
+      await node.handle.handleMessage(JSON.stringify({ v: 1, id: 'healthy-retry', type: 'delivery.ack', agent: 'bob', up_to_seq: count }));
+      await stack.settle();
+      expect(node.sock.ofType('error')).toHaveLength(errors);
+      expect((stack.runtime.handle.sqlite.prepare('SELECT delivery_ack_seq AS n FROM agents WHERE id=?').get(bob.agentId) as { n: number }).n).toBe(count);
+      expect(stream.ofType('delivery.acked').map(event => event.delivery_id).sort()).toEqual(before.map(row => row.id).sort());
+      expect(stream.ofType('delivery.replied').map(event => event.delivery_id)).toEqual([first.deliveryId]);
+    },
+  );
 });

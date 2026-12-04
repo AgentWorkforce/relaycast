@@ -16,6 +16,7 @@ import { conformancePgDb } from './pgMode.js';
 import { requireTransactionCapability, type BatchCapability, type EngineDb, type TransactionCapability } from '../../ports/database.js';
 import { attachDirectNodeSocket, attachFakeBatch, createWorkspace, enforceD1ParameterLimit, FakeSocket, makeNodeStack, registerAgent } from './harness.js';
 import type { DurableDeliveryFrame } from '../../ports/realtime.js';
+import { sendDurableDeliveryBatch } from '../../engine/deliverySocket.js';
 
 const auth = (token: string) => ({ 'content-type': 'application/json', authorization: `Bearer ${token}` });
 function latch() {
@@ -423,6 +424,80 @@ describe('cumulative ACK durable safety', () => {
     } finally {
       release.resolve(); await Promise.allSettled([writing, ackWork].filter(work => work !== undefined));
       f.db.withTransaction = transaction; await f.stack.close();
+    }
+  });
+
+  it('keeps a legacy queued predecessor below the current cursor as a cumulative barrier without blocking an exact named ACK', async () => {
+    const f = await fixture();
+    try {
+      const first = await f.send('legacy predecessor');
+      const second = await f.send('later delivered');
+      await f.stack.settle();
+      // Explicit legacy/mixed-writer state, not a normal new-engine cursor
+      // transition. Existing compatibility does not prove settled<=cursor.
+      await f.db.update(deliveries).set({ status: 'queued' }).where(eq(deliveries.id, first.delivery.id));
+      await f.db.update(agents).set({ deliveryAckSeq: 1 }).where(eq(agents.id, f.bob.agent_id));
+      expect((await f.ack(2))?.acked_delivery_ids).toEqual([]);
+      expect((await f.row(first.delivery.id)).status).toBe('queued');
+      expect((await f.row(second.delivery.id)).status).toBe('delivered');
+      expect(await f.cursor()).toBe(1);
+      await f.handle.handleMessage(JSON.stringify({ v: 1, type: 'delivery.ack', agent: 'bob', delivery_id: second.delivery.id }));
+      expect((await f.row(second.delivery.id)).status).toBe('acked');
+      expect((await f.row(first.delivery.id)).status).toBe('queued');
+      expect(await f.cursor()).toBe(1);
+    } finally { await f.stack.close(); }
+  });
+
+  it('skips a middle row named-ACKed during an earlier actual replay socket write and continues the suffix, preserving live resends', async () => {
+    const f = await fixture();
+    const entered = latch();
+    const release = latch();
+    let replay: Promise<number> | undefined;
+    let restoreOwner: (() => void) | undefined;
+    try {
+      const first = await f.send('first already written');
+      const second = await f.send('middle already written');
+      const third = await f.send('suffix already written');
+      await f.stack.settle();
+      const before = f.socket.ofType('deliver').length;
+      expect(before).toBe(3); // the recipient actually knows the named row
+      const registry = f.stack.runtime.realtime;
+      const actualSend = registry.sendToProvider.bind(registry);
+      const connection = registry.providerConnectionId(f.ws.workspaceId, f.nodeId, f.provider);
+      expect(connection).toBeDefined();
+      const owner = vi.spyOn(registry, 'sendDurableDeliveryBatchToProvider').mockImplementation((ws, node, provider, frames) =>
+        sendDurableDeliveryBatch(f.db, ws, node, provider, frames, async item => {
+          if (registry.providerConnectionId(ws, node, provider) !== connection) return false;
+          // Actual current provider/socket selection and real FakeSocket.send;
+          // only its completion is held, after the wire witness is visible.
+          const sent = await actualSend(ws, node, provider, item.frame, item.projection);
+          if (item.frame.delivery_id === first.delivery.id) { entered.resolve(); await release.promise; }
+          return sent;
+        }));
+      restoreOwner = () => owner.mockRestore();
+      replay = delivery.deliverPendingToNode(f.db, registry, f.ws.workspaceId, f.nodeId);
+      await vi.waitFor(() => { expect(entered.done).toBe(true); expect(f.socket.ofType('deliver').slice(before).map(frame => frame.delivery_id)).toEqual([first.delivery.id]); }, { timeout: 2000 });
+      await f.handle.handleMessage(JSON.stringify({ v: 1, type: 'delivery.ack', agent: 'bob', delivery_id: second.delivery.id }));
+      expect((await f.row(second.delivery.id)).status).toBe('acked');
+      expect(await f.cursor()).toBe(0);
+      expect(f.socket.ofType('deliver').slice(before).map(frame => frame.delivery_id)).toEqual([first.delivery.id]);
+      release.resolve();
+      expect(await replay).toBe(2);
+      expect(f.socket.ofType('deliver').slice(before).map(frame => frame.delivery_id)).toEqual([first.delivery.id, third.delivery.id]);
+      expect((await f.row(second.delivery.id)).status).toBe('acked');
+      restoreOwner(); restoreOwner = undefined;
+      const originalFrame = f.socket.ofType('deliver').find(frame => frame.delivery_id === second.delivery.id) as unknown as DurableDeliveryFrame['frame'];
+      for (const recorded of [false, true]) {
+        const result = await registry.sendDurableDeliveryBatchToProvider(f.ws.workspaceId, f.nodeId, f.provider,
+          [{ frame: originalFrame, ...(recorded ? { route: 'recorded' as const } : {}) }]);
+        expect(result).toMatchObject({ sent: [second.delivery.id], delivered: [], interrupted: false });
+      }
+      expect(f.socket.ofType('deliver').slice(before).map(frame => frame.delivery_id))
+        .toEqual([first.delivery.id, third.delivery.id, second.delivery.id, second.delivery.id]);
+    } finally {
+      release.resolve();
+      await Promise.allSettled([replay].filter(work => work !== undefined));
+      restoreOwner?.(); await f.stack.close();
     }
   });
 });

@@ -36,12 +36,12 @@ export function sendDurableDeliveryBatch(
           ? eq(deliveries.routeNodeId, nodeId)
           : and(eq(agents.locationType, 'via_node'), eq(agents.locationNodeId, nodeId)),
         sql`COALESCE(${agents.providerName}, 'default') = ${providerName}`,
-        sql`(${deliveries.expiresAt} IS NULL OR ${deliveries.expiresAt} > ${Math.floor(Date.now() / 1000)})`,
       );
+      const unexpired = sql`(${deliveries.expiresAt} IS NULL OR ${deliveries.expiresAt} > ${Math.floor(Date.now() / 1000)})`;
       const [current] = await db.select({ id: deliveries.id }).from(deliveries)
         .innerJoin(agents, and(eq(agents.id, deliveries.agentId), eq(agents.workspaceId, deliveries.workspaceId)))
-        .where(and(ownership,
-          inArray(deliveries.status, ['queued', 'delivered', 'acked']),
+        .where(and(ownership, unexpired,
+          inArray(deliveries.status, item.replay ? ['queued', 'delivered'] : ['queued', 'delivered', 'acked']),
           or(gt(deliveries.seq, agents.deliveryAckSeq), eq(deliveries.status, 'acked')),
         )).limit(1);
       if (!current) {
@@ -50,11 +50,17 @@ export function sendDurableDeliveryBatch(
         // Missing/changed identity, status, route or expiry still interrupts.
         // Explicit live recorded-route retries keep their existing behavior;
         // already-acked resends remain accepted by the current predicate above.
-        const [covered] = item.route === 'recorded' ? [] : await db.select({ id: deliveries.id }).from(deliveries)
+        const skippable = or(
+          // An exact ACK is already terminal even when its TTL has elapsed.
+          // Only replay skips it; explicit live resends remain supported.
+          item.replay ? eq(deliveries.status, 'acked') : undefined,
+          item.route === 'recorded' ? undefined : and(unexpired,
+            inArray(deliveries.status, ['queued', 'delivered']),
+            lte(deliveries.seq, agents.deliveryAckSeq)),
+        );
+        const [covered] = !skippable ? [] : await db.select({ id: deliveries.id }).from(deliveries)
           .innerJoin(agents, and(eq(agents.id, deliveries.agentId), eq(agents.workspaceId, deliveries.workspaceId)))
-          .where(and(ownership, inArray(deliveries.status, ['queued', 'delivered']),
-            lte(deliveries.seq, agents.deliveryAckSeq),
-          )).limit(1);
+          .where(and(ownership, skippable)).limit(1);
         if (covered) continue;
         interrupted = true; break;
       }

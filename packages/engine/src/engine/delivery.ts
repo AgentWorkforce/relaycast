@@ -738,6 +738,31 @@ async function advanceCumulativeCursor(
   ], { requireAtomic: true });
 }
 
+type CumulativeAckResult = {
+  agent_id: string; agent_name: string; up_to_seq: number; acked: number;
+  acked_delivery_ids: string[]; replied_delivery_ids: string[];
+};
+
+/** A later database unit failed after earlier ACK/reply transitions committed.
+ * Private storage keeps arbitrary database failure objects out of serialization.
+ * The node caller reports committed transitions best-effort, then preserves the
+ * original failure response. This is not a durable notification outbox.
+ */
+export class CumulativeAckCommittedError extends Error {
+  readonly #committed: CumulativeAckResult;
+  readonly #failure: unknown;
+  constructor(committed: CumulativeAckResult, failure: unknown) {
+    super('Cumulative acknowledgement did not complete after partial settlement');
+    this.name = 'CumulativeAckCommittedError';
+    this.#committed = { ...committed,
+      acked_delivery_ids: [...committed.acked_delivery_ids],
+      replied_delivery_ids: [...committed.replied_delivery_ids] };
+    this.#failure = failure;
+  }
+  get committed(): CumulativeAckResult { return this.#committed; }
+  get originalFailure(): unknown { return this.#failure; }
+}
+
 export async function ackDeliveriesUpToSeq(
   db: Db,
   workspaceId: string,
@@ -829,21 +854,28 @@ async function ackDeliveriesUpToSeqOwned(
   }
   const ackedDeliveryIds: string[] = [];
   const repliedDeliveryIds: string[] = [];
-  for (let offset = 0; offset < pending.length; offset += DELIVERY_EXPIRY_BATCH_SIZE) {
-    const chunk = pending.slice(offset, offset + DELIVERY_EXPIRY_BATCH_SIZE);
-    const { rows: updated, repliedIds } = await ackRows(db, workspaceId, agent.id, chunk, scope);
-    for (const row of updated) ackedDeliveryIds.push(row.id);
-    repliedDeliveryIds.push(...repliedIds);
-  }
-  if (cursorTarget > agent.deliveryAckSeq) await advanceCumulativeCursor(db, workspaceId, agent.id, cursorTarget, scope);
-  return {
-    agent_id: agent.id,
-    agent_name: agent.name,
-    up_to_seq: upToSeq,
+  const committed = (): CumulativeAckResult => ({
+    agent_id: agent.id, agent_name: agent.name, up_to_seq: upToSeq,
     acked: ackedDeliveryIds.length,
-    acked_delivery_ids: ackedDeliveryIds,
-    replied_delivery_ids: repliedDeliveryIds,
-  };
+    acked_delivery_ids: ackedDeliveryIds, replied_delivery_ids: repliedDeliveryIds,
+  });
+  try {
+    for (let offset = 0; offset < pending.length; offset += DELIVERY_EXPIRY_BATCH_SIZE) {
+      const chunk = pending.slice(offset, offset + DELIVERY_EXPIRY_BATCH_SIZE);
+      const { rows: updated, repliedIds } = await ackRows(db, workspaceId, agent.id, chunk, scope);
+      for (const row of updated) ackedDeliveryIds.push(row.id);
+      repliedDeliveryIds.push(...repliedIds);
+    }
+    if (cursorTarget > agent.deliveryAckSeq) await advanceCumulativeCursor(db, workspaceId, agent.id, cursorTarget, scope);
+  } catch (failure) {
+    // A failing later page or cursor transaction cannot erase earlier
+    // committed transition evidence. Never report a rolled-back page.
+    if (ackedDeliveryIds.length > 0 || repliedDeliveryIds.length > 0) {
+      throw new CumulativeAckCommittedError(committed(), failure);
+    }
+    throw failure;
+  }
+  return committed();
 }
 
 /**
@@ -2082,7 +2114,7 @@ async function replayPendingToNode(
           agent: row.recipientAgentName, msg_id: row.delivery.messageId,
           seq: row.delivery.seq, mode: wireMode(row.delivery.mode),
           payload: buildDeliverPayload(eventType, eventData),
-        }), projection: { replyRequired: row.replyRequired } });
+        }), projection: { replyRequired: row.replyRequired }, replay: true });
       }
       const transitioned = await registry.sendDurableDeliveryBatchToProvider?.(
         workspaceId, nodeId, recipient.providerName, frames,

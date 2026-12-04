@@ -34,7 +34,7 @@ import { sendDm } from '../engine/dm.js';
 import { createGroupDm, postGroupMessage } from '../engine/groupDm.js';
 import { postReply } from '../engine/thread.js';
 import { markRead } from '../engine/receipt.js';
-import { acceptDeliveries, ackDelivery, ackDeliveriesUpToSeq, DELIVERY_EXPIRY_BATCH_SIZE, markDeliveriesDelivered } from '../engine/delivery.js';
+import { acceptDeliveries, ackDelivery, ackDeliveriesUpToSeq, CumulativeAckCommittedError, DELIVERY_EXPIRY_BATCH_SIZE, markDeliveriesDelivered } from '../engine/delivery.js';
 import { rotateAgentIdentity } from '../engine/agentIdentity.js';
 import {
   applyStatusEventEffect,
@@ -244,9 +244,19 @@ describe('atomic write paths', () => {
         skip: DELIVERY_EXPIRY_BATCH_SIZE,
         times: 1,
       });
-      await expect(ackDeliveriesUpToSeq(
+      const failure = await ackDeliveriesUpToSeq(
         db, ws.workspaceId, 'node_ack_chunk', 'default', 'bob', upToSeq,
-      )).rejects.toThrow('injected chunk cursor failure');
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(CumulativeAckCommittedError);
+      if (!(failure instanceof CumulativeAckCommittedError)) throw new Error('missing committed ACK evidence');
+      expect(failure.originalFailure).toMatchObject({ message: 'injected chunk cursor failure' });
+      expect(failure.committed.acked_delivery_ids).toHaveLength(DELIVERY_EXPIRY_BATCH_SIZE);
+      expect(new Set(failure.committed.acked_delivery_ids)).toEqual(new Set(
+        [...bobRows].sort((a, b) => a.seq - b.seq).slice(0, DELIVERY_EXPIRY_BATCH_SIZE).map(row => row.id),
+      ));
+      expect(failure.message).toBe('Cumulative acknowledgement did not complete after partial settlement');
+      expect(JSON.stringify(failure)).not.toContain('injected chunk cursor failure');
+      expect(JSON.stringify(failure)).not.toContain(bobRows[0]!.id);
       restore();
 
       const mid = await db.select().from(deliveries).where(eq(deliveries.agentId, bob.agentId));
@@ -295,9 +305,19 @@ describe('atomic write paths', () => {
         skip: DELIVERY_EXPIRY_BATCH_SIZE,
         times: 1,
       });
-      await expect(ackDeliveriesUpToSeq(
+      const failure = await ackDeliveriesUpToSeq(
         db, ws.workspaceId, 'node_ack_dm_chunk', 'default', 'bob', upToSeq,
-      )).rejects.toThrow('injected dm chunk cursor failure');
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(CumulativeAckCommittedError);
+      if (!(failure instanceof CumulativeAckCommittedError)) throw new Error('missing committed ACK evidence');
+      expect(failure.originalFailure).toMatchObject({ message: 'injected dm chunk cursor failure' });
+      expect(failure.committed.acked_delivery_ids).toHaveLength(DELIVERY_EXPIRY_BATCH_SIZE);
+      expect(new Set(failure.committed.acked_delivery_ids)).toEqual(new Set(
+        [...bobRows].sort((a, b) => a.seq - b.seq).slice(0, DELIVERY_EXPIRY_BATCH_SIZE).map(row => row.id),
+      ));
+      expect(failure.message).toBe('Cumulative acknowledgement did not complete after partial settlement');
+      expect(JSON.stringify(failure)).not.toContain('injected dm chunk cursor failure');
+      expect(JSON.stringify(failure)).not.toContain(bobRows[0]!.id);
       restore();
 
       const [paused] = await db.select().from(dmParticipants).where(eq(dmParticipants.agentId, bob.agentId));

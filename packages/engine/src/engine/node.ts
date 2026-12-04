@@ -83,7 +83,7 @@ import {
 } from './action.js';
 import { emitInvocationCompletionEffects, emitAgentExitedEffects, emitNodeStatusEffects, fleetInvocationId } from './invocationCompletion.js';
 import type { InvocationCompletionDeps, NodeOfflineReason } from './invocationCompletion.js';
-import { acceptDeliveries, ackDeliveriesUpToSeq, ackNodeDelivery, deliverPendingToNode, type DeliveryReplayDeps } from './delivery.js';
+import { acceptDeliveries, ackDeliveriesUpToSeq, ackNodeDelivery, CumulativeAckCommittedError, deliverPendingToNode, type DeliveryReplayDeps } from './delivery.js';
 import { notifySenderDeliveryReceipts } from './deliveryReceipts.js';
 import { issueCredential } from '../auth/credentials.js';
 import * as sqlx from '../db/sqlx.js';
@@ -4571,8 +4571,8 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
         if (subject?.error !== undefined) throw subject.error;
         // A named row is consumed on its own (`up_to_seq` ignored, cursor
         // untouched); only a bare `up_to_seq` moves the cumulative cursor.
-        const acked = message.delivery_id !== undefined
-          ? await ackNodeDelivery(
+        const result = await Promise.resolve(message.delivery_id !== undefined
+          ? ackNodeDelivery(
             args.db,
             args.workspaceId,
             args.nodeId,
@@ -4580,7 +4580,7 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
             message.agent,
             message.delivery_id,
           )
-          : subject?.id ? await ackDeliveriesUpToSeq(
+          : subject?.id ? ackDeliveriesUpToSeq(
             args.db,
             args.workspaceId,
             args.nodeId,
@@ -4593,7 +4593,11 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
               && args.registry.providerConnectionId?.(args.workspaceId, args.nodeId, frameProviderName) === args.connectionId
               : undefined,
             subject.id,
-          ) : null;
+          ) : null).catch((failure: unknown) => {
+            if (!(failure instanceof CumulativeAckCommittedError)) throw failure;
+            return failure;
+          });
+        const acked = result instanceof CumulativeAckCommittedError ? result.committed : result;
         // The senders of every row this cumulative ack settled learn of it in
         // one batch read. Best-effort: the ack itself has committed.
         if (acked && acked.acked_delivery_ids.length > 0 && args.completionDeps) {
@@ -4612,6 +4616,9 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
         }
         // A reply sent while a row was still queued lands after its `acked`.
         await notifyNodeRepliesApplied(args, acked?.replied_delivery_ids);
+        // Notification remains best-effort; the database failure is still
+        // returned through the existing error frame/log path, not success.
+        if (result instanceof CumulativeAckCommittedError) throw result.originalFailure;
         return;
       }
     }

@@ -154,6 +154,8 @@ export interface DurableDeliveryFrame {
   projection?: { replyRequired?: boolean | null };
   /** Live fanout may use the exact route_node_id recorded on this durable row. */
   route?: 'recorded';
+  /** Replay skips exact rows already ACKed after hydration; live resends do not. */
+  replay?: true;
 }
 
 export interface DurableDeliveryBatchResult {
