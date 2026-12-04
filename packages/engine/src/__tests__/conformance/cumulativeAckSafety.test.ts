@@ -503,7 +503,7 @@ describe('cumulative ACK durable safety', () => {
       restoreOwner?.(); await f.stack.close();
     }
   });
-  it.each(['queued', 'delivered'] as const)('continues actual replay past an exact %s row that expires while an earlier socket write is held', async status => {
+  it.each(['queued', 'delivered', 'swept-queued', 'swept-delivered'] as const)('continues actual replay past an exact %s row that expires while an earlier socket write is held', async status => {
     const f = await fixture();
     const entered = latch(); const release = latch();
     let replay: Promise<number> | undefined;
@@ -515,7 +515,13 @@ describe('cumulative ACK durable safety', () => {
       await f.stack.settle();
       expect(f.socket.ofType('deliver')).toHaveLength(3);
       // Explicit active-row fixture state, before real replay hydration.
-      await f.db.update(deliveries).set({ status }).where(eq(deliveries.id, middle.delivery.id));
+      const originalStatus = status.endsWith('queued') ? 'queued' : 'delivered';
+      const swept = status.startsWith('swept-');
+      await f.db.update(deliveries).set({ status: originalStatus }).where(eq(deliveries.id, middle.delivery.id));
+      // Only the middle row is eligible for the actual expiry sweep.
+      for (const id of [first.delivery.id, last.delivery.id]) {
+        await f.db.update(deliveries).set({ expiresAt: null }).where(eq(deliveries.id, id));
+      }
       const baseline = f.socket.ofType('deliver').length;
       const registry = f.stack.runtime.realtime;
       const actualWrite = registry.sendToProvider.bind(registry);
@@ -535,8 +541,14 @@ describe('cumulative ACK durable safety', () => {
         expect(f.socket.ofType('deliver').slice(baseline).map(frame => frame.delivery_id)).toEqual([first.delivery.id]);
       }, { timeout: 2000 });
       await f.db.update(deliveries).set({ expiresAt: new Date(0) }).where(eq(deliveries.id, middle.delivery.id));
+      if (swept) {
+        const sweep = await delivery.expireDueDeliveryBatch(f.db, f.ws.workspaceId);
+        expect(sweep.expiredCount).toBe(1);
+        expect(sweep.notices.map(notice => notice.delivery_id)).toEqual([middle.delivery.id]);
+      }
       const expired = await f.row(middle.delivery.id);
-      expect(expired.status).toBe(status);
+      expect(expired.status).toBe(swept ? 'dead_lettered' : originalStatus);
+      if (swept) expect(expired).toMatchObject({ error: 'delivery TTL expired', retryable: false });
       release.resolve();
       expect(await replay).toBe(2);
       expect(f.socket.ofType('deliver').slice(baseline).map(frame => frame.delivery_id)).toEqual([first.delivery.id, last.delivery.id]);

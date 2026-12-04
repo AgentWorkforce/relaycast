@@ -107,7 +107,7 @@ describe('mainline replay scope and handoff guards', () => {
     expect(f.frames.map(frame => frame.seq)).toEqual([1, 4]);
   });
 
-  it.each(['provider', 'location', 'status', 'message'] as const)('does not treat an expired covered row with changed %s as skippable replay work', async change => {
+  it.each(['provider', 'location', 'status', 'message', 'unexpired-dead-lettered', 'unknown-expiry-dead-lettered'] as const)('does not treat an expired covered row with changed %s as skippable replay work', async change => {
     const f = fixture(0, 4);
     f.send.mockImplementation(async (_ws, _node, _provider, frame) => {
       f.frames.push(frame);
@@ -117,6 +117,8 @@ describe('mainline replay scope and handoff guards', () => {
         if (change === 'provider') f.sqlite.exec("UPDATE agents SET provider_name = 'replacement' WHERE id = 'agent'");
         else if (change === 'location') f.sqlite.exec("UPDATE agents SET location_type = 'self_connected' WHERE id = 'agent'");
         else if (change === 'status') f.sqlite.exec("UPDATE deliveries SET status = 'failed' WHERE seq = 2");
+        else if (change === 'unexpired-dead-lettered') f.sqlite.exec("UPDATE deliveries SET status = 'dead_lettered', expires_at = 253402300799 WHERE seq = 2");
+        else if (change === 'unknown-expiry-dead-lettered') f.sqlite.exec("UPDATE deliveries SET status = 'dead_lettered', expires_at = NULL WHERE seq = 2");
         else f.sqlite.exec(`
           INSERT INTO messages(id,workspace_id,channel_id,agent_id,body)
             VALUES ('9999999999','ws','channel','agent','replacement body');

@@ -1,8 +1,9 @@
 ---- MODULE LiveGap ----
-\* Implicit machine behind the broker's monotonic deliver gate.
+\* Conditional strict consecutive-sequence receiver model.
 \*
-\* Contract the engine is written against (routes/deliveryRouting.ts, the
-\* sweep comments in __tests__/conformance/delivery.test.ts): a ws.node.v1
+\* Consecutive acceptance is the documented opt-in cursor-v1 broker contract;
+\* deployed broker behavior is unverified and current direct SDKs do not opt in.
+\* Under this conditional receiver model, a ws.node.v1
 \* deliver frame is injected only when its seq is received_up_to_seq + 1.
 \* Anything else is a Gap and is not injected. markDeliveriesDelivered still
 \* runs after socket.send returns true, and fetchQueuedWsBacklogEvents only

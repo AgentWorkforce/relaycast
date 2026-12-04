@@ -1034,6 +1034,29 @@ describe('AgentClient WebSocket integration', () => {
     expect(sentFrames(ws, 'delivery.ack')).toEqual([]);
   });
 
+  it.each(['after-handlers', 'on-receipt'] as const)('dispatches a live suffix across an omitted sequence and ACKs exact IDs in %s mode', async ackMode => {
+    const agent = createAgent({ ws: { ackMode } });
+    const handler = vi.fn();
+    agent.on.dmReceived(handler);
+    agent.connect();
+    try {
+      const ws = await nextSocket();
+      await openRegistered(ws, ['delivery.ack.delivery_id']);
+      // The transport contains no expiry/tombstone frame for sequence2.
+      // Exercise the current real client intake/handler/ACK path, not LiveGap.
+      ws.simulateMessage(deliverFrame(1));
+      ws.simulateMessage(deliverFrame(3));
+      await settleDeliveries();
+      expect(handler.mock.calls.map(([event]) => event.message.id)).toEqual(['m_1', 'm_3']);
+      expect(sentFrames(ws, 'delivery.ack')).toEqual([
+        ack('worker', { delivery_id: 'del_1' }),
+        ack('worker', { delivery_id: 'del_3' }),
+      ]);
+    } finally {
+      await agent.disconnect();
+    }
+  });
+
   it('acks interleaved sequences by delivery ID for the correct recipient', async () => {
     const agent = createAgent();
     agent.on.dmReceived(() => {});

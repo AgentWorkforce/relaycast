@@ -48,7 +48,8 @@ export function sendDurableDeliveryBatch(
         )).limit(1);
       if (!current) {
         // Replay hydration may precede an ACK or TTL expiry. Skip those exact,
-        // still-owned rows and continue the suffix without writing/marking them.
+        // still-owned rows (including a completed TTL sweep) and continue the
+        // suffix without writing/marking them.
         // Missing/changed identity or route and unsupported statuses interrupt.
         // The existing covered-active rule still requires an unexpired row.
         // Explicit live recorded-route retries keep their existing behavior;
@@ -57,7 +58,7 @@ export function sendDurableDeliveryBatch(
           // An exact ACK is already terminal even when its TTL has elapsed.
           // Only replay skips it; explicit live resends remain supported.
           item.replay ? eq(deliveries.status, 'acked') : undefined,
-          item.replay ? and(expired, inArray(deliveries.status, ['queued', 'delivered'])) : undefined,
+          item.replay ? and(expired, inArray(deliveries.status, ['queued', 'delivered', 'dead_lettered'])) : undefined,
           item.route === 'recorded' ? undefined : and(unexpired,
             inArray(deliveries.status, ['queued', 'delivered']),
             lte(deliveries.seq, agents.deliveryAckSeq)),
