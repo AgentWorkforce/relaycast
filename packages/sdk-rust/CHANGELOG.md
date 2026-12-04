@@ -12,6 +12,10 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 - Support the purpose-specific `credential-intake:read` observer scope. This adds a public enum case; downstream exhaustive switches must handle it or include an appropriate fallback.
 
+### Fixed
+
+- A node WebSocket client sends `delivery.ack { delivery_id }` after the `node.register` reply lists `delivery.ack.delivery_id`. Older engines, and frames with no `delivery_id`, still get `delivery.ack { up_to_seq }`.
+
 ## [12.1.0] - 2026-11-09
 
 ### Added

@@ -8,6 +8,8 @@ import type {
   EngineEvent,
   UpgradeArgs,
   NodeUpgradeArgs,
+  DurableDeliveryFrame,
+  DurableDeliveryBatchResult,
 } from '../../ports/realtime.js';
 import type { PresenceTracker } from '../../ports/presence.js';
 import type { ObserverToken } from '../../ports/auth.js';
@@ -24,6 +26,7 @@ import {
 import { handleNodeControlMessage, handleProviderDisconnect, IMPLICIT_DIRECT_NODE_ID_PREFIX, markNodeOffline } from '../../engine/node.js';
 import { agentLivenessRefresh, RELEASED_AGENT_STATUS } from '../../engine/agent.js';
 import { serializeNodeOp } from '../../engine/nodeLock.js';
+import { sendDurableDeliveryBatch } from '../../engine/deliverySocket.js';
 import { DEFAULT_PROVIDER_NAME } from '../../engine/nodeProvider.js';
 import { providerAttachDecision } from '../../engine/placement.js';
 import { drainNodeInvocations } from '../../engine/action.js';
@@ -320,6 +323,21 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     projection?: { replyRequired?: boolean | null },
   ): Promise<boolean> {
     return this.sendToProviderUnchecked(workspaceId, nodeId, providerName, message, projection);
+  }
+
+  sendDurableDeliveryBatchToProvider(
+    workspaceId: string,
+    nodeId: string,
+    providerName: string,
+    frames: readonly DurableDeliveryFrame[],
+  ): Promise<DurableDeliveryBatchResult> {
+    let owner: string | undefined;
+    return sendDurableDeliveryBatch(this.db, workspaceId, nodeId, providerName, frames, async ({ frame, projection }) => {
+      const current = this.providerConnectionId(workspaceId, nodeId, providerName);
+      if (!current || (owner !== undefined && owner !== current)) return false;
+      owner = current;
+      return this.sendToProviderUnchecked(workspaceId, nodeId, providerName, frame, projection);
+    });
   }
 
   async sendAuthorizedActionToProvider(

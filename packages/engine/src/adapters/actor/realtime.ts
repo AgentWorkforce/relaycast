@@ -20,6 +20,8 @@
  */
 import type {
   ActionProviderAuthorization,
+  DurableDeliveryFrame,
+  DurableDeliveryBatchResult,
   ConnectionRegistry,
   EngineEvent,
   NodeConnectionRegistry,
@@ -213,6 +215,19 @@ export class ActorRealtime implements RealtimeBus, ConnectionRegistry, NodeConne
     const sent = await this.inner.sendToProvider(workspaceId, nodeId, providerName, message, projection);
     this.syncRows(bound === undefined ? [] : [bound]);
     return sent;
+  }
+
+  async sendDurableDeliveryBatchToProvider(workspaceId: string, nodeId: string, providerName: string, frames: readonly DurableDeliveryFrame[]): Promise<DurableDeliveryBatchResult> {
+    const before = this.nodeConnectionIds(workspaceId, nodeId);
+    try {
+      return await this.inner.sendDurableDeliveryBatchToProvider(workspaceId, nodeId, providerName, frames);
+    } finally {
+      this.syncRows(before);
+    }
+  }
+
+  providerConnectionId(workspaceId: string, nodeId: string, providerName: string): string | undefined {
+    return this.inner.providerConnectionId(workspaceId, nodeId, providerName);
   }
 
   async sendAuthorizedActionToProvider(

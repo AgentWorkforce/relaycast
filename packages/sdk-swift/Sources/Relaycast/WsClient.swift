@@ -154,6 +154,7 @@ public final class WsClient: @unchecked Sendable {
     private let encoder = makeRelaycastEncoder()
     private let lock = NSLock()
 
+    private var deliveryAckState = NodeDeliveryAckState()
     private var socket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
@@ -205,6 +206,7 @@ public final class WsClient: @unchecked Sendable {
         closed = true
         socketToCancel = socket
         socket = nil
+        deliveryAckState.reset(socket: nil)
         receiveTask?.cancel()
         receiveTask = nil
         pingTask?.cancel()
@@ -261,6 +263,7 @@ public final class WsClient: @unchecked Sendable {
         let task = session.webSocketTask(with: url)
         lock.withLock {
             socket = task
+            deliveryAckState.reset(socket: ObjectIdentifier(task))
         }
         task.resume()
         reconnectAttempt = 0
@@ -281,9 +284,9 @@ public final class WsClient: @unchecked Sendable {
             while !Task.isCancelled {
                 do {
                     let message = try await task.receive()
-                    self?.handle(message)
+                    self?.handle(message, from: task)
                 } catch {
-                    self?.handleSocketFailure(error)
+                    self?.handleSocketFailure(error, from: task)
                     break
                 }
             }
@@ -300,7 +303,8 @@ public final class WsClient: @unchecked Sendable {
         }
     }
 
-    private func handle(_ message: URLSessionWebSocketTask.Message) {
+    private func handle(_ message: URLSessionWebSocketTask.Message, from task: URLSessionWebSocketTask) {
+        guard lock.withLock({ socket === task && !closed }) else { return }
         let data: Data?
         switch message {
         case .data(let value):
@@ -312,9 +316,13 @@ public final class WsClient: @unchecked Sendable {
         }
 
         guard let data else { return }
+        if let registration = lock.withLock({ options.nodeRegistration }),
+           let enabled = deliveryAckById(fromRegisterReply: data, registerId: "register-\(registration.nodeId)") {
+            lock.withLock { deliveryAckState.registerReply(enabled: enabled, from: ObjectIdentifier(task)) }
+        }
         do {
             if let deliver = try? decoder.decode(NodeDeliverFrame.self, from: data), deliver.type == "deliver" {
-                sendNodeDeliveryAck(deliver)
+                sendNodeDeliveryAck(deliver, through: task)
                 emit(Self.event(from: deliver))
                 return
             }
@@ -335,16 +343,17 @@ public final class WsClient: @unchecked Sendable {
         }
     }
 
-    private func handleSocketFailure(_ error: Error) {
-        let shouldReconnect = lock.withLock { !closed }
-        guard shouldReconnect else { return }
-
-        lock.withLock {
+    private func handleSocketFailure(_ error: Error, from task: URLSessionWebSocketTask) {
+        let shouldReconnect = lock.withLock { () -> Bool in
+            guard !closed, socket === task else { return false }
             socket = nil
+            deliveryAckState.reset(socket: nil)
             receiveTask = nil
             pingTask?.cancel()
             pingTask = nil
+            return true
         }
+        guard shouldReconnect else { return }
 
         emitLifecycle(.close)
         scheduleReconnect(error: error)
@@ -426,14 +435,19 @@ public final class WsClient: @unchecked Sendable {
         send(json: frame)
     }
 
-    private func sendNodeDeliveryAck(_ deliver: NodeDeliverFrame) {
-        let frame: [String: JSONValue] = [
-            "v": 1,
-            "type": "delivery.ack",
-            "agent": .string(deliver.agent),
-            "up_to_seq": .int(deliver.seq)
-        ]
-        send(json: frame)
+    private func sendNodeDeliveryAck(_ deliver: NodeDeliverFrame, through task: URLSessionWebSocketTask) {
+        guard let byId = lock.withLock({ deliveryAckState.ackByDeliveryId(for: ObjectIdentifier(task)) }) else { return }
+        do {
+            let data = try encoder.encode(nodeDeliveryAckFrame(agent: deliver.agent, seq: deliver.seq, deliveryId: deliver.deliveryId, ackByDeliveryId: byId))
+            guard let raw = String(data: data, encoding: .utf8) else { return }
+            // A reconnect after selecting the mode must never redirect this old
+            // delivery's acknowledgement through the new connection.
+            task.send(.string(raw)) { [weak self] error in
+                if let error { self?.emitLifecycle(.error(error.localizedDescription)) }
+            }
+        } catch {
+            emitLifecycle(.error(error.localizedDescription))
+        }
     }
 
     private func send(command: ClientWsCommand) {
@@ -544,6 +558,58 @@ public final class WsClient: @unchecked Sendable {
             callback(event)
         }
     }
+}
+
+/// Protected by WsClient's lock. Object identity follows the receive task, not
+/// a registration ID that can be reused by a replacement connection.
+struct NodeDeliveryAckState {
+    private var socket: ObjectIdentifier?
+    private var byId = false
+
+    mutating func reset(socket: ObjectIdentifier?) {
+        self.socket = socket
+        byId = false
+    }
+
+    mutating func registerReply(enabled: Bool, from source: ObjectIdentifier) {
+        guard socket == source else { return }
+        byId = enabled
+    }
+
+    func ackByDeliveryId(for source: ObjectIdentifier) -> Bool? {
+        socket == source ? byId : nil
+    }
+}
+
+/// `delivery.ack` for one `deliver` frame. Names `delivery_id` when this connection's
+/// `node.register` reply listed `delivery.ack.delivery_id`; otherwise the cumulative
+/// `up_to_seq` an older engine requires.
+func nodeDeliveryAckFrame(agent: String, seq: Int, deliveryId: String, ackByDeliveryId: Bool) -> [String: JSONValue] {
+    if ackByDeliveryId && !deliveryId.isEmpty {
+        return [
+            "v": .int(1),
+            "type": .string("delivery.ack"),
+            "agent": .string(agent),
+            "delivery_id": .string(deliveryId)
+        ]
+    }
+    return [
+        "v": .int(1),
+        "type": .string("delivery.ack"),
+        "agent": .string(agent),
+        "up_to_seq": .int(seq)
+    ]
+}
+
+/// `Some` when `data` is this connection's `node.register` reply. The bool is
+/// whether that reply lists `delivery.ack.delivery_id`.
+func deliveryAckById(fromRegisterReply data: Data, registerId: String) -> Bool? {
+    guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          object["type"] as? String == "reply",
+          object["id"] as? String == registerId,
+          (object["ok"] as? Bool) == true else { return nil }
+    let capabilities = (object["data"] as? [String: Any])?["capabilities"] as? [Any] ?? []
+    return capabilities.contains { ($0 as? String) == "delivery.ack.delivery_id" }
 }
 
 private struct NodeDeliverFrame: Codable {

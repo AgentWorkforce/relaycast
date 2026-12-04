@@ -40,6 +40,8 @@ export type {
   NodeConnectionRegistry,
   UpgradeArgs,
   NodeUpgradeArgs,
+  DurableDeliveryFrame,
+  DurableDeliveryBatchResult,
 } from './realtime.js';
 export { isProviderAgentDeliveryReady } from './realtime.js';
 export type { PresenceTracker } from './presence.js';

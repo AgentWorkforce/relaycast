@@ -34,7 +34,7 @@ import { sendDm } from '../engine/dm.js';
 import { createGroupDm, postGroupMessage } from '../engine/groupDm.js';
 import { postReply } from '../engine/thread.js';
 import { markRead } from '../engine/receipt.js';
-import { acceptDeliveries, ackDelivery, ackDeliveriesUpToSeq, DELIVERY_EXPIRY_BATCH_SIZE, markDeliveriesDelivered } from '../engine/delivery.js';
+import { acceptDeliveries, ackDelivery, ackDeliveriesUpToSeq, CumulativeAckCommittedError, DELIVERY_EXPIRY_BATCH_SIZE, markDeliveriesDelivered } from '../engine/delivery.js';
 import { rotateAgentIdentity } from '../engine/agentIdentity.js';
 import {
   applyStatusEventEffect,
@@ -236,20 +236,32 @@ describe('atomic write paths', () => {
       }
       const bobRows = await db.select().from(deliveries).where(eq(deliveries.agentId, bob.agentId));
       expect(bobRows).toHaveLength(count);
+      // A bare up_to_seq consumes only rows the socket write already recorded.
+      await db.update(deliveries).set({ status: 'delivered' }).where(eq(deliveries.agentId, bob.agentId));
       const upToSeq = Math.max(...bobRows.map((row) => row.seq));
 
       const restore = injectUpdateFailure(db, dmParticipants, 'injected chunk cursor failure', {
         skip: DELIVERY_EXPIRY_BATCH_SIZE,
         times: 1,
       });
-      await expect(ackDeliveriesUpToSeq(
+      const failure = await ackDeliveriesUpToSeq(
         db, ws.workspaceId, 'node_ack_chunk', 'default', 'bob', upToSeq,
-      )).rejects.toThrow('injected chunk cursor failure');
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(CumulativeAckCommittedError);
+      if (!(failure instanceof CumulativeAckCommittedError)) throw new Error('missing committed ACK evidence');
+      expect(failure.originalFailure).toMatchObject({ message: 'injected chunk cursor failure' });
+      expect(failure.committed.acked_delivery_ids).toHaveLength(DELIVERY_EXPIRY_BATCH_SIZE);
+      expect(new Set(failure.committed.acked_delivery_ids)).toEqual(new Set(
+        [...bobRows].sort((a, b) => a.seq - b.seq).slice(0, DELIVERY_EXPIRY_BATCH_SIZE).map(row => row.id),
+      ));
+      expect(failure.message).toBe('Cumulative acknowledgement did not complete after partial settlement');
+      expect(JSON.stringify(failure)).not.toContain('injected chunk cursor failure');
+      expect(JSON.stringify(failure)).not.toContain(bobRows[0]!.id);
       restore();
 
       const mid = await db.select().from(deliveries).where(eq(deliveries.agentId, bob.agentId));
       expect(mid.filter((row) => row.status === 'acked')).toHaveLength(DELIVERY_EXPIRY_BATCH_SIZE);
-      expect(mid.filter((row) => row.status === 'queued')).toHaveLength(1);
+      expect(mid.filter((row) => row.status === 'delivered')).toHaveLength(1);
       const [paused] = await db.select({ seq: agents.deliveryAckSeq }).from(agents).where(eq(agents.id, bob.agentId));
       expect(paused.seq).toBe(0);
 
@@ -284,6 +296,7 @@ describe('atomic write paths', () => {
       const bobRows = (await db.select().from(deliveries).where(eq(deliveries.agentId, bob.agentId)))
         .sort((a, b) => a.seq - b.seq);
       expect(bobRows).toHaveLength(count);
+      await db.update(deliveries).set({ status: 'delivered' }).where(eq(deliveries.agentId, bob.agentId));
       const upToSeq = bobRows[count - 1].seq;
       const endOfChunkOne = bobRows[DELIVERY_EXPIRY_BATCH_SIZE - 1].messageId;
       const endOfBacklog = bobRows[count - 1].messageId;
@@ -292,9 +305,19 @@ describe('atomic write paths', () => {
         skip: DELIVERY_EXPIRY_BATCH_SIZE,
         times: 1,
       });
-      await expect(ackDeliveriesUpToSeq(
+      const failure = await ackDeliveriesUpToSeq(
         db, ws.workspaceId, 'node_ack_dm_chunk', 'default', 'bob', upToSeq,
-      )).rejects.toThrow('injected dm chunk cursor failure');
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(CumulativeAckCommittedError);
+      if (!(failure instanceof CumulativeAckCommittedError)) throw new Error('missing committed ACK evidence');
+      expect(failure.originalFailure).toMatchObject({ message: 'injected dm chunk cursor failure' });
+      expect(failure.committed.acked_delivery_ids).toHaveLength(DELIVERY_EXPIRY_BATCH_SIZE);
+      expect(new Set(failure.committed.acked_delivery_ids)).toEqual(new Set(
+        [...bobRows].sort((a, b) => a.seq - b.seq).slice(0, DELIVERY_EXPIRY_BATCH_SIZE).map(row => row.id),
+      ));
+      expect(failure.message).toBe('Cumulative acknowledgement did not complete after partial settlement');
+      expect(JSON.stringify(failure)).not.toContain('injected dm chunk cursor failure');
+      expect(JSON.stringify(failure)).not.toContain(bobRows[0]!.id);
       restore();
 
       const [paused] = await db.select().from(dmParticipants).where(eq(dmParticipants.agentId, bob.agentId));

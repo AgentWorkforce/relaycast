@@ -101,9 +101,14 @@ info:
     `delivery.ack.delivery_id` is the named acknowledgement:
     `delivery.ack { agent, delivery_id }` consumes exactly that one delivery and
     leaves the agent's `delivery_ack_seq` cursor untouched, so lower
-    unacknowledged rows are still replayed, whereas the cumulative
-    `delivery.ack { agent, up_to_seq }` settles every lower unsettled row. Older
-    engines accept only `up_to_seq` and reject the named frame. The TypeScript SDK
+    unacknowledged rows are still replayed. The cumulative
+    `delivery.ack { agent, up_to_seq }` from the current registered socket settles
+    delivered rows up to the first queued or unknown predecessor. A failed row
+    stays failed and pins the replay cursor, without preventing individual higher
+    delivered rows from being acknowledged. Already acked, dead-lettered and pruned
+    positions can be crossed only below the durable allocation high-water. Future
+    unallocated positions never advance the cursor. This can include deliveries on an earlier socket.
+    Older engines accept only `up_to_seq` and reject the named frame. The TypeScript SDK
     requires `delivery.ack.delivery_id` on each node registration when automatic
     acknowledgements are enabled in either mode (engine support began in 12.10.0).
 

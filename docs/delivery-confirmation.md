@@ -177,7 +177,32 @@ can arrive first on its replacement. A cumulative ack through 2 can consume
 both rows. A named ack for 2 settles only row 2, leaves the recipient's
 `delivery_ack_seq` cursor untouched and preserves row 1 for replay.
 The engine also accepts cumulative frames from clients that manage their own
-cursor. [Counterexample and proof](design/cumulative-acknowledgements.md)
+cursor. A bare `delivery.ack { agent, up_to_seq }` from the current registered
+socket stops consuming rows at a queued or unknown predecessor. A failed row
+stays failed and pins the replay cursor, while exact delivered rows above it can
+still be acknowledged. Deferring that failure restores its original sequence
+for replay. Already acknowledged, dead-lettered and retained-then-pruned
+positions can be crossed only within the current durable allocation high-water;
+an unallocated future sequence never advances the cursor. These predicates and
+the row's read effects are rechecked together in each atomic write. This prefix may
+include a row delivered on an earlier socket; it is not proof that every row
+was handled by the current connection. Rust and Swift use named acknowledgements
+when the current registration advertises them, retaining cumulative frames for
+older engines. The TypeScript requirements above remain unchanged.
+
+One logical bare ACK binds to the immutable recipient ID at its first scoped
+Engine database observation, before the Engine control queue. Hosted internal
+retries retain that same admission context; an initially missing recipient stays
+unacknowledged. This is not an atomic snapshot of network arrival. A fresh frame
+has its own admission, and named ACKs keep their individual delivery-ID semantics.
+
+Durable WebSocket dispatch uses a socket-owner batch port: the owner writes each
+frame and commits successful delivered-state transitions before releasing its
+cumulative-ACK barrier. Hosted adapters must implement this in the socket-owning
+isolate, rather than the calling worker. An older adapter without the port leaves
+the work queued. A socket write followed by a failed database mark still has an
+uncertain outcome and can be replayed; this does not provide exactly-once delivery.
+[Counterexample and proof](design/cumulative-acknowledgements.md)
 
 Intake and handler completion are separate stages. Intake (parse, the
 persistence hook, `delivery.accepted`) runs in arrival order and never waits
@@ -301,3 +326,9 @@ Migration `0081_delivery_confirmation.sql` adds nullable
 through the delivery's id or the message's deliveries). Reply marking is one
 UPDATE on the answered message's delivery to the replier; acceptance
 settles a cumulative range in id-indexed pages of 50.
+
+For bare cumulative `delivery.ack`, a page bounds candidate IDs per write, not
+the total range cost: cumulative selection scans retained history and each page
+rechecks and locks its live predecessor prefix. Total read, memory and lock cost
+can grow with retained history; this repair establishes no backlog-size or
+latency bound.

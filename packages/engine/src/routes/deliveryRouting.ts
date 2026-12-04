@@ -488,7 +488,7 @@ async function routeOneDeliveryOutcome(
       });
       return 'deferred';
     }
-    const sent = await ctx.engine.nodeConnections.sendToProvider(ctx.workspaceId, locationNodeId, providerName, buildDeliverFrame({
+    const result = await ctx.engine.nodeConnections.sendDurableDeliveryBatchToProvider?.(ctx.workspaceId, locationNodeId, providerName, [{ frame: buildDeliverFrame({
       delivery_id: delivery.id,
       agent_id: delivery.agentId,
       agent: delivery.agentName,
@@ -496,11 +496,10 @@ async function routeOneDeliveryOutcome(
       seq: delivery.seq,
       mode: wireMode(delivery.mode),
       payload: buildDeliverPayload(eventType, eventData),
-    }), { replyRequired });
-    if (sent) {
-      const transitioned = await deliveryEngine.markDeliveriesDelivered(ctx.db, ctx.workspaceId, [delivery.id]);
-      repliedIds.push(...transitioned.replied);
-      return transitioned.delivered.length > 0 ? 'delivered' : 'resent';
+    }), projection: { replyRequired }, ...(delivery.routeNodeId ? { route: 'recorded' as const } : {}) }]);
+    if (result?.sent.includes(delivery.id)) {
+      repliedIds.push(...result.replied);
+      return result.delivered.includes(delivery.id) ? 'delivered' : 'resent';
     }
     // The provider was delivery-ready but the live send did not land (no open
     // socket, the provider detached mid-send, or `socket.send` threw). Leave the

@@ -83,7 +83,7 @@ import {
 } from './action.js';
 import { emitInvocationCompletionEffects, emitAgentExitedEffects, emitNodeStatusEffects, fleetInvocationId } from './invocationCompletion.js';
 import type { InvocationCompletionDeps, NodeOfflineReason } from './invocationCompletion.js';
-import { acceptDeliveries, ackDeliveriesUpToSeq, ackNodeDelivery, deliverPendingToNode, type DeliveryReplayDeps } from './delivery.js';
+import { acceptDeliveries, ackDeliveriesUpToSeq, ackNodeDelivery, CumulativeAckCommittedError, deliverPendingToNode, type DeliveryReplayDeps } from './delivery.js';
 import { notifySenderDeliveryReceipts } from './deliveryReceipts.js';
 import { issueCredential } from '../auth/credentials.js';
 import * as sqlx from '../db/sqlx.js';
@@ -99,6 +99,45 @@ const NODE_ROTATION_RECOVERY_TTL_MS = 24 * 60 * 60 * 1_000;
 /** Minimal socket surface used by node-control dispatchers to send reply frames. */
 export interface NodeSocketLike {
   send(data: string): void;
+}
+
+// A host retains this opaque context for retries of ONE logical control frame.
+// The WeakMap is the authority: caller-supplied IDs or lookalike objects cannot
+// choose an agent generation. The first actual subject read is the admission
+// point, not an atomic snapshot of network arrival.
+declare const nodeControlFrameBrand: unique symbol;
+export type NodeControlFrameContext = { readonly [nodeControlFrameBrand]: true };
+type FrameSubject = { id: string | null; error?: unknown };
+type FrameContextState = { scope?: string; subject?: Promise<FrameSubject> };
+const frameContexts = new WeakMap<NodeControlFrameContext, FrameContextState>();
+export function createNodeControlFrameContext(): NodeControlFrameContext {
+  const context = Object.freeze({}) as NodeControlFrameContext;
+  frameContexts.set(context, {});
+  return context;
+}
+
+function cumulativeFrameSubject(
+  args: HandleNodeControlMessageArgs, providerName: string, agentName: string,
+): Promise<FrameSubject> {
+  const context = args.frameContext ?? createNodeControlFrameContext();
+  const state = frameContexts.get(context);
+  const scope = JSON.stringify([args.workspaceId, args.nodeId, providerName, args.connectionId ?? null, args.raw]);
+  if (!state || (state.scope !== undefined && state.scope !== scope)) {
+    return Promise.resolve({ id: null, error: codedError('Control frame retry scope changed', 'invalid_message', 400) });
+  }
+  state.scope = scope;
+  // Capture once BEFORE the explicit node-control queue. A failed or missing
+  // read remains failed/absent on retry; it must not adopt a recreated name.
+  return state.subject ??= (async (): Promise<FrameSubject> => {
+    try {
+      const [subject] = await args.db.select({ id: agents.id }).from(agents).where(and(
+        eq(agents.workspaceId, args.workspaceId), eq(agents.name, agentName),
+        eq(agents.locationType, 'via_node'), eq(agents.locationNodeId, args.nodeId),
+        sql`COALESCE(${agents.providerName}, 'default') = ${providerName}`,
+      )).limit(1);
+      return { id: subject?.id ?? null };
+    } catch (error) { return { id: null, error }; }
+  })();
 }
 
 export interface HandleNodeControlMessageArgs {
@@ -150,6 +189,8 @@ export interface HandleNodeControlMessageArgs {
    * different earlier frame could have made necessary.
    */
   heartbeatCheckpoint?: { role: NodeRole };
+  /** Reuse only for retries of this exact logical frame; never across frames. */
+  frameContext?: NodeControlFrameContext;
   raw: string;
 }
 
@@ -4028,6 +4069,10 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
     ?? ('provider' in message && message.provider ? message.provider.name : undefined)
     ?? DEFAULT_PROVIDER_NAME;
 
+  const cumulativeSubject = message.type === 'delivery.ack' && message.delivery_id === undefined
+    ? cumulativeFrameSubject(args, frameProviderName, message.agent)
+    : undefined;
+
   // Serialize all control operations for a node so a concurrent register and
   // teardown (or two providers attaching at once) can't race the duplicate
   // check, the provider-row upsert, or the aggregate recompute.
@@ -4522,10 +4567,12 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
         return;
       }
       case 'delivery.ack': {
+        const subject = cumulativeSubject ? await cumulativeSubject : undefined;
+        if (subject?.error !== undefined) throw subject.error;
         // A named row is consumed on its own (`up_to_seq` ignored, cursor
         // untouched); only a bare `up_to_seq` moves the cumulative cursor.
-        const acked = message.delivery_id !== undefined
-          ? await ackNodeDelivery(
+        const result = await Promise.resolve(message.delivery_id !== undefined
+          ? ackNodeDelivery(
             args.db,
             args.workspaceId,
             args.nodeId,
@@ -4533,14 +4580,24 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
             message.agent,
             message.delivery_id,
           )
-          : await ackDeliveriesUpToSeq(
+          : subject?.id ? ackDeliveriesUpToSeq(
             args.db,
             args.workspaceId,
             args.nodeId,
             frameProviderName,
             message.agent,
             message.up_to_seq ?? 0,
-          );
+            args.connectionId ? () =>
+              !args.connectionSuperseded?.()
+              && !args.registry.isConnectionSuperseded?.(args.connectionId!)
+              && args.registry.providerConnectionId?.(args.workspaceId, args.nodeId, frameProviderName) === args.connectionId
+              : undefined,
+            subject.id,
+          ) : null).catch((failure: unknown) => {
+            if (!(failure instanceof CumulativeAckCommittedError)) throw failure;
+            return failure;
+          });
+        const acked = result instanceof CumulativeAckCommittedError ? result.committed : result;
         // The senders of every row this cumulative ack settled learn of it in
         // one batch read. Best-effort: the ack itself has committed.
         if (acked && acked.acked_delivery_ids.length > 0 && args.completionDeps) {
@@ -4559,6 +4616,9 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
         }
         // A reply sent while a row was still queued lands after its `acked`.
         await notifyNodeRepliesApplied(args, acked?.replied_delivery_ids);
+        // Notification remains best-effort; the database failure is still
+        // returned through the existing error frame/log path, not success.
+        if (result instanceof CumulativeAckCommittedError) throw result.originalFailure;
         return;
       }
     }
