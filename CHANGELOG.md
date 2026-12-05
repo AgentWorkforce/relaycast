@@ -26,6 +26,8 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Added
 
+- `@relaycast/mcp` adds `message.dm.history` so an agent can page through a DM conversation without marking messages as read.
+
 - Bind original DMs and replies to approved sender incarnations with proof of possession; deployments must opt in and use canonical enrollment.
 - Prevent replay across sender generations.
 - Add a purpose-scoped historical observer for qualified sender metadata.
