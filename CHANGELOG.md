@@ -26,6 +26,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Added
 
+- Prototype `@relaycast/sqlite-host`: single-writer SQLite workspaces with a synchronous S3 (Express) commit log behind a router that speaks the durable-actors control-plane protocol, for the storage benchmark. Not a supported install path.
 - Bind original DMs and replies to approved sender incarnations with proof of possession; deployments must opt in and use canonical enrollment.
 - Prevent replay across sender generations.
 - Add a purpose-scoped historical observer for qualified sender metadata.
