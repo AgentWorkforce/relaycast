@@ -87,8 +87,15 @@ async fn key_replacement_never_reenables_redirects() {
     let server = thread::spawn(move || {
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut bytes = [0; 4096];
-            stream.read(&mut bytes).unwrap();
+            let mut received = Vec::new();
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                let count = stream.read(&mut bytes).unwrap();
+                assert_ne!(count, 0, "request ended before its headers");
+                received.extend_from_slice(&bytes[..count]);
+                assert!(received.len() <= 65_536, "request headers exceeded fixture bound");
+            }
             let body = json!({"ok":true,"data":null}).to_string();
             write!(stream,"HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",location,body.len(),body).unwrap();
         }

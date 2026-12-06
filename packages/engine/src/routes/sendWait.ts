@@ -20,6 +20,7 @@ type LiveDeliveryState = NonNullable<ReturnType<Awaited<ReturnType<typeof delive
 function liveFields(live: LiveDeliveryState) {
   return {
     status: live.status,
+    state: live.state,
     acceptedAt: live.acceptedAt,
     repliedAt: live.repliedAt,
     replyMessageId: live.replyMessageId,

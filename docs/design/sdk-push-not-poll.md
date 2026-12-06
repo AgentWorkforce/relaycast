@@ -43,7 +43,7 @@ Every SDK already attaches an agent as its own direct node:
 | Backlog on reconnect (`queued` + `delivered`, unexpired, FIFO) | `node.register` → `deliverPendingToNode`: replays `queued` + `delivered` rows above `agents.delivery_ack_seq`, ascending `seq`, unexpired, readiness-checked |
 | Ordering | `seq` per agent; a failed lower send stops the page so a higher seq never overtakes it |
 | Redelivery of an unacked row | Rows stay `delivered` until acked; every reconnect replays them; `sweepDueNodeDeliveries` redrives `queued` rows whose live send failed |
-| `ack` | `delivery.ack` frame with `up_to_seq` → `ackDeliveriesUpToSeq` (cumulative) |
+| `ack` | The TypeScript SDK sends `delivery.ack { agent, delivery_id }` for one row. Cursor-aware clients can also send a cumulative `up_to_seq`. |
 | `limit` | Replay pages of 50, bounded by the high-water `seq` read at register |
 | `mode` / `reason` / `deadline` | `deliver` frame carries `mode` (`wait` / `steer`); `reason`, `deadline` and `expires_at` stay on the row and gate replay |
 | `fail` / `defer` | HTTP only (`POST /v1/deliveries/:id/fail` and `/defer`); a socket client calls them exactly like a poller |

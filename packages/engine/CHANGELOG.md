@@ -7,7 +7,62 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Major]
+
+### Breaking Changes
+
+- Custom durable WebSocket adapters must implement `sendDurableDeliveryBatchToProvider` on the actual socket owner; otherwise durable work stays queued, with no split send/mark fallback.
+- Out-of-process socket owners must use the `sendDurableDeliveryBatch` node-control export and keep writes and delivered-state commits inside their cumulative-ACK barrier. Callers must chunk pages: more than 50 frames is rejected.
+- Connection-scoped bare cumulative ACKs require the actual current `providerConnectionId`. Missing owner identity keeps these ACKs closed; a supersession flag alone is insufficient.
+- Hosts retrying one logical control frame must retain its opaque `createNodeControlFrameContext` across attempts, preventing recipient-generation changes.
+- Upgrade the matching hosted adapter with Engine.
+
+### Added
+
+- Bind original DMs and replies to approved sender incarnations with proof of possession; deployments must opt in and use canonical enrollment.
+- Prevent replay across sender generations.
+- Add a purpose-scoped historical observer for qualified sender metadata.
+
+- Optional authenticated sender `reply_required` intent for direct DM/channel sends, immutably persisted with idempotency conflict detection. Receivers explicitly opt in through Fleet `relay:reply-intent-v1`, HTTP delivery `reply_intent_v1`, or polling `include_reply_intent=true`; omission remains unknown and legacy payloads stay unchanged.
+
+### Fixed
+
+- A bare cumulative ACK never consumes a queued predecessor. Failed rows keep their metadata and pin the replay cursor while allowing exact higher delivered rows to be acknowledged. Pruned positions can be crossed only below the freshly checked allocation counter; future unallocated sequences cannot advance it. Each atomic ACK page rechecks current status and read effects against concurrent fail/defer operations. Named `delivery_id` ACK semantics are unchanged.
+- Socket-owner send/mark serialization prevents a fast cumulative ACK from being discarded while a successful delivered-state commit is still pending. Mark failures remain replay-uncertain.
+- `POST /v1/messages/:id/read` now sends the sender `delivery.acked` and wakes a send waiting with `wait_ms` for each delivery the read moves to `acked`. Previously the sender's view stayed at `delivered` and the send ran out its full budget.
+- A repeated read sends no duplicate notification; a reply applied by the same read still sends `delivery.replied`, even if sending `delivery.acked` failed.
+- Recover verified qualified receipts independently of fresh delivery-policy and Control resolver outages, with immutable admission-time delivery responses.
+- Recover semantically identical unsigned reply retries after cache loss.
+- Refuse qualified replies involving external A2A proxies.
+- Retain millisecond authority observations and positive subsecond lifetimes without regressing an older same-revision snapshot.
+- Preserve channel context on qualified reply streams and durable replay.
+- Preserve current schema guards when an unfinished actor import crosses an upgrade.
+- Advertise sender challenge deadlines at their persisted second boundary.
+
+### Security
+
+- Sender delivery receipts (`delivery.delivered`, `delivery.acked`, `delivery.replied`) now carry the message's `channel_id` and `channel` (channel posts) or `conversation_id` (DMs), so observer-token channel and DM filters apply to them on the live workspace stream and in `GET /v1/workspace/events`. Previously these receipts had no channel or conversation context, so an observer limited to other channels, or without DM access, still received the message id, delivery id, recipient and timing for every delivery in the workspace. This affects every ack path (`POST /v1/deliveries/:id/ack`, `POST /v1/messages/:id/read`, node `delivery.ack`, `http_push` ack modes) and the delivered and replied receipts.
+- Sender delivery receipts without channel or DM context are visible only to observers with access to every channel and DM. Older receipts are matched to their message's channel or DM on `GET /v1/workspace/events`.
+- Observer `agent_ids` and `created_after` filters now match a sender delivery receipt by its message's author and creation time, not its recipient or the receipt's time.
+- `observerAllowsEvent` takes an optional third argument, the receipt's message (`{ agent_id, created_at }`). Custom `RealtimeBus` implementations must pass the new optional `observerMessage` from `publishToWorkspaceStream` through to it; without it, those filters reject sender receipts.
+
+## [12.16.0] - 2026-11-27
+
+### Added
+
+- `summarizeIdentityFailure(result, mode, expectedRole?)`, `DB_LOGIN_ERROR_CODE` (`AR_DB_LOGIN`) and `DB_LOGIN_DOCS_URL` from `@relaycast/engine/adapters/postgres`: a pure one-line summary of a failed `verifyIdentity` result. A master/superuser-shaped login (any of `not_superuser`, `not_createrole`, `not_createdb`, `not_replication`, `not_bypassrls`, `no_privileged_memberships` failed, or a reachable `rds_superuser`/`azure_pg_admin`/`cloudsqlsuperuser`/`alloydbsuperuser`) is named as such with the reason and the `configure-rds.sh` fix; a login other than the expected role names both; anything else lists the failed checks. `migrate`, `verify-db` and the other verified commands print it on stderr before the identity check list, and `PostgresIdentityError` (new optional `expectedRole` argument and `summary` property) leads its message with it. `verifyIdentity`, its checks and SQL, the check list, the `refusing: ...` line and exit code `65` are unchanged.
+
+### Changed
+
+- Upgraded `better-sqlite3` to `^13.2.0` (Node-API prebuilds) and declared `"engines": { "node": ">=22.14.0" }` for Node.js 22.14+, 24, and 26 compatibility.
+
+### Fixed
+
+- `getMessages`, `getDmMessages` and `getDmMessagesForWorkspace` order and compare message ids numerically, by `(length(id), id)`, instead of as text. Snowflake ids are decimal TEXT that widened from 17 to 18 digits in October 2025, so history spanning that change was misordered and `before`/`after` cursors skipped messages across it. Each page is read as at most three index range reads, one per id width, so an empty poll after the newest id stays an index seek. The new `idx_messages_channel_length_id` index `(channel_id, length(id), id)` replaces `idx_messages_channel_time` (SQLite migration 0090, Postgres 0014, where the id is indexed `COLLATE "C"`).
+
+### Security
+
+- Reject confusable agent names across `POST /v1/agents`, node `agent.register`, and `spawn`: names must be 1–128 printable non-whitespace ASCII characters (`0x21`–`0x7E`), blocking whitespace, control characters, zero-width/bidi characters, and non-ASCII homoglyphs with `400 invalid_agent_name`, and reserved names (`__relay_webhook__`, `#released-`) are matched case-insensitively. Active agent names are now enforced case-insensitively per workspace via `agents.canonical_name` and a partial unique index `agents_workspace_canonical_name_unique` (`WHERE canonical_name IS NOT NULL AND status <> 'released'`; SQLite `0089_agent_canonical_name.sql`, Postgres `0011_agent_canonical_name.sql`–`0013_agent_canonical_name_unique.sql`), returning `409 agent_already_exists` on case variants while preserving display casing and safely migrating pre-existing legacy rows. Releasing or deleting an agent clears `canonical_name` so the name can be re-registered under any casing. Re-exports `validateAgentName`, `canonicalizeAgentName`, `assertRegistrableAgentName`, `AGENT_NAME_MAX_LENGTH`, and `AGENT_NAME_PATTERN`.
 
 ## [12.15.0] - 2026-11-24
 

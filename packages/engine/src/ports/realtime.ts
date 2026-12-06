@@ -18,6 +18,7 @@
 
 import type { FleetRelaycastToBrokerMessage } from '@relaycast/types';
 import type { ObserverToken } from './auth.js';
+import type { ObserverEventMessage } from '../engine/observerToken.js';
 
 /** A client-facing event payload, already passed through `transformForClient`. */
 export type EngineEvent = Record<string, unknown>;
@@ -30,6 +31,11 @@ export interface RealtimeBus {
   publishToWorkspaceStream(args: {
     workspaceId: string;
     event: EngineEvent;
+    /**
+     * The message a sender delivery receipt describes, which observer filters
+     * match it by. Filter-only: never sent to subscribers.
+     */
+    observerMessage?: ObserverEventMessage;
   }): Promise<void>;
 
 }
@@ -142,6 +148,26 @@ export interface NodeDrainOptions {
   includeDeferred?: boolean;
 }
 
+/** One durable frame and the server-side projection used for its socket. */
+export interface DurableDeliveryFrame {
+  frame: Extract<FleetRelaycastToBrokerMessage, { type: 'deliver' }>;
+  projection?: { replyRequired?: boolean | null };
+  /** Live fanout may use the exact route_node_id recorded on this durable row. */
+  route?: 'recorded';
+  /** Replay skips exact owned rows ACKed or expired after hydration; live resends do not. */
+  replay?: true;
+}
+
+export interface DurableDeliveryBatchResult {
+  /** Socket writes that returned successfully, in input order. */
+  sent: string[];
+  /** Actual queued-to-delivered database transitions, not inferred writes. */
+  delivered: string[];
+  replied: string[];
+  /** A refused/failed frame stopped the remainder of this finite page. */
+  interrupted: boolean;
+}
+
 export interface NodeConnectionRegistry {
   /**
    * Upgrade an incoming node-control request. Cloudflare adapters own the 101
@@ -160,13 +186,34 @@ export interface NodeConnectionRegistry {
     message: FleetRelaycastToBrokerMessage,
   ): Promise<boolean>;
 
+  /** Negotiate on this exact registered socket; absent adapter support means no new fields. */
+  setProviderReplyIntent?(workspaceId: string, nodeId: string, providerName: string, connectionId: string | undefined, enabled: boolean): void;
+
   /** Push a typed node protocol message to a specific provider's socket. */
   sendToProvider(
     workspaceId: string,
     nodeId: string,
     providerName: string,
     message: FleetRelaycastToBrokerMessage,
+    projection?: { replyRequired?: boolean | null },
   ): Promise<boolean>;
+
+  /**
+   * Write a page of at most 50 durable frames and commit their delivered state
+   * in the actual socket owner's ACK barrier. Larger pages are rejected, not
+   * partially written; callers must chunk them. The owner revalidates each exact row and
+   * current agent route after waiting. Remote adapters implement this on their
+   * socket owner; an engine-worker lock cannot provide this guarantee.
+   *
+   * Optional for source compatibility. Its absence leaves durable WS work
+   * queued; callers must not fall back to split sendToProvider + mark writes.
+   */
+  sendDurableDeliveryBatchToProvider?(
+    workspaceId: string,
+    nodeId: string,
+    providerName: string,
+    frames: readonly DurableDeliveryFrame[],
+  ): Promise<DurableDeliveryBatchResult>;
 
   /**
    * Send an `action.invoke` only after the socket owner verifies that the
@@ -221,6 +268,14 @@ export interface NodeConnectionRegistry {
    * the old socket had queued is applied to the live socket's provider.
    */
   isConnectionSuperseded?(connectionId: string): boolean;
+
+  /**
+   * Exact currently bound socket, required for connection-scoped bare cumulative
+   * ACKs. Optional only for source compatibility: absence keeps those ACKs
+   * closed. Supersession flags alone do not prove the current provider owner.
+   * Named delivery-ID ACKs retain their independent in-flight settlement rules.
+   */
+  providerConnectionId?(workspaceId: string, nodeId: string, providerName: string): string | undefined;
 
   /**
    * Read-only pre-check for a provider registration: returns a conflict when the

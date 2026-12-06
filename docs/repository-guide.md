@@ -1165,7 +1165,13 @@ it; older engines omit the field. `delivery.ack.delivery_id` is the named
 acknowledgement: `delivery.ack { agent, delivery_id }` consumes exactly that
 one delivery and leaves the agent's `delivery_ack_seq` cursor untouched, so
 lower unacknowledged rows are still replayed. The cumulative
-`delivery.ack { agent, up_to_seq }` settles every lower unsettled row. Send the
+`delivery.ack { agent, up_to_seq }` settles eligible rows with
+`seq <= up_to_seq` already written to the socket (`delivered`). A `queued` or
+unknown row blocks later consumption. A retained `failed` row stays failed and
+pins `delivery_ack_seq`, while higher eligible delivered rows may still be
+consumed. The cursor crosses rows already `acked` or `dead_lettered` and
+allocated sequences removed by retention, but never unallocated future
+sequences or a retained failed row. Send the
 named form only when the reply lists `delivery.ack.delivery_id`; older engines
 accept only `up_to_seq` and reject the named frame.
 

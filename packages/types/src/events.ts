@@ -327,6 +327,12 @@ export const DeliveryDeliveredEventSchema = z.object({
   agent_id: z.string().optional(),
   /** Recipient agent name (sender-side notifications only). */
   agent_name: z.string().optional(),
+  /** Public channel of the message (sender-side, channel posts only). */
+  channel_id: z.string().optional(),
+  /** Public channel name of the message (sender-side, channel posts only). */
+  channel: z.string().optional(),
+  /** DM or group DM conversation of the message (sender-side, DMs only). */
+  conversation_id: z.string().optional(),
   status: z.literal('delivered').optional(),
   /** When the transition happened (sender-side notifications only). */
   at: z.string().optional(),
@@ -350,6 +356,12 @@ export const DeliveryAckedEventSchema = z.object({
   agent_id: z.string(),
   /** Recipient agent name. */
   agent_name: z.string(),
+  /** Public channel of the message (channel posts only). */
+  channel_id: z.string().optional(),
+  /** Public channel name of the message (channel posts only). */
+  channel: z.string().optional(),
+  /** DM or group DM conversation of the message (DMs only). */
+  conversation_id: z.string().optional(),
   status: z.literal('acked'),
   at: z.string(),
 });
@@ -365,6 +377,12 @@ export const DeliveryRepliedEventSchema = z.object({
   agent_id: z.string(),
   /** Recipient agent name. */
   agent_name: z.string(),
+  /** Public channel of the message (channel posts only). */
+  channel_id: z.string().optional(),
+  /** Public channel name of the message (channel posts only). */
+  channel: z.string().optional(),
+  /** DM or group DM conversation of the message (DMs only). */
+  conversation_id: z.string().optional(),
   status: z.literal('replied'),
   /** The recipient's reply. */
   reply_message_id: z.string(),
@@ -414,8 +432,8 @@ export const WsPermanentlyDisconnectedEventSchema = z.object({
 });
 export type WsPermanentlyDisconnectedEvent = z.infer<typeof WsPermanentlyDisconnectedEventSchema>;
 
-// Emitted by WsClient (node transport) when the server refuses its
-// `node.register`. `retry_after_ms` is the minimum wait before the next attach
+// Emitted when the server refuses node.register or WsClient cannot use the
+// negotiated capabilities. `retry_after_ms` is the minimum wait before the next attach
 // (set for `provider_instance_conflict`, null otherwise).
 export const WsRegistrationRejectedEventSchema = z.object({
   type: z.literal('registration_rejected'),

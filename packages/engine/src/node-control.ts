@@ -1,5 +1,7 @@
 export {
   handleNodeControlMessage,
+  createNodeControlFrameContext,
+  type NodeControlFrameContext,
   // Node-offline lifecycle for out-of-process socket owners (e.g. the
   // relaycast-cloud NodeDO): when a provider's control socket drops, drive
   // `handleProviderDisconnect` — it flips only that provider (and its agents)
@@ -22,6 +24,7 @@ export {
   type WorkspaceDeadlineHolder,
 } from './engine/node.js';
 export type { InvocationCompletionDeps } from './engine/invocationCompletion.js';
+export { sendDurableDeliveryBatch } from './engine/deliverySocket.js';
 // Provider-attach arbitration policy (spec §3.1), exported so an out-of-process
 // socket owner (the relaycast-cloud NodeDO) mirrors the decision and the liveness
 // window from one source of truth instead of hand-copying the constant + logic.
