@@ -26,6 +26,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Added
 
+- Workspace actor: experimental settle coalescing (`RELAYCAST_ACTOR_SETTLE_FLUSH_MS`, off by default). Node ack and accept frames are applied together, at most that many ms later, instead of each committing its own actor state write.
 - Bind original DMs and replies to approved sender incarnations with proof of possession; deployments must opt in and use canonical enrollment.
 - Prevent replay across sender generations.
 - Add a purpose-scoped historical observer for qualified sender metadata.
