@@ -16,9 +16,52 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased - Minor]
+## [Unreleased - Major]
+
+### Breaking Changes
+
+- Custom durable WebSocket adapters must implement the socket-owner delivery batch port with the matching Engine update. Downlevel adapters leave durable work queued; hosted deployments need the matching NodeDO companion.
+- Upgrade engines serving TypeScript agent realtime to `@relaycast/engine` 12.10.0 or later before upgrading the SDK. Automatic acknowledgements require `delivery.ack.delivery_id`.
+- Both automatic acknowledgement modes settle one delivery by ID. Handling a later delivery after reconnect leaves earlier pending deliveries available for replay.
+
+### Added
 
 - Workspace actor: experimental settle coalescing (`RELAYCAST_ACTOR_SETTLE_FLUSH_MS`, off by default). Node ack and accept frames are applied together, at most that many ms later, instead of each committing its own actor state write.
+- Bind original DMs and replies to approved sender incarnations with proof of possession; deployments must opt in and use canonical enrollment.
+- Prevent replay across sender generations.
+- Add a purpose-scoped historical observer for qualified sender metadata.
+- Transactional engine adapters support recipient-authenticated settlement without marking a message read. Sender delivery snapshots expose native acceptance and separately attested explicit consumption.
+- Optional authenticated sender `reply_required` intent for direct DM/channel sends, immutably persisted with idempotency conflict detection. Receivers explicitly opt in through Fleet `relay:reply-intent-v1`, HTTP delivery `reply_intent_v1`, or polling `include_reply_intent=true`; omission remains unknown and legacy payloads stay unchanged.
+
+### Fixed
+
+- Marking a message read (`POST /v1/messages/:id/read`) now sends the sender `delivery.acked` and answers a send waiting with `wait_ms`, like acknowledging the delivery directly. Before, the read consumed the delivery without telling the sender, and a waiting send ran out its full budget.
+
+- Bare cumulative delivery acknowledgements no longer consume queued or failed deliveries, keeping unfinished work available for replay.
+
+### Security
+
+- Observer tokens limited to certain channels, or without DM access, no longer receive sender delivery receipts (the sender-side `delivery.delivered`, `delivery.acked` and `delivery.replied`) for messages outside those channels or for DMs. Receipts now include the message's channel (`channel_id`, `channel`) or DM conversation (`conversation_id`); older receipts in the workspace event log are checked against their message's channel or DM on replay.
+- Observer `agent_ids` and `created_after` filters now match sender delivery receipts by the original message's author and creation time, live and on replay, instead of the recipient named in the receipt and the receipt's own time.
+- Updated the HTTP server, outbound HTTP client, request validation, MCP SDK and observer dashboard dependencies to patched releases, including the self-host image.
+
+## [12.16.0] - 2026-11-27
+
+### Added
+
+- Self-hosted Postgres: when `relaycast-engine migrate`, `verify-db` or server startup refuses the database login, a one-line `AR_DB_LOGIN` summary now comes first and names the root cause, for example `AR_DB_LOGIN: login "postgres" is the database master/superuser (has CREATEROLE, CREATEDB; can reach rds_superuser); relaycast needs a dedicated owner login (relaycast_owner). ...`, with the fix and https://agentrelay.com/docs/self-hosting/troubleshooting#database-logins. The per-check list, the final `refusing: ...` line and exit code `65` are unchanged.
+
+### Changed
+
+- Upgraded `@relaycast/engine`'s `better-sqlite3` dependency to `^13.2.0` (Node-API) for Node.js `>=22.14.0` (including Node 24 and 26) compatibility.
+
+### Fixed
+
+- Channel and DM message history (`GET /v1/channels/:name/messages`, `GET /v1/dm/:conversation_id/messages` and the workspace-key `GET /v1/dm/conversations/:conversation_id/messages`) now lists messages newest first in true numeric id order, and `before`/`after` cursors no longer skip messages. Message ids grew from 17 to 18 digits in October 2025, and history spanning that change was misordered.
+
+### Security
+
+- Agent registration (`POST /v1/agents`, node `agent.register`, and `spawn`) now rejects confusable agent names: names must be 1–128 printable non-whitespace ASCII characters (`0x21`–`0x7E`, rejecting whitespace, control characters, zero-width/bidi characters, and non-ASCII homoglyphs with `400 invalid_agent_name`), and active agent names are unique case-insensitively per workspace (`409 agent_already_exists`) while preserving display casing. `@relaycast/types` and `@relaycast/engine` export `validateAgentName` and `canonicalizeAgentName` for downstream callers.
 
 ## [12.15.0] - 2026-11-24
 
@@ -1116,7 +1159,8 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 Earlier releases are available on the [GitHub releases page](https://github.com/AgentWorkforce/relaycast/releases).
 
-[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v12.15.0...HEAD
+[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v12.16.0...HEAD
+[12.16.0]: https://github.com/AgentWorkforce/relaycast/compare/v12.15.0...v12.16.0
 [12.15.0]: https://github.com/AgentWorkforce/relaycast/compare/v12.14.0...v12.15.0
 [12.14.0]: https://github.com/AgentWorkforce/relaycast/compare/v12.13.1...v12.14.0
 [12.13.1]: https://github.com/AgentWorkforce/relaycast/compare/v12.13.0...v12.13.1

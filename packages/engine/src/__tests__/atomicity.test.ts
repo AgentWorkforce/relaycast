@@ -13,6 +13,7 @@ import {
 } from './conformance/harness.js';
 import {
   agentIdentityAudit,
+  senderIncarnations,
   agents,
   channelMembers,
   channels,
@@ -33,7 +34,7 @@ import { sendDm } from '../engine/dm.js';
 import { createGroupDm, postGroupMessage } from '../engine/groupDm.js';
 import { postReply } from '../engine/thread.js';
 import { markRead } from '../engine/receipt.js';
-import { acceptDeliveries, ackDelivery, ackDeliveriesUpToSeq, DELIVERY_EXPIRY_BATCH_SIZE, markDeliveriesDelivered } from '../engine/delivery.js';
+import { acceptDeliveries, ackDelivery, ackDeliveriesUpToSeq, CumulativeAckCommittedError, DELIVERY_EXPIRY_BATCH_SIZE, markDeliveriesDelivered } from '../engine/delivery.js';
 import { rotateAgentIdentity } from '../engine/agentIdentity.js';
 import {
   applyStatusEventEffect,
@@ -235,20 +236,32 @@ describe('atomic write paths', () => {
       }
       const bobRows = await db.select().from(deliveries).where(eq(deliveries.agentId, bob.agentId));
       expect(bobRows).toHaveLength(count);
+      // A bare up_to_seq consumes only rows the socket write already recorded.
+      await db.update(deliveries).set({ status: 'delivered' }).where(eq(deliveries.agentId, bob.agentId));
       const upToSeq = Math.max(...bobRows.map((row) => row.seq));
 
       const restore = injectUpdateFailure(db, dmParticipants, 'injected chunk cursor failure', {
         skip: DELIVERY_EXPIRY_BATCH_SIZE,
         times: 1,
       });
-      await expect(ackDeliveriesUpToSeq(
+      const failure = await ackDeliveriesUpToSeq(
         db, ws.workspaceId, 'node_ack_chunk', 'default', 'bob', upToSeq,
-      )).rejects.toThrow('injected chunk cursor failure');
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(CumulativeAckCommittedError);
+      if (!(failure instanceof CumulativeAckCommittedError)) throw new Error('missing committed ACK evidence');
+      expect(failure.originalFailure).toMatchObject({ message: 'injected chunk cursor failure' });
+      expect(failure.committed.acked_delivery_ids).toHaveLength(DELIVERY_EXPIRY_BATCH_SIZE);
+      expect(new Set(failure.committed.acked_delivery_ids)).toEqual(new Set(
+        [...bobRows].sort((a, b) => a.seq - b.seq).slice(0, DELIVERY_EXPIRY_BATCH_SIZE).map(row => row.id),
+      ));
+      expect(failure.message).toBe('Cumulative acknowledgement did not complete after partial settlement');
+      expect(JSON.stringify(failure)).not.toContain('injected chunk cursor failure');
+      expect(JSON.stringify(failure)).not.toContain(bobRows[0]!.id);
       restore();
 
       const mid = await db.select().from(deliveries).where(eq(deliveries.agentId, bob.agentId));
       expect(mid.filter((row) => row.status === 'acked')).toHaveLength(DELIVERY_EXPIRY_BATCH_SIZE);
-      expect(mid.filter((row) => row.status === 'queued')).toHaveLength(1);
+      expect(mid.filter((row) => row.status === 'delivered')).toHaveLength(1);
       const [paused] = await db.select({ seq: agents.deliveryAckSeq }).from(agents).where(eq(agents.id, bob.agentId));
       expect(paused.seq).toBe(0);
 
@@ -283,6 +296,7 @@ describe('atomic write paths', () => {
       const bobRows = (await db.select().from(deliveries).where(eq(deliveries.agentId, bob.agentId)))
         .sort((a, b) => a.seq - b.seq);
       expect(bobRows).toHaveLength(count);
+      await db.update(deliveries).set({ status: 'delivered' }).where(eq(deliveries.agentId, bob.agentId));
       const upToSeq = bobRows[count - 1].seq;
       const endOfChunkOne = bobRows[DELIVERY_EXPIRY_BATCH_SIZE - 1].messageId;
       const endOfBacklog = bobRows[count - 1].messageId;
@@ -291,9 +305,19 @@ describe('atomic write paths', () => {
         skip: DELIVERY_EXPIRY_BATCH_SIZE,
         times: 1,
       });
-      await expect(ackDeliveriesUpToSeq(
+      const failure = await ackDeliveriesUpToSeq(
         db, ws.workspaceId, 'node_ack_dm_chunk', 'default', 'bob', upToSeq,
-      )).rejects.toThrow('injected dm chunk cursor failure');
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(CumulativeAckCommittedError);
+      if (!(failure instanceof CumulativeAckCommittedError)) throw new Error('missing committed ACK evidence');
+      expect(failure.originalFailure).toMatchObject({ message: 'injected dm chunk cursor failure' });
+      expect(failure.committed.acked_delivery_ids).toHaveLength(DELIVERY_EXPIRY_BATCH_SIZE);
+      expect(new Set(failure.committed.acked_delivery_ids)).toEqual(new Set(
+        [...bobRows].sort((a, b) => a.seq - b.seq).slice(0, DELIVERY_EXPIRY_BATCH_SIZE).map(row => row.id),
+      ));
+      expect(failure.message).toBe('Cumulative acknowledgement did not complete after partial settlement');
+      expect(JSON.stringify(failure)).not.toContain('injected dm chunk cursor failure');
+      expect(JSON.stringify(failure)).not.toContain(bobRows[0]!.id);
       restore();
 
       const [paused] = await db.select().from(dmParticipants).where(eq(dmParticipants.agentId, bob.agentId));
@@ -362,6 +386,7 @@ describe('atomic write paths', () => {
         .select({ tokenHash: agents.tokenHash })
         .from(agents)
         .where(eq(agents.id, alice.agentId));
+      await db.insert(senderIncarnations).values({ id: 'si_atomic_fixture', workspaceId: ws.workspaceId, agentId: alice.agentId, publicKey: 'public-test-key', enrollmentRef: 'test-enrollment', enrollmentRevision: 'test-revision', logicalRuntimeId: 'test-runtime', allowedTranslatorId: null, issuedAt: new Date(), observedAt: new Date(), validUntil: new Date(Date.now() + 60000), fence: 7 });
       const batches = attachFakeBatch(db);
 
       const recovered = await rotateAgentIdentity(db, {
@@ -377,7 +402,8 @@ describe('atomic write paths', () => {
 
       expect(recovered.audit_id).toMatch(/^aid_/);
       expect(batches).toHaveLength(1);
-      expect(batches[0]).toHaveLength(2);
+      expect(batches[0]).toHaveLength(3);
+      expectStatementOn(batches[0], 'update', 'sender_incarnations');
       expectStatementOn(batches[0], 'update', 'agents');
       expectStatementOn(batches[0], 'insert', 'agent_identity_audit');
       const [after] = await db
@@ -387,6 +413,9 @@ describe('atomic write paths', () => {
       expect(after.tokenHash).not.toBe(before.tokenHash);
       expect(after.previousTokenHash).toBe(before.tokenHash);
       expect(await db.select().from(agentIdentityAudit)).toHaveLength(1);
+      const [retired] = await db.select().from(senderIncarnations).where(eq(senderIncarnations.id, 'si_atomic_fixture'));
+      expect(retired.retiredAt).not.toBeNull();
+      expect(retired.fence).toBe(8);
     });
 
     it('does not append an audit record when the target changes before a D1 batch', async () => {
@@ -513,7 +542,7 @@ describe('atomic write paths', () => {
       expect(delivery.agentId).toBe(alice.agentId);
     });
 
-    it('markRead issues exactly one batch: receipt + pending-reply read + delivery transition + read cursors', async () => {
+    it('markRead issues exactly one batch: pending-reply lock read + receipt + delivery transition + read cursors', async () => {
       const { ws, alice, bob, channelId, db } = await seed();
       const sent = await postMessage(db, ws.workspaceId, channelId, alice.agentId, { text: 'hello' });
       const batches = attachFakeBatch(db);
@@ -522,9 +551,9 @@ describe('atomic write paths', () => {
 
       expect(batches).toHaveLength(1);
       expect(batches[0]).toHaveLength(5);
-      expectStatementOn(batches[0], 'insert', 'read_receipts');
-      // The rows whose pending reply link the transition stamps, read inside the batch.
-      expect(batches[0][1]).toMatch(/^select "id", "reply_message_id", "replied_at" from "deliveries"/);
+      // Lock the delivery before generating read evidence, matching legacy ACK.
+      expect(batches[0][0]).toMatch(/^select "id", "reply_message_id", "replied_at" from "deliveries"/);
+      expect(batches[0][1]).toMatch(/^insert into "read_receipts"/);
       expectStatementOn(batches[0], 'update', 'deliveries');
       expectStatementOn(batches[0], 'update', 'channel_members');
       expectStatementOn(batches[0], 'update', 'dm_participants');
@@ -544,6 +573,8 @@ describe('atomic write paths', () => {
 
       expect(acked?.changed).toBe(true);
       expect(batches).toHaveLength(1);
+      expect(batches[0][1]).toMatch(/^select "id", "reply_message_id", "replied_at" from "deliveries"/);
+      expect(batches[0][2]).toMatch(/^insert into "read_receipts"/);
       expectStatementOn(batches[0], 'update', 'deliveries');
       expectStatementOn(batches[0], 'update', 'dm_participants');
       const [cursor] = await db.select().from(dmParticipants).where(eq(dmParticipants.agentId, bob.agentId));

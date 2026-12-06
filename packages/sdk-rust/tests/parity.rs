@@ -21,6 +21,13 @@ use wiremock::matchers::{body_json, header, method, path, query_param, query_par
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[test]
+fn credential_intake_observer_scope_round_trips() {
+    let scope: ObserverScope = serde_json::from_str("\"credential-intake:read\"").unwrap();
+    assert!(matches!(scope, ObserverScope::CredentialIntakeRead));
+    assert_eq!(serde_json::to_string(&scope).unwrap(), "\"credential-intake:read\"");
+}
+
+#[test]
 fn options_builder_sets_expected_defaults() {
     let options = RelayCastOptions::new("rk_live_test").with_base_url("http://localhost:8787");
     assert_eq!(options.api_key, "rk_live_test");

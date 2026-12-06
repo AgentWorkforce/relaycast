@@ -67,6 +67,8 @@ const httpDeliverySchema = z.object({
   // (EngineConfig.httpPushProxy). `url` stays the real destination; the engine
   // forwards through the proxy at dispatch time. See dispatchHttpPush.
   use_proxy: z.boolean().optional(),
+  /** Explicit receiver opt-in to additive immutable sender intent. */
+  reply_intent_v1: z.boolean().optional(),
 }).superRefine((delivery, ctx) => {
   if (
     delivery.auth.type === 'hmac_sha256'

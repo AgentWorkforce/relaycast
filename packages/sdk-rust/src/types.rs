@@ -382,6 +382,8 @@ pub struct AgentIdentityRevocationResponse {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ObserverScope {
+    #[serde(rename = "credential-intake:read")]
+    CredentialIntakeRead,
     #[serde(rename = "stream:read")]
     StreamRead,
     #[serde(rename = "messages:read")]

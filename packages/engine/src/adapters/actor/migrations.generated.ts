@@ -894,6 +894,57 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
       "DROP TRIGGER IF EXISTS messages_owner_approval_immutable",
       "CREATE TRIGGER IF NOT EXISTS messages_owner_approval_immutable\nBEFORE UPDATE OF owner_approval ON messages\nWHEN OLD.owner_approval IS NOT NEW.owner_approval\n  AND NOT (\n    OLD.owner_approval IS NOT NULL\n    AND NEW.owner_approval IS NOT NULL\n    AND json_type(OLD.owner_approval, '$.quote_redacted_at') IS NULL\n    AND json_type(NEW.owner_approval, '$.quote_redacted_at') = 'text'\n    AND NEW.owner_approval = json_set(\n      json_set(OLD.owner_approval, '$.quote', NULL),\n      '$.quote_redacted_at', json_extract(NEW.owner_approval, '$.quote_redacted_at')\n    )\n  )\nBEGIN\n  SELECT RAISE(ABORT, 'owner_approval is immutable');\nEND"
     ]
+  ],
+  [
+    "0089_agent_canonical_name.sql",
+    [
+      "ALTER TABLE agents\n  ADD COLUMN canonical_name text",
+      "UPDATE agents\nSET canonical_name = lower(name)\nWHERE id IN (\n  SELECT id\n  FROM (\n    SELECT\n      id,\n      row_number() OVER (\n        PARTITION BY workspace_id, lower(name)\n        ORDER BY created_at ASC, id ASC\n      ) AS rn\n    FROM agents\n    WHERE status <> 'released'\n  ) AS ranked\n  WHERE rn = 1\n)",
+      "CREATE UNIQUE INDEX agents_workspace_canonical_name_unique\n  ON agents (workspace_id, canonical_name)\n  WHERE canonical_name IS NOT NULL AND status <> 'released'"
+    ]
+  ],
+  [
+    "0090_messages_channel_length_id_index.sql",
+    [
+      "CREATE INDEX IF NOT EXISTS idx_messages_channel_length_id\n  ON messages(channel_id, length(id), id)",
+      "DROP INDEX IF EXISTS idx_messages_channel_time"
+    ]
+  ],
+  [
+    "0091_delivery_settlement.sql",
+    [
+      "ALTER TABLE deliveries ADD COLUMN settlement text",
+      "ALTER TABLE deliveries ADD COLUMN explicit_consume text"
+    ]
+  ],
+  [
+    "0092_message_reply_intent.sql",
+    [
+      "ALTER TABLE messages ADD COLUMN reply_required INTEGER CHECK (reply_required IS NULL OR reply_required IN (0, 1))",
+      "CREATE TRIGGER messages_reply_required_immutable\nBEFORE UPDATE OF reply_required ON messages\nWHEN NEW.reply_required IS NOT OLD.reply_required\nBEGIN\n  SELECT RAISE(ABORT, 'reply_required is immutable');\nEND"
+    ]
+  ],
+  [
+    "0093_op_sender_incarnation.sql",
+    [
+      "ALTER TABLE direct_dm_idempotency ADD COLUMN sender_binding TEXT",
+      "CREATE INDEX idx_direct_dm_sender_message ON direct_dm_idempotency(workspace_id, message_id) WHERE sender_binding IS NOT NULL",
+      "CREATE TABLE sender_incarnations (\n id TEXT PRIMARY KEY NOT NULL,\n workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,\n agent_id TEXT NOT NULL, public_key TEXT NOT NULL, enrollment_ref TEXT NOT NULL,\n enrollment_revision TEXT NOT NULL, logical_runtime_id TEXT NOT NULL, allowed_translator_id TEXT,\n previous_id TEXT, issued_at INTEGER NOT NULL, observed_at INTEGER NOT NULL,\n valid_until INTEGER NOT NULL, retired_at INTEGER, fence INTEGER NOT NULL DEFAULT 0\n)",
+      "CREATE UNIQUE INDEX sender_incarnations_key_unique ON sender_incarnations(workspace_id, agent_id, public_key)",
+      "CREATE UNIQUE INDEX sender_incarnations_active_unique ON sender_incarnations(workspace_id, agent_id) WHERE retired_at IS NULL",
+      "CREATE TABLE sender_challenges (\n id TEXT PRIMARY KEY NOT NULL,\n workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,\n agent_id TEXT NOT NULL, fingerprint TEXT NOT NULL, challenge TEXT NOT NULL,\n expires_at INTEGER NOT NULL, consumed_at INTEGER\n)",
+      "CREATE INDEX sender_challenges_expiry ON sender_challenges(expires_at)",
+      "CREATE TABLE sender_enrollment_operations (\n id TEXT PRIMARY KEY NOT NULL,\n workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,\n agent_id TEXT NOT NULL, fingerprint TEXT NOT NULL, response TEXT NOT NULL\n)",
+      "CREATE INDEX sender_enrollment_operations_actor ON sender_enrollment_operations(workspace_id, agent_id)",
+      "CREATE TRIGGER sender_epoch_immutable BEFORE UPDATE ON sender_incarnations\nWHEN OLD.id IS NOT NEW.id OR OLD.workspace_id IS NOT NEW.workspace_id OR OLD.agent_id IS NOT NEW.agent_id\n OR OLD.public_key IS NOT NEW.public_key OR OLD.enrollment_ref IS NOT NEW.enrollment_ref\n OR OLD.logical_runtime_id IS NOT NEW.logical_runtime_id OR OLD.allowed_translator_id IS NOT NEW.allowed_translator_id\n OR OLD.previous_id IS NOT NEW.previous_id OR OLD.issued_at IS NOT NEW.issued_at\n OR (OLD.retired_at IS NOT NULL AND OLD.retired_at IS NOT NEW.retired_at)\nBEGIN SELECT RAISE(ABORT, 'sender incarnation identity is immutable'); END",
+      "CREATE TRIGGER sender_binding_immutable BEFORE UPDATE ON direct_dm_idempotency\nWHEN OLD.sender_binding IS NOT NULL AND (OLD.id IS NOT NEW.id OR OLD.workspace_id IS NOT NEW.workspace_id\n OR OLD.message_id IS NOT NEW.message_id OR OLD.fingerprint IS NOT NEW.fingerprint OR OLD.sender_binding IS NOT NEW.sender_binding)\nBEGIN SELECT RAISE(ABORT, 'accepted sender binding is immutable'); END",
+      "CREATE TRIGGER agents_retire_sender_epoch AFTER UPDATE OF status, location_node_id, provider_name ON agents\nWHEN NEW.status = 'released' OR OLD.location_node_id IS NOT NEW.location_node_id OR OLD.provider_name IS NOT NEW.provider_name\nBEGIN UPDATE sender_incarnations SET retired_at = MAX(unixepoch(), issued_at), fence = fence + 1\n WHERE workspace_id = NEW.workspace_id AND agent_id = NEW.id AND retired_at IS NULL; END",
+      "CREATE INDEX sender_challenges_workspace ON sender_challenges(workspace_id)",
+      "CREATE INDEX sender_challenges_unused_expiry ON sender_challenges(expires_at,id) WHERE consumed_at IS NULL",
+      "CREATE INDEX idx_direct_dm_unbound_retention ON direct_dm_idempotency(created_at,id) WHERE sender_binding IS NULL",
+      "CREATE TRIGGER agents_delete_retire_sender_epoch AFTER DELETE ON agents\nBEGIN UPDATE sender_incarnations SET retired_at = MAX(unixepoch(), issued_at), fence = fence + 1\n WHERE workspace_id = OLD.workspace_id AND agent_id = OLD.id AND retired_at IS NULL; END",
+      "CREATE TRIGGER messages_scrub_sender_receipt AFTER DELETE ON messages\nBEGIN UPDATE direct_dm_idempotency SET response = '{}'\n WHERE workspace_id = OLD.workspace_id AND message_id = OLD.id AND sender_binding IS NOT NULL; END"
+    ]
   ]
 ];
 

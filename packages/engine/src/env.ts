@@ -22,6 +22,8 @@ export interface EngineRuntime extends EnginePorts, EngineProviders {
 
 /** Hono context variables set by middleware. */
 export interface AppVariables {
+  /** Exact validated signed UTF-8 JSON, captured before admission parsing. */
+  senderRawBody?: string;
   workspace: typeof workspaces.$inferSelect;
   agent: typeof agents.$inferSelect | undefined;
   /** Hash of the credential actually presented and accepted for this request.

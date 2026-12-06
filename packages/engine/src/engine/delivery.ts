@@ -1,12 +1,13 @@
+import { replyIntentField } from './replyIntent.js';
 import { nodeLivenessAuthority } from './nodeLiveness.js';
 import { parseMessageMentions } from './mentions.js';
 import { eq, and, asc, exists, isNull, isNotNull, inArray, lt, ne, not, notInArray, lte, gt, sql, getTableColumns, type AnyColumn, type SQL } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { deliveries, messages, agents, nodes, readReceipts, channelMembers, channels, dmConversations } from '../db/tables.js';
-import type { DeliveryState, DeliveryStatus } from '@relaycast/types';
-import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
+import type { DeliveryEvidenceRequest, DeliveryState, DeliveryStatus, RecordedDeliveryEvidence } from '@relaycast/types';
+import { requireTransactionCapability, runAtomic, runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import type { EngineUpdateSet } from '../ports/engineDb.js';
-import type { NodeConnectionRegistry } from '../ports/realtime.js';
+import type { DurableDeliveryFrame, NodeConnectionRegistry } from '../ports/realtime.js';
 import { isProviderAgentDeliveryReady } from '../ports/realtime.js';
 import { buildDeliverFrame, buildDeliverPayload, buildMessageCreatedEventData, buildThreadReplyEventData, buildDmReceivedEventData, buildGroupDmReceivedEventData } from './deliveryWire.js';
 import { displayAgentName, publicMessageMetadata } from './messageMetadata.js';
@@ -29,6 +30,7 @@ import { notifySenderDeliveryReceipts } from './deliveryReceipts.js';
 import type { EventDispatchEngine } from './eventDispatch.js';
 import * as sqlx from '../db/sqlx.js';
 import { deliveryStateOf } from './deliveryState.js';
+import { serializeNodeDeliveryOp } from './deliveryLock.js';
 export { deliveryStateOf } from './deliveryState.js';
 
 type Db = ReturnType<typeof getDb>;
@@ -74,6 +76,8 @@ type PendingDeliveryRow = {
 };
 
 export interface RoutableDeliveryEvent {
+  /** Internal immutable fact sidecar; never part of the baseline public event. */
+  replyRequired?: boolean | null;
   workspaceId: string;
   delivery: DeliveryFanoutRecord;
   eventType: string;
@@ -87,13 +91,19 @@ const TERMINAL_SUCCESS_STATUS = 'acked';
 // A larger backlog drains oldest-first across subsequent inbox/delivery reads.
 export const DELIVERY_EXPIRY_BATCH_SIZE = 50;
 
+// V1 uses the existing replay-terminal storage status so retention, dispatch
+// and legacy ACK all exclude it. Only legacy ACK has an ACK timestamp.
+function projectedDeliveryStatus(row: { status: string; settlement: string | null }): DeliveryStatus {
+  return row.settlement ? 'delivered' : row.status as DeliveryStatus;
+}
+
 function serializeDelivery(row: DeliveryRow & { channelId?: string }) {
   return {
     id: row.id,
     message_id: row.messageId,
     channel_id: row.channelId ?? '',
     agent_id: row.agentId,
-    status: row.status as DeliveryStatus,
+    status: projectedDeliveryStatus(row),
     seq: row.seq,
     location_type: row.locationType,
     location_node_id: row.locationNodeId,
@@ -131,7 +141,7 @@ export async function listDeliveries(
   db: Db,
   workspaceId: string,
   agentId: string,
-  opts: { status?: DeliveryStatus; limit?: number; after_seq?: number } = {},
+  opts: { status?: DeliveryStatus; limit?: number; after_seq?: number; include_reply_intent?: boolean } = {},
 ) {
   return withEngineOperation('deliveries.list', workspaceId, () => listDeliveriesUnlabeled(db, workspaceId, agentId, opts));
 }
@@ -140,14 +150,14 @@ async function listDeliveriesUnlabeled(
   db: Db,
   workspaceId: string,
   agentId: string,
-  opts: { status?: DeliveryStatus; limit?: number; after_seq?: number },
+  opts: { status?: DeliveryStatus; limit?: number; after_seq?: number; include_reply_intent?: boolean },
 ) {
   const limit = Math.min(Math.max(opts.limit ?? 100, 1), 200);
   const statusFilter = opts.status
-    ? eq(deliveries.status, opts.status)
+    ? and(eq(deliveries.status, opts.status), isNull(deliveries.settlement))
     // Keep the default active predicate literal so SQLite can use the partial
     // idx_deliveries_agent_active_created index. Explicit status queries
-    // intentionally continue to reflect durable stored state.
+    // reflect legacy queue states. V1 evidence is exposed through sender snapshots.
     : sql`${deliveries.status} IN ('queued', 'delivered')`;
   // A bounded workspace sweep may spend its batch on another agent's older
   // backlog. Never expose this agent's still-unswept expired rows through the
@@ -187,6 +197,7 @@ async function listDeliveriesUnlabeled(
       createdAt: messages.createdAt,
       hasAttachments: messages.hasAttachments,
       hasOwnerApproval: messageHasOwnerApproval(),
+      replyRequired: messages.replyRequired,
     })
     .from(messages)
     .leftJoin(agents, eq(messages.agentId, agents.id))
@@ -217,6 +228,7 @@ async function listDeliveriesUnlabeled(
           created_at: msg.createdAt.toISOString(),
           attachments: attachmentsByMessageId.get(msg.id) ?? [],
           ...ownerApprovalFlag(msg.hasOwnerApproval),
+          ...replyIntentField(msg.replyRequired, opts.include_reply_intent === true),
         }
         : null,
     };
@@ -472,12 +484,13 @@ export async function deferDelivery(
 }
 
 /** The delivery row this ack is allowed to settle. A dead-lettered row is not one of them. */
-function deliveryStillAckable(workspaceId: string, deliveryId: string) {
+function deliveryStillAckable(workspaceId: string, deliveryId: string, guard?: SQL) {
   return sql`EXISTS (
     SELECT 1 FROM ${deliveries}
     WHERE ${deliveries.id} = ${deliveryId}
       AND ${deliveries.workspaceId} = ${workspaceId}
       AND ${deliveries.status} NOT IN ('acked', 'dead_lettered')
+      ${guard ? sql`AND ${guard}` : sql``}
   )`;
 }
 
@@ -486,10 +499,11 @@ function readCursorWrites(
   workspaceId: string,
   agentId: string,
   row: DeliveryWithChannel,
+  guard?: SQL,
 ): AtomicWrite[] {
   // Observe the pre-ack status. These statements run before the status update;
   // after it, the row is already `acked` and this predicate would match nothing.
-  const ackable = deliveryStillAckable(workspaceId, row.id);
+  const ackable = deliveryStillAckable(workspaceId, row.id, guard);
   return [
     sqlx.insertSelect(
       tx,
@@ -502,6 +516,7 @@ function readCursorWrites(
           eq(deliveries.id, row.id),
           eq(deliveries.workspaceId, workspaceId),
           notInArray(deliveries.status, ['acked', 'dead_lettered']),
+          guard,
         )),
       { onConflictDoNothing: true },
     ),
@@ -523,38 +538,28 @@ async function ackRows(
   workspaceId: string,
   agentId: string,
   rows: DeliveryWithChannel[],
-  // Cumulative cursor target. Pass the contiguous up-to-seq only for a genuine
-  // cumulative ack (the node `delivery.ack {up_to_seq}` path). Omit for single /
-  // out-of-order acks so the cursor is never advanced past a still-unacked
-  // lower-seq row (which `deliverPendingToNode` would then skip forever).
-  advanceCursorTo?: number,
+  cumulative?: CumulativeAckScope,
 ): Promise<{ rows: DeliveryRow[]; repliedIds: string[] }> {
   const ids = rows.map((row) => row.id);
   const scope = and(eq(deliveries.workspaceId, workspaceId), inArray(deliveries.id, ids))!;
-  const ackable = and(scope, notInArray(deliveries.status, ['acked', 'dead_lettered']));
-  // One batch with the ack. On D1, `runAtomic` would commit the ack before the
-  // cursor write, and a retry skips an already-acked delivery.
+  const guard = cumulative ? cumulativeRowGuard(workspaceId, agentId, cumulative) : undefined;
+  const ackable = and(scope, notInArray(deliveries.status, ['acked', 'dead_lettered']), guard);
+  // Keep each row's read/reply effects in the same atomic unit as its ACK.
+  // The cumulative cursor has a separate guarded commit after every page.
   const results = await runAtomicWrites(db, (tx) => {
     const writes: AtomicWrite[] = [
       tx
         .update(agents)
         .set({
-          deliveryAckSeq:
-            advanceCursorTo === undefined
-              ? sql<number>`${agents.deliveryAckSeq}`
-              : sql<number>`CASE
-                WHEN ${agents.deliveryAckSeq} < ${advanceCursorTo} THEN ${advanceCursorTo}
-                ELSE ${agents.deliveryAckSeq}
-              END`,
           lastSeen: new Date(),
         })
-        .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, agentId))),
+        .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, agentId), cumulative ? cumulativeAgentGuard(cumulative) : undefined)),
     ];
-    for (const row of rows) writes.push(...readCursorWrites(tx, workspaceId, agentId, row));
     if (ids.length > 0) {
       // Lock the rows and read their links just before the ack, so the
       // links seen pending are exactly the ones it applies.
-      writes.push(lockReplyLinks(tx, scope));
+      writes.push(lockReplyLinks(tx, cumulative ? cumulativePrefixScope(workspaceId, agentId, cumulative.eligibleThrough) : scope));
+      for (const row of rows) writes.push(...readCursorWrites(tx, workspaceId, agentId, row, guard));
       writes.push(tx
         .update(deliveries)
         .set({
@@ -572,12 +577,12 @@ async function ackRows(
         .returning());
     }
     return writes;
-  });
+  }, cumulative ? { requireAtomic: true } : undefined);
   if (ids.length === 0) return { rows: [], repliedIds: [] };
-  // The status update is the last statement, so its RETURNING rows are last;
-  // the locked link read immediately precedes it.
+  // Lock before the legacy read writes so concurrent settlement cannot race
+  // their eligibility check. The final result is the status update.
   const updated = results[results.length - 1] as DeliveryRow[];
-  const locked = results[results.length - 2] as ReplyLinkState[];
+  const locked = results[1] as ReplyLinkState[];
   return { rows: updated, repliedIds: appliedReplyLinks(locked, updated) };
 }
 
@@ -616,6 +621,148 @@ export async function ackNodeDelivery(
   };
 }
 
+/**
+ * The contiguous-state abstraction used by the bounded CumulativeAck model.
+ *
+ * `rows` is every delivery with `seq` in `(cursor, upToSeq]`, in ascending
+ * `seq`. The prefix is contiguous from `cursor + 1`. A `delivered` row was
+ * written to the socket and can be consumed. An `acked` or `dead_lettered`
+ * row is already settled and is crossed. A `queued` or `failed` row, or a
+ * missing seq, stops the prefix: that row is not consumed, nothing above it
+ * is consumed, and the cursor stays in front of the hole so replay can still
+ * send it. Runtime cumulative ACKs use {@link cumulativeAckPlan} plus fresh
+ * atomic predicates, including allocation/retention and failed-row behavior.
+ */
+export function cumulativeAckCursor(
+  cursor: number,
+  rows: readonly { seq: number; status: string }[],
+): number {
+  let next = cursor;
+  for (const row of rows) {
+    if (row.seq !== next + 1) break;
+    if (row.status !== 'delivered' && row.status !== 'acked' && row.status !== 'dead_lettered') break;
+    next = row.seq;
+  }
+  return next;
+}
+
+type CumulativeAckScope = {
+  nodeId: string;
+  providerName: string;
+  agentName: string;
+  eligibleThrough: number;
+};
+
+function cumulativeAgentGuard(scope: CumulativeAckScope): SQL {
+  return and(
+    eq(agents.name, scope.agentName), eq(agents.locationType, 'via_node'),
+    eq(agents.locationNodeId, scope.nodeId),
+    sql`COALESCE(${agents.providerName}, 'default') = ${scope.providerName}`,
+  )!;
+}
+
+/** Lock live predecessor states too: a failed row can be restored to queued. */
+function cumulativePrefixScope(workspaceId: string, agentId: string, upper: number): SQL {
+  return and(
+    eq(deliveries.workspaceId, workspaceId), eq(deliveries.agentId, agentId),
+    lte(deliveries.seq, upper), notInArray(deliveries.status, ['acked', 'dead_lettered']),
+  )!;
+}
+
+function cumulativeRowGuard(workspaceId: string, agentId: string, scope: CumulativeAckScope): SQL {
+  return sql`${deliveries.status} = 'delivered'
+    AND ${deliveries.seq} <= ${scope.eligibleThrough}
+    AND EXISTS (SELECT 1 FROM ${agents}
+      WHERE ${agents.workspaceId} = ${workspaceId} AND ${agents.id} = ${agentId}
+        AND ${cumulativeAgentGuard(scope)} AND ${agents.deliverySeq} >= ${deliveries.seq})
+    AND NOT EXISTS (
+      SELECT 1 FROM ${deliveries} AS ack_barrier
+      WHERE ack_barrier.workspace_id = ${workspaceId} AND ack_barrier.agent_id = ${agentId}
+        AND ack_barrier.seq <= ${deliveries.seq}
+        AND (ack_barrier.status NOT IN ('delivered', 'acked', 'dead_lettered', 'failed')
+          OR (ack_barrier.status = 'delivered' AND NOT EXISTS
+            (SELECT 1 FROM ${messages} WHERE ${messages.id} = ack_barrier.message_id
+              AND ${messages.workspaceId} = ${workspaceId})))
+    )`;
+}
+
+/**
+ * Missing positions are retired only below the allocation counter. Failed rows
+ * pin the cursor, while exact delivered rows above them can still be consumed.
+ * A queued/unknown row stops both kinds of progress. This is a plan, not write
+ * authority: every batch revalidates current state under its database locks.
+ */
+export function cumulativeAckPlan(
+  cursor: number,
+  allocatedThrough: number,
+  rows: readonly { seq: number; status: string }[],
+): { cursorTarget: number; eligibleThrough: number } {
+  if (!Number.isSafeInteger(cursor) || cursor < 0 || !Number.isSafeInteger(allocatedThrough) || allocatedThrough < cursor) {
+    return { cursorTarget: cursor, eligibleThrough: cursor };
+  }
+  let cursorTarget = allocatedThrough;
+  let eligibleThrough = allocatedThrough;
+  let previous = cursor;
+  for (const row of rows) {
+    if (!Number.isSafeInteger(row.seq) || row.seq <= previous || row.seq > allocatedThrough) {
+      return { cursorTarget: cursor, eligibleThrough: cursor };
+    }
+    previous = row.seq;
+    if (row.status === 'failed') cursorTarget = Math.min(cursorTarget, row.seq - 1);
+    else if (!['delivered', 'acked', 'dead_lettered'].includes(row.status)) {
+      cursorTarget = Math.min(cursorTarget, row.seq - 1);
+      eligibleThrough = row.seq - 1;
+      break;
+    }
+  }
+  return { cursorTarget, eligibleThrough };
+}
+
+async function advanceCumulativeCursor(
+  db: Db, workspaceId: string, agentId: string, target: number, scope: CumulativeAckScope,
+): Promise<void> {
+  await runAtomicWrites(db, tx => [
+    // Agent-before-delivery lock order matches named ACK and allocation.
+    tx.update(agents).set({ lastSeen: new Date() }).where(and(
+      eq(agents.workspaceId, workspaceId), eq(agents.id, agentId), cumulativeAgentGuard(scope),
+    )),
+    lockReplyLinks(tx, cumulativePrefixScope(workspaceId, agentId, target)),
+    tx.update(agents).set({ deliveryAckSeq: target }).where(and(
+      eq(agents.workspaceId, workspaceId), eq(agents.id, agentId), cumulativeAgentGuard(scope),
+      lt(agents.deliveryAckSeq, target), sql`${agents.deliverySeq} >= ${target}`,
+      sql`NOT EXISTS (SELECT 1 FROM ${deliveries}
+        WHERE ${deliveries.workspaceId} = ${workspaceId} AND ${deliveries.agentId} = ${agentId}
+          AND ${deliveries.seq} > ${agents.deliveryAckSeq} AND ${deliveries.seq} <= ${target}
+          AND ${deliveries.status} NOT IN ('acked', 'dead_lettered'))`,
+    )),
+  ], { requireAtomic: true });
+}
+
+type CumulativeAckResult = {
+  agent_id: string; agent_name: string; up_to_seq: number; acked: number;
+  acked_delivery_ids: string[]; replied_delivery_ids: string[];
+};
+
+/** A later database unit failed after earlier ACK/reply transitions committed.
+ * Private storage keeps arbitrary database failure objects out of serialization.
+ * The node caller reports committed transitions best-effort, then preserves the
+ * original failure response. This is not a durable notification outbox.
+ */
+export class CumulativeAckCommittedError extends Error {
+  readonly #committed: CumulativeAckResult;
+  readonly #failure: unknown;
+  constructor(committed: CumulativeAckResult, failure: unknown) {
+    super('Cumulative acknowledgement did not complete after partial settlement');
+    this.name = 'CumulativeAckCommittedError';
+    this.#committed = { ...committed,
+      acked_delivery_ids: [...committed.acked_delivery_ids],
+      replied_delivery_ids: [...committed.replied_delivery_ids] };
+    this.#failure = failure;
+  }
+  get committed(): CumulativeAckResult { return this.#committed; }
+  get originalFailure(): unknown { return this.#failure; }
+}
+
 export async function ackDeliveriesUpToSeq(
   db: Db,
   workspaceId: string,
@@ -623,61 +770,112 @@ export async function ackDeliveriesUpToSeq(
   providerName: string,
   agentName: string,
   upToSeq: number,
+  currentConnection?: () => boolean,
+  capturedAgentId?: string,
 ): Promise<{ agent_id: string; agent_name: string; up_to_seq: number; acked: number; acked_delivery_ids: string[]; replied_delivery_ids: string[] } | null> {
+  if (currentConnection && !currentConnection()) return null;
+  const [captured] = await db.select({ id: agents.id }).from(agents).where(and(
+    eq(agents.workspaceId, workspaceId), eq(agents.name, agentName),
+    capturedAgentId === undefined ? undefined : eq(agents.id, capturedAgentId),
+    eq(agents.locationType, 'via_node'), eq(agents.locationNodeId, nodeId),
+    sql`COALESCE(${agents.providerName}, 'default') = ${providerName}`,
+  )).limit(1);
+  if (!captured) return null;
+  return serializeNodeDeliveryOp(workspaceId, nodeId, () => ackDeliveriesUpToSeqOwned(
+    db, workspaceId, nodeId, providerName, agentName, captured.id, upToSeq, currentConnection,
+  ));
+}
+
+async function ackDeliveriesUpToSeqOwned(
+  db: Db,
+  workspaceId: string,
+  nodeId: string,
+  providerName: string,
+  agentName: string,
+  agentId: string,
+  upToSeq: number,
+  currentConnection?: () => boolean,
+): Promise<{ agent_id: string; agent_name: string; up_to_seq: number; acked: number; acked_delivery_ids: string[]; replied_delivery_ids: string[] } | null> {
+  if (currentConnection && !currentConnection()) return null;
   const [agent] = await db
     .select()
     .from(agents)
     .where(and(
       eq(agents.workspaceId, workspaceId),
       eq(agents.name, agentName),
+      eq(agents.id, agentId),
       eq(agents.locationType, 'via_node'),
       eq(agents.locationNodeId, nodeId),
-      eq(agents.providerName, providerName),
+      sql`COALESCE(${agents.providerName}, 'default') = ${providerName}`,
     ));
   if (!agent) return null;
 
+  if (!Number.isSafeInteger(upToSeq) || upToSeq < 0) return null;
   if (upToSeq <= agent.deliveryAckSeq) {
+    return { agent_id: agent.id, agent_name: agent.name, up_to_seq: upToSeq, acked: 0, acked_delivery_ids: [], replied_delivery_ids: [] };
+  }
+
+  const allocatedThrough = Math.min(upToSeq, agent.deliverySeq);
+  if (allocatedThrough <= agent.deliveryAckSeq) {
     return { agent_id: agent.id, agent_name: agent.name, up_to_seq: upToSeq, acked: 0, acked_delivery_ids: [], replied_delivery_ids: [] };
   }
 
   const rows = await db
     .select({ delivery: deliveries, channelId: messages.channelId })
     .from(deliveries)
-    .innerJoin(messages, eq(deliveries.messageId, messages.id))
+    .leftJoin(messages, and(eq(deliveries.messageId, messages.id), eq(messages.workspaceId, workspaceId)))
     .where(and(
       eq(deliveries.workspaceId, workspaceId),
       eq(deliveries.agentId, agent.id),
-      lte(deliveries.seq, upToSeq),
-      notInArray(deliveries.status, ['acked', 'dead_lettered']),
+      gt(deliveries.seq, agent.deliveryAckSeq),
+      lte(deliveries.seq, allocatedThrough),
     ))
     .orderBy(asc(deliveries.seq));
 
-  const pending = rows.map((row) => ({ ...row.delivery, channelId: row.channelId }));
+  const { cursorTarget, eligibleThrough } = cumulativeAckPlan(
+    agent.deliveryAckSeq,
+    allocatedThrough,
+    rows.map((row) => ({ seq: row.delivery.seq,
+      status: row.delivery.status === 'delivered' && row.channelId === null ? 'unknown' : row.delivery.status })),
+  );
+  const none = { agent_id: agent.id, agent_name: agent.name, up_to_seq: upToSeq, acked: 0, acked_delivery_ids: [], replied_delivery_ids: [] };
+  const scope: CumulativeAckScope = { nodeId, providerName, agentName, eligibleThrough };
+
+  const pending = rows
+    .flatMap((row) => row.delivery.status === 'delivered' && row.delivery.seq <= eligibleThrough && row.channelId !== null
+      ? [{ ...row.delivery, channelId: row.channelId }] : []);
   // Each row adds three cursor statements, and `up_to_seq` is caller-supplied.
-  // One batch for the whole backlog exceeds D1's bound-parameter cap and holds
-  // the write lock for every row. The cumulative cursor moves only with the
-  // last chunk, so a later chunk failing cannot skip rows still queued.
+  // Every batch rechecks live predecessor states and exact candidate status.
+  // The final cursor write follows every successful batch and cannot cross a
+  // row that an independent defer/fail left unconsumed.
   if (pending.length === 0) {
-    await ackRows(db, workspaceId, agent.id, [], upToSeq);
-    return { agent_id: agent.id, agent_name: agent.name, up_to_seq: upToSeq, acked: 0, acked_delivery_ids: [], replied_delivery_ids: [] };
+    if (cursorTarget > agent.deliveryAckSeq) await advanceCumulativeCursor(db, workspaceId, agent.id, cursorTarget, scope);
+    return none;
   }
   const ackedDeliveryIds: string[] = [];
   const repliedDeliveryIds: string[] = [];
-  for (let offset = 0; offset < pending.length; offset += DELIVERY_EXPIRY_BATCH_SIZE) {
-    const chunk = pending.slice(offset, offset + DELIVERY_EXPIRY_BATCH_SIZE);
-    const last = offset + chunk.length === pending.length;
-    const { rows: updated, repliedIds } = await ackRows(db, workspaceId, agent.id, chunk, last ? upToSeq : undefined);
-    for (const row of updated) ackedDeliveryIds.push(row.id);
-    repliedDeliveryIds.push(...repliedIds);
-  }
-  return {
-    agent_id: agent.id,
-    agent_name: agent.name,
-    up_to_seq: upToSeq,
+  const committed = (): CumulativeAckResult => ({
+    agent_id: agent.id, agent_name: agent.name, up_to_seq: upToSeq,
     acked: ackedDeliveryIds.length,
-    acked_delivery_ids: ackedDeliveryIds,
-    replied_delivery_ids: repliedDeliveryIds,
-  };
+    acked_delivery_ids: ackedDeliveryIds, replied_delivery_ids: repliedDeliveryIds,
+  });
+  try {
+    for (let offset = 0; offset < pending.length; offset += DELIVERY_EXPIRY_BATCH_SIZE) {
+      const chunk = pending.slice(offset, offset + DELIVERY_EXPIRY_BATCH_SIZE);
+      const { rows: updated, repliedIds } = await ackRows(db, workspaceId, agent.id, chunk, scope);
+      for (const row of updated) ackedDeliveryIds.push(row.id);
+      repliedDeliveryIds.push(...repliedIds);
+    }
+    if (cursorTarget > agent.deliveryAckSeq) await advanceCumulativeCursor(db, workspaceId, agent.id, cursorTarget, scope);
+  } catch (failure) {
+    // A failing later page or cursor transaction cannot erase earlier
+    // committed transition evidence. Never report a rolled-back page.
+    if (ackedDeliveryIds.length > 0 || repliedDeliveryIds.length > 0) {
+      throw new CumulativeAckCommittedError(committed(), failure);
+    }
+    throw failure;
+  }
+  return committed();
 }
 
 /**
@@ -846,6 +1044,70 @@ export async function acceptDeliveries(
   return { agent_id: agent.id, agent_name: agent.name, accepted_delivery_ids: accepted, replied_delivery_ids: replied };
 }
 
+type EvidenceConflict = 'evidence_conflict' | 'delivery_terminal' | 'settlement_required';
+type EvidenceWriteResult =
+  | { evidence: RecordedDeliveryEvidence; changed: boolean; replied: boolean }
+  | { error: EvidenceConflict }
+  | null;
+
+function parseRecordedEvidence(value: string | null): RecordedDeliveryEvidence | null {
+  return value === null ? null : JSON.parse(value) as RecordedDeliveryEvidence;
+}
+
+export async function recordDeliveryEvidence(
+  db: Db,
+  workspaceId: string,
+  agentId: string,
+  deliveryId: string,
+  request: DeliveryEvidenceRequest,
+): Promise<EvidenceWriteResult> {
+  const scope = and(
+    eq(deliveries.workspaceId, workspaceId),
+    eq(deliveries.agentId, agentId),
+    eq(deliveries.id, deliveryId),
+    eq(deliveries.messageId, request.message_id),
+  );
+  return runAtomic(requireTransactionCapability(db), async (tx) => {
+    const [row] = await sqlx.lockSelectedRows(tx, tx.select().from(deliveries).where(scope));
+    if (!row) return null;
+
+    const settlement = parseRecordedEvidence(row.settlement);
+    const consuming = request.kind === 'explicit_consume';
+    const existing = consuming ? parseRecordedEvidence(row.explicitConsume) : settlement;
+    if (existing) {
+      const { delivery_id: _deliveryId, recipient_agent_id: _recipientId, recorded_at: _recordedAt, ...stored } = existing;
+      const matches = Object.keys(request).length === Object.keys(stored).length
+        && Object.entries(request).every(([key, value]) => stored[key as keyof typeof stored] === value);
+      return matches ? { evidence: existing, changed: false, replied: false } : { error: 'evidence_conflict' };
+    }
+    if (consuming) {
+      if (!settlement) return { error: 'settlement_required' };
+      if (request.evidence_id === settlement.evidence_id
+          || request.adapter !== settlement.adapter
+          || request.session_id !== settlement.session_id || request.turn_id !== settlement.turn_id) {
+        return { error: 'evidence_conflict' };
+      }
+    } else if (!ACTIVE_DELIVERY_STATUSES.some((status) => status === row.status)) {
+      return { error: 'delivery_terminal' };
+    }
+
+    const now = new Date();
+    const evidence = { ...request, delivery_id: deliveryId, recipient_agent_id: agentId, recorded_at: now.toISOString() };
+    await tx.update(deliveries).set(consuming
+      ? { explicitConsume: JSON.stringify(evidence), updatedAt: now }
+      : {
+          settlement: JSON.stringify(evidence),
+          status: TERMINAL_SUCCESS_STATUS,
+          acceptedAt: sql`coalesce(${deliveries.acceptedAt}, ${sqlx.now(tx)})`,
+          nextAttemptAt: null,
+          lastDispatchError: null,
+          repliedAt: repliedAtOnTransition(tx),
+          updatedAt: now,
+        }).where(scope);
+    return { evidence, changed: true, replied: !consuming && row.replyMessageId !== null && row.repliedAt === null };
+  });
+}
+
 /** The current sender-facing state of each of `deliveryIds`, read in D1-safe chunks. */
 export async function readDeliveryStates(
   db: Db,
@@ -868,6 +1130,8 @@ export async function readDeliveryStates(
       id: deliveries.id,
       agentId: deliveries.agentId,
       status: deliveries.status,
+      settlement: deliveries.settlement,
+      explicitConsume: deliveries.explicitConsume,
       acceptedAt: deliveries.acceptedAt,
       repliedAt: deliveries.repliedAt,
       replyMessageId: deliveries.replyMessageId,
@@ -879,7 +1143,7 @@ export async function readDeliveryStates(
   return new Map(rows.map((row) => [row.id, {
     id: row.id,
     agentId: row.agentId,
-    status: row.status as DeliveryStatus,
+    status: projectedDeliveryStatus(row),
     state: deliveryStateOf(row),
     acceptedAt: row.acceptedAt,
     repliedAt: row.repliedAt,
@@ -997,6 +1261,8 @@ export async function getMessageDeliveries(
     dead_lettered_at: string | null;
     error: string | null;
     read_at: string | null;
+    settlement: RecordedDeliveryEvidence | null;
+    explicit_consume: RecordedDeliveryEvidence | null;
   }>;
 } | null> {
   const [message] = await db
@@ -1011,6 +1277,8 @@ export async function getMessageDeliveries(
       agentId: deliveries.agentId,
       agentName: agents.name,
       status: deliveries.status,
+      settlement: deliveries.settlement,
+      explicitConsume: deliveries.explicitConsume,
       createdAt: deliveries.createdAt,
       deliveredAt: deliveries.deliveredAt,
       acceptedAt: deliveries.acceptedAt,
@@ -1038,7 +1306,7 @@ export async function getMessageDeliveries(
       id: row.id,
       agent_id: row.agentId,
       agent_name: row.agentName,
-      status: row.status as DeliveryStatus,
+      status: projectedDeliveryStatus(row),
       state: deliveryStateOf(row),
       created_at: toIso(row.createdAt) ?? new Date(0).toISOString(),
       delivered_at: toIso(row.deliveredAt),
@@ -1050,6 +1318,8 @@ export async function getMessageDeliveries(
       dead_lettered_at: toIso(row.deadLetteredAt),
       error: row.error,
       read_at: toIso(row.readAt),
+      settlement: parseRecordedEvidence(row.settlement),
+      explicit_consume: parseRecordedEvidence(row.explicitConsume),
     })),
   };
 }
@@ -1574,6 +1844,7 @@ export async function fetchQueuedWsBacklogEvents(
     .select({
       delivery: deliveries,
       recipientAgentName: agents.name,
+      replyRequired: messages.replyRequired,
       body: messages.body,
       blocks: messages.blocks,
       metadata: messages.metadata,
@@ -1616,6 +1887,7 @@ export async function fetchQueuedWsBacklogEvents(
     );
     return {
       workspaceId,
+      replyRequired: row.replyRequired,
       delivery: fanoutRecordFromDeliveryRow(pendingRow),
       eventType,
       eventData,
@@ -1788,6 +2060,7 @@ async function replayPendingToNode(
         recipientProviderName: agents.providerName,
         ackSeq: agents.deliveryAckSeq,
         body: messages.body, blocks: messages.blocks, metadata: messages.metadata,
+        replyRequired: messages.replyRequired,
         hasAttachments: messages.hasAttachments, threadId: messages.threadId,
       replyToMessageId: messages.replyToMessageId,
         createdAt: messages.createdAt, channelId: messages.channelId,
@@ -1815,7 +2088,7 @@ async function replayPendingToNode(
         )).orderBy(asc(deliveries.seq));
 
       const attachments = await fetchAttachmentsBatch(db, workspaceId, [...new Set(rows.map(row => row.delivery.messageId))]);
-      const deliveredIds: string[] = [];
+      const frames: DurableDeliveryFrame[] = [];
       let interrupted = false;
       for (const row of rows) {
         // ACKs and handoffs can race attachment hydration or an earlier send.
@@ -1836,19 +2109,18 @@ async function replayPendingToNode(
         if (!current) continue;
         if (!ready()) { interrupted = true; break; }
         const { eventType, eventData } = buildRoutableDeliveryEvent(row, attachments.get(row.delivery.messageId) ?? []);
-        const sent = await registry.sendToProvider(workspaceId, nodeId, recipient.providerName, buildDeliverFrame({
+        frames.push({ frame: buildDeliverFrame({
           delivery_id: row.delivery.id, agent_id: recipient.id,
           agent: row.recipientAgentName, msg_id: row.delivery.messageId,
           seq: row.delivery.seq, mode: wireMode(row.delivery.mode),
           payload: buildDeliverPayload(eventType, eventData),
-        }));
-        // Never send a higher sequence past a failed lower one: a cumulative
-        // ACK for it would make the unsent lower delivery replay-invisible.
-        if (!sent) { interrupted = true; break; }
-        deliveredIds.push(row.delivery.id);
+        }), projection: { replyRequired: row.replyRequired }, replay: true });
       }
-      const transitioned = await markDeliveriesDelivered(db, workspaceId, deliveredIds);
-      delivered += deliveredIds.length;
+      const transitioned = await registry.sendDurableDeliveryBatchToProvider?.(
+        workspaceId, nodeId, recipient.providerName, frames,
+      ) ?? { sent: [], delivered: [], replied: [], interrupted: true };
+      interrupted ||= transitioned.interrupted;
+      delivered += transitioned.sent.length;
       // One sender read per replay page and status, never per row; a notify
       // failure must not interrupt the drain. A reply the recipient sent
       // while this page was in flight lands after its `delivered`.

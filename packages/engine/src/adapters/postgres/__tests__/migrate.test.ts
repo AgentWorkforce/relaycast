@@ -196,6 +196,16 @@ describe("loadBundledPostgresMigrations", () => {
       "0008_message_owner_approval.sql",
       "0009_message_owner_approval_immutable.sql",
       "0010_owner_approval_quote_redaction.sql",
+      "0011_agent_canonical_name.sql",
+      "0012_agent_canonical_name_backfill.sql",
+      "0013_agent_canonical_name_unique.sql",
+      "0014_messages_channel_length_id.sql",
+      "0015_delivery_settlement.sql",
+      "0016_message_reply_intent.sql",
+      "0017_message_reply_intent_immutable.sql",
+      "0018_op_sender_incarnation.sql",
+      "0019_op_sender_guards.sql",
+      "0020_op_sender_feedback_indexes.sql",
     ]);
     expect(bundled.every((m) => m.statements.length > 0)).toBe(true);
   });
