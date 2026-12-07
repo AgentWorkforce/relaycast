@@ -1138,7 +1138,7 @@ describe("Rust SDK changelog release", () => {
     assert.match(result.stderr, /own version line/);
   });
 
-  it("cuts the changelog before publishing and commits it with the version", () => {
+  it("cuts the changelog before publishing and commits it with the version and Cargo.lock", () => {
     const cutStep = rustWorkflow.indexOf(
       'node scripts/cut-changelog.mjs --package sdk-rust --version "${{ steps.bump.outputs.new_version }}"',
     );
@@ -1147,7 +1147,7 @@ describe("Rust SDK changelog release", () => {
     assert.ok(cutStep < publishStep);
     assert.match(
       rustWorkflow,
-      /git add packages\/sdk-rust\/Cargo\.toml packages\/sdk-rust\/CHANGELOG\.md/,
+      /git add packages\/sdk-rust\/Cargo\.toml packages\/sdk-rust\/Cargo\.lock packages\/sdk-rust\/CHANGELOG\.md/,
     );
   });
 });
