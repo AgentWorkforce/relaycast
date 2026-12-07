@@ -21,7 +21,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 ### Breaking Changes
 
 - `@relaycast/engine` requires Node.js `>=24.5.0`. That release links OpenSSL 3.5, and its default TLS group list includes `X25519MLKEM768`.
-- The self-host image, the actors gateway, and the engine build in the actors deployer run on Node.js 24.23.0. The publish job that runs the engine suite uses the same Node.js release.
+- The self-host image and actors gateway run on Node.js 24.23.0, whose default TLS groups include `X25519MLKEM768`.
 
 ## [13.0.0] - 2026-12-07
 

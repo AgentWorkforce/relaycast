@@ -1,6 +1,7 @@
 # @relaycast/actors-gateway
 
-A stateless Node 24 gateway in front of relaycast `Workspace` actors running on
+A stateless gateway running on Node.js >=24.5.0 in front of relaycast
+`Workspace` actors running on
 [durable-actors](https://github.com/TerseAI/durable-actors) (one actor per
 workspace, each with its own SQLite database; see `packages/actors-workspace`).
 It replaces the Bun example that used to live in `examples/terse/gateway`.
