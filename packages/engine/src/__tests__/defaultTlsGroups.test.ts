@@ -13,10 +13,10 @@ const SUPPORTED_GROUPS = 10;
 const SUPPORTED_VERSIONS = 43;
 
 /**
- * The engine's HTTPS, WebSocket, and Postgres clients use Node's TLS
- * defaults. This reads the ClientHello from `tls.connect` without `ciphers`,
- * `ecdhCurve`, `minVersion`, or `maxVersion`, so the assertion is the
- * runtime default group list.
+ * Reads the ClientHello from `tls.connect` with no `ciphers` or `ecdhCurve`,
+ * so the assertion is Node's default TLS group list. The Postgres pool sets
+ * `minVersion` to TLSv1.2 and CA verification options in `postgresTlsOptions`
+ * and does not pass a group list.
  */
 describe("default TLS group list", () => {
   it("includes X25519MLKEM768 and still offers classical groups and TLS 1.2", async () => {
