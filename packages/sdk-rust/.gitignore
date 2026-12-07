@@ -1,0 +1,2 @@
+# The repo root ignores Cargo.lock. This package tracks one so the rustls provider stays pinned.
+!Cargo.lock

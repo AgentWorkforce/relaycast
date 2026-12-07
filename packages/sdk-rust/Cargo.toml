@@ -12,16 +12,25 @@ keywords = ["agents", "ai", "relay", "sdk", "multi-agent"]
 categories = ["api-bindings", "asynchronous"]
 
 [dependencies]
-reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
+# `rustls-tls` on reqwest 0.12 enables ring. A second provider clears rustls's
+# implicit default, so `ClientConfig::builder()` would have none. This keeps
+# the webpki roots and leaves the provider to the `rustls` dependency below.
+reqwest = { version = "0.12", features = ["json", "rustls-tls-webpki-roots-no-provider"], default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 tokio = { version = "1.0", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 # The TLS stack tokio-tungstenite links, for the shared WebSocket client config.
-rustls = { version = "0.23", default-features = false, features = ["std"] }
+# `aws_lc_rs` is the only crypto provider, so `ClientConfig::builder()` uses
+# that library's default groups (`X25519MLKEM768` first). `tls12` stays on.
+# `prefer-post-quantum` keeps that order on 0.23 releases that still gate it.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
 rustls-native-certs = "0.8"
 futures-util = "0.3"
+# reqwest 0.12 only notices a process default that was installed. This runs
+# that install for the aws-lc-rs provider before `ClientConfig::builder()`.
+ctor = "0.2"
 thiserror = "2.0"
 url = "2.5"
 tracing = "0.1"

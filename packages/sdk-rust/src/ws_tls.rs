@@ -20,6 +20,16 @@ pub(crate) type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 static SHARED: SharedConfig = SharedConfig::new();
 
+/// Makes aws-lc-rs the process crypto provider unless the host already chose one.
+///
+/// reqwest 0.12 reads [`rustls::crypto::CryptoProvider::get_default`] and does
+/// not see the provider rustls would otherwise pick from crate features.
+/// [`ClientConfig::builder`] then uses this provider's own default groups.
+#[ctor::ctor]
+fn install_aws_lc_rs_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 /// Opens a WebSocket; `wss://` uses the shared TLS configuration.
 pub(crate) async fn connect(url: &Url) -> Result<(WsStream, Response), Box<Error>> {
     connect_with(&SHARED, native_roots, url).await
@@ -78,6 +88,7 @@ impl SharedConfig {
                 "no native root CA certificates found",
             ));
         }
+        // Library defaults from the aws-lc-rs provider. No custom group list.
         let config = Arc::new(
             ClientConfig::builder()
                 .with_root_certificates(roots)
@@ -189,5 +200,35 @@ mod tests {
             .expect("a cached configuration");
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(loads.load(Ordering::SeqCst), 1);
+    }
+
+    fn group_names(groups: &[&dyn rustls::crypto::SupportedKxGroup]) -> Vec<rustls::NamedGroup> {
+        groups.iter().map(|group| group.name()).collect()
+    }
+
+    #[tokio::test]
+    async fn advertised_groups_start_with_x25519mlkem768() {
+        let config = SharedConfig::new().config(one_root).await.unwrap();
+        let names = group_names(&config.crypto_provider().kx_groups);
+        let library_defaults =
+            group_names(&rustls::crypto::aws_lc_rs::default_provider().kx_groups);
+
+        assert_eq!(names, library_defaults);
+        assert_eq!(
+            names.first().copied(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        // Classical groups stay offered on purpose.
+        assert!(names.contains(&rustls::NamedGroup::X25519));
+        assert!(names.contains(&rustls::NamedGroup::secp256r1));
+        assert!(names.contains(&rustls::NamedGroup::secp384r1));
+        assert!(
+            config
+                .crypto_provider()
+                .cipher_suites
+                .iter()
+                .any(|suite| suite.version().version == rustls::ProtocolVersion::TLSv1_2),
+            "TLS 1.2 stays enabled"
+        );
     }
 }
