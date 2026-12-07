@@ -15,7 +15,8 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 ### Changed
 
 - WebSocket TLS uses the rustls aws-lc-rs provider on the SDK WebSocket config. The library's default groups are offered with `X25519MLKEM768` first. Classical groups and TLS 1.2 stay enabled on that config.
-- HTTP requests stay on reqwest's rustls stack and its ring provider. They do not offer `X25519MLKEM768`.
+- SDK-built HTTP clients use reqwest's `rustls` feature, so they offer `X25519MLKEM768` first. A caller-supplied reqwest client keeps that client's own TLS. `HttpClient::with_http_client` takes reqwest 0.13.
+- SDK-built HTTP clients take trust roots from rustls-platform-verifier.
 - Building aws-lc-rs needs a C toolchain and cmake.
 
 ### Fixed

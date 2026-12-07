@@ -512,10 +512,65 @@ impl HttpClient {
 mod tests {
     use super::{
         error_body_summary, extract_request_id, parse_retry_after_ms, retry_delay_ms,
-        should_retry_server_error, RequestOptions, MAX_RETRY_AFTER_MS,
+        should_retry_server_error, ClientOptions, HttpClient, RequestOptions, MAX_RETRY_AFTER_MS,
     };
     use reqwest::header::{HeaderMap, HeaderValue};
     use reqwest::Method;
+
+    #[tokio::test]
+    async fn sdk_http_client_offers_aws_lc_rs_groups() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reader = std::thread::spawn(move || read_offered_groups(listener));
+
+        let http =
+            HttpClient::new(ClientOptions::new("test").with_base_url(format!("https://{addr}")))
+                .unwrap();
+        let _ = http.get::<serde_json::Value>("/", None, None).await;
+
+        let groups = reader.join().expect("reader thread");
+        let library_defaults: Vec<_> = rustls::crypto::aws_lc_rs::default_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(groups, library_defaults);
+        assert_eq!(
+            groups.first().copied(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_none(),
+            "building the HTTP client must not claim the process-wide provider"
+        );
+    }
+
+    fn read_offered_groups(listener: std::net::TcpListener) -> Vec<rustls::NamedGroup> {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut acceptor = rustls::server::Acceptor::default();
+        loop {
+            let read = acceptor
+                .read_tls(&mut stream)
+                .expect("read client hello bytes");
+            if read == 0 {
+                panic!("client closed before ClientHello");
+            }
+            match acceptor.accept() {
+                Ok(Some(accepted)) => {
+                    return accepted
+                        .client_hello()
+                        .named_groups()
+                        .expect("client offered named groups")
+                        .to_vec();
+                }
+                Ok(None) => continue,
+                Err((err, _)) => panic!("client hello rejected: {err}"),
+            }
+        }
+    }
 
     #[test]
     fn retry_after_preserves_authoritative_value_while_auto_wait_is_bounded() {

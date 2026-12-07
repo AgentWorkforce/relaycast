@@ -12,9 +12,9 @@ keywords = ["agents", "ai", "relay", "sdk", "multi-agent"]
 categories = ["api-bindings", "asynchronous"]
 
 [dependencies]
-# `rustls-tls` keeps reqwest's own fallback when the process has no
-# CryptoProvider. The WebSocket config names aws-lc-rs itself.
-reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
+# `rustls` selects aws-lc-rs on each client reqwest builds. It does not call
+# `CryptoProvider::install_default`. The WebSocket config names aws-lc-rs itself.
+reqwest = { version = "0.13", features = ["json", "query", "rustls"], default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
