@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
-import { createWorkspace, makeNodeStack, registerAgent, type TestStack } from './harness.js';
-import { workspaces } from '../../db/tables.js';
+import { attachFakeBatch, injectInsertFailure, injectUpdateFailure, createWorkspace, makeNodeStack, registerAgent, type TestStack } from './harness.js';
+import { agentIdentityAudit, agents, workspaces } from '../../db/tables.js';
+import { conformancePgDb } from './pgMode.js';
 
 describe('workspace leaders', () => {
   let stack: TestStack;
@@ -46,6 +47,155 @@ describe('workspace leaders', () => {
     expect(data.token).toMatch(/^nt_live_/);
     return data.token;
   }
+
+  const self = (method: string, token: string, body?: unknown) => send(method, '/v1/workspace/leaders/self', token, body);
+
+  it('adds/removes only the token agent id, auditing changes and no-ops durably', async () => {
+    const ws = await createWorkspace(stack.app, 'leaders-self');
+    const a = await registerAgent(stack.app, ws.workspaceKey, 'self-a');
+    const b = await registerAgent(stack.app, ws.workspaceKey, 'self-b');
+    await putLeaders(ws.workspaceKey, { patterns: ['admin-*'] });
+    for (const [method, noOp] of [['DELETE', true], ['POST', false], ['POST', true]] as const) {
+      const res = await self(method, a.token);
+      expect(res.status).toBe(200);
+      expect(res.body.data).toMatchObject({ agent_id: a.agentId, agent_name: a.name,
+        action: method === 'POST' ? 'add' : 'remove', no_op: noOp, timestamp: expect.any(String) });
+    }
+    await self('POST', b.token);
+    expect((await getLeaders(ws.workspaceKey)).body.data).toEqual({ patterns: ['admin-*'],
+      leaders: [{ name: a.name, agent_id: a.agentId }, { name: b.name, agent_id: b.agentId }] });
+    for (const [method, noOp] of [['DELETE', false], ['DELETE', true]] as const) {
+      expect((await self(method, a.token)).body.data).toMatchObject({ no_op: noOp });
+    }
+    expect((await getLeaders(ws.workspaceKey)).body.data).toEqual({ patterns: ['admin-*'], leaders: [{ name: b.name, agent_id: b.agentId }] });
+    const audit = await stack.runtime.deps.db.select().from(agentIdentityAudit).where(eq(agentIdentityAudit.workspaceId, ws.workspaceId)).orderBy(agentIdentityAudit.id);
+    expect(audit).toHaveLength(6);
+    expect(audit.filter(e => e.agentId === a.agentId).map(e => [e.action, e.reason])).toEqual([
+      ['workspace_leader.remove', 'no_op'], ['workspace_leader.add', 'changed'], ['workspace_leader.add', 'no_op'],
+      ['workspace_leader.remove', 'changed'], ['workspace_leader.remove', 'no_op'],
+    ]);
+    expect(audit.every(e => e.actor === e.agentId && e.agentName && e.createdAt instanceof Date && e.authority === 'current_agent_token')).toBe(true);
+  });
+
+  it('refuses workspace/node credentials and any supplied identity fields before writing', async () => {
+    const ws = await createWorkspace(stack.app, 'leaders-self-auth');
+    const a = await registerAgent(stack.app, ws.workspaceKey, 'self-auth');
+    const node = await enrollNodeToken(ws.workspaceKey);
+    for (const method of ['POST', 'DELETE']) {
+      for (const token of [ws.workspaceKey, node, 'invalid']) expect((await self(method, token)).status).toBe(401);
+      for (const body of [{ agent_id: a.agentId }, { name: a.name }, { patterns: [] }, { agent_ids: [] }, { as: a.name }, [], null, '{']) {
+        expect((await self(method, a.token, body)).status).toBe(400);
+      }
+    }
+    expect(await stack.runtime.deps.db.select().from(agentIdentityAudit)).toHaveLength(0);
+    expect((await getLeaders(ws.workspaceKey)).body.data).toEqual({ leaders: [], patterns: [] });
+  });
+
+  it('bounds empty-body parsing before buffering large or streamed bodies', async () => {
+    const ws = await createWorkspace(stack.app, 'leaders-body-limit');
+    const a = await registerAgent(stack.app, ws.workspaceKey, 'body-limit');
+    for (const method of ['POST', 'DELETE']) {
+      expect((await self(method, a.token, ' '.repeat(129))).status).toBe(413);
+      const declared = await stack.app.request('/v1/workspace/leaders/self', { method,
+        headers: { authorization: `Bearer ${a.token}`, 'content-length': '129' }, body: '{}' });
+      expect(declared.status).toBe(413);
+      const understated = await stack.app.request('/v1/workspace/leaders/self', { method,
+        headers: { authorization: `Bearer ${a.token}`, 'content-length': '2' }, body: ' '.repeat(129) });
+      expect(understated.status).toBe(413);
+    }
+    let chunks = 0;
+    const body = new ReadableStream<Uint8Array>({ pull(controller) {
+      chunks++;
+      controller.enqueue(new TextEncoder().encode(' '.repeat(96)));
+      if (chunks === 10) controller.close();
+    } });
+    const streamed = await stack.app.request(new Request('http://localhost/v1/workspace/leaders/self', {
+      method: 'POST', headers: { authorization: `Bearer ${a.token}` }, body, duplex: 'half',
+    } as RequestInit));
+    expect(streamed.status).toBe(413);
+    expect(chunks).toBeLessThan(10);
+    expect(await stack.runtime.deps.db.select().from(agentIdentityAudit)).toHaveLength(0);
+  });
+
+  it('rejects identity parameters naming another agent before any membership or audit write', async () => {
+    const ws = await createWorkspace(stack.app, 'leaders-self-params');
+    const caller = await registerAgent(stack.app, ws.workspaceKey, 'caller');
+    const other = await registerAgent(stack.app, ws.workspaceKey, 'other');
+    await self('POST', other.token);
+    for (const method of ['POST', 'DELETE']) {
+      for (const [key, value] of [['agent_id', other.agentId], ['agent_ids', other.agentId],
+        ['id', other.agentId], ['name', other.name], ['as', other.name], ['', other.agentId]]) {
+        const query = new URLSearchParams({ [key]: value });
+        const result = await send(method, `/v1/workspace/leaders/self?${query}`, caller.token);
+        expect(result.status).toBe(400);
+        expect(result.body.error?.code).toBe('invalid_request');
+        expect((await self(method, caller.token, { [key]: value })).status).toBe(400);
+      }
+    }
+    expect((await getLeaders(ws.workspaceKey)).body.data).toEqual({ patterns: [],
+      leaders: [{ name: other.name, agent_id: other.agentId }] });
+    const audit = await stack.runtime.deps.db.select().from(agentIdentityAudit)
+      .where(eq(agentIdentityAudit.workspaceId, ws.workspaceId));
+    expect(audit).toHaveLength(1);
+    expect(audit[0].agentId).toBe(other.agentId);
+  });
+
+  it('serializes concurrent adds/removes and administrator pattern writes without clobbering', async () => {
+    const ws = await createWorkspace(stack.app, 'leaders-self-concurrency');
+    const roster = await Promise.all(Array.from({ length: 12 }, (_, i) => registerAgent(stack.app, ws.workspaceKey, `parallel-${i}`)));
+    const added = await Promise.all(roster.map(a => self('POST', a.token)));
+    expect(added.every(r => r.status === 200)).toBe(true);
+    const racer = await registerAgent(stack.app, ws.workspaceKey, 'same-agent-race');
+    const raced = await Promise.all(Array.from({ length: 8 }, () => self('POST', racer.token)));
+    expect(raced.every(r => r.status === 200)).toBe(true);
+    expect(raced.filter(r => !(r.body.data as { no_op: boolean }).no_op)).toHaveLength(1);
+    await self('DELETE', racer.token);
+    const duplicate = await Promise.all(Array.from({ length: 8 }, () => self('POST', roster[0].token)));
+    expect(duplicate.every(r => (r.body.data as { no_op: boolean }).no_op)).toBe(true);
+    await Promise.all([putLeaders(ws.workspaceKey, { patterns: ['admin-*'] }),
+      ...roster.slice(0, 6).map(a => self('DELETE', a.token)), ...roster.slice(6).map(a => self('POST', a.token))]);
+    const data = (await getLeaders(ws.workspaceKey)).body.data as { leaders: Array<{ agent_id: string }>; patterns: string[] };
+    expect(data.patterns).toEqual(['admin-*']);
+    expect(data.leaders.map(a => a.agent_id).sort()).toEqual(roster.slice(6).map(a => a.agentId).sort());
+    await putLeaders(ws.workspaceKey, { reset: true });
+    expect(((await getLeaders(ws.workspaceKey)).body.data as typeof data).leaders).toEqual(data.leaders);
+  });
+
+  it('binds membership to immutable id across renames and same-name replacements', async () => {
+    const ws = await createWorkspace(stack.app, 'leaders-self-id');
+    const a = await registerAgent(stack.app, ws.workspaceKey, 'self-original');
+    const other = await createWorkspace(stack.app, 'leaders-self-other');
+    const same = await registerAgent(stack.app, other.workspaceKey, a.name);
+    await self('POST', a.token);
+    expect((await getLeaders(same.token)).body.data).toEqual({ leaders: [], patterns: [] });
+    await stack.runtime.deps.db.update(agents).set({ name: 'self-renamed' }).where(eq(agents.id, a.agentId));
+    expect((await getLeaders(ws.workspaceKey)).body.data).toEqual({ patterns: [], leaders: [{ name: 'self-renamed', agent_id: a.agentId }] });
+    await stack.runtime.deps.db.update(agents).set({ status: 'released' }).where(eq(agents.id, a.agentId));
+    await stack.runtime.deps.db.delete(agents).where(eq(agents.id, a.agentId));
+    await registerAgent(stack.app, ws.workspaceKey, 'self-renamed');
+    expect((await getLeaders(ws.workspaceKey)).body.data).toEqual({ leaders: [], patterns: [] });
+  });
+
+  it.skipIf(Boolean(conformancePgDb()))('uses a D1-shaped atomic batch and rolls membership back if the durable audit fails', async () => {
+    const ws = await createWorkspace(stack.app, 'leaders-self-batch');
+    const a = await registerAgent(stack.app, ws.workspaceKey, 'self-batch');
+    const batches = attachFakeBatch(stack, stack.runtime.deps.db);
+    const fail = injectInsertFailure(stack.runtime.deps.db, agentIdentityAudit, 'audit unavailable');
+    expect((await self('POST', a.token)).status).toBe(500);
+    fail();
+    expect((await getLeaders(ws.workspaceKey)).body.data).toEqual({ leaders: [], patterns: [] });
+    expect(await stack.runtime.deps.db.select().from(agentIdentityAudit)).toHaveLength(0);
+    const failMutation = injectUpdateFailure(stack.runtime.deps.db, workspaces, 'membership unavailable', { skip: 1, times: 1 });
+    expect((await self('POST', a.token)).status).toBe(500);
+    failMutation();
+    expect(await stack.runtime.deps.db.select().from(agentIdentityAudit)).toHaveLength(0);
+    expect((await getLeaders(ws.workspaceKey)).body.data).toEqual({ leaders: [], patterns: [] });
+    expect((await self('POST', a.token, {})).status).toBe(200);
+    expect((await self('POST', a.token)).body.data).toMatchObject({ no_op: true });
+    expect(batches.length).toBeGreaterThanOrEqual(2);
+    expect(batches.at(-1)).toHaveLength(3);
+    expect(await stack.runtime.deps.db.select().from(agentIdentityAudit)).toHaveLength(2);
+  });
 
   it('emits workspace.leaders.updated with only the pattern count', async () => {
     const { workspaceKey, workspaceId } = await createWorkspace(stack.app, 'leaders-telemetry');

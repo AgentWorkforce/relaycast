@@ -2585,6 +2585,24 @@ components:
           type: string
           description: Agent id.
 
+    WorkspaceLeaderSelfReceipt:
+      type: object
+      required: [agent_id, agent_name, action, no_op, timestamp]
+      properties:
+        agent_id:
+          type: string
+          description: Immutable id derived only from the authenticated agent token.
+        agent_name:
+          type: string
+        action:
+          type: string
+          enum: [add, remove]
+        no_op:
+          type: boolean
+          description: True when the explicit membership already had the requested state.
+        timestamp:
+          type: string
+          format: date-time
     WorkspaceLeaders:
       type: object
       required: [leaders, patterns]
@@ -2592,8 +2610,8 @@ components:
         leaders:
           type: array
           description: >-
-            Every registered (not released) agent in the workspace whose name
-            matches at least one pattern, sorted by name, each agent once.
+            Every registered (not released) agent explicitly listed by immutable id
+            or whose name matches a pattern, sorted by name, each agent once.
             Resolved at read time, so agents registered after the last `PUT`
             are included and removed agents drop out.
           items:
@@ -5930,12 +5948,120 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
 
+  /workspace/leaders/self:
+    post:
+      summary: Add caller workspace leader membership
+      description: >-
+        Immediately add only the authenticated agent's explicit immutable id,
+        without approval. Atomic with a durable audit event, including no-ops.
+        Never changes other ids or administrator patterns. A name pattern may
+        still confer leadership after self membership is removed. Agent hosts
+        refresh cached leaders separately. Accepts no body or an empty object;
+        any body fields or query parameters are rejected and bodies are limited to 128 bytes.
+        Workspace keys and node tokens are refused.
+      tags: [Workspaces]
+      security:
+        - agentToken: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              maxProperties: 0
+      responses:
+        '200':
+          description: Audited membership state, including a no-op success
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WorkspaceLeaderSelfReceipt'
+        '400':
+          description: Body was not empty or contained fields
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Body exceeds 128 bytes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid agent token (workspace keys and node tokens refused)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/Throttled'
+    delete:
+      summary: Remove caller workspace leader membership
+      description: >-
+        Immediately remove only the authenticated agent's explicit immutable id,
+        without approval. Atomic with a durable audit event, including no-ops.
+        Never changes other ids or administrator patterns. A name pattern may
+        still confer leadership after self membership is removed. Agent hosts
+        refresh cached leaders separately. Accepts no body or an empty object;
+        any body fields or query parameters are rejected and bodies are limited to 128 bytes.
+        Workspace keys and node tokens are refused.
+      tags: [Workspaces]
+      security:
+        - agentToken: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              maxProperties: 0
+      responses:
+        '200':
+          description: Audited membership state, including a no-op success
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WorkspaceLeaderSelfReceipt'
+        '400':
+          description: Body was not empty or contained fields
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Body exceeds 128 bytes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid agent token (workspace keys and node tokens refused)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/Throttled'
+
   /workspace/leaders:
     get:
       summary: Get workspace leaders
       description: >-
-        Resolve the workspace's admin-set leader patterns against the
-        registered agents. GET accepts a workspace key, agent token or node
+        Resolve the union of explicit immutable self memberships and the
+        workspace's admin-set leader patterns against registered agents. GET accepts a workspace key, agent token or node
         token; PUT requires the workspace key.
       tags:
         - Workspaces
@@ -5975,7 +6101,8 @@ paths:
     put:
       summary: Set workspace leaders
       description: >-
-        Replace the workspace's leader patterns. PUT requires the workspace
+        Replace only the workspace's administrator leader patterns, preserving
+        explicit immutable self memberships. PUT requires the workspace
         key (agent tokens get 401; node tokens get 401 `node_token_forbidden`).
         Returns the same shape as `GET`, resolved against the current roster.
       tags:
