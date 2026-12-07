@@ -12,7 +12,9 @@ runs:
     - name: Setup Node.js
       uses: actions/setup-node@v4
       with:
-        node-version: "22.14.0"
+        # Node.js 24.23.0 LTS links OpenSSL 3.5, whose default TLS group
+        # list includes X25519MLKEM768. The engine suite asserts that list.
+        node-version: "24.23.0"
         cache: npm
 
     - name: Install dependencies
