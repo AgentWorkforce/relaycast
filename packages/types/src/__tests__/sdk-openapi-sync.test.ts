@@ -42,6 +42,9 @@ const NON_SDK_OPENAPI_PATHS = new Set([
   // Observer-plane backfill: consumed by observer clients (agent-relay SDK
   // observer mode, pear) with observer tokens, not by the agent SDKs.
   '/v1/workspace/events',
+  // Caller-only leader membership is consumed by hosted Relay MCP clients
+  // with the caller's agent token, rather than by the public agent SDKs.
+  '/v1/workspace/leaders/self',
   // Opt-in credential runtime proof transport: Core/Gate consume enrollment
   // and recovery, and the purpose-scoped Control verifier reads provenance.
   // These protected adapters are not the general agent SDK surface.

@@ -99,6 +99,9 @@ describe('workspace leaders', () => {
       const declared = await stack.app.request('/v1/workspace/leaders/self', { method,
         headers: { authorization: `Bearer ${a.token}`, 'content-length': '129' }, body: '{}' });
       expect(declared.status).toBe(413);
+      const understated = await stack.app.request('/v1/workspace/leaders/self', { method,
+        headers: { authorization: `Bearer ${a.token}`, 'content-length': '2' }, body: ' '.repeat(129) });
+      expect(understated.status).toBe(413);
     }
     let chunks = 0;
     const body = new ReadableStream<Uint8Array>({ pull(controller) {
@@ -121,7 +124,7 @@ describe('workspace leaders', () => {
     await self('POST', other.token);
     for (const method of ['POST', 'DELETE']) {
       for (const [key, value] of [['agent_id', other.agentId], ['agent_ids', other.agentId],
-        ['id', other.agentId], ['name', other.name], ['as', other.name]]) {
+        ['id', other.agentId], ['name', other.name], ['as', other.name], ['', other.agentId]]) {
         const query = new URLSearchParams({ [key]: value });
         const result = await send(method, `/v1/workspace/leaders/self?${query}`, caller.token);
         expect(result.status).toBe(400);
