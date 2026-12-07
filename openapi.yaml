@@ -5957,7 +5957,8 @@ paths:
         Never changes other ids or administrator patterns. A name pattern may
         still confer leadership after self membership is removed. Agent hosts
         refresh cached leaders separately. Accepts no body or an empty object;
-        any body fields are rejected. Workspace keys and node tokens are refused.
+        any body fields are rejected and bodies are limited to 128 bytes.
+        Workspace keys and node tokens are refused.
       tags: [Workspaces]
       security:
         - agentToken: []
@@ -5983,6 +5984,12 @@ paths:
                         $ref: '#/components/schemas/WorkspaceLeaderSelfReceipt'
         '400':
           description: Body was not empty or contained fields
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Body exceeds 128 bytes
           content:
             application/json:
               schema:
@@ -6003,7 +6010,8 @@ paths:
         Never changes other ids or administrator patterns. A name pattern may
         still confer leadership after self membership is removed. Agent hosts
         refresh cached leaders separately. Accepts no body or an empty object;
-        any body fields are rejected. Workspace keys and node tokens are refused.
+        any body fields are rejected and bodies are limited to 128 bytes.
+        Workspace keys and node tokens are refused.
       tags: [Workspaces]
       security:
         - agentToken: []
@@ -6029,6 +6037,12 @@ paths:
                         $ref: '#/components/schemas/WorkspaceLeaderSelfReceipt'
         '400':
           description: Body was not empty or contained fields
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Body exceeds 128 bytes
           content:
             application/json:
               schema:

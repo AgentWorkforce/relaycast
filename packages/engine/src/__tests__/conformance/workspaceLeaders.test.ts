@@ -91,6 +91,29 @@ describe('workspace leaders', () => {
     expect((await getLeaders(ws.workspaceKey)).body.data).toEqual({ leaders: [], patterns: [] });
   });
 
+  it('bounds empty-body parsing before buffering large or streamed bodies', async () => {
+    const ws = await createWorkspace(stack.app, 'leaders-body-limit');
+    const a = await registerAgent(stack.app, ws.workspaceKey, 'body-limit');
+    for (const method of ['POST', 'DELETE']) {
+      expect((await self(method, a.token, ' '.repeat(129))).status).toBe(413);
+      const declared = await stack.app.request('/v1/workspace/leaders/self', { method,
+        headers: { authorization: `Bearer ${a.token}`, 'content-length': '129' }, body: '{}' });
+      expect(declared.status).toBe(413);
+    }
+    let chunks = 0;
+    const body = new ReadableStream<Uint8Array>({ pull(controller) {
+      chunks++;
+      controller.enqueue(new TextEncoder().encode(' '.repeat(96)));
+      if (chunks === 10) controller.close();
+    } });
+    const streamed = await stack.app.request(new Request('http://localhost/v1/workspace/leaders/self', {
+      method: 'POST', headers: { authorization: `Bearer ${a.token}` }, body, duplex: 'half',
+    } as RequestInit));
+    expect(streamed.status).toBe(413);
+    expect(chunks).toBeLessThan(10);
+    expect(await stack.runtime.deps.db.select().from(agentIdentityAudit)).toHaveLength(0);
+  });
+
   it('serializes concurrent adds/removes and administrator pattern writes without clobbering', async () => {
     const ws = await createWorkspace(stack.app, 'leaders-self-concurrency');
     const roster = await Promise.all(Array.from({ length: 12 }, (_, i) => registerAgent(stack.app, ws.workspaceKey, `parallel-${i}`)));

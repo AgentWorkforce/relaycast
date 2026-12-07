@@ -44,13 +44,14 @@ agent was renamed since the first attempt, a retry repeating the old name gets
 the authenticated caller (any agent token may name any workspace agent), so
 consumers must not treat it as authorization.
 
-Workspace leaders are an admin-set list of agent names or globs (`*` any run,
+Administrator leader designations are a list of agent names or globs (`*` any run,
 `?` one character, whole-name, case-sensitive; at most 64 patterns of up to 128
 characters). Set them with the workspace key via
 `PUT /v1/workspace/leaders` `{"patterns":["*grok","admin"]}` (`{"patterns":[]}`
-or `{"reset":true}` clears); a workspace key, agent token or node token reads
+or `{"reset":true}` clears those patterns); a workspace key, agent token or node token reads
 `GET /v1/workspace/leaders` → `{"leaders":[{"name","agent_id"}],"patterns":[...]}`,
-the registered agents currently matching, sorted by name
+the union of registered agents currently matching patterns or explicitly
+listed by immutable self membership, sorted by name
 (SDK: `workspace.getLeaders()` / `workspace.setLeaders({ patterns })`).
 
 Opt-in deployments can bind original DMs and DM replies to approved logical
