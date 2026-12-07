@@ -14,8 +14,9 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Changed
 
-- WebSocket TLS uses the rustls aws-lc-rs provider. The library's default groups are offered with `X25519MLKEM768` first.
-- Classical groups and TLS 1.2 stay enabled.
+- WebSocket TLS uses the rustls aws-lc-rs provider on the SDK WebSocket config. The library's default groups are offered with `X25519MLKEM768` first. Classical groups and TLS 1.2 stay enabled on that config.
+- HTTP requests stay on reqwest's rustls stack and its ring provider. They do not offer `X25519MLKEM768`.
+- Building aws-lc-rs needs a C toolchain and cmake.
 
 ### Fixed
 
