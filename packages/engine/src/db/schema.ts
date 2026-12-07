@@ -37,12 +37,14 @@ export interface WorkspaceRetentionSettings {
 }
 
 /**
- * Admin-set leader patterns, stored in `workspaces.leaders`. Each entry is an
- * exact agent name or a glob (`*`, `?`) matched against registered agent names.
- * Owned by `GET/PUT /v1/workspace/leaders`; not part of the workspace shape.
+ * Administrator name patterns and explicit immutable self memberships, stored
+ * in `workspaces.leaders`. Name patterns are exact names or globs (`*`, `?`).
+ * Owned by the leaders endpoints; not part of the public workspace shape.
  */
 export interface WorkspaceLeadersSettings {
   patterns: string[];
+  /** Explicit self memberships, matched only by immutable agent id. */
+  agent_ids?: string[];
 }
 
 export type WorkspaceProvenanceRecord = WorkspaceProvenance;

@@ -67,3 +67,24 @@ Authenticated agent-token callers may set strict boolean `reply_required` on a d
 Legacy responses and events omit the extension. A Fleet receiver must register `relay:reply-intent-v1` on each new connection; heartbeat advertisements cannot negotiate it. Durable replay reads the same stored fact. HTTP-push receivers opt in with `delivery.reply_intent_v1: true`; pollers use `GET /v1/deliveries?include_reply_intent=true` (SDK `deliveries({includeReplyIntent:true})`). Only literal query strings `true` and `false` are accepted. Unknown intent is omitted even with opt-in. Implicit direct sockets and adapters without the optional per-connection projection port keep legacy payloads. Actor rehydration and fresh sockets conservatively reset this extension until a new registration; polling can recover the immutable fact independently.
 
 This sender assertion does not attest recipient ingress, native session/epoch, acceptance, read, reply or SLA admission. No policy evaluator, issuer, verifier, runtime activation or deployment is included. SQLite/actor and Postgres migrations only add a nullable field and immutable-update guard; apply them through the normal migration process.
+
+
+### Self-managed workspace leader membership
+
+Agents may call `POST /v1/workspace/leaders/self` or
+`DELETE /v1/workspace/leaders/self` with their own agent bearer token and no
+body (or `{}`). This immediately adds/removes only that immutable id, without
+an approval or workspace-admin check. Target fields are rejected. Each call,
+including a no-op, writes an `agent_identity_audit` event with the agent id,
+name, action, time and `reason` (`changed` or `no_op`). The audit and membership
+write commit together; failure commits neither.
+
+`GET /v1/workspace/leaders` retains its existing `{leaders, patterns}` shape;
+`leaders` is the union of explicit immutable ids and administrator name-pattern
+matches, excluding released agents. `PUT` changes only administrator patterns.
+Removing self membership leaves other entries and patterns untouched; a
+matching administrator pattern may still make the caller a leader. Hosts retain
+their normal leader-cache refresh interval. Hosted deployments import this
+implementation from `@relaycast/engine`; deploy a release containing these
+endpoints before enabling the corresponding hosted MCP tools. This source
+change itself neither releases nor deploys an engine.

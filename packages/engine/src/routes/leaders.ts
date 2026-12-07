@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppEnv } from '../env.js';
-import { requireSender, requireWorkspaceKey } from '../middleware/auth.js';
+import { requireAgentToken, requireSender, requireWorkspaceKey } from '../middleware/auth.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import * as leadersEngine from '../engine/leaders.js';
 import { emitServerEvent } from '../lib/serverTelemetry.js';
@@ -9,6 +9,28 @@ import { errorResponse } from '../lib/httpError.js';
 import { jsonInvalidRequest, jsonOk, parseJsonBody } from '../lib/httpResponse.js';
 
 export const leadersRoutes = new Hono<AppEnv>();
+
+for (const method of ['post', 'delete'] as const) {
+  leadersRoutes[method]('/workspace/leaders/self', requireAgentToken, rateLimit, async (c) => {
+    try {
+      // No target fields are accepted, even when they name this agent.
+      const raw = await c.req.text();
+      if (raw.trim() !== '') {
+        let body: unknown;
+        try { body = JSON.parse(raw); } catch { return jsonInvalidRequest(c, 'Expected an empty object or no body'); }
+        if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 0)
+          return jsonInvalidRequest(c, 'Self membership accepts no fields');
+      }
+      const agent = c.get('agent')!;
+      const result = await leadersEngine.changeOwnWorkspaceLeader(c.get('db'), {
+        workspaceId: c.get('workspace').id, id: agent.id, name: agent.name,
+      }, method === 'post' ? 'add' : 'remove', c.get('originActor') ?? 'unknown');
+      return jsonOk(c, result);
+    } catch (err: unknown) {
+      return errorResponse(c, err);
+    }
+  });
+}
 
 const updateLeadersSchema = z.object({
   patterns: z.unknown().optional(),

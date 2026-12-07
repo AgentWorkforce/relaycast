@@ -19,6 +19,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Agents can add/remove their own immutable workspace leader membership immediately through agent-token `POST`/`DELETE /v1/workspace/leaders/self`, without approval. Changes are atomic with durable identity audit records, including no-ops; administrator patterns and other agents are preserved.
+
 - Bind original DMs and replies to approved sender incarnations with proof of possession; deployments must opt in and use canonical enrollment.
 - Prevent replay across sender generations.
 - Add a purpose-scoped historical observer for qualified sender metadata.

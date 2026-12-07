@@ -1,7 +1,10 @@
 import { and, eq, sql } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
-import { agents, workspaces } from '../db/tables.js';
+import { agentIdentityAudit, agents, workspaces } from '../db/tables.js';
 import type { WorkspaceLeadersSettings } from '../db/schema.js';
+import * as sqlx from '../db/sqlx.js';
+import { runAtomicWrites } from '../ports/database.js';
+import { generateId } from './snowflake.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -169,8 +172,9 @@ async function resolveLeaders(
   db: Db,
   workspaceId: string,
   patterns: string[],
+  agentIds: string[] = [],
 ): Promise<WorkspaceLeadersResponse> {
-  if (patterns.length === 0) return { leaders: [], patterns };
+  if (patterns.length === 0 && agentIds.length === 0) return { leaders: [], patterns };
   // Registered roster = every non-released agent row. Keep the tombstone
   // predicate literal, like listAgents, so the partial roster index applies.
   const rows = await db
@@ -178,9 +182,10 @@ async function resolveLeaders(
     .from(agents)
     .where(and(eq(agents.workspaceId, workspaceId), sql`${agents.status} <> 'released'`));
   const matches = leaderMatcher(patterns);
+  const explicit = new Set(agentIds);
   const byId = new Map<string, WorkspaceLeader>();
   for (const row of rows) {
-    if (!byId.has(row.id) && matches(row.name)) {
+    if (!byId.has(row.id) && (explicit.has(row.id) || matches(row.name))) {
       byId.set(row.id, { name: row.name, agent_id: row.id });
     }
   }
@@ -194,10 +199,12 @@ export async function getWorkspaceLeaders(db: Db, workspaceId: string): Promise<
     .select({ leaders: workspaces.leaders })
     .from(workspaces)
     .where(eq(workspaces.id, workspaceId));
-  return resolveLeaders(db, workspaceId, storedPatterns(workspace?.leaders));
+  const ids = workspace?.leaders?.agent_ids;
+  return resolveLeaders(db, workspaceId, storedPatterns(workspace?.leaders),
+    Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : []);
 }
 
-/** Replace the stored list; an empty list clears it (stored as NULL). */
+/** Replace only administrator patterns, preserving concurrent self memberships. */
 export async function setWorkspaceLeaders(
   db: Db,
   workspaceId: string,
@@ -205,7 +212,53 @@ export async function setWorkspaceLeaders(
 ): Promise<WorkspaceLeadersResponse> {
   await db
     .update(workspaces)
-    .set({ leaders: patterns.length === 0 ? null : { patterns } })
+    .set({ leaders: patterns.length === 0
+      ? sql`CASE WHEN NOT EXISTS (SELECT 1 FROM ${sqlx.jsonEach(db, explicitIds(db), { elements: 'text' })})
+          THEN NULL ELSE ${sqlx.jsonSet(db, sql`COALESCE(${workspaces.leaders}, '{}')`, '$.patterns', sqlx.json(db, sql`${JSON.stringify(patterns)}`), 'json')} END`
+      : sqlx.jsonSet(db, sql`COALESCE(${workspaces.leaders}, '{}')`, '$.patterns', sqlx.json(db, sql`${JSON.stringify(patterns)}`), 'json') })
     .where(eq(workspaces.id, workspaceId));
-  return resolveLeaders(db, workspaceId, patterns);
+  return getWorkspaceLeaders(db, workspaceId);
+}
+
+function explicitIds(db: Db) {
+  return sql`COALESCE(${sqlx.jsonGet(db, workspaces.leaders, '$.agent_ids')}, '[]')`;
+}
+
+function hasExplicitId(db: Db, agentId: string) {
+  return sql`EXISTS (SELECT 1 FROM ${sqlx.jsonEach(db, explicitIds(db), { elements: 'text' })} WHERE value = ${agentId})`;
+}
+
+/**
+ * The authenticated agent is the only target. A workspace row write first
+ * serializes the audit snapshot and membership edit on PostgreSQL; SQLite
+ * transactions and D1 batches serialize writes as well. No app-side list
+ * replacement, and no success without a durable audit (including no-ops).
+ */
+export async function changeOwnWorkspaceLeader(db: Db, actor: {
+  workspaceId: string; id: string; name: string;
+}, action: 'add' | 'remove', originActor: string) {
+  const auditId = generateId();
+  const timestamp = new Date();
+  const results = await runAtomicWrites(db, writeDb => {
+    const present = hasExplicitId(writeDb, actor.id);
+    const noOp = action === 'add' ? present : sql`NOT (${present})`;
+    const nextIds = action === 'add'
+      ? sql`CASE WHEN ${present} THEN ${sqlx.json(writeDb, explicitIds(writeDb))} ELSE ${sqlx.jsonAppend(writeDb, explicitIds(writeDb), sql`${actor.id}`, 'text')} END`
+      : sql`(SELECT ${sqlx.jsonAgg(writeDb, sql`entry.value`)} FROM ${sqlx.jsonEach(writeDb, explicitIds(writeDb), { alias: ' AS entry', elements: 'text' })} WHERE entry.value <> ${actor.id})`;
+    return [
+      writeDb.update(workspaces).set({ leaders: sql`${workspaces.leaders}` }).where(eq(workspaces.id, actor.workspaceId)),
+      writeDb.insert(agentIdentityAudit).values({
+        id: auditId, workspaceId: actor.workspaceId, agentId: actor.id, agentName: actor.name,
+        action: `workspace_leader.${action}`, authority: 'current_agent_token', actor: actor.id,
+        reason: sql`(SELECT CASE WHEN ${noOp} THEN 'no_op' ELSE 'changed' END FROM ${workspaces} WHERE ${workspaces.id} = ${actor.workspaceId})`,
+        originActor, createdAt: timestamp,
+      }).returning({ reason: agentIdentityAudit.reason }),
+      writeDb.update(workspaces).set({ leaders: sqlx.jsonSet(writeDb,
+        sql`COALESCE(${workspaces.leaders}, '{"patterns":[]}')`, '$.agent_ids', sqlx.json(writeDb, nextIds), 'json') })
+        .where(and(eq(workspaces.id, actor.workspaceId), action === 'add' ? sql`NOT (${present})` : present)),
+    ];
+  }, { requireAtomic: true });
+  const audit = (results[1] as Array<{ reason: string }>)[0];
+  if (!audit) throw new Error('Workspace leader audit was not recorded');
+  return { agent_id: actor.id, agent_name: actor.name, action, no_op: audit.reason === 'no_op', timestamp: timestamp.toISOString() };
 }
