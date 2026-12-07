@@ -114,6 +114,29 @@ describe('workspace leaders', () => {
     expect(await stack.runtime.deps.db.select().from(agentIdentityAudit)).toHaveLength(0);
   });
 
+  it('rejects identity parameters naming another agent before any membership or audit write', async () => {
+    const ws = await createWorkspace(stack.app, 'leaders-self-params');
+    const caller = await registerAgent(stack.app, ws.workspaceKey, 'caller');
+    const other = await registerAgent(stack.app, ws.workspaceKey, 'other');
+    await self('POST', other.token);
+    for (const method of ['POST', 'DELETE']) {
+      for (const [key, value] of [['agent_id', other.agentId], ['agent_ids', other.agentId],
+        ['id', other.agentId], ['name', other.name], ['as', other.name]]) {
+        const query = new URLSearchParams({ [key]: value });
+        const result = await send(method, `/v1/workspace/leaders/self?${query}`, caller.token);
+        expect(result.status).toBe(400);
+        expect(result.body.error?.code).toBe('invalid_request');
+        expect((await self(method, caller.token, { [key]: value })).status).toBe(400);
+      }
+    }
+    expect((await getLeaders(ws.workspaceKey)).body.data).toEqual({ patterns: [],
+      leaders: [{ name: other.name, agent_id: other.agentId }] });
+    const audit = await stack.runtime.deps.db.select().from(agentIdentityAudit)
+      .where(eq(agentIdentityAudit.workspaceId, ws.workspaceId));
+    expect(audit).toHaveLength(1);
+    expect(audit[0].agentId).toBe(other.agentId);
+  });
+
   it('serializes concurrent adds/removes and administrator pattern writes without clobbering', async () => {
     const ws = await createWorkspace(stack.app, 'leaders-self-concurrency');
     const roster = await Promise.all(Array.from({ length: 12 }, (_, i) => registerAgent(stack.app, ws.workspaceKey, `parallel-${i}`)));

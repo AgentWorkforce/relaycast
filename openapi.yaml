@@ -5957,7 +5957,7 @@ paths:
         Never changes other ids or administrator patterns. A name pattern may
         still confer leadership after self membership is removed. Agent hosts
         refresh cached leaders separately. Accepts no body or an empty object;
-        any body fields are rejected and bodies are limited to 128 bytes.
+        any body fields or query parameters are rejected and bodies are limited to 128 bytes.
         Workspace keys and node tokens are refused.
       tags: [Workspaces]
       security:
@@ -6010,7 +6010,7 @@ paths:
         Never changes other ids or administrator patterns. A name pattern may
         still confer leadership after self membership is removed. Agent hosts
         refresh cached leaders separately. Accepts no body or an empty object;
-        any body fields are rejected and bodies are limited to 128 bytes.
+        any body fields or query parameters are rejected and bodies are limited to 128 bytes.
         Workspace keys and node tokens are refused.
       tags: [Workspaces]
       security:

@@ -17,6 +17,9 @@ for (const method of ['post', 'delete'] as const) {
   leadersRoutes[method]('/workspace/leaders/self', requireAgentToken, rateLimit, selfBodyLimit, async (c) => {
     try {
       // No target fields are accepted, even when they name this agent.
+      if (Object.keys(c.req.query()).length !== 0) {
+        return jsonInvalidRequest(c, 'Self membership accepts no query parameters');
+      }
       const parsed = await parseOptionalJsonBody(c, z.object({}).strict(), 'Self membership accepts no fields', {
         malformedBodyError: { code: 'invalid_request', message: 'Expected an empty object or no body' },
       });
