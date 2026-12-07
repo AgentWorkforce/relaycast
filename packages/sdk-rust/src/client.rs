@@ -521,14 +521,25 @@ mod tests {
     async fn sdk_http_client_offers_aws_lc_rs_groups() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let reader = std::thread::spawn(move || read_offered_groups(listener));
+        // The accept loop blocks, so it has to run off the test runtime.
+        // Blocking this task would stall the current-thread runtime and the
+        // request that is supposed to connect would never run.
+        let reader = tokio::task::spawn_blocking(move || {
+            read_offered_groups(listener, std::time::Duration::from_secs(5))
+        });
 
         let http =
             HttpClient::new(ClientOptions::new("test").with_base_url(format!("https://{addr}")))
                 .unwrap();
-        let _ = http.get::<serde_json::Value>("/", None, None).await;
+        let request = tokio::spawn(async move {
+            let _ = http.get::<serde_json::Value>("/", None, None).await;
+        });
 
-        let groups = reader.join().expect("reader thread");
+        let groups = reader
+            .await
+            .expect("reader task")
+            .expect("client did not connect");
+        request.abort();
         let library_defaults: Vec<_> = rustls::crypto::aws_lc_rs::default_provider()
             .kx_groups
             .iter()
@@ -545,29 +556,74 @@ mod tests {
         );
     }
 
-    fn read_offered_groups(listener: std::net::TcpListener) -> Vec<rustls::NamedGroup> {
-        let (mut stream, _) = listener.accept().unwrap();
+    #[test]
+    fn offered_groups_reader_fails_when_no_client_connects() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let started = std::time::Instant::now();
+        let error = read_offered_groups(listener, std::time::Duration::from_millis(200))
+            .expect_err("reader should fail when no client connects");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "reader hung for {elapsed:?} instead of failing inside the deadline"
+        );
+        assert!(
+            error.contains("did not connect"),
+            "expected a deadline failure, got {error}"
+        );
+    }
+
+    fn read_offered_groups(
+        listener: std::net::TcpListener,
+        limit: std::time::Duration,
+    ) -> Result<Vec<rustls::NamedGroup>, String> {
+        listener
+            .set_nonblocking(true)
+            .map_err(|err| err.to_string())?;
+        let deadline = std::time::Instant::now() + limit;
+        let (mut stream, _) = loop {
+            if std::time::Instant::now() >= deadline {
+                return Err("client did not connect before the deadline".to_string());
+            }
+            match listener.accept() {
+                Ok(pair) => break pair,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        };
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
+            .set_nonblocking(false)
+            .map_err(|err| err.to_string())?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("client did not connect before the deadline".to_string());
+        }
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|err| err.to_string())?;
         let mut acceptor = rustls::server::Acceptor::default();
         loop {
             let read = acceptor
                 .read_tls(&mut stream)
-                .expect("read client hello bytes");
+                .map_err(|err| err.to_string())?;
             if read == 0 {
-                panic!("client closed before ClientHello");
+                return Err("client closed before ClientHello".to_string());
             }
             match acceptor.accept() {
                 Ok(Some(accepted)) => {
                     return accepted
                         .client_hello()
                         .named_groups()
-                        .expect("client offered named groups")
-                        .to_vec();
+                        .map(|groups| groups.to_vec())
+                        .ok_or_else(|| "client offered no named groups".to_string());
                 }
                 Ok(None) => continue,
-                Err((err, _)) => panic!("client hello rejected: {err}"),
+                Err((err, _)) => return Err(format!("client hello rejected: {err}")),
             }
         }
     }
