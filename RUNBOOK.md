@@ -9,7 +9,7 @@ instead.
 
 ## Operating boundary
 
-The image contains `@relaycast/engine` **13.0.0** on Node 22.23.2 and stores all
+The image contains `@relaycast/engine` **13.0.0** on Node 24.23.0 and stores all
 state locally in SQLite plus a files directory. It requires an explicit HTTPS
 public origin and exits before starting the engine if `--base-url` is missing,
 plaintext, single-label, an IP literal, loopback, or in the special-use `.local`
