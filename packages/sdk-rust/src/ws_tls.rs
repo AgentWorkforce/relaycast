@@ -20,16 +20,6 @@ pub(crate) type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 static SHARED: SharedConfig = SharedConfig::new();
 
-/// Makes aws-lc-rs the process crypto provider unless the host already chose one.
-///
-/// reqwest 0.12 reads [`rustls::crypto::CryptoProvider::get_default`] and does
-/// not see the provider rustls would otherwise pick from crate features.
-/// [`ClientConfig::builder`] then uses this provider's own default groups.
-#[ctor::ctor]
-fn install_aws_lc_rs_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-}
-
 /// Opens a WebSocket; `wss://` uses the shared TLS configuration.
 pub(crate) async fn connect(url: &Url) -> Result<(WsStream, Response), Box<Error>> {
     connect_with(&SHARED, native_roots, url).await
@@ -88,11 +78,17 @@ impl SharedConfig {
                 "no native root CA certificates found",
             ));
         }
-        // Library defaults from the aws-lc-rs provider. No custom group list.
+        // This config only. aws-lc-rs library defaults, including group order
+        // and TLS 1.2. Do not install a process-wide CryptoProvider: the host
+        // may install its own in main, and that can succeed only once.
         let config = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
+            ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+            .expect("aws-lc-rs supports the default protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
         );
         *shared = Some(config.clone());
         Ok(config)
@@ -217,6 +213,10 @@ mod tests {
         assert_eq!(
             names.first().copied(),
             Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_none(),
+            "building the SDK config must not claim the process-wide provider"
         );
         // Classical groups stay offered on purpose.
         assert!(names.contains(&rustls::NamedGroup::X25519));

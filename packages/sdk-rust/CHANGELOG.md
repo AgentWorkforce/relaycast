@@ -8,13 +8,14 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased - Major]
 
-### Changed
-
-- WebSocket TLS uses the rustls aws-lc-rs provider. `ClientConfig::builder()` is unchanged, so the library's default groups are offered with `X25519MLKEM768` first. Classical groups and TLS 1.2 stay enabled. The SDK installs that provider as the process default (unless one is already installed) so reqwest uses it too. `Cargo.lock` pins the resolution.
-
 ### Added
 
 - Support the purpose-specific `credential-intake:read` observer scope. This adds a public enum case; downstream exhaustive switches must handle it or include an appropriate fallback.
+
+### Changed
+
+- WebSocket TLS uses the rustls aws-lc-rs provider. The library's default groups are offered with `X25519MLKEM768` first.
+- Classical groups and TLS 1.2 stay enabled.
 
 ### Fixed
 
