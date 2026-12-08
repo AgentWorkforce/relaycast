@@ -104,13 +104,18 @@ async function waitForReady(port, { name, timeoutMs = 30_000 } = {}) {
 }
 
 function engineProcess(name) {
-  const result = sh("docker", ["top", name]);
+  // docker top resolves uids with the host's passwd, so the image's `node`
+  // (uid 1000) is printed under whatever name owns that uid on the host.
+  // Compare the numeric uid to `id -u node` inside the image instead.
+  const result = sh("docker", ["top", name, "-o", "uid,pid,args"]);
   assert.equal(result.status, 0, result.stderr);
   const line = result.stdout
     .split("\n")
     .find((row) => row.includes("entrypoint.mjs"));
   assert.ok(line, `no engine process in docker top:\n${result.stdout}`);
-  return { user: line.trim().split(/\s+/)[0], line };
+  const nodeUid = sh("docker", ["exec", name, "id", "-u", "node"]);
+  assert.equal(nodeUid.status, 0, nodeUid.stderr);
+  return { uid: line.trim().split(/\s+/)[0], nodeUid: nodeUid.stdout.trim(), line };
 }
 
 function dataOwner(name) {
@@ -176,17 +181,18 @@ describe(
           JSON.parse(env.stdout).includes(`RELAYCAST_ENGINE_VERSION=${ENGINE_PIN}`),
         );
 
+        // A new named volume is seeded from the image's node-owned /data.
+        // Render's disk is root-owned, so reset the mount root before startup.
         const rootOwned = sh("docker", [
           "run",
           "--rm",
           "--entrypoint",
-          "stat",
+          "sh",
           "--mount",
           `type=volume,source=${VOLUME},target=/data`,
           IMAGE_TAG,
           "-c",
-          "%U",
-          "/data",
+          "chown root:root /data && stat -c %U /data",
         ]);
         assert.equal(rootOwned.status, 0, rootOwned.stderr);
         assert.equal(rootOwned.stdout.trim(), "root");
@@ -226,7 +232,8 @@ describe(
       assert.equal(dataOwner(CONTAINER), "node");
 
       const first = engineProcess(CONTAINER);
-      assert.equal(first.user, "node");
+      assert.notEqual(first.uid, "0");
+      assert.equal(first.uid, first.nodeUid);
       assert.match(
         first.line,
         new RegExp(
@@ -277,7 +284,9 @@ describe(
         "chown -R ran on a disk whose mount root was already node",
       );
       assert.equal(dataOwner(CONTAINER), "node");
-      assert.equal(engineProcess(CONTAINER).user, "node");
+      const restartedProcess = engineProcess(CONTAINER);
+      assert.notEqual(restartedProcess.uid, "0");
+      assert.equal(restartedProcess.uid, restartedProcess.nodeUid);
     });
 
     test("refuses to start when neither public origin is set", () => {
