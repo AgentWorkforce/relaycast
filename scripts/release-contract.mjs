@@ -227,16 +227,18 @@ function readVersionConstant(file, exportName) {
 // never looked at them -- so they are asserted here in lockstep with every
 // other version source.
 function assertDockerfileEngineVersion(root, expectedVersion) {
-  const file = path.join(root, "Dockerfile");
-  const source = readFileSync(file, "utf8");
-  const match = source.match(/^ARG RELAYCAST_ENGINE_VERSION=(\S+)/m);
-  if (!match) {
-    throw new Error(`${file} has no ARG RELAYCAST_ENGINE_VERSION default`);
-  }
-  if (match[1] !== expectedVersion) {
-    throw new Error(
-      `${file} ARG RELAYCAST_ENGINE_VERSION is ${match[1]}, expected ${expectedVersion}`,
-    );
+  for (const relative of ["Dockerfile", "Dockerfile.render"]) {
+    const file = path.join(root, relative);
+    const source = readFileSync(file, "utf8");
+    const match = source.match(/^ARG RELAYCAST_ENGINE_VERSION=(\S+)/m);
+    if (!match) {
+      throw new Error(`${file} has no ARG RELAYCAST_ENGINE_VERSION default`);
+    }
+    if (match[1] !== expectedVersion) {
+      throw new Error(
+        `${file} ARG RELAYCAST_ENGINE_VERSION is ${match[1]}, expected ${expectedVersion}`,
+      );
+    }
   }
 }
 

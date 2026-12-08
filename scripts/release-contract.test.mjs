@@ -69,10 +69,12 @@ function repositoryFixture(version = "8.6.0-beta.0") {
     `${JSON.stringify(lock)}\n`,
   );
 
-  writeFileSync(
-    path.join(root, "Dockerfile"),
-    `ARG RELAYCAST_ENGINE_VERSION=${version}\n`,
-  );
+  for (const name of ["Dockerfile", "Dockerfile.render"]) {
+    writeFileSync(
+      path.join(root, name),
+      `ARG RELAYCAST_ENGINE_VERSION=${version}\n`,
+    );
+  }
   mkdirSync(path.join(root, "docker"), { recursive: true });
   writeFileSync(
     path.join(root, "docker", "package.json"),
@@ -247,6 +249,18 @@ describe("release version parity", () => {
     assert.throws(
       () => assertRepositoryVersionParity(root, "8.6.0-beta.0"),
       /ARG RELAYCAST_ENGINE_VERSION is 8\.5\.3, expected 8\.6\.0-beta\.0/,
+    );
+  });
+
+  it("rejects a stale Dockerfile.render ARG RELAYCAST_ENGINE_VERSION default", () => {
+    const root = repositoryFixture();
+    writeFileSync(
+      path.join(root, "Dockerfile.render"),
+      "ARG RELAYCAST_ENGINE_VERSION=8.5.3\n",
+    );
+    assert.throws(
+      () => assertRepositoryVersionParity(root, "8.6.0-beta.0"),
+      /Dockerfile\.render ARG RELAYCAST_ENGINE_VERSION is 8\.5\.3, expected 8\.6\.0-beta\.0/,
     );
   });
 
