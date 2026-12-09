@@ -1,3 +1,0 @@
-# The repo root ignores Cargo.lock. This package tracks one so CI builds the
-# dependency versions that were tested. Downstream crates resolve their own.
-!Cargo.lock
