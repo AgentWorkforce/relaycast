@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { createWorkloadIntrospector } from '../../auth/workload.js';
-import { agents, messages } from '../../db/tables.js';
+import { messages } from '../../db/tables.js';
 import { createWorkspace, makeNodeStack, registerAgent } from './harness.js';
 
 const resource = 'https://relay.example.test/v1';
@@ -60,10 +60,7 @@ it('attributes workload DMs to the bound agent and checks the authority on each 
   const [written] = await app.runtime.deps.db.select().from(messages).where(eq(messages.id, data.id));
   expect(written?.agentId).toBe(sender.agentId);
   expect(written?.workspaceId).toBe(ws.workspaceId);
-  const evidence = {
-    issuer: active.iss, subject: active.sub, ownerId: active.owner_id,
-    controlWorkspaceId: active.workspace, spawnId: active.spawn_id,
-  };
+  const evidence = { issuer: active.iss, subject: active.sub };
   expect(written?.workloadSender).toEqual(evidence);
   expect(data).not.toHaveProperty('workload_sender');
   const db = app.runtime.deps.db;
@@ -92,8 +89,14 @@ it('attributes workload DMs to the bound agent and checks the authority on each 
     init?.redirect === 'error' && init?.body === JSON.stringify({ token, aud: resource }))).toBe(true);
   expect((await app.app.request('/v1/dm/conversations', { headers })).status).toBe(401);
 
-  await app.runtime.deps.db.update(agents).set({ status: 'released' }).where(eq(agents.id, sender.agentId));
+  const released = await app.app.request(`/v1/agents/${sender.name}`, {
+    method: 'DELETE', headers: { authorization: `Bearer ${ws.workspaceKey}` },
+  });
+  expect(released.ok).toBe(true);
+  const replacement = await registerAgent(app.app, ws.workspaceKey, sender.name);
+  expect(replacement.agentId).not.toBe(sender.agentId);
   expect((await send()).status).toBe(401);
+  expect(await db.select().from(messages).where(eq(messages.agentId, replacement.agentId))).toHaveLength(0);
   result = { active: false };
   expect((await send()).status).toBe(401);
 });

@@ -1,3 +1,4 @@
+import type { WorkloadSenderRef } from '@relaycast/types';
 import { prepareAuthorityFanout } from './deliveryWrites.js';
 import { parseMessageMentions } from './mentions.js';
 import { eq, and, sql, isNull, inArray } from 'drizzle-orm';
@@ -20,7 +21,7 @@ import type { WorkspaceDeliveryPolicy } from './workspaceDeliveryPolicy.js';
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
-import { workloadSenderField, type WorkloadSender } from '../auth/workload.js';
+import { workloadSenderField } from '../auth/workload.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -40,7 +41,7 @@ export async function postMessage(
     /** Validated by the route; stored in its own immutable column. */
     owner_approval?: OwnerApproval | null;
   },
-  options: { mailbox?: MailboxConfig; workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy; workloadSender?: WorkloadSender } = {},
+  options: { mailbox?: MailboxConfig; workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy; workloadSender?: WorkloadSenderRef } = {},
 ) {
   const startedAtMs = Date.now();
   const messageId = generateId();

@@ -1,4 +1,3 @@
-import type { WorkloadSender } from '../auth/workload.js';
 import {
   sqliteTable,
   text,
@@ -12,7 +11,7 @@ import {
 } from 'drizzle-orm/sqlite-core';
 import { sql } from 'drizzle-orm';
 import type { AnySQLiteColumn } from 'drizzle-orm/sqlite-core';
-import type { FleetCapability, FleetTaskContext, WorkspaceProvenance } from '@relaycast/types';
+import type { FleetCapability, FleetTaskContext, WorkloadSenderRef, WorkspaceProvenance } from '@relaycast/types';
 
 export interface TaskInvocationState extends FleetTaskContext {
   deadline: string;
@@ -758,7 +757,7 @@ export const messages = sqliteTable(
     // proof route returns the content; payloads carry `has_owner_approval`.
     ownerApproval: text('owner_approval', { mode: 'json' }).$type<Record<string, unknown>>(),
     /** Verified workload at message admission. The row supplies the RelayCast workspace and agent. */
-    workloadSender: text('workload_sender', { mode: 'json' }).$type<WorkloadSender>(),
+    workloadSender: text('workload_sender', { mode: 'json' }).$type<WorkloadSenderRef>(),
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
     updatedAt: integer('updated_at', { mode: 'timestamp' }),
     // FTS5 search handled via separate virtual table + triggers
