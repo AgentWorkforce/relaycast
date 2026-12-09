@@ -3,7 +3,8 @@ import { z } from 'zod';
 import { and, eq } from 'drizzle-orm';
 import { agents } from '../db/tables.js';
 import type { AppEnv } from '../env.js';
-import { requireSender, requireWorkspaceKey, requireWorkspaceRead } from '../middleware/auth.js';
+import { requireWorkspaceKey, requireWorkspaceRead } from '../middleware/auth.js';
+import { requireChannelMessageSender } from '../middleware/workloadSender.js';
 import { hideDmChannelFromOutsiders, hideDmMessageFromOutsiders } from '../middleware/dmAccess.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import { admitMessage, assertMessageAdmitted } from '../middleware/admission.js';
@@ -88,7 +89,7 @@ function postMessageInvalidMessage(failure: ValidationFailure) {
 // POST /v1/channels/:name/messages - post a message
 messageRoutes.post(
   '/channels/:name/messages',
-  requireSender,
+  requireChannelMessageSender,
   rateLimit,
   admitMessage,
   async (c) => {
@@ -112,6 +113,9 @@ messageRoutes.post(
         return jsonError(c, INVALID_OWNER_APPROVAL, ownerApproval.message, 400);
       }
       const owner_approval = ownerApproval.value ?? undefined;
+      if (owner_approval && c.get('workloadSender')) {
+        return jsonError(c, 'approval_step_up_required', 'Workload approval requires an action-bound credential', 403);
+      }
 
       const { key: idempotencyKey, error: idempotencyError } = parseIdempotencyKey(c.req.header('Idempotency-Key'));
       if (idempotencyError) {

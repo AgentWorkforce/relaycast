@@ -257,3 +257,5 @@ export {
   cleanupDirectDmIdempotency,
   A2A_EGRESS_RETRY_WINDOW_MS,
 } from './engine/a2aEgress.js';
+
+export { createWorkloadIntrospector, hasWorkloadTokenPrefix, WORKLOAD_MESSAGE_SCOPE, type WorkloadIntrospector } from './auth/workload.js';

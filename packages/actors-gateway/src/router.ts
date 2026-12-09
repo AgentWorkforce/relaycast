@@ -6,8 +6,8 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { performance } from 'node:perf_hooks';
-import { ACTOR_FILE_ROUTE, generateWorkspaceId, parseArCredential, type ActorHttpRequest, type ActorHttpResponse } from '@relaycast/engine/gateway';
-import { ListDeliveriesQuerySchema } from '@relaycast/types';
+import { ACTOR_FILE_ROUTE, generateWorkspaceId, parseArCredential, hasWorkloadTokenPrefix, WORKLOAD_MESSAGE_SCOPE, type ActorHttpRequest, type ActorHttpResponse } from '@relaycast/engine/gateway';
+import { isArWorkspaceId, ListDeliveriesQuerySchema } from '@relaycast/types';
 import { ActorCallError } from './actors.js';
 import type { GatewayContext } from './context.js';
 import { serveFile } from './files/handler.js';
@@ -144,6 +144,30 @@ export function createRequestHandler(ctx: GatewayContext, options: RequestHandle
       return handleInternal(ctx, { req, res, url, requestId, signal, setWorkspace });
     }
 
+    const presented = bearerToken(req);
+    if (hasWorkloadTokenPrefix(presented)) {
+      const isMessageSend = req.method === 'POST' && (path === '/v1/dm' || /^\/v1\/channels\/[^/]+\/messages$/.test(path));
+      if (!ctx.workloadIntrospector || !isMessageSend) {
+        return sendError(res, 401, 'unauthorized', 'Workload access token was refused');
+      }
+      let principal;
+      try {
+        principal = await ctx.workloadIntrospector(presented);
+      } catch {
+        return sendError(res, 503, 'auth_unavailable', 'Workload authorization is unavailable');
+      }
+      if (!principal || !isArWorkspaceId(principal.workspaceId) || principal.expiresAt * 1000 <= Date.now()) {
+        return sendError(res, 401, 'unauthorized', 'Workload access token was refused');
+      }
+      if (!principal.scopes.includes(WORKLOAD_MESSAGE_SCOPE)) {
+        return sendError(res, 403, 'insufficient_scope', 'Workload lacks the message send scope');
+      }
+      setWorkspace(principal.workspaceId);
+      const body = await readBody(req, ctx.config.maxUploadBytes);
+      const request = toActorRequest(req, url, body, requestId);
+      return sendActorResponse(res, await ctx.actors.handle(principal.workspaceId, request, { signal }));
+    }
+
     const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
     if (req.method === 'POST' && path === '/v1/workspaces') {
       if (!ctx.config.publicWorkspaceCreate) return sendError(res, 404, 'not_found', 'Route not found');
@@ -203,7 +227,7 @@ export function createRequestHandler(ctx: GatewayContext, options: RequestHandle
       return sendActorResponse(res, response);
     }
 
-    const token = bearerToken(req);
+    const token = presented;
     const credential = token ? parseArCredential(token) : undefined;
     if (!token || !credential || !(await ctx.credentialTags.verify(token))) {
       return sendError(res, 401, 'unauthorized', 'An ar_ credential issued by this deployment is required');
