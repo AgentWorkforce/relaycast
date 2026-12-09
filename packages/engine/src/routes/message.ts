@@ -364,7 +364,7 @@ messageRoutes.get(
         db,
         workspace.id,
         channel.id,
-        { limit, before, after },
+        { limit, before, after, includeWorkloadSender: c.req.query('include_workload_sender') === 'true' },
       );
       return jsonOk(c, messages.filter((message) => observerAllowsMessage(observer, message)));
     } catch (err: unknown) {

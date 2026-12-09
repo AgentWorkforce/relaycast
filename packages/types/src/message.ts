@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { SentDeliverySchema } from './delivery.js';
+import { SentDeliverySchema, WorkloadSenderRefSchema } from './delivery.js';
 import { FileAttachmentSchema } from './file.js';
 import { ReactionGroupSchema } from './reaction.js';
 import { AgentTypeSchema } from './agent.js';
@@ -220,6 +220,7 @@ export const CoreMessagePayloadSchema = z.object({
 export type CoreMessagePayload = z.infer<typeof CoreMessagePayloadSchema>;
 
 export const MessageWithMetaSchema = z.object({
+  workload_sender: WorkloadSenderRefSchema.optional(),
   id: z.string(),
   channel_id: z.string(),
   agent_id: z.string(),

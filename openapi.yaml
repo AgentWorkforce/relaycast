@@ -225,6 +225,13 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
 
+  parameters:
+    IncludeWorkloadSender:
+      name: include_workload_sender
+      in: query
+      description: Set to true to include the verified workload reference on messages sent using a workload credential.
+      schema:
+        type: boolean
   schemas:
     SenderEnrollment:
       type: object
@@ -1083,9 +1090,23 @@ components:
       discriminator:
         propertyName: type
 
+    WorkloadSenderRef:
+      type: object
+      required: [issuer, subject]
+      properties:
+        issuer:
+          type: string
+          format: uri
+          description: The workload platform's HTTPS issuer identifier.
+        subject:
+          type: string
+          description: The issuer's immutable workload identifier.
+
     Message:
       type: object
       properties:
+        workload_sender:
+          $ref: '#/components/schemas/WorkloadSenderRef'
         reply_to_message_id:
           type: string
           nullable: true
@@ -1734,6 +1755,8 @@ components:
     FlatDmMessage:
       type: object
       properties:
+        workload_sender:
+          $ref: '#/components/schemas/WorkloadSenderRef'
         id:
           type: string
         agent_id:
@@ -1933,6 +1956,8 @@ components:
               nullable: true
               type: object
               properties:
+                workload_sender:
+                  $ref: '#/components/schemas/WorkloadSenderRef'
                 id:
                   type: string
                 channel_id:
@@ -5017,6 +5042,7 @@ paths:
         - agentToken: []
         - observerToken: []
       parameters:
+        - $ref: '#/components/parameters/IncludeWorkloadSender'
         - name: name
           in: path
           required: true
@@ -5621,6 +5647,7 @@ paths:
       security:
         - agentToken: []
       parameters:
+        - $ref: '#/components/parameters/IncludeWorkloadSender'
         - name: conversation_id
           in: path
           required: true
@@ -6636,6 +6663,7 @@ paths:
       security:
         - agentToken: []
       parameters:
+        - $ref: '#/components/parameters/IncludeWorkloadSender'
         - name: include_reply_intent
           in: query
           required: false
@@ -6718,6 +6746,7 @@ paths:
       security:
         - agentToken: []
       parameters:
+        - $ref: '#/components/parameters/IncludeWorkloadSender'
         - name: messageId
           in: path
           required: true
@@ -6738,6 +6767,8 @@ paths:
                     type: object
                     required: [message_id, workspace_id, channel_id]
                     properties:
+                      workload_sender:
+                        $ref: '#/components/schemas/WorkloadSenderRef'
                       message_id:
                         type: string
                       sender_agent_id:

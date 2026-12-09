@@ -22,6 +22,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - Add an opt-in Relay workload credential verifier for direct and channel message sends.
 - Persist verified workload sender attribution at message admission.
+- Let authorized message history and delivery readers opt in to the verified workload issuer and subject.
 
 ## [13.0.0] - 2026-12-07
 
