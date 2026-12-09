@@ -249,7 +249,10 @@ describe('workspace actor import', () => {
       const tables = migrationPlan().map((table) => ({ name: table.name, columns: [...table.columns] }));
       expect((await importer.run({ op: 'begin', run_id: RUN, tables }, tag)).status).toBe(201);
       // A new activation installs 0093 while the older import still owns state.
-      expect(applyActorMigrations(sql, { trackingTableExists: true }).applied).toEqual(['0093_op_sender_incarnation.sql']);
+      expect(applyActorMigrations(sql, { trackingTableExists: true }).applied).toEqual([
+        '0093_op_sender_incarnation.sql',
+        '0094_message_workload_sender.sql',
+      ]);
       sql.exec(`CREATE TRIGGER import_version_guard BEFORE UPDATE ON workspaces BEGIN SELECT RAISE(ABORT, 'new definition'); END`);
       const empty = new FakeWorkspaceActor(WORKSPACE_ID);
       await step(empty, { op: 'status' });
@@ -258,7 +261,7 @@ describe('workspace actor import', () => {
       // than reinstall the obsolete begin snapshot or fail on duplicate names.
       if (phase === 'verified') expect((await importer.run({ op: 'finish', run_id: RUN, manifest: exported.manifest }, tag)).status).toBe(200);
       expect((await importer.run({ op: 'abort', run_id: RUN }, tag)).status).toBe(200);
-      const guards = ['sender_epoch_immutable', 'sender_binding_immutable', 'agents_retire_sender_epoch', 'agents_delete_retire_sender_epoch', 'messages_scrub_sender_receipt'];
+      const guards = ['sender_epoch_immutable', 'sender_binding_immutable', 'agents_retire_sender_epoch', 'agents_delete_retire_sender_epoch', 'messages_scrub_sender_receipt', 'messages_workload_sender_immutable'];
       const installed = () => (sql.exec(`SELECT name FROM sqlite_master WHERE type='trigger'`) as {name:string}[]).map((row) => row.name);
       expect(installed()).toEqual(expect.arrayContaining(guards));
       // The recorded upgrade is not replayed on the next activation. A fresh

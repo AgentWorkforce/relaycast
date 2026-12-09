@@ -89,6 +89,7 @@ function snapshot(handle: SqliteDbHandle) {
           reply_to_message_id: _replyToMessageId,
           owner_approval: _ownerApproval,
           reply_required: _replyRequired,
+          workload_sender: _workloadSender,
           ...existing
         } = row as Record<string, unknown>;
         return JSON.stringify(existing);
@@ -234,7 +235,11 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
       if (table.name === 'messages') {
         table = {
           ...table,
-          sql: table.sql.replace(', reply_to_message_id TEXT', '').replace(', owner_approval TEXT', '').replace(', reply_required INTEGER CHECK (reply_required IS NULL OR reply_required IN (0, 1))', ''),
+          sql: table.sql
+            .replace(', reply_to_message_id TEXT', '')
+            .replace(', owner_approval TEXT', '')
+            .replace(', reply_required INTEGER CHECK (reply_required IS NULL OR reply_required IN (0, 1))', '')
+            .replace(', workload_sender TEXT', ''),
         };
       }
       if (table.name === 'deliveries') {
@@ -303,6 +308,7 @@ describe('compact maintenance migration path', () => {
       .get()).toEqual({ count: 0 });
     const after = snapshot(handle);
     expect(handle.sqlite.prepare('SELECT COUNT(*) AS n FROM messages WHERE reply_required IS NOT NULL').get()).toEqual({ n: 0 });
+    expect(handle.sqlite.prepare('SELECT COUNT(*) AS n FROM messages WHERE workload_sender IS NOT NULL').get()).toEqual({ n: 0 });
     expect(handle.sqlite.prepare("SELECT type, \"notnull\" AS required, dflt_value FROM pragma_table_info('messages') WHERE name = 'reply_required'").get()).toEqual({ type: 'INTEGER', required: 0, dflt_value: null });
     expect(handle.sqlite.prepare('SELECT status_before_liveness_loss FROM agents').all())
       .toEqual([{ status_before_liveness_loss: null }]);

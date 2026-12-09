@@ -56,6 +56,7 @@ import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessi
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
 import { canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
+import type { WorkloadSender } from '../auth/workload.js';
 import { newestSnowflakePage } from './snowflakePage.js';
 import { queryInChunks } from '../lib/queryChunks.js';
 
@@ -63,6 +64,7 @@ type Db = ReturnType<typeof getDb>;
 const DIRECT_DM_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 interface SendDmOptions {
+  workloadSender?: WorkloadSender;
   /** Qualified local admission cannot dispatch external effects before its outer commit. */
   senderQualified?: boolean;
   skipA2aIntercept?: boolean;
@@ -341,6 +343,7 @@ function buildDmMessageWrites(
   inboundRegistration?: { id: string; tokenHash?: string },
   senderAddress?: string | null,
   addressedRecipient?: { agentId: string; nodeId: string; machine: string },
+  workloadSender?: WorkloadSender,
 ): AtomicWrite[] {
   const hasAttachments = attachments.length > 0;
   const metadata = dmMessageMetadata(data, senderAddress);
@@ -382,6 +385,7 @@ function buildDmMessageWrites(
         metadata,
         sessionRef,
         ownerApproval: data.owner_approval ?? null,
+        workloadSender,
         createdAt,
       })
       .returning(),
@@ -833,7 +837,7 @@ export async function sendDm(
   const persist = () => runAtomicWrites(db, (writeDb) => {
     const writes = buildDmMessageWrites(writeDb, workspaceId, fromAgentId, conv.channelId, data, attachments, messageId, createdAt,
       options.receivedA2aAgentId ? { id: options.receivedA2aAgentId, tokenHash: options.receivedA2aTokenHash } : undefined,
-      senderAddress, addressedRecipient);
+      senderAddress, addressedRecipient, options.workloadSender);
 
     if (directClaimId) {
       // The unique claim is the first statement in the atomic admission. A

@@ -20,10 +20,15 @@ it('attributes workload DMs to the bound agent and checks the authority on each 
   const recipient = await registerAgent(app.app, ws.workspaceKey, 'recipient');
   const foreignSender = await registerAgent(app.app, outside.workspaceKey, 'sender');
   const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
-  const send = () => app.app.request('/v1/dm', { method: 'POST', headers, body: JSON.stringify({ to: recipient.name, text: 'verified sender' }) });
+  const send = (authorization = headers.authorization, idempotencyKey?: string) => app.app.request('/v1/dm', {
+    method: 'POST',
+    headers: { ...headers, authorization, ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}) },
+    body: JSON.stringify({ to: recipient.name, text: 'verified sender', data: { workload_sender: { subject: 'caller supplied' } } }),
+  });
   const active = {
     active: true, principal_type: 'relay_workload', iss: 'https://control.example.test/workload-issuers/fixture',
     sub: 'fixture-workload', relaycast_workspace: ws.workspaceId, relaycast_agent: sender.agentId,
+    owner_id: 'fixture-owner', workspace: 'fixture-control-workspace', spawn_id: 'fixture-spawn',
     scopes: ['relay:message:send'], aud: resource, exp: Math.floor(Date.now() / 1000) + 60,
   };
   expect((await send()).status).toBe(401);
@@ -41,6 +46,33 @@ it('attributes workload DMs to the bound agent and checks the authority on each 
   const [written] = await app.runtime.deps.db.select().from(messages).where(eq(messages.id, data.id));
   expect(written?.agentId).toBe(sender.agentId);
   expect(written?.workspaceId).toBe(ws.workspaceId);
+  const evidence = {
+    issuer: active.iss, subject: active.sub, ownerId: active.owner_id,
+    controlWorkspaceId: active.workspace, spawnId: active.spawn_id,
+  };
+  expect(written?.workloadSender).toEqual(evidence);
+  expect(data).not.toHaveProperty('workload_sender');
+  const db = app.runtime.deps.db;
+  await expect(db.update(messages).set({ workloadSender: null }).where(eq(messages.id, data.id))).rejects.toThrow();
+
+  const channel = await app.app.request('/v1/channels/general/messages', {
+    method: 'POST', headers, body: JSON.stringify({ text: 'verified channel sender' }),
+  });
+  expect(channel.status).toBe(201);
+  const { data: channelData } = await channel.json() as { data: { id: string } };
+  const [posted] = await db.select().from(messages).where(eq(messages.id, channelData.id));
+  expect(posted?.workloadSender).toEqual(evidence);
+
+  const legacy = await send(`Bearer ${sender.token}`, 'legacy-send');
+  expect(legacy.status).toBe(201);
+  const { data: legacyData } = await legacy.json() as { data: { id: string } };
+  const replay = await send(headers.authorization, 'legacy-send');
+  expect(replay.status).toBe(201);
+  const { data: replayData } = await replay.json() as { data: { id: string } };
+  expect(replayData.id).toBe(legacyData.id);
+  const [legacyMessage] = await db.select().from(messages).where(eq(messages.id, legacyData.id));
+  expect(legacyMessage?.workloadSender).toBeNull();
+  await expect(db.update(messages).set({ workloadSender: evidence }).where(eq(messages.id, legacyData.id))).rejects.toThrow();
   expect(fetchAuthority.mock.calls.every(([url, init]) =>
     String(url) === 'https://control.example.test/internal/v1/auth/introspect' &&
     init?.redirect === 'error' && init?.body === JSON.stringify({ token, aud: resource }))).toBe(true);

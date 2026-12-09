@@ -148,6 +148,20 @@
       "when": 1796119528786,
       "tag": "0020_op_sender_feedback_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796807463630,
+      "tag": "0021_message_workload_sender",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796807470332,
+      "tag": "0022_message_workload_sender_immutable",
+      "breakpoints": true
     }
   ]
 }

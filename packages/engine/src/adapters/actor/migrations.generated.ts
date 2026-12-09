@@ -945,6 +945,13 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
       "CREATE TRIGGER agents_delete_retire_sender_epoch AFTER DELETE ON agents\nBEGIN UPDATE sender_incarnations SET retired_at = MAX(unixepoch(), issued_at), fence = fence + 1\n WHERE workspace_id = OLD.workspace_id AND agent_id = OLD.id AND retired_at IS NULL; END",
       "CREATE TRIGGER messages_scrub_sender_receipt AFTER DELETE ON messages\nBEGIN UPDATE direct_dm_idempotency SET response = '{}'\n WHERE workspace_id = OLD.workspace_id AND message_id = OLD.id AND sender_binding IS NOT NULL; END"
     ]
+  ],
+  [
+    "0094_message_workload_sender.sql",
+    [
+      "ALTER TABLE messages ADD COLUMN workload_sender TEXT",
+      "CREATE TRIGGER messages_workload_sender_immutable\nBEFORE UPDATE OF workload_sender ON messages\nWHEN NEW.workload_sender IS NOT OLD.workload_sender\nBEGIN\n  SELECT RAISE(ABORT, 'workload_sender is immutable');\nEND"
+    ]
   ]
 ];
 
