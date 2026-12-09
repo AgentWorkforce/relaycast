@@ -1,8 +1,10 @@
 import { request } from 'node:http';
-import { afterEach, describe, expect, it } from 'vitest';
-import { deriveKeyedWorkspaceId, type ActorHttpRequest, type ActorHttpResponse } from '@relaycast/engine/gateway';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createEngine } from '@relaycast/engine';
+import { createNodeRuntime } from '@relaycast/engine/adapters/node';
+import { createWorkloadIntrospector, deriveKeyedWorkspaceId, type ActorHttpRequest, type ActorHttpResponse } from '@relaycast/engine/gateway';
 import { jsonResponse, type FakeWorkspace } from './fakeControlPlane.js';
-import { OTHER_WORKSPACE_ID, WORKSPACE_ID, foreignCredential, readJson, startHarness, type Harness } from './harness.js';
+import { INTERNAL_SECRET, OTHER_WORKSPACE_ID, WORKSPACE_ID, foreignCredential, readJson, startHarness, type Harness } from './harness.js';
 
 const echoWorkspace = (id: string): FakeWorkspace => ({
   create: (request, tag) => jsonResponse(201, { ok: true, data: { workspace_id: id, tag, body: request.body, url: request.url } }),
@@ -127,6 +129,77 @@ describe('routing', () => {
     expect(routed.status).toBe(200);
     expect(harness.controlPlane.invocations[0]).toMatchObject({ actorId: WORKSPACE_ID, method: 'handle' });
     expect((await readJson(routed)).data).toMatchObject({ headers: { authorization: `Bearer ${token}` } });
+  });
+
+  it('rechecks workload revocation at the Engine after gateway routing', async () => {
+    const token = 'relay_wat_' + 'a'.repeat(43);
+    const resource = 'https://gateway.example/v1';
+    const issuer = 'https://control.example/workload-issuers/fixture';
+    let senderId = '';
+    let active = true;
+    let revokeAtActor = false;
+    const introspect = vi.fn(async () => Response.json(active ? {
+      active: true, principal_type: 'relay_workload', iss: issuer, sub: 'workload',
+      owner_id: 'owner', workspace: 'control-workspace', spawn_id: 'spawn',
+      relaycast_workspace: WORKSPACE_ID, relaycast_agent: senderId,
+      scopes: ['relay:message:send'], aud: resource, exp: Math.floor(Date.now() / 1000) + 60,
+    } : { active: false }));
+    const workloadIntrospector = createWorkloadIntrospector({
+      controlOrigin: 'https://control.example', resource, introspectSecret: INTERNAL_SECRET, fetch: introspect,
+    });
+    let engine: ReturnType<typeof createEngine>;
+    harness = await startHarness({
+      gateway: { workloadIntrospector },
+      workspace: (id) => id === WORKSPACE_ID ? {
+        async handle(request) {
+          if (revokeAtActor) active = false;
+          const pending: Promise<unknown>[] = [];
+          const response = await engine.fetch(new Request(request.url, {
+            method: request.method, headers: request.headers, body: request.body,
+          }), undefined, { waitUntil: (promise) => { pending.push(promise); }, passThroughOnException() {}, props: {} });
+          const body = await response.text();
+          await Promise.all(pending);
+          return { status: response.status, headers: [...response.headers], body };
+        },
+      } : undefined,
+    });
+    const runtime = createNodeRuntime({
+      dbPath: ':memory:', baseUrl: harness.baseUrl, fileDir: harness.fileDir,
+      config: { workspaceId: WORKSPACE_ID, workloadIntrospector },
+    });
+    engine = createEngine(runtime.deps);
+    try {
+      const post = (path: string, body: unknown, bearer?: string) => engine.request(path, {
+        method: 'POST', body: JSON.stringify(body),
+        headers: { 'content-type': 'application/json', ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) },
+      });
+      const workspace = await readJson(await post('/v1/workspaces', { name: 'workload-gateway-test' }));
+      const { api_key: workspaceKey } = workspace.data as { api_key: string };
+      const sender = await readJson(await post('/v1/agents', { name: 'sender' }, workspaceKey));
+      senderId = (sender.data as { id: string }).id;
+      const recipient = await readJson(await post('/v1/agents', { name: 'recipient' }, workspaceKey));
+      const recipientToken = (recipient.data as { token: string }).token;
+      const send = (key: string) => fetch(`${harness!.baseUrl}/v1/dm`, {
+        method: 'POST', body: JSON.stringify({ to: 'recipient', text: key }),
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'idempotency-key': key },
+      });
+      const sent = await send('admitted');
+      expect(sent.status).toBe(201);
+      expect(introspect).toHaveBeenCalledTimes(2);
+      revokeAtActor = true;
+      expect((await send('revoked-at-actor')).status).toBe(401);
+      expect(introspect).toHaveBeenCalledTimes(4);
+      expect(harness.controlPlane.invocations.map(({ actorId }) => actorId)).toEqual([WORKSPACE_ID, WORKSPACE_ID]);
+      const inbox = await engine.request('/v1/deliveries?include_workload_sender=true', {
+        headers: { authorization: `Bearer ${recipientToken}` },
+      });
+      const queued = await readJson(inbox);
+      expect(queued.data).toMatchObject([{ message: { text: 'admitted', workload_sender: { issuer, subject: 'workload' } } }]);
+      expect(queued.data).toHaveLength(1);
+    } finally {
+      runtime.close();
+      await runtime.closeTelemetry();
+    }
   });
 
   it('creates a workspace with a fresh id and a tag the keyring verifies', async () => {
