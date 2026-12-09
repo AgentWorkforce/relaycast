@@ -39,7 +39,12 @@ function messageSender(legacy: typeof requireSender) {
       return jsonError(c, 'unauthorized', 'Workload access token was refused', 401);
     }
 
-    const denial = await engine.config.workloadWriteAdmission?.(row.workspace, row.agent);
+    let denial;
+    try {
+      denial = await engine.config.workloadWriteAdmission?.(row.workspace, row.agent);
+    } catch {
+      return jsonError(c, 'auth_unavailable', 'Workload authorization is unavailable', 503);
+    }
     if (denial) return jsonError(c, denial.code, denial.message, denial.status);
     if (principal.expiresAt * 1000 <= Date.now()) {
       return jsonError(c, 'unauthorized', 'Workload access token was refused', 401);

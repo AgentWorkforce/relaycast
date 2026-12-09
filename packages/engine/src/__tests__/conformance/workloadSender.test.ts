@@ -48,6 +48,12 @@ it('attributes workload DMs to the bound agent and checks the authority on each 
   expect(admit).toHaveBeenCalledWith(expect.objectContaining({ id: ws.workspaceId }), expect.objectContaining({ id: sender.agentId }));
   expect(await app.runtime.deps.db.select().from(messages)).toHaveLength(0);
 
+  admit.mockRejectedValueOnce(new Error('admission provider unavailable'));
+  const unavailable = await send();
+  expect(unavailable.status).toBe(503);
+  expect(await unavailable.json()).toMatchObject({ error: { code: 'auth_unavailable' } });
+  expect(await app.runtime.deps.db.select().from(messages)).toHaveLength(0);
+
   const accepted = await send();
   expect(accepted.status).toBe(201);
   const { data } = await accepted.json() as { data: { id: string } };
