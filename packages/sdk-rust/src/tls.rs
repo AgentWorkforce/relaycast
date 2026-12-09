@@ -1,9 +1,13 @@
-//! The TLS client configuration every `wss://` connect shares.
+//! The TLS client configuration every connection the SDK opens shares:
+//! `wss://` connects and the HTTP clients the SDK builds itself.
 //!
 //! Trust comes from the platform's root certificates. Reading them walks the
 //! keychain and evaluates each certificate's trust settings on macOS, so they
 //! are read once per process and the configuration is handed to every connect
 //! and reconnect, instead of tokio-tungstenite reading them again on each one.
+//!
+//! The configuration names its own crypto provider, so what the SDK offers
+//! does not depend on a provider the host process may have installed.
 
 use std::io;
 use std::sync::Arc;
@@ -42,6 +46,43 @@ async fn connect_with(
     )
 }
 
+/// A builder for an HTTP client the SDK owns, on the shared configuration.
+///
+/// reqwest is linked without a crypto provider, so a client built any other
+/// way panics unless the host installed a process-wide one. With no platform
+/// roots the client still builds, for plain `http://` base URLs; it trusts
+/// nothing, so an `https://` request fails its handshake. The shared
+/// configuration stays unset and the next caller asks the platform again.
+pub(crate) async fn http_client_builder() -> reqwest::ClientBuilder {
+    http_client_builder_with(&SHARED, native_roots).await
+}
+
+async fn http_client_builder_with(
+    shared: &SharedConfig,
+    roots: impl FnOnce() -> RootCertStore + Send + 'static,
+) -> reqwest::ClientBuilder {
+    let config = match shared.config(roots).await {
+        Ok(config) => ClientConfig::clone(&config),
+        Err(error) => {
+            warn!(%error, "HTTP client built without trusted root CA certificates");
+            client_config(RootCertStore::empty())
+        }
+    };
+    // reqwest takes its own copy and sets ALPN on it.
+    reqwest::Client::builder().use_preconfigured_tls(config)
+}
+
+/// aws-lc-rs library defaults, including group order and TLS 1.2, on this
+/// configuration only. Do not install a process-wide CryptoProvider: the host
+/// may install its own in main, and that can succeed only once.
+fn client_config(roots: RootCertStore) -> ClientConfig {
+    ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+        .expect("aws-lc-rs supports the default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
 fn native_roots() -> RootCertStore {
     let native = rustls_native_certs::load_native_certs();
     if !native.errors.is_empty() {
@@ -78,18 +119,7 @@ impl SharedConfig {
                 "no native root CA certificates found",
             ));
         }
-        // This config only. aws-lc-rs library defaults, including group order
-        // and TLS 1.2. Do not install a process-wide CryptoProvider: the host
-        // may install its own in main, and that can succeed only once.
-        let config = Arc::new(
-            ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_protocol_versions(rustls::DEFAULT_VERSIONS)
-            .expect("aws-lc-rs supports the default protocol versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-        );
+        let config = Arc::new(client_config(roots));
         *shared = Some(config.clone());
         Ok(config)
     }

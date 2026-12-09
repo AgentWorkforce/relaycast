@@ -14,10 +14,11 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Changed
 
-- WebSocket TLS uses the rustls aws-lc-rs provider on the SDK WebSocket config. The library's default groups are offered with `X25519MLKEM768` first. Classical groups and TLS 1.2 stay enabled on that config.
-- SDK-built HTTP clients use reqwest's `rustls` feature, so they offer `X25519MLKEM768` first. A caller-supplied reqwest client keeps that client's own TLS. `HttpClient::with_http_client` takes reqwest 0.13.
-- SDK-built HTTP clients now trust the operating system's root certificates instead of the bundled webpki roots.
-- Building aws-lc-rs needs a C toolchain and cmake.
+- WebSocket connects and SDK-built HTTP clients share one rustls configuration that names the aws-lc-rs provider itself. Both offer the library's default groups with `X25519MLKEM768` first, whatever process-wide provider the host installed. Classical groups and TLS 1.2 stay enabled. A caller-supplied reqwest client keeps that client's own TLS.
+- SDK-built HTTP clients now trust the operating system's root certificates, as WebSocket connects already did, instead of the bundled webpki roots. On a host with no root certificates their `https://` requests fail the handshake; `http://` base URLs still work.
+- `HttpClient::new` no longer builds its reqwest client; the first request does, so a client build error surfaces there as `RelayError::Http`.
+- The SDK links reqwest without a crypto provider. An application that passes its own client to `HttpClient::with_http_client` must enable a TLS feature on its own `reqwest` dependency, as reqwest's defaults do.
+- Building aws-lc-rs needs a C toolchain. Some targets also need cmake.
 
 ### Fixed
 

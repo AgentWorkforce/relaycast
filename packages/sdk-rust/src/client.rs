@@ -2,7 +2,9 @@
 
 use reqwest::{header::HeaderMap, Client, Method, RequestBuilder};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::OnceCell;
 
 use crate::error::{RelayError, Result};
 use crate::origin_actor::{
@@ -218,10 +220,39 @@ impl RequestOptions {
     }
 }
 
+/// The reqwest client requests go through.
+#[derive(Debug, Clone)]
+enum Transport {
+    /// The application's client, with its own TLS.
+    Supplied(Client),
+    /// The SDK's client on the shared TLS configuration. Its platform roots
+    /// are read off the runtime's workers, so the first request builds it;
+    /// clones share it.
+    Built(Arc<OnceCell<Client>>),
+}
+
+impl Transport {
+    async fn client(&self) -> Result<&Client> {
+        match self {
+            Self::Supplied(client) => Ok(client),
+            Self::Built(client) => {
+                client
+                    .get_or_try_init(|| async {
+                        Ok(crate::tls::http_client_builder()
+                            .await
+                            .timeout(Duration::from_secs(30))
+                            .build()?)
+                    })
+                    .await
+            }
+        }
+    }
+}
+
 /// HTTP client for making requests to the RelayCast API.
 #[derive(Debug, Clone)]
 pub struct HttpClient {
-    client: Client,
+    transport: Transport,
     api_key: String,
     base_url: String,
     origin_client: String,
@@ -233,15 +264,21 @@ pub struct HttpClient {
 impl HttpClient {
     /// Create a new HTTP client with the given options.
     pub fn new(options: ClientOptions) -> Result<Self> {
-        let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
-        Ok(Self::with_http_client(options, client))
+        Ok(Self::with_transport(
+            options,
+            Transport::Built(Arc::new(OnceCell::new())),
+        ))
     }
 
     /// Use an existing HTTP transport, retaining its TLS, redirect and timeout
     /// policies. Authentication and response/retry handling remain the SDK's.
     pub fn with_http_client(options: ClientOptions, client: Client) -> Self {
+        Self::with_transport(options, Transport::Supplied(client))
+    }
+
+    fn with_transport(options: ClientOptions, transport: Transport) -> Self {
         Self {
-            client,
+            transport,
             api_key: options.api_key,
             base_url: options
                 .base_url
@@ -310,7 +347,8 @@ impl HttpClient {
         let last_attempt = RETRY_BACKOFFS_MS.len() - 1;
 
         for (attempt, backoff) in RETRY_BACKOFFS_MS.iter().enumerate() {
-            let mut request = self.build_request(method.clone(), &url, &options);
+            let client = self.transport.client().await?;
+            let mut request = self.build_request(client, method.clone(), &url, &options);
 
             if let Some(ref q) = query {
                 request = request.query(q);
@@ -421,9 +459,14 @@ impl HttpClient {
             .map(|(data, _cursor)| data)
     }
 
-    fn build_request(&self, method: Method, url: &str, options: &RequestOptions) -> RequestBuilder {
-        let mut request = self
-            .client
+    fn build_request(
+        &self,
+        client: &Client,
+        method: Method,
+        url: &str,
+        options: &RequestOptions,
+    ) -> RequestBuilder {
+        let mut request = client
             .request(method, url)
             .bearer_auth(&self.api_key)
             .header("X-SDK-Version", SDK_VERSION)

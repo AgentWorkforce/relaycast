@@ -12,15 +12,16 @@ keywords = ["agents", "ai", "relay", "sdk", "multi-agent"]
 categories = ["api-bindings", "asynchronous"]
 
 [dependencies]
-# `rustls` selects aws-lc-rs on each client reqwest builds. It does not call
-# `CryptoProvider::install_default`. The WebSocket config names aws-lc-rs itself.
-reqwest = { version = "0.13", features = ["json", "query", "rustls"], default-features = false }
+# No crypto provider and no roots of its own: every client the SDK builds is
+# handed the shared rustls config (src/tls.rs). A reqwest client built without
+# that config panics unless the host installed a process-wide provider.
+reqwest = { version = "0.12", features = ["json", "rustls-tls-manual-roots-no-provider"], default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 tokio = { version = "1.0", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
-# The TLS stack tokio-tungstenite links, for the shared WebSocket client config.
+# The TLS stack tokio-tungstenite and reqwest link, for the shared client config.
 # `aws_lc_rs` is passed to that config directly, so its library default groups
 # apply (`X25519MLKEM768` first) without installing a process-wide provider.
 # `tls12` stays on. `prefer-post-quantum` keeps that order on 0.23 releases

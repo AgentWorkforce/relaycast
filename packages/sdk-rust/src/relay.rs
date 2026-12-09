@@ -240,11 +240,12 @@ impl RelayCast {
         // An anonymous Idempotency-Key is a reveal-once recovery capability,
         // so never follow a redirect that could forward it to another origin.
         let client = if anonymous_keyed_request {
-            reqwest::Client::builder()
+            crate::tls::http_client_builder()
+                .await
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?
         } else {
-            reqwest::Client::new()
+            crate::tls::http_client_builder().await.build()?
         };
         let mut body = serde_json::json!({ "name": name, "provenance": provenance });
         if let Some(metadata) = metadata {
@@ -1121,7 +1122,7 @@ impl RelayCast {
             urlencoding::encode(name)
         );
 
-        let client = reqwest::Client::new();
+        let client = crate::tls::http_client_builder().await.build()?;
         let response = client
             .get(&url)
             .header("Content-Type", "application/json")
