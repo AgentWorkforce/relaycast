@@ -681,8 +681,8 @@ mod tests {
 
         let first = http.get::<serde_json::Value>("/", None, None).await;
         assert!(
-            first.is_err(),
-            "plain http still attempts the request without roots"
+            matches!(&first, Err(crate::error::RelayError::Http(error)) if error.is_connect()),
+            "plain http still attempts the request without roots, got {first:?}"
         );
         assert_eq!(script.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
