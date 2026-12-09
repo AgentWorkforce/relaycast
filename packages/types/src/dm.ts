@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { SentDeliverySchema } from './delivery.js';
+import { SentDeliverySchema, WorkloadSenderRefSchema } from './delivery.js';
 import { AgentTypeSchema } from './agent.js';
 import { CoreMessagePayloadSchema, MessageInjectionModeSchema, OwnerApprovalSchema } from './message.js';
 
@@ -103,6 +103,7 @@ export const GroupDmMessageResponseSchema = z.object({
 export type GroupDmMessageResponse = z.infer<typeof GroupDmMessageResponseSchema>;
 
 export const DmMessageSchema = CoreMessagePayloadSchema.extend({
+  workload_sender: WorkloadSenderRefSchema.optional(),
   created_at: z.string(),
 });
 export type DmMessage = z.infer<typeof DmMessageSchema>;

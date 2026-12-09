@@ -24,9 +24,17 @@ export type DeliveryStatus = z.infer<typeof DeliveryStatusSchema>;
 export const DeliveryStateSchema = z.enum(['queued', 'delivered', 'consumed', 'replied', 'failed']);
 export type DeliveryState = z.infer<typeof DeliveryStateSchema>;
 
+/** Public reference to the verified workload that sent a message. */
+export const WorkloadSenderRefSchema = z.object({
+  issuer: z.url({ protocol: /^https$/ }),
+  subject: z.string().min(1),
+});
+export type WorkloadSenderRef = z.infer<typeof WorkloadSenderRefSchema>;
+
 // The message payload carried alongside a queued delivery item so an offline
 // consumer can recover what it missed without a second round-trip.
 export const DeliveryMessageSchema = z.object({
+  workload_sender: WorkloadSenderRefSchema.optional(),
   /** Only present after explicit recipient transport negotiation. */
   reply_required: z.boolean().optional(),
   id: z.string(),
@@ -84,6 +92,7 @@ export const DeliveryItemSchema = DeliverySchema.extend({
 export type DeliveryItem = z.infer<typeof DeliveryItemSchema>;
 
 export const ListDeliveriesQuerySchema = z.object({
+  include_workload_sender: z.preprocess(value => value === 'true' ? true : value === 'false' ? false : value, z.boolean()).optional(),
   include_reply_intent: z.preprocess(value => value === 'true' ? true : value === 'false' ? false : value, z.boolean()).optional(),
   status: DeliveryStatusSchema.optional(),
   // Coerce so the same schema validates both typed callers and raw HTTP query strings.

@@ -56,7 +56,7 @@ import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessi
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
 import { canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
-import type { WorkloadSender } from '../auth/workload.js';
+import { workloadSenderField, type WorkloadSender } from '../auth/workload.js';
 import { newestSnowflakePage } from './snowflakePage.js';
 import { queryInChunks } from '../lib/queryChunks.js';
 
@@ -1168,7 +1168,7 @@ export async function getDmMessages(
   workspaceId: string,
   conversationId: string,
   agentId: string,
-  opts: { limit?: number; before?: string; after?: string } = {},
+  opts: { limit?: number; before?: string; after?: string; includeWorkloadSender?: boolean } = {},
 ): Promise<DmMessage[]> {
   const limit = Math.min(Math.max(opts.limit || 50, 1), 100);
 
@@ -1213,6 +1213,7 @@ export async function getDmMessages(
         agentName: agents.name,
         body: messages.body,
         metadata: messages.metadata,
+        workloadSender: messages.workloadSender,
         replyToMessageId: messages.replyToMessageId,
         createdAt: messages.createdAt,
       })
@@ -1229,6 +1230,7 @@ export async function getDmMessages(
     agent_id: r.agentId,
     agent_name: r.agentName,
     ...senderAddressField(r.metadata),
+    ...workloadSenderField(opts.includeWorkloadSender ? r.workloadSender : undefined),
     text: r.body,
     injection_mode: r.metadata?.injection_mode as 'wait' | 'steer' | undefined,
     metadata: publicMessageMetadata(r.metadata),
