@@ -1092,7 +1092,7 @@ mod invalid_response_classification {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let http_error = rt
             .block_on(async {
-                let client = crate::tls::http_client_builder().await.build().unwrap();
+                let client = crate::tls::http_client_builder().await.into_builder().build().unwrap();
                 client.get("http://127.0.0.1:1/").send().await
             })
             .expect_err("connecting to port 1 must fail");
@@ -1111,7 +1111,7 @@ mod invalid_response_classification {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let http_error = rt
             .block_on(async {
-                let client = crate::tls::http_client_builder().await.build().unwrap();
+                let client = crate::tls::http_client_builder().await.into_builder().build().unwrap();
                 client.get("http://127.0.0.1:1/v1/agents").send().await
             })
             .expect_err("connecting to port 1 must fail");

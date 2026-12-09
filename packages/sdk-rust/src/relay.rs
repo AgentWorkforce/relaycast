@@ -242,10 +242,11 @@ impl RelayCast {
         let client = if anonymous_keyed_request {
             crate::tls::http_client_builder()
                 .await
+                .into_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?
         } else {
-            crate::tls::http_client_builder().await.build()?
+            crate::tls::http_client_builder().await.into_builder().build()?
         };
         let mut body = serde_json::json!({ "name": name, "provenance": provenance });
         if let Some(metadata) = metadata {
@@ -1122,7 +1123,7 @@ impl RelayCast {
             urlencoding::encode(name)
         );
 
-        let client = crate::tls::http_client_builder().await.build()?;
+        let client = crate::tls::http_client_builder().await.into_builder().build()?;
         let response = client
             .get(&url)
             .header("Content-Type", "application/json")

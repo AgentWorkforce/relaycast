@@ -226,27 +226,63 @@ enum Transport {
     /// The application's client, with its own TLS.
     Supplied(Client),
     /// The SDK's client on the shared TLS configuration. Its platform roots
-    /// are read off the runtime's workers, so the first request builds it;
-    /// clones share it.
-    Built(Arc<OnceCell<Client>>),
+    /// are read off the runtime's workers. The first request that finds roots
+    /// builds the client, and clones share it. A request that finds none still
+    /// runs, so plain `http://` works, but that client is not stored.
+    Built(Arc<BuiltTransport>),
+}
+
+#[derive(Debug)]
+struct BuiltTransport {
+    cell: OnceCell<Client>,
+    /// When set, the next request takes this script instead of the platform.
+    #[cfg(test)]
+    script: Option<Arc<RootScript>>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct RootScript {
+    calls: std::sync::atomic::AtomicUsize,
 }
 
 impl Transport {
-    async fn client(&self) -> Result<&Client> {
+    async fn client(&self) -> Result<Client> {
         match self {
-            Self::Supplied(client) => Ok(client),
-            Self::Built(client) => {
-                client
-                    .get_or_try_init(|| async {
-                        Ok(crate::tls::http_client_builder()
-                            .await
-                            .timeout(Duration::from_secs(30))
-                            .build()?)
-                    })
-                    .await
-            }
+            Self::Supplied(client) => Ok(client.clone()),
+            Self::Built(built) => load_sdk_client(built).await,
         }
     }
+}
+
+async fn load_sdk_client(built: &BuiltTransport) -> Result<Client> {
+    if let Some(ready) = built.cell.get() {
+        return Ok(ready.clone());
+    }
+    match next_setup(built).await {
+        crate::tls::HttpClientSetup::Ready(builder) => {
+            let ready = built
+                .cell
+                .get_or_try_init(|| async { builder.timeout(Duration::from_secs(30)).build() })
+                .await?;
+            Ok(ready.clone())
+        }
+        crate::tls::HttpClientSetup::NoRoots(builder) => {
+            Ok(builder.timeout(Duration::from_secs(30)).build()?)
+        }
+    }
+}
+
+async fn next_setup(built: &BuiltTransport) -> crate::tls::HttpClientSetup {
+    let _ = &built.cell;
+    #[cfg(test)]
+    if let Some(script) = &built.script {
+        let calls = script
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        return crate::tls::HttpClientSetup::for_test(calls > 0);
+    }
+    crate::tls::http_client_builder().await
 }
 
 /// HTTP client for making requests to the RelayCast API.
@@ -266,8 +302,24 @@ impl HttpClient {
     pub fn new(options: ClientOptions) -> Result<Self> {
         Ok(Self::with_transport(
             options,
-            Transport::Built(Arc::new(OnceCell::new())),
+            Transport::Built(Arc::new(BuiltTransport {
+                cell: OnceCell::new(),
+                #[cfg(test)]
+                script: None,
+            })),
         ))
+    }
+
+    /// First request sees no roots. The one after that sees roots.
+    #[cfg(test)]
+    fn with_root_script(options: ClientOptions, script: Arc<RootScript>) -> Self {
+        Self::with_transport(
+            options,
+            Transport::Built(Arc::new(BuiltTransport {
+                cell: OnceCell::new(),
+                script: Some(script),
+            })),
+        )
     }
 
     /// Use an existing HTTP transport, retaining its TLS, redirect and timeout
@@ -348,7 +400,7 @@ impl HttpClient {
 
         for (attempt, backoff) in RETRY_BACKOFFS_MS.iter().enumerate() {
             let client = self.transport.client().await?;
-            let mut request = self.build_request(client, method.clone(), &url, &options);
+            let mut request = self.build_request(&client, method.clone(), &url, &options);
 
             if let Some(ref q) = query {
                 request = request.query(q);
@@ -613,6 +665,41 @@ mod tests {
         assert!(
             error.contains("did not connect"),
             "expected a deadline failure, got {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_root_load_is_not_cached_for_the_client_or_a_clone() {
+        let script = std::sync::Arc::new(super::RootScript {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let http = HttpClient::with_root_script(
+            ClientOptions::new("test").with_base_url("http://127.0.0.1:1"),
+            std::sync::Arc::clone(&script),
+        );
+        let clone = http.clone();
+
+        let first = http.get::<serde_json::Value>("/", None, None).await;
+        assert!(
+            first.is_err(),
+            "plain http still attempts the request without roots"
+        );
+        assert_eq!(script.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let recovered = clone.get::<serde_json::Value>("/", None, None).await;
+        assert!(recovered.is_err());
+        assert_eq!(
+            script.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a clone must read roots again after the empty client was not stored"
+        );
+
+        let cached = http.get::<serde_json::Value>("/", None, None).await;
+        assert!(cached.is_err());
+        assert_eq!(
+            script.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the recovered client is shared by the original and the clone"
         );
     }
 

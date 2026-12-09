@@ -46,30 +46,63 @@ async fn connect_with(
     )
 }
 
+/// An HTTP client the SDK owns, on the shared configuration.
+///
+/// `NoRoots` still builds. Plain `http://` can use it, and `https://` fails
+/// the handshake because the store is empty. The shared configuration stays
+/// unset. A caller that caches clients must not store `NoRoots`, or a later
+/// request cannot load roots that appear after this one.
+pub(crate) enum HttpClientSetup {
+    Ready(reqwest::ClientBuilder),
+    NoRoots(reqwest::ClientBuilder),
+}
+
+impl HttpClientSetup {
+    pub(crate) fn into_builder(self) -> reqwest::ClientBuilder {
+        match self {
+            Self::Ready(builder) | Self::NoRoots(builder) => builder,
+        }
+    }
+
+    /// A builder that does not read the platform. `roots_loaded` chooses
+    /// whether a caching caller may store the resulting client.
+    #[cfg(test)]
+    pub(crate) fn for_test(roots_loaded: bool) -> Self {
+        let builder =
+            reqwest::Client::builder().use_preconfigured_tls(client_config(RootCertStore::empty()));
+        if roots_loaded {
+            Self::Ready(builder)
+        } else {
+            Self::NoRoots(builder)
+        }
+    }
+}
+
 /// A builder for an HTTP client the SDK owns, on the shared configuration.
 ///
 /// reqwest is linked without a crypto provider, so a client built any other
-/// way panics unless the host installed a process-wide one. With no platform
-/// roots the client still builds, for plain `http://` base URLs; it trusts
-/// nothing, so an `https://` request fails its handshake. The shared
-/// configuration stays unset and the next caller asks the platform again.
-pub(crate) async fn http_client_builder() -> reqwest::ClientBuilder {
+/// way panics unless the host installed a process-wide one.
+pub(crate) async fn http_client_builder() -> HttpClientSetup {
     http_client_builder_with(&SHARED, native_roots).await
 }
 
 async fn http_client_builder_with(
     shared: &SharedConfig,
     roots: impl FnOnce() -> RootCertStore + Send + 'static,
-) -> reqwest::ClientBuilder {
-    let config = match shared.config(roots).await {
-        Ok(config) => ClientConfig::clone(&config),
+) -> HttpClientSetup {
+    match shared.config(roots).await {
+        Ok(config) => HttpClientSetup::Ready(
+            // reqwest takes its own copy and sets ALPN on it.
+            reqwest::Client::builder().use_preconfigured_tls(ClientConfig::clone(&config)),
+        ),
         Err(error) => {
             warn!(%error, "HTTP client built without trusted root CA certificates");
-            client_config(RootCertStore::empty())
+            HttpClientSetup::NoRoots(
+                reqwest::Client::builder()
+                    .use_preconfigured_tls(client_config(RootCertStore::empty())),
+            )
         }
-    };
-    // reqwest takes its own copy and sets ALPN on it.
-    reqwest::Client::builder().use_preconfigured_tls(config)
+    }
 }
 
 /// aws-lc-rs library defaults, including group order and TLS 1.2, on this
@@ -196,6 +229,17 @@ mod tests {
         let second = shared.config(counted(&loads, one_root)).await.unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn empty_roots_are_a_client_and_not_a_cached_configuration() {
+        let shared = SharedConfig::new();
+        let setup = http_client_builder_with(&shared, RootCertStore::empty).await;
+        assert!(matches!(setup, HttpClientSetup::NoRoots(_)));
+        assert!(shared.0.lock().await.is_none());
+        let setup = http_client_builder_with(&shared, one_root).await;
+        assert!(matches!(setup, HttpClientSetup::Ready(_)));
+        assert!(shared.0.lock().await.is_some());
     }
 
     #[tokio::test]

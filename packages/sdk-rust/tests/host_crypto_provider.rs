@@ -41,20 +41,27 @@ fn offered_groups(listener: TcpListener) -> Result<Vec<NamedGroup>, String> {
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut stream = loop {
+        if Instant::now() >= deadline {
+            return Err("client did not connect before the deadline".to_string());
+        }
         match listener.accept() {
             Ok((stream, _)) => break stream,
-            Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => return Err(e.to_string()),
         }
     };
     stream.set_nonblocking(false).map_err(|e| e.to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| e.to_string())?;
     let mut acceptor = rustls::server::Acceptor::default();
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("client did not finish ClientHello before the deadline".to_string());
+        }
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|e| e.to_string())?;
         if acceptor.read_tls(&mut stream).map_err(|e| e.to_string())? == 0 {
             return Err("client closed before ClientHello".to_string());
         }
