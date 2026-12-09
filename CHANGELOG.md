@@ -21,6 +21,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 ### Minor
 
 - Add an opt-in Relay workload credential verifier for direct and channel message sends.
+- Persist verified workload sender attribution at message admission.
 
 ## [13.0.0] - 2026-12-07
 
