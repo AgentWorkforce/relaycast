@@ -1,7 +1,7 @@
 import * as sqlx from '../db/sqlx.js';
 import { z } from 'zod';
 import { eq, and, sql, lte, isNull, inArray, desc } from 'drizzle-orm';
-import type { DmMessage } from '@relaycast/types';
+import type { DmMessage, WorkloadSenderRef } from '@relaycast/types';
 import type { getDb } from '../db/index.js';
 import {
   messages,
@@ -56,7 +56,7 @@ import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessi
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
 import { canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
-import { workloadSenderField, type WorkloadSender } from '../auth/workload.js';
+import { workloadSenderField } from '../auth/workload.js';
 import { newestSnowflakePage } from './snowflakePage.js';
 import { queryInChunks } from '../lib/queryChunks.js';
 
@@ -64,7 +64,7 @@ type Db = ReturnType<typeof getDb>;
 const DIRECT_DM_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 interface SendDmOptions {
-  workloadSender?: WorkloadSender;
+  workloadSender?: WorkloadSenderRef;
   /** Qualified local admission cannot dispatch external effects before its outer commit. */
   senderQualified?: boolean;
   skipA2aIntercept?: boolean;
@@ -343,7 +343,7 @@ function buildDmMessageWrites(
   inboundRegistration?: { id: string; tokenHash?: string },
   senderAddress?: string | null,
   addressedRecipient?: { agentId: string; nodeId: string; machine: string },
-  workloadSender?: WorkloadSender,
+  workloadSender?: WorkloadSenderRef,
 ): AtomicWrite[] {
   const hasAttachments = attachments.length > 0;
   const metadata = dmMessageMetadata(data, senderAddress);

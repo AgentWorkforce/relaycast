@@ -137,7 +137,7 @@ dmRoutes.post(
       }
 
       const { incarnation, proof: runtimeProof, translation, qualified } = senderQualification(c.req);
-      const workloadSender = c.get('workloadSender')?.sender;
+      const workloadSender = c.get('workloadSender');
       if (!qualified) await assertNoProtectedSenderClaim(db, workspace.id, agent!.id, idempotencyKey);
       const mailbox = resolveMailboxConfig(c.get('engine').config, workspace.id);
       const toDmReceivedEventData = (data: Awaited<ReturnType<typeof dmEngine.sendDm>>) => buildDmReceivedEventData(data, {

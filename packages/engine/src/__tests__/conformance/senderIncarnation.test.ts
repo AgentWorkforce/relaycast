@@ -89,13 +89,13 @@ describe('qualified OP sender admission', () => {
     const replay = await request('/v1/dm', workloadToken, body, headers);
     expect(replay.response.status).toBe(201);
     expect(replay.json.data.id).toBe(id);
+    const reference = { issuer: workloadSender.issuer, subject: workloadSender.subject };
     const recorded = await stack.runtime.deps.db.select().from(messages).where(eq(messages.id, id));
-    expect(recorded[0]?.workloadSender).toEqual(workloadSender);
+    expect(recorded[0]?.workloadSender).toEqual(reference);
     const proof = await request(`/v1/messages/${id}/sender-incarnation`, await observer());
     expect(proof.json.data).toMatchObject({ status: 'bound', registration_epoch: epoch });
     expect(proof.json.data).not.toHaveProperty('workload_sender');
     const delivery = await request(`/v1/deliveries/by-message/${id}?include_workload_sender=true`, bob.token);
-    const reference = { issuer: workloadSender.issuer, subject: workloadSender.subject };
     expect(delivery.json.data.workload_sender).toEqual(reference);
     const history = await request(`/v1/dm/${sent.json.data.conversation_id}/messages?include_workload_sender=true`, bob.token);
     expect(history.json.data).toHaveLength(1);
@@ -103,6 +103,7 @@ describe('qualified OP sender admission', () => {
     const events = await stack.runtime.deps.db.select().from(workspaceEvents).where(eq(workspaceEvents.type, 'dm.received'));
     expect(events).toHaveLength(1);
     expect(JSON.stringify(events)).not.toContain(workloadSender.ownerId);
+    expect(JSON.stringify(events)).not.toContain(workloadSender.controlWorkspaceId);
     expect(JSON.stringify(events)).not.toContain(workloadSender.spawnId);
     workloadActive = false;
     expect((await request('/v1/dm', workloadToken, body, headers)).response.status).toBe(401);
