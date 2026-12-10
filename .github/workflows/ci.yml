@@ -33,6 +33,25 @@ jobs:
           DO_NOT_TRACK: "1"
       - run: npm run test:container
 
+  # The engine's declared floor on the Node.js 22 line. 22.20.0 is the first
+  # 22.x release linked with OpenSSL 3.5, so the engine suite (including the
+  # default TLS group assertion) runs on exactly that release.
+  engine-node-22:
+    name: Engine suite on Node.js 22.20.0
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          build: "true"
+          node-version: "22.20.0"
+      - run: npm test -w @relaycast/engine
+        env:
+          DO_NOT_TRACK: "1"
+
   container:
     name: Container (${{ matrix.platform }})
     runs-on: ubuntu-latest

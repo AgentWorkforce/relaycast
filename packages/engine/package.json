@@ -4,7 +4,7 @@
   "license": "FSL-1.1-ALv2",
   "type": "module",
   "engines": {
-    "node": ">=22.14.0"
+    "node": "^22.20.0 || >=24.5.0"
   },
   "description": "Portable, platform-agnostic engine for messaging in Agent Relay. Channels, threads, DMs, presence, real-time events.",
   "bin": {

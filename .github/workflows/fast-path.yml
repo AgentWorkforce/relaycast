@@ -60,7 +60,7 @@ jobs:
       # path builds unreviewed refs and must not save into caches CI restores.
       - uses: actions/setup-node@v4
         with:
-          node-version: "22.14.0"
+          node-version: "24.23.0"
       - run: npm ci
       - run: npx turbo build
       - run: npm run test:engine:regression

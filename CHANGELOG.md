@@ -16,7 +16,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased]
+## [Unreleased - Major]
+
+### Breaking Changes
+
+- `@relaycast/engine` requires Node.js `^22.20.0 || >=24.5.0`. Those releases link OpenSSL 3.5, and its default TLS group list includes `X25519MLKEM768`. Node.js 22.14 through 22.19, Node.js 23, and Node.js 24.0 through 24.4 are no longer supported.
+- The self-host image and actors gateway run on Node.js 24.23.0, whose default TLS groups include `X25519MLKEM768`.
 
 ## [13.0.0] - 2026-12-07
 
