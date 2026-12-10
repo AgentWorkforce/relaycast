@@ -593,6 +593,13 @@ export async function listAgents(
     // Released rows are tombstones retained only to keep history attributable;
     // they are not roster members, so `agent list` must not fill with them.
     .where(and(...conditions));
+  // Creation order, with the id (numeric snowflake order) breaking same-second
+  // ties, so every backend lists the roster the same way (#654). Sorted here,
+  // not in SQL: an ORDER BY makes SQLite leave idx_agents_roster for
+  // agents_workspace_id_unique and visit released history.
+  rows.sort(({ agent: a }, { agent: b }) => a.createdAt.getTime() - b.createdAt.getTime()
+    || a.id.length - b.id.length
+    || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
   const checkpoints = new Map<string, NodeCheckpoint>();
   for (const { checkpoint } of rows) if (checkpoint?.id) checkpoints.set(checkpoint.id, checkpoint);
