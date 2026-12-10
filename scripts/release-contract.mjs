@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 
 export const PUBLISHED_PACKAGE_DIRS = [
@@ -21,6 +21,10 @@ const DOCKER_DEPENDENCY_TYPES = [
   "optionalDependencies",
   "peerDependencies",
 ];
+// Dockerfile.render first ships after v13.0.0. Releases from this version on
+// must carry it; older releases (e.g. the v8.8.0 repair workflow, which runs
+// the current contract against the historical tree) check it only if present.
+const RENDER_DOCKERFILE_SINCE = "13.0.1";
 const DOCKER_PACKAGE_KEY = /(?:^|\/)node_modules\/(@relaycast\/[^/]+)$/;
 
 export function parseVersion(value) {
@@ -227,8 +231,20 @@ function readVersionConstant(file, exportName) {
 // never looked at them -- so they are asserted here in lockstep with every
 // other version source.
 function assertDockerfileEngineVersion(root, expectedVersion) {
+  const renderRequired =
+    compareCore(
+      parseVersion(expectedVersion),
+      parseVersion(RENDER_DOCKERFILE_SINCE),
+    ) >= 0;
   for (const relative of ["Dockerfile", "Dockerfile.render"]) {
     const file = path.join(root, relative);
+    if (
+      relative === "Dockerfile.render" &&
+      !renderRequired &&
+      !existsSync(file)
+    ) {
+      continue;
+    }
     const source = readFileSync(file, "utf8");
     const match = source.match(/^ARG RELAYCAST_ENGINE_VERSION=(\S+)/m);
     if (!match) {

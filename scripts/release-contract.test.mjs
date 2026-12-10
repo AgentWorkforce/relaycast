@@ -264,6 +264,30 @@ describe("release version parity", () => {
     );
   });
 
+  it("accepts a historical v8.8.0 repair tree without Dockerfile.render", () => {
+    const root = repositoryFixture("8.8.0");
+    rmSync(path.join(root, "Dockerfile.render"));
+    assert.deepEqual(assertRepositoryVersionParity(root, "8.8.0"), {
+      packageCount: PUBLISHED_PACKAGE_DIRS.length,
+      publishedPackageCount: PUBLISHED_PACKAGE_DIRS.length,
+    });
+  });
+
+  for (const version of ["13.0.1-beta.0", "13.0.1", "14.0.0"]) {
+    it(`requires Dockerfile.render for current release ${version}`, () => {
+      const root = repositoryFixture(version);
+      assert.deepEqual(assertRepositoryVersionParity(root, version), {
+        packageCount: PUBLISHED_PACKAGE_DIRS.length,
+        publishedPackageCount: PUBLISHED_PACKAGE_DIRS.length,
+      });
+      rmSync(path.join(root, "Dockerfile.render"));
+      assert.throws(
+        () => assertRepositoryVersionParity(root, version),
+        /ENOENT.*Dockerfile\.render/,
+      );
+    });
+  }
+
   it("rejects a stale self-host image manifest version", () => {
     const root = repositoryFixture();
     writeFileSync(

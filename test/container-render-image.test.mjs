@@ -54,9 +54,8 @@ function publishedPort(name) {
 }
 
 function containerLogs(name) {
-  return (
-    sh("docker", ["logs", name]).stdout + sh("docker", ["logs", name]).stderr
-  );
+  const logs = sh("docker", ["logs", name]);
+  return logs.stdout + logs.stderr;
 }
 
 function containerState(name) {
