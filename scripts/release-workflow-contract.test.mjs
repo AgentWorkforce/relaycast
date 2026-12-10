@@ -167,11 +167,15 @@ function bumpFixtureVersion(root, version, dockerIntegrities) {
   writeFileSync(path.join(root, "packages/sdk-typescript/src/version.ts"), `export const SDK_VERSION = ${JSON.stringify(version)} as const;\n`);
   writeFileSync(path.join(root, "packages/cli/src/version.ts"), `export const CLI_VERSION = ${JSON.stringify(version)} as const;\n`);
 
-  const dockerfilePath = path.join(root, "Dockerfile");
-  writeFileSync(
-    dockerfilePath,
-    readFileSync(dockerfilePath, "utf8").replace(/^ARG RELAYCAST_ENGINE_VERSION=\S+/m, `ARG RELAYCAST_ENGINE_VERSION=${version}`),
-  );
+  for (const name of ["Dockerfile", "Dockerfile.render"]) {
+    const dockerfilePath = path.join(root, name);
+    const source = readFileSync(dockerfilePath, "utf8");
+    const updated = source.replace(/^ARG RELAYCAST_ENGINE_VERSION=\S+/m, `ARG RELAYCAST_ENGINE_VERSION=${version}`);
+    if (updated === source) {
+      throw new Error(`${name} ARG RELAYCAST_ENGINE_VERSION default not found to bump`);
+    }
+    writeFileSync(dockerfilePath, updated);
+  }
   const dockerManifestPath = path.join(root, "docker/package.json");
   const dockerManifest = JSON.parse(readFileSync(dockerManifestPath, "utf8"));
   dockerManifest.version = version;
@@ -910,6 +914,7 @@ describe("release tag reuse execution", () => {
     "package-lock.json",
     "docker/package-lock.json",
     "Dockerfile",
+    "Dockerfile.render",
     "RUNBOOK.md",
     "CHANGELOG.md",
   ]) {
