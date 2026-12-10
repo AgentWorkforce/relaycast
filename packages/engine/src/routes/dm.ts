@@ -4,6 +4,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppEnv } from '../env.js';
 import { requireAgentToken } from '../middleware/auth.js';
+import { requireDirectMessageSender } from '../middleware/workloadSender.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import { admitMessage, assertMessageAdmitted } from '../middleware/admission.js';
 import { jsonIdempotentOk, parseIdempotencyKey, runIdempotent } from '../middleware/idempotency.js';
@@ -56,7 +57,7 @@ const listDmConversationsQuerySchema = z.object({
 // POST /v1/dm - send a DM
 dmRoutes.post(
   '/dm',
-  requireAgentToken,
+  requireDirectMessageSender,
   rateLimit,
   captureSenderBody,
   admitMessage,
@@ -86,6 +87,9 @@ dmRoutes.post(
         return jsonError(c, INVALID_OWNER_APPROVAL, ownerApproval.message, 400);
       }
       const owner_approval = ownerApproval.value;
+      if (owner_approval && c.get('workloadSender')) {
+        return jsonError(c, 'approval_step_up_required', 'Workload approval requires an action-bound credential', 403);
+      }
       if (address !== undefined) requireAgentAddress(address);
       // The engine resolves an addressed recipient from `address`; `to` then
       // only names the request in the idempotency fingerprint.

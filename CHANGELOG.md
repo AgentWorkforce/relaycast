@@ -18,6 +18,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ## [Unreleased]
 
+### Minor
+
+- Add an opt-in Relay workload credential verifier for direct and channel message sends.
+
 ## [13.0.0] - 2026-12-07
 
 ### Breaking Changes

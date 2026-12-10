@@ -163,6 +163,10 @@ servers:
 
 components:
   securitySchemes:
+    workloadAccessToken:
+      type: http
+      scheme: bearer
+      description: A resource-bound Relay workload access token with relay:message:send, if the workload authority is configured.
     workspaceKey:
       type: http
       scheme: bearer
@@ -4882,6 +4886,7 @@ paths:
         - Messages
       security:
         - agentToken: []
+        - workloadAccessToken: []
       parameters:
         - name: name
           in: path
@@ -5373,6 +5378,7 @@ paths:
         - Direct Messages
       security:
         - agentToken: []
+        - workloadAccessToken: []
       parameters:
         - name: Relay-Sender-Incarnation
           in: header

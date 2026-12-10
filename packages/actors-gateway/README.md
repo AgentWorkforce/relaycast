@@ -19,6 +19,20 @@ the keyring verifies its routing tag (so a credential for a workspace this
 deployment never tagged is refused without an actor call), and that
 workspace's actor authenticates it against its own tables.
 
+## Workload access tokens
+
+An embedding host can pass the same resource-specific `createWorkloadIntrospector`
+configuration to the gateway's `workloadIntrospector` option and each actor's
+engine config. Relay Control exchanges the signed grants for opaque access
+tokens and provides authenticated introspection. The gateway resolves the
+workspace through Control. The actor repeats introspection and resolves the
+immutable active agent in that workspace before the message handler runs.
+
+This credential is available for `POST /v1/dm` and
+`POST /v1/channels/:name/messages` with `relay:message:send`.
+Any required sender-incarnation proof still applies. Owner approval
+attachments require the action-bound credential from the approval path.
+
 ## Control plane
 
 The gateway speaks the durable-actors 0.14.6 control-plane HTTP API directly

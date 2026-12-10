@@ -1,0 +1,53 @@
+import { expect, it, vi } from 'vitest';
+import { eq } from 'drizzle-orm';
+import { createWorkloadIntrospector } from '../../auth/workload.js';
+import { agents, messages } from '../../db/tables.js';
+import { createWorkspace, makeNodeStack, registerAgent } from './harness.js';
+
+const resource = 'https://relay.example.test/v1';
+const token = 'relay_wat_' + 'a'.repeat(43);
+
+it('attributes workload DMs to the bound agent and checks the authority on each send', async () => {
+  let result: Record<string, unknown> = { active: false };
+  const fetchAuthority = vi.fn<typeof fetch>().mockImplementation(async () => Response.json(result));
+  const app = makeNodeStack({ workloadIntrospector: createWorkloadIntrospector({
+    controlOrigin: 'https://control.example.test', resource,
+    introspectSecret: 'fixture-introspection-secret-0000', fetch: fetchAuthority,
+  }) });
+  const ws = await createWorkspace(app.app, 'workload');
+  const outside = await createWorkspace(app.app, 'outside');
+  const sender = await registerAgent(app.app, ws.workspaceKey, 'sender');
+  const recipient = await registerAgent(app.app, ws.workspaceKey, 'recipient');
+  const foreignSender = await registerAgent(app.app, outside.workspaceKey, 'sender');
+  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+  const send = () => app.app.request('/v1/dm', { method: 'POST', headers, body: JSON.stringify({ to: recipient.name, text: 'verified sender' }) });
+  const active = {
+    active: true, principal_type: 'relay_workload', iss: 'https://control.example.test/workload-issuers/fixture',
+    sub: 'fixture-workload', relaycast_workspace: ws.workspaceId, relaycast_agent: sender.agentId,
+    scopes: ['relay:message:send'], aud: resource, exp: Math.floor(Date.now() / 1000) + 60,
+  };
+  expect((await send()).status).toBe(401);
+  result = { ...active, scopes: ['relay:agent:read'] };
+  expect((await send()).status).toBe(403);
+  result = { ...active, relaycast_agent: foreignSender.agentId };
+  expect((await send()).status).toBe(401);
+  result = { ...active, aud: 'https://other.example.test/v1' };
+  expect((await send()).status).toBe(503);
+  result = active;
+
+  const accepted = await send();
+  expect(accepted.status).toBe(201);
+  const { data } = await accepted.json() as { data: { id: string } };
+  const [written] = await app.runtime.deps.db.select().from(messages).where(eq(messages.id, data.id));
+  expect(written?.agentId).toBe(sender.agentId);
+  expect(written?.workspaceId).toBe(ws.workspaceId);
+  expect(fetchAuthority.mock.calls.every(([url, init]) =>
+    String(url) === 'https://control.example.test/internal/v1/auth/introspect' &&
+    init?.redirect === 'error' && init?.body === JSON.stringify({ token, aud: resource }))).toBe(true);
+  expect((await app.app.request('/v1/dm/conversations', { headers })).status).toBe(401);
+
+  await app.runtime.deps.db.update(agents).set({ status: 'released' }).where(eq(agents.id, sender.agentId));
+  expect((await send()).status).toBe(401);
+  result = { active: false };
+  expect((await send()).status).toBe(401);
+});
