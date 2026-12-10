@@ -26,6 +26,7 @@ const RELEASE_ONLY_PATHS = [
   /^packages\/sdk-typescript\/src\/version\.ts$/,
   /^packages\/cli\/src\/version\.ts$/,
   /^Dockerfile$/,
+  /^Dockerfile\.render$/,
   /^docker\/package\.json$/,
   /^docker\/package-lock\.json$/,
   /^RUNBOOK\.md$/,
@@ -307,7 +308,7 @@ function assertExactReleaseTransform({ cwd, sourceCommit, tagCommit, changedPath
       const sourceProjection = jsonText(projectDockerDependencyMaps(JSON.parse(before), workspace));
       assertLockDiffIsReleaseOnly(sourceProjection, after, version, { docker: true, packageIntegrities });
       expected = jsonText(expectedDockerLock(sourceProjection, version, packageIntegrities));
-    } else if (file === "Dockerfile") expected = before.replace(/^ARG RELAYCAST_ENGINE_VERSION=\S+/m, `ARG RELAYCAST_ENGINE_VERSION=${version}`);
+    } else if (file === "Dockerfile" || file === "Dockerfile.render") expected = before.replace(/^ARG RELAYCAST_ENGINE_VERSION=\S+/m, `ARG RELAYCAST_ENGINE_VERSION=${version}`);
     else if (file === "RUNBOOK.md") expected = expectedRunbook(before, version);
     else if (file.endsWith("/CHANGELOG.md") || file === "CHANGELOG.md") expected = expectedChangelog(before, { cwd, file, version, sourceCommit, releaseDate });
     else if (file === "packages/sdk-typescript/src/version.ts") expected = `export const SDK_VERSION = ${JSON.stringify(version)} as const;\n`;
