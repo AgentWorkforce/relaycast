@@ -15,12 +15,12 @@ categories = ["api-bindings", "asynchronous"]
 # No crypto provider and no roots of its own: every client the SDK builds is
 # handed the shared rustls config (src/tls.rs). A reqwest client built without
 # that config panics unless the host installed a process-wide provider.
-reqwest = { version = "0.12", features = ["json", "rustls-tls-manual-roots-no-provider"], default-features = false }
+reqwest = { version = "0.13", features = ["json", "query", "rustls-no-provider"], default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 tokio = { version = "1.0", features = ["rt-multi-thread", "macros", "sync", "time"] }
-tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 # The TLS stack tokio-tungstenite and reqwest link, for the shared client config
 # (src/tls.rs). Default features: aws-lc-rs with `X25519MLKEM768` offered first.
 rustls = "0.23.40"

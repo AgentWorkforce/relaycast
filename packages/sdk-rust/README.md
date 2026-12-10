@@ -444,13 +444,13 @@ let relay = RelayCast::from_client(http)?;
 # }
 ```
 
-The supplied client must come from `reqwest` 0.12, the version this SDK uses, so
-add `reqwest = "0.12"` to your application's `Cargo.toml`. The SDK links reqwest
+The supplied client must come from `reqwest` 0.13, the version this SDK uses, so
+add `reqwest = "0.13"` to your application's `Cargo.toml`. The SDK links reqwest
 without a TLS crypto provider. A bare `reqwest::Client::builder().build()` needs a
-provider-backed TLS feature, which reqwest's default features include. A
-no-provider feature, such as `rustls-tls-manual-roots-no-provider`, leaves that
-bare builder with no provider and `build()` panics. Pass an explicit client
-from `use_preconfigured_tls` when the feature does not install a provider.
+provider-backed TLS feature, which reqwest's default features include. The
+`rustls-no-provider` feature leaves that bare builder with no provider and
+`build()` panics. Pass an explicit client from `tls_backend_preconfigured` when
+the feature does not install a provider.
 The application owns the supplied client's TLS roots, redirects and timeouts.
 The SDK keeps its authentication headers, response decoding and retry policy.
 `with_api_key` and typed clients retain the supplied transport. This applies to

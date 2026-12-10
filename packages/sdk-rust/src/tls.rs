@@ -69,7 +69,7 @@ impl HttpClientSetup {
     #[cfg(test)]
     pub(crate) fn for_test(roots_loaded: bool) -> Self {
         let builder =
-            reqwest::Client::builder().use_preconfigured_tls(client_config(RootCertStore::empty()));
+            reqwest::Client::builder().tls_backend_preconfigured(client_config(RootCertStore::empty()));
         if roots_loaded {
             Self::Ready(builder)
         } else {
@@ -93,13 +93,13 @@ async fn http_client_builder_with(
     match shared.config(roots).await {
         Ok(config) => HttpClientSetup::Ready(
             // reqwest takes its own copy and sets ALPN on it.
-            reqwest::Client::builder().use_preconfigured_tls(ClientConfig::clone(&config)),
+            reqwest::Client::builder().tls_backend_preconfigured(ClientConfig::clone(&config)),
         ),
         Err(error) => {
             warn!(%error, "HTTP client built without trusted root CA certificates");
             HttpClientSetup::NoRoots(
                 reqwest::Client::builder()
-                    .use_preconfigured_tls(client_config(RootCertStore::empty())),
+                    .tls_backend_preconfigured(client_config(RootCertStore::empty())),
             )
         }
     }

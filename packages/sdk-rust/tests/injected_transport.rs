@@ -140,5 +140,5 @@ fn transport() -> reqwest::ClientBuilder {
     .unwrap()
     .with_root_certificates(rustls::RootCertStore::empty())
     .with_no_client_auth();
-    reqwest::Client::builder().use_preconfigured_tls(tls)
+    reqwest::Client::builder().tls_backend_preconfigured(tls)
 }

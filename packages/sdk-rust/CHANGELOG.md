@@ -14,6 +14,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Changed
 
+- **BREAKING:** The SDK moves to `reqwest` 0.13 and `tokio-tungstenite` 0.30. A client passed to `HttpClient::with_http_client` must come from `reqwest` 0.13, and the errors inside `RelayError::Http` and `RelayError::WebSocket` are the new versions' types.
 - TLS uses aws-lc-rs and offers the post-quantum `X25519MLKEM768` key exchange first, for both HTTP and WebSocket, whatever crypto provider the host process installed. Classical key exchange and TLS 1.2 still work. Building the SDK now needs a C toolchain, and cmake on some targets.
 - HTTP requests trust the operating system's root certificates instead of the bundled webpki roots, as WebSocket connects already did.
 - A client passed to `HttpClient::with_http_client` keeps its own TLS settings. The SDK no longer enables a reqwest TLS feature for it, so the application's own `reqwest` dependency must enable one.
