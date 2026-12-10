@@ -1,6 +1,6 @@
 # @relaycast/actors-gateway
 
-A stateless gateway running on Node.js >=24.5.0 in front of relaycast
+A stateless gateway running on Node.js 22.20+ or 24.5+ in front of relaycast
 `Workspace` actors running on
 [durable-actors](https://github.com/TerseAI/durable-actors) (one actor per
 workspace, each with its own SQLite database; see `packages/actors-workspace`).

@@ -11,7 +11,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Breaking Changes
 
-- `@relaycast/engine` requires Node.js `>=24.5.0`. Node.js 24.5.0 is the first Node.js 24 release linked with OpenSSL 3.5, whose default TLS group list includes `X25519MLKEM768` along with the classical groups. TLS 1.2 stays enabled.
+- `@relaycast/engine` requires Node.js `^22.20.0 || >=24.5.0`. Node.js 22.20.0 and 24.5.0 are the first releases of their lines linked with OpenSSL 3.5, whose default TLS group list includes `X25519MLKEM768` along with the classical groups. TLS 1.2 stays enabled. Node.js 22.14 through 22.19, Node.js 23, and Node.js 24.0 through 24.4 are no longer supported.
 
 ## [13.0.0] - 2026-12-07
 
