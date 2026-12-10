@@ -250,7 +250,13 @@ impl Transport {
     async fn client(&self) -> Result<Client> {
         match self {
             Self::Supplied(client) => Ok(client.clone()),
-            Self::Built(built) => load_sdk_client(built).await,
+            Self::Built(built) => match built.cell.get() {
+                Some(ready) => Ok(ready.clone()),
+                // Boxed so the client build, which holds a reqwest builder
+                // across its awaits, is not carried inside every request
+                // future. Inline it added 2.8 KB to each one.
+                None => Box::pin(load_sdk_client(built)).await,
+            },
         }
     }
 }
