@@ -14,11 +14,10 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Changed
 
-- WebSocket connects and SDK-built HTTP clients share one rustls configuration that names the aws-lc-rs provider itself. Both offer the library's default groups with `X25519MLKEM768` first, whatever process-wide provider the host installed. Classical groups and TLS 1.2 stay enabled. A caller-supplied reqwest client keeps that client's own TLS.
-- SDK-built HTTP clients now trust the operating system's root certificates, as WebSocket connects already did, instead of the bundled webpki roots. On a host with no root certificates their `https://` requests fail the handshake; `http://` base URLs still work.
-- `HttpClient::new` no longer builds its reqwest client; the first request does, so a client build error surfaces there as `RelayError::Http`. A client built while the host has no root certificates is not kept: a later request on it, or on a clone of it, loads the roots again.
-- The SDK links reqwest without a crypto provider. An application that passes its own client to `HttpClient::with_http_client` builds that client itself. A bare `reqwest::Client::builder()` needs a provider-backed TLS feature, as reqwest's defaults provide. A no-provider feature needs `use_preconfigured_tls`.
-- Building aws-lc-rs needs a C toolchain. Some targets also need cmake.
+- TLS uses aws-lc-rs and offers the post-quantum `X25519MLKEM768` key exchange first, for both HTTP and WebSocket, whatever crypto provider the host process installed. Classical key exchange and TLS 1.2 still work. Building the SDK now needs a C toolchain, and cmake on some targets.
+- HTTP requests trust the operating system's root certificates instead of the bundled webpki roots, as WebSocket connects already did.
+- A client passed to `HttpClient::with_http_client` keeps its own TLS settings. The SDK no longer enables a reqwest TLS feature for it, so the application's own `reqwest` dependency must enable one.
+- `HttpClient::new` builds its HTTP client on the first request, so a build failure surfaces there as `RelayError::Http`.
 
 ### Fixed
 
