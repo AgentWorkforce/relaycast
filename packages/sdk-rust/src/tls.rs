@@ -1,9 +1,13 @@
-//! The TLS client configuration every `wss://` connect shares.
+//! The TLS client configuration every connection the SDK opens shares:
+//! `wss://` connects and the HTTP clients the SDK builds itself.
 //!
 //! Trust comes from the platform's root certificates. Reading them walks the
 //! keychain and evaluates each certificate's trust settings on macOS, so they
 //! are read once per process and the configuration is handed to every connect
 //! and reconnect, instead of tokio-tungstenite reading them again on each one.
+//!
+//! The configuration names its own crypto provider, so what the SDK offers
+//! does not depend on a provider the host process may have installed.
 
 use std::io;
 use std::sync::Arc;
@@ -42,6 +46,76 @@ async fn connect_with(
     )
 }
 
+/// An HTTP client the SDK owns, on the shared configuration.
+///
+/// `NoRoots` still builds. Plain `http://` can use it, and `https://` fails
+/// the handshake because the store is empty. The shared configuration stays
+/// unset. A caller that caches clients must not store `NoRoots`, or a later
+/// request cannot load roots that appear after this one.
+pub(crate) enum HttpClientSetup {
+    Ready(reqwest::ClientBuilder),
+    NoRoots(reqwest::ClientBuilder),
+}
+
+impl HttpClientSetup {
+    pub(crate) fn into_builder(self) -> reqwest::ClientBuilder {
+        match self {
+            Self::Ready(builder) | Self::NoRoots(builder) => builder,
+        }
+    }
+
+    /// A builder that does not read the platform. `roots_loaded` chooses
+    /// whether a caching caller may store the resulting client.
+    #[cfg(test)]
+    pub(crate) fn for_test(roots_loaded: bool) -> Self {
+        let builder =
+            reqwest::Client::builder().tls_backend_preconfigured(client_config(RootCertStore::empty()));
+        if roots_loaded {
+            Self::Ready(builder)
+        } else {
+            Self::NoRoots(builder)
+        }
+    }
+}
+
+/// A builder for an HTTP client the SDK owns, on the shared configuration.
+///
+/// reqwest is linked without a crypto provider, so a client built any other
+/// way panics unless the host installed a process-wide one.
+pub(crate) async fn http_client_builder() -> HttpClientSetup {
+    http_client_builder_with(&SHARED, native_roots).await
+}
+
+async fn http_client_builder_with(
+    shared: &SharedConfig,
+    roots: impl FnOnce() -> RootCertStore + Send + 'static,
+) -> HttpClientSetup {
+    match shared.config(roots).await {
+        Ok(config) => HttpClientSetup::Ready(
+            // reqwest takes its own copy and sets ALPN on it.
+            reqwest::Client::builder().tls_backend_preconfigured(ClientConfig::clone(&config)),
+        ),
+        Err(error) => {
+            warn!(%error, "HTTP client built without trusted root CA certificates");
+            HttpClientSetup::NoRoots(
+                reqwest::Client::builder()
+                    .tls_backend_preconfigured(client_config(RootCertStore::empty())),
+            )
+        }
+    }
+}
+
+/// aws-lc-rs library defaults, including group order and TLS 1.2, on this
+/// configuration only. Do not install a process-wide CryptoProvider: the host
+/// may install its own in main, and that can succeed only once.
+fn client_config(roots: RootCertStore) -> ClientConfig {
+    ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+        .expect("aws-lc-rs supports the default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
 fn native_roots() -> RootCertStore {
     let native = rustls_native_certs::load_native_certs();
     if !native.errors.is_empty() {
@@ -78,11 +152,7 @@ impl SharedConfig {
                 "no native root CA certificates found",
             ));
         }
-        let config = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let config = Arc::new(client_config(roots));
         *shared = Some(config.clone());
         Ok(config)
     }
@@ -162,6 +232,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_roots_are_a_client_and_not_a_cached_configuration() {
+        let shared = SharedConfig::new();
+        let setup = http_client_builder_with(&shared, RootCertStore::empty).await;
+        assert!(matches!(setup, HttpClientSetup::NoRoots(_)));
+        assert!(shared.0.lock().await.is_none());
+        let setup = http_client_builder_with(&shared, one_root).await;
+        assert!(matches!(setup, HttpClientSetup::Ready(_)));
+        assert!(shared.0.lock().await.is_some());
+    }
+
+    #[tokio::test]
     async fn reconnects_reuse_the_first_connects_configuration() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("wss://{}/", listener.local_addr().unwrap())).unwrap();
@@ -189,5 +270,39 @@ mod tests {
             .expect("a cached configuration");
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(loads.load(Ordering::SeqCst), 1);
+    }
+
+    fn group_names(groups: &[&dyn rustls::crypto::SupportedKxGroup]) -> Vec<rustls::NamedGroup> {
+        groups.iter().map(|group| group.name()).collect()
+    }
+
+    #[tokio::test]
+    async fn advertised_groups_start_with_x25519mlkem768() {
+        let config = SharedConfig::new().config(one_root).await.unwrap();
+        let names = group_names(&config.crypto_provider().kx_groups);
+        let library_defaults =
+            group_names(&rustls::crypto::aws_lc_rs::default_provider().kx_groups);
+
+        assert_eq!(names, library_defaults);
+        assert_eq!(
+            names.first().copied(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_none(),
+            "building the SDK config must not claim the process-wide provider"
+        );
+        // Classical groups stay offered on purpose.
+        assert!(names.contains(&rustls::NamedGroup::X25519));
+        assert!(names.contains(&rustls::NamedGroup::secp256r1));
+        assert!(names.contains(&rustls::NamedGroup::secp384r1));
+        assert!(
+            config
+                .crypto_provider()
+                .cipher_suites
+                .iter()
+                .any(|suite| suite.version().version == rustls::ProtocolVersion::TLSv1_2),
+            "TLS 1.2 stays enabled"
+        );
     }
 }

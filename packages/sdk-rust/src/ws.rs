@@ -14,7 +14,7 @@ use crate::origin_actor::{
     sanitize_agent_relay_distinct_id, sanitize_origin_actor, AGENT_RELAY_DISTINCT_ID_QUERY,
 };
 use crate::types::WsEvent;
-use crate::ws_tls;
+use crate::tls;
 use crate::{ws_base_from_http, DEFAULT_BASE_URL};
 
 const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -262,7 +262,7 @@ impl WsClient {
             }
         }
 
-        let (ws_stream, _) = ws_tls::connect(&url).await.map_err(RelayError::WebSocket)?;
+        let (ws_stream, _) = tls::connect(&url).await.map_err(RelayError::WebSocket)?;
 
         let (command_tx, mut command_rx) = mpsc::channel::<WsCommand>(32);
         self.command_tx = Some(command_tx);
@@ -318,7 +318,7 @@ impl WsClient {
                         }
                     }
 
-                    match ws_tls::connect(&reconnect_url).await {
+                    match tls::connect(&reconnect_url).await {
                         Ok((stream, _)) => stream,
                         Err(err) => {
                             let _ = lifecycle_tx.send(WsLifecycleEvent::Error(err.to_string()));
@@ -386,7 +386,7 @@ impl WsClient {
                         "type": "subscribe",
                         "channels": subscribed_channels.iter().cloned().collect::<Vec<_>>()
                     });
-                    if let Err(err) = write.send(Message::Text(msg.to_string())).await {
+                    if let Err(err) = write.send(Message::Text(msg.to_string().into())).await {
                         let _ = lifecycle_tx.send(WsLifecycleEvent::Error(err.to_string()));
                         *is_connected.lock().await = false;
                         continue;
@@ -413,7 +413,7 @@ impl WsClient {
                                             let _ = raw_event_tx.send(event_value.clone());
                                             if node_registration.is_some() {
                                                 if let Some(ack) = node_delivery_ack(&value, ack_by_delivery_id) {
-                                                    if let Err(err) = write.send(Message::Text(ack.to_string())).await {
+                                                    if let Err(err) = write.send(Message::Text(ack.to_string().into())).await {
                                                         let _ = lifecycle_tx.send(WsLifecycleEvent::Error(err.to_string()));
                                                         break;
                                                     }
@@ -459,7 +459,7 @@ impl WsClient {
                                             "type": "subscribe",
                                             "channels": channels
                                         });
-                                        if let Err(err) = write.send(Message::Text(msg.to_string())).await {
+                                        if let Err(err) = write.send(Message::Text(msg.to_string().into())).await {
                                             let _ = lifecycle_tx.send(WsLifecycleEvent::Error(err.to_string()));
                                             break;
                                         }
@@ -474,7 +474,7 @@ impl WsClient {
                                             "type": "unsubscribe",
                                             "channels": channels
                                         });
-                                        if let Err(err) = write.send(Message::Text(msg.to_string())).await {
+                                        if let Err(err) = write.send(Message::Text(msg.to_string().into())).await {
                                             let _ = lifecycle_tx.send(WsLifecycleEvent::Error(err.to_string()));
                                             break;
                                         }
@@ -493,7 +493,7 @@ impl WsClient {
                             } else {
                                 serde_json::json!({"type": "ping"})
                             };
-                            if let Err(err) = write.send(Message::Text(ping.to_string())).await {
+                            if let Err(err) = write.send(Message::Text(ping.to_string().into())).await {
                                 let _ = lifecycle_tx.send(WsLifecycleEvent::Error(err.to_string()));
                                 break;
                             }
@@ -637,7 +637,7 @@ where
         "version": SDK_VERSION,
         "resume_cursor": null,
     });
-    write.send(Message::Text(msg.to_string())).await
+    write.send(Message::Text(msg.to_string().into())).await
 }
 
 const DELIVERY_ACK_BY_ID: &str = "delivery.ack.delivery_id";

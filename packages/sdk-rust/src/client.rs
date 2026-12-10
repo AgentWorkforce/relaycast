@@ -2,7 +2,9 @@
 
 use reqwest::{header::HeaderMap, Client, Method, RequestBuilder};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::OnceCell;
 
 use crate::error::{RelayError, Result};
 use crate::origin_actor::{
@@ -218,10 +220,81 @@ impl RequestOptions {
     }
 }
 
+/// The reqwest client requests go through.
+#[derive(Debug, Clone)]
+enum Transport {
+    /// The application's client, with its own TLS.
+    Supplied(Client),
+    /// The SDK's client on the shared TLS configuration. Its platform roots
+    /// are read off the runtime's workers. The first request that finds roots
+    /// builds the client, and clones share it. A request that finds none still
+    /// runs, so plain `http://` works, but that client is not stored.
+    Built(Arc<BuiltTransport>),
+}
+
+#[derive(Debug)]
+struct BuiltTransport {
+    cell: OnceCell<Client>,
+    /// When set, the next request takes this script instead of the platform.
+    #[cfg(test)]
+    script: Option<Arc<RootScript>>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct RootScript {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Transport {
+    async fn client(&self) -> Result<Client> {
+        match self {
+            Self::Supplied(client) => Ok(client.clone()),
+            Self::Built(built) => match built.cell.get() {
+                Some(ready) => Ok(ready.clone()),
+                // Boxed so the client build, which holds a reqwest builder
+                // across its awaits, is not carried inside every request
+                // future. Inline it added 2.8 KB to each one.
+                None => Box::pin(load_sdk_client(built)).await,
+            },
+        }
+    }
+}
+
+async fn load_sdk_client(built: &BuiltTransport) -> Result<Client> {
+    if let Some(ready) = built.cell.get() {
+        return Ok(ready.clone());
+    }
+    match next_setup(built).await {
+        crate::tls::HttpClientSetup::Ready(builder) => {
+            let ready = built
+                .cell
+                .get_or_try_init(|| async { builder.timeout(Duration::from_secs(30)).build() })
+                .await?;
+            Ok(ready.clone())
+        }
+        crate::tls::HttpClientSetup::NoRoots(builder) => {
+            Ok(builder.timeout(Duration::from_secs(30)).build()?)
+        }
+    }
+}
+
+async fn next_setup(built: &BuiltTransport) -> crate::tls::HttpClientSetup {
+    let _ = &built.cell;
+    #[cfg(test)]
+    if let Some(script) = &built.script {
+        let calls = script
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        return crate::tls::HttpClientSetup::for_test(calls > 0);
+    }
+    crate::tls::http_client_builder().await
+}
+
 /// HTTP client for making requests to the RelayCast API.
 #[derive(Debug, Clone)]
 pub struct HttpClient {
-    client: Client,
+    transport: Transport,
     api_key: String,
     base_url: String,
     origin_client: String,
@@ -233,15 +306,37 @@ pub struct HttpClient {
 impl HttpClient {
     /// Create a new HTTP client with the given options.
     pub fn new(options: ClientOptions) -> Result<Self> {
-        let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
-        Ok(Self::with_http_client(options, client))
+        Ok(Self::with_transport(
+            options,
+            Transport::Built(Arc::new(BuiltTransport {
+                cell: OnceCell::new(),
+                #[cfg(test)]
+                script: None,
+            })),
+        ))
+    }
+
+    /// First request sees no roots. The one after that sees roots.
+    #[cfg(test)]
+    fn with_root_script(options: ClientOptions, script: Arc<RootScript>) -> Self {
+        Self::with_transport(
+            options,
+            Transport::Built(Arc::new(BuiltTransport {
+                cell: OnceCell::new(),
+                script: Some(script),
+            })),
+        )
     }
 
     /// Use an existing HTTP transport, retaining its TLS, redirect and timeout
     /// policies. Authentication and response/retry handling remain the SDK's.
     pub fn with_http_client(options: ClientOptions, client: Client) -> Self {
+        Self::with_transport(options, Transport::Supplied(client))
+    }
+
+    fn with_transport(options: ClientOptions, transport: Transport) -> Self {
         Self {
-            client,
+            transport,
             api_key: options.api_key,
             base_url: options
                 .base_url
@@ -310,7 +405,8 @@ impl HttpClient {
         let last_attempt = RETRY_BACKOFFS_MS.len() - 1;
 
         for (attempt, backoff) in RETRY_BACKOFFS_MS.iter().enumerate() {
-            let mut request = self.build_request(method.clone(), &url, &options);
+            let client = self.transport.client().await?;
+            let mut request = self.build_request(&client, method.clone(), &url, &options);
 
             if let Some(ref q) = query {
                 request = request.query(q);
@@ -421,9 +517,14 @@ impl HttpClient {
             .map(|(data, _cursor)| data)
     }
 
-    fn build_request(&self, method: Method, url: &str, options: &RequestOptions) -> RequestBuilder {
-        let mut request = self
-            .client
+    fn build_request(
+        &self,
+        client: &Client,
+        method: Method,
+        url: &str,
+        options: &RequestOptions,
+    ) -> RequestBuilder {
+        let mut request = client
             .request(method, url)
             .bearer_auth(&self.api_key)
             .header("X-SDK-Version", SDK_VERSION)
@@ -512,10 +613,156 @@ impl HttpClient {
 mod tests {
     use super::{
         error_body_summary, extract_request_id, parse_retry_after_ms, retry_delay_ms,
-        should_retry_server_error, RequestOptions, MAX_RETRY_AFTER_MS,
+        should_retry_server_error, ClientOptions, HttpClient, RequestOptions, MAX_RETRY_AFTER_MS,
     };
     use reqwest::header::{HeaderMap, HeaderValue};
     use reqwest::Method;
+
+    #[tokio::test]
+    async fn sdk_http_client_offers_aws_lc_rs_groups() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The accept loop blocks, so it has to run off the test runtime.
+        // Blocking this task would stall the current-thread runtime and the
+        // request that is supposed to connect would never run.
+        let reader = tokio::task::spawn_blocking(move || {
+            read_offered_groups(listener, std::time::Duration::from_secs(5))
+        });
+
+        let http =
+            HttpClient::new(ClientOptions::new("test").with_base_url(format!("https://{addr}")))
+                .unwrap();
+        let request = tokio::spawn(async move {
+            let _ = http.get::<serde_json::Value>("/", None, None).await;
+        });
+
+        let groups = reader
+            .await
+            .expect("reader task")
+            .expect("client did not connect");
+        request.abort();
+        let library_defaults: Vec<_> = rustls::crypto::aws_lc_rs::default_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(groups, library_defaults);
+        assert_eq!(
+            groups.first().copied(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_none(),
+            "building the HTTP client must not claim the process-wide provider"
+        );
+    }
+
+    #[test]
+    fn offered_groups_reader_fails_when_no_client_connects() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let started = std::time::Instant::now();
+        let error = read_offered_groups(listener, std::time::Duration::from_millis(200))
+            .expect_err("reader should fail when no client connects");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "reader hung for {elapsed:?} instead of failing inside the deadline"
+        );
+        assert!(
+            error.contains("did not connect"),
+            "expected a deadline failure, got {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_root_load_is_not_cached_for_the_client_or_a_clone() {
+        let script = std::sync::Arc::new(super::RootScript {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let http = HttpClient::with_root_script(
+            ClientOptions::new("test").with_base_url("http://127.0.0.1:1"),
+            std::sync::Arc::clone(&script),
+        );
+        let clone = http.clone();
+
+        let first = http.get::<serde_json::Value>("/", None, None).await;
+        assert!(
+            matches!(&first, Err(crate::error::RelayError::Http(error)) if error.is_connect()),
+            "plain http still attempts the request without roots, got {first:?}"
+        );
+        assert_eq!(script.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let recovered = clone.get::<serde_json::Value>("/", None, None).await;
+        assert!(recovered.is_err());
+        assert_eq!(
+            script.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a clone must read roots again after the empty client was not stored"
+        );
+
+        let cached = http.get::<serde_json::Value>("/", None, None).await;
+        assert!(cached.is_err());
+        assert_eq!(
+            script.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the recovered client is shared by the original and the clone"
+        );
+    }
+
+    fn read_offered_groups(
+        listener: std::net::TcpListener,
+        limit: std::time::Duration,
+    ) -> Result<Vec<rustls::NamedGroup>, String> {
+        listener
+            .set_nonblocking(true)
+            .map_err(|err| err.to_string())?;
+        let deadline = std::time::Instant::now() + limit;
+        let (mut stream, _) = loop {
+            if std::time::Instant::now() >= deadline {
+                return Err("client did not connect before the deadline".to_string());
+            }
+            match listener.accept() {
+                Ok(pair) => break pair,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        };
+        stream
+            .set_nonblocking(false)
+            .map_err(|err| err.to_string())?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("client did not connect before the deadline".to_string());
+        }
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|err| err.to_string())?;
+        let mut acceptor = rustls::server::Acceptor::default();
+        loop {
+            let read = acceptor
+                .read_tls(&mut stream)
+                .map_err(|err| err.to_string())?;
+            if read == 0 {
+                return Err("client closed before ClientHello".to_string());
+            }
+            match acceptor.accept() {
+                Ok(Some(accepted)) => {
+                    return accepted
+                        .client_hello()
+                        .named_groups()
+                        .map(|groups| groups.to_vec())
+                        .ok_or_else(|| "client offered no named groups".to_string());
+                }
+                Ok(None) => continue,
+                Err((err, _)) => return Err(format!("client hello rejected: {err}")),
+            }
+        }
+    }
 
     #[test]
     fn retry_after_preserves_authoritative_value_while_auto_wait_is_bounded() {

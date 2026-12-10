@@ -1091,7 +1091,10 @@ mod invalid_response_classification {
         // unroutable address yields a real one.
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let http_error = rt
-            .block_on(reqwest::Client::new().get("http://127.0.0.1:1/").send())
+            .block_on(async {
+                let client = crate::tls::http_client_builder().await.into_builder().build().unwrap();
+                client.get("http://127.0.0.1:1/").send().await
+            })
             .expect_err("connecting to port 1 must fail");
         let error = classify_registration_failure("probe", RelayError::Http(http_error));
         assert!(
@@ -1107,7 +1110,10 @@ mod invalid_response_classification {
     fn transport_detail_names_the_endpoint() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let http_error = rt
-            .block_on(reqwest::Client::new().get("http://127.0.0.1:1/v1/agents").send())
+            .block_on(async {
+                let client = crate::tls::http_client_builder().await.into_builder().build().unwrap();
+                client.get("http://127.0.0.1:1/v1/agents").send().await
+            })
             .expect_err("connecting to port 1 must fail");
         let error = classify_registration_failure("probe", RelayError::Http(http_error));
         let rendered = error.to_string();
