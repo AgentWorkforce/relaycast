@@ -5,7 +5,10 @@ name: Self-Host Container Integration
 # exercises the actual built image rather than the entrypoint script or the
 # engine in isolation. See test/container-image-integration.test.mjs for the
 # full scenario list (idempotency-key restart/replay, missing-secret 503,
-# invalid-auth 401, digest-conflict 409, and log-redaction).
+# invalid-auth 401, digest-conflict 409, and log-redaction). The same job
+# builds Dockerfile.render and checks Render startup (root-owned disk,
+# RENDER_EXTERNAL_URL, readiness, and the engine user); see
+# test/container-render-image.test.mjs.
 on:
   schedule:
     # 06:00 UTC daily. A scheduled, not just PR-triggered, run catches drift
@@ -17,6 +20,7 @@ on:
     paths:
       - .dockerignore
       - Dockerfile
+      - Dockerfile.render
       - docker/**
       - package.json
       - package-lock.json
@@ -25,6 +29,7 @@ on:
       - packages/engine/**
       - packages/types/**
       - test/container-image-integration.test.mjs
+      - test/container-render-image.test.mjs
       - .github/workflows/container-integration.yml
   push:
     branches:
@@ -32,6 +37,7 @@ on:
     paths:
       - .dockerignore
       - Dockerfile
+      - Dockerfile.render
       - docker/**
       - package.json
       - package-lock.json
@@ -40,6 +46,7 @@ on:
       - packages/engine/**
       - packages/types/**
       - test/container-image-integration.test.mjs
+      - test/container-render-image.test.mjs
       - .github/workflows/container-integration.yml
 
 permissions:

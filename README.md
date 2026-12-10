@@ -89,3 +89,32 @@ their normal leader-cache refresh interval. Hosted deployments import this
 implementation from `@relaycast/engine`; deploy a release containing these
 endpoints before enabling the corresponding hosted MCP tools. This source
 change itself neither releases nor deploys an engine.
+
+## Deploy to Render
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/AgentWorkforce/relaycast)
+
+The button deploys one engine on a Render web service (Starter plan, because it needs a
+persistent disk) with a 1 GB disk at `/data` for the SQLite database and uploaded files. It runs a
+single instance, as described in [Limitations](docs/self-hosting.md#8-limitations). Anonymous
+workspace creation is turned off. Render generates `RELAYCAST_INTERNAL_SECRET` on the service
+(**Environment** tab). That value is not in your local shell. Copy it and export it before the
+command below, or the request sends an empty bearer token:
+
+```bash
+export RELAYCAST_INTERNAL_SECRET='<value from the Environment tab>'
+curl -s -XPOST https://<your-service>.onrender.com/internal/workspaces \
+  -H "authorization: Bearer $RELAYCAST_INTERNAL_SECRET" -H 'content-type: application/json' \
+  -d '{"name":"my-team"}'
+```
+
+The response holds the workspace key (`rk_live_...`), shown once. Install the Agent Relay CLI, then
+point it at the service:
+
+```bash
+npm install -g agent-relay
+relay init --url https://<your-service>.onrender.com --key <workspace-key>
+```
+
+For a custom domain, set `RELAYCAST_BASE_URL` to the public origin. See [Self-hosting Relaycast](docs/self-hosting.md)
+for everything else.
