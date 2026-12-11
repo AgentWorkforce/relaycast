@@ -1,7 +1,6 @@
-# Fast path: check and publish the relaycast images on Blacksmith runners,
-# outside the shared GitHub-hosted queue. Anyone with write access (people or
-# agents) may start it; nothing runs until Khaliq approves the fast-path
-# environment.
+# Fast path: check and publish the relaycast images on GitHub-hosted runners.
+# Anyone with write access (people or agents) may start it; nothing runs until
+# Khaliq approves the fast-path environment.
 #
 # Checks: the CI "Lint, Build & Test" job, the per-arch container smoke test
 # (arm64 on a native arm runner) and the container integration test, at the
@@ -45,7 +44,7 @@ jobs:
   ci:
     name: Lint, Build & Test
     environment: fast-path
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
       sha: ${{ steps.sha.outputs.sha }}
@@ -84,10 +83,10 @@ jobs:
         include:
           - platform: linux/amd64
             arch: amd64
-            runner: blacksmith-4vcpu-ubuntu-2404
+            runner: ubuntu-24.04
           - platform: linux/arm64
             arch: arm64
-            runner: blacksmith-4vcpu-ubuntu-2404-arm
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
         with:
@@ -179,7 +178,7 @@ jobs:
   container-integration:
     name: Build and test the real image
     needs: ci
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -202,7 +201,7 @@ jobs:
 
   images:
     needs: [ci, container, container-integration]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
