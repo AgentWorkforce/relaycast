@@ -272,7 +272,11 @@ impl WsClient {
         let initial = loop {
             match open_socket(&url, &token, registration.as_ref()).await {
                 Ok(socket) => break socket,
-                Err(err) if err.is_retryable() && retries < self.max_reconnect_attempts => {
+                Err(err)
+                    if registration.is_some()
+                        && retries < self.max_reconnect_attempts
+                        && retry_registration(&err) =>
+                {
                     retries += 1;
                     let _ = self
                         .lifecycle_tx
@@ -464,6 +468,31 @@ fn update_subscriptions(channels: &mut HashSet<String>, cmd: Option<WsCommand>) 
 }
 
 const DELIVERY_ACK_BY_ID: &str = "delivery.ack.delivery_id";
+
+// An interrupted registration can be retried on a fresh socket. HTTP
+// rejections (including 401) must reach the owner of the credentials.
+fn retry_registration(error: &RelayError) -> bool {
+    use std::io::ErrorKind;
+    use tokio_tungstenite::tungstenite::{error::ProtocolError, Error};
+
+    match error {
+        RelayError::NotConnected => true,
+        RelayError::WebSocket(source) => match source.as_ref() {
+            Error::ConnectionClosed
+            | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => true,
+            Error::Io(err) => matches!(
+                err.kind(),
+                ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::TimedOut
+            ),
+            _ => false,
+        },
+        _ => error.is_retryable(),
+    }
+}
 
 async fn open_socket(
     base: &Url,
@@ -758,6 +787,53 @@ mod tests {
         ));
         *client.is_connected.lock().await = true;
         client.connect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn initial_registration_retries_an_interrupted_socket() {
+        use super::{WsClient, WsClientOptions};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let mut socket = accept_async(listener.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+                let request = socket.next().await.unwrap().unwrap();
+                let register: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+                assert_eq!(register["type"], "node.register");
+                match attempt {
+                    0 => socket.close(None).await.unwrap(),
+                    1 => drop(socket), // TCP disconnect without a WebSocket close frame.
+                    _ => {
+                        let reply = json!({"type":"reply","id":register["id"],"ok":true,
+                            "data":{"capabilities":["delivery.ack.delivery_id"]}});
+                        socket.send(Message::text(reply.to_string())).await.unwrap();
+                    }
+                }
+            }
+        });
+        let mut client = WsClient::new(
+            WsClientOptions::new("local")
+                .with_base_url(base)
+                .with_max_reconnect_attempts(2)
+                .with_max_reconnect_delay_ms(1_000)
+                .with_node_registration(NodeRegistration {
+                    node_id: "node".into(),
+                    name: "node".into(),
+                    agent_name: "bob".into(),
+                }),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(6), client.connect())
+            .await
+            .unwrap()
+            .unwrap();
+        client.disconnect().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]

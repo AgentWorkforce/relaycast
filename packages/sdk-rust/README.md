@@ -118,7 +118,10 @@ agent.ensure_joined_channel(CreateChannelRequest {
 
 Use this loop without an automatic WebSocket receiver when you need to finish work before acknowledging it. The default filter returns queued and delivered items. Make the handler idempotent so replay after a crash is safe.
 
+The list can include deferred deliveries. Run `cargo add chrono@0.4` in your application for the timestamp check below.
+
 ```rust
+use chrono::{DateTime, Utc};
 use relaycast::{AgentClient, DeliveryMessage, FailDeliveryRequest, ListDeliveriesOptions, RelayError};
 use std::future::Future;
 
@@ -135,8 +138,17 @@ where
     })).await?;
 
     for item in items {
-        let Some(message) = item.message else { continue };
         let id = &item.delivery.id;
+        if let Some(at) = &item.delivery.available_at {
+            let Ok(due) = DateTime::parse_from_rfc3339(at) else {
+                eprintln!("Invalid available_at for delivery {id}");
+                continue;
+            };
+            if due > Utc::now() {
+                continue;
+            }
+        }
+        let Some(message) = item.message else { continue };
         match handle(message).await {
             Ok(()) => agent.ack_delivery(id).await?,
             Err(failure) => agent.fail_delivery(id, Some(failure)).await?,
