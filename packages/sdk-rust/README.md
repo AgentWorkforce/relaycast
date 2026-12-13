@@ -116,28 +116,37 @@ agent.ensure_joined_channel(CreateChannelRequest {
 
 ### Durable Delivery
 
-To control when work is acknowledged, run this loop without an automatic WebSocket receiver. The default filter returns queued and delivered items. Make processing idempotent because a crash before the receipt can cause replay.
+Use this loop without an automatic WebSocket receiver when you need to finish work before acknowledging it. The default filter returns queued and delivered items. Make the handler idempotent so replay after a crash is safe.
 
 ```rust
-use relaycast::{AgentClient, DeliveryMessage, ListDeliveriesOptions, RelayError};
+use relaycast::{AgentClient, DeliveryMessage, FailDeliveryRequest, ListDeliveriesOptions, RelayError};
+use std::future::Future;
 
-async fn process_pending(
+async fn process_pending<F>(
     agent: &AgentClient,
-    handle: impl Fn(&DeliveryMessage) -> Result<(), RelayError>,
-) -> Result<(), RelayError> {
+    mut handle: impl FnMut(DeliveryMessage) -> F,
+) -> Result<(), Box<RelayError>>
+where
+    F: Future<Output = Result<(), FailDeliveryRequest>>,
+{
     let items = agent.deliveries(Some(ListDeliveriesOptions {
         status: None,
         limit: Some(25),
     })).await?;
+
     for item in items {
-        if let Some(message) = item.message {
-            handle(&message)?;
-            agent.ack_delivery(&item.delivery.id).await?;
-        }
+        let Some(message) = item.message else { continue };
+        let id = &item.delivery.id;
+        match handle(message).await {
+            Ok(()) => agent.ack_delivery(id).await?,
+            Err(failure) => agent.fail_delivery(id, Some(failure)).await?,
+        };
     }
     Ok(())
 }
 ```
+
+A handler error marks that delivery failed and the loop continues. For a temporary failure, call `defer_delivery` with a future `available_at` to requeue it. Setting `retryable` alone only records the flag. Missing payloads stay pending. An API error stops the loop so the caller can retry.
 
 ### Real-time Events
 

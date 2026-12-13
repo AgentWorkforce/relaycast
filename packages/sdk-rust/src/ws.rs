@@ -802,6 +802,17 @@ mod tests {
                 ] {
                     socket.send(Message::text(frame.to_string())).await.unwrap();
                 }
+                // Drain until the rejected socket closes, including an abrupt drop.
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while let Some(Ok(message)) = socket.next().await {
+                        if let Message::Text(text) = message {
+                            let frame: Value = serde_json::from_str(&text).unwrap();
+                            assert_ne!(frame["type"], "delivery.ack");
+                        }
+                    }
+                })
+                .await
+                .expect("rejected registration should close the socket");
             }
         });
         let mut client = WsClient::new(
