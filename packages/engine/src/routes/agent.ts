@@ -94,6 +94,15 @@ const recoverAgentSchema = z.object({
   node_id: z.string().min(1).optional(),
 });
 
+const recoverDesktopOwnerSchema = z.object({
+  expected_agent_id: z.string().min(1).max(128),
+  expected_address: z.string().min(1).max(256),
+  expected_session_id: z.string().min(1).max(128),
+  expected_workspace_id: z.string().min(1).max(128),
+  cloud_user_id: z.string().min(1).max(128),
+  cloud_workspace_id: z.string().min(1).max(128),
+});
+
 const takeoverAgentSchema = z.object({
   expected_agent_id: z.string().min(1),
   actor: z.string().min(1),
@@ -131,7 +140,10 @@ const legacyIdentityClaimSchema = z.object({
   identity_key_hash: z.string().regex(agentEngine.AGENT_IDENTITY_HASH_PATTERN),
 });
 
-const RESERVED_AGENT_METADATA_KEYS = new Set([agentEngine.AGENT_IDENTITY_METADATA_KEY]);
+const RESERVED_AGENT_METADATA_KEYS = new Set([
+  agentEngine.AGENT_IDENTITY_METADATA_KEY,
+  agentEngine.DESKTOP_OWNER_RECOVERY_AUDIT_KEY,
+]);
 
 const sessionEventSchema = z.object({
   type: z.string().min(1),
@@ -306,6 +318,9 @@ agentRoutes.post(
         ...(metadata || {}),
         ...(skills ? { skills } : {}),
       };
+      if (Object.hasOwn(nextMetadata, agentEngine.DESKTOP_OWNER_RECOVERY_AUDIT_KEY)) {
+        return jsonError(c, 'reserved_agent_metadata_key', 'Desktop owner recovery is managed by Relaycast', 400);
+      }
 
       const result = await agentEngine.registerAgent(db, workspace.id, {
         name,
@@ -464,6 +479,32 @@ agentRoutes.post(
     }
   },
 );
+
+// Restore a historically established owner without rotating the agent's token.
+agentRoutes.post('/agents/:name/desktop-owner-recovery', requireWorkspaceKey, rateLimit, async (c) => {
+  try {
+    const parsed = await parseJsonBody(c, recoverDesktopOwnerSchema, 'invalid Desktop owner recovery body');
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.data;
+    const workspaceId = c.get('workspace').id;
+    if (workspaceId !== body.expected_workspace_id) {
+      return jsonError(c, 'desktop_owner_conflict', 'The Desktop registration workspace has changed', 409);
+    }
+    const result = await agentIdentityEngine.recoverDesktopAgentOwner(c.get('db'), {
+      workspaceId,
+      agentId: body.expected_agent_id,
+      agentName: c.req.param('name'),
+    }, {
+      address: body.expected_address,
+      sessionId: body.expected_session_id,
+      cloudUserId: body.cloud_user_id,
+      cloudWorkspaceId: body.cloud_workspace_id,
+    }, c.get('originActor'));
+    return jsonOk(c, result);
+  } catch (err: unknown) {
+    return errorResponse(c, err);
+  }
+});
 
 // POST /v1/agents/:name/takeover - explicit, audited workspace-admin escape hatch
 agentRoutes.post(

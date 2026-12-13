@@ -4182,6 +4182,66 @@ paths:
         '409':
           description: Identity changed before recovery completed
 
+  /agents/{name}/desktop-owner-recovery:
+    post:
+      summary: Restore the historical owner of a Codex Desktop registration
+      description: >-
+        The workspace administrator must verify the original owner from a
+        historical binding independent of the current agent token. Relaycast
+        checks the exact agent, workspace, machine address, session and owner
+        before changing ownership metadata and recording an audit entry.
+      tags: [Agents]
+      security:
+        - workspaceKey: []
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expected_agent_id, expected_address, expected_session_id, expected_workspace_id, cloud_user_id, cloud_workspace_id]
+              properties:
+                expected_agent_id:
+                  type: string
+                expected_address:
+                  type: string
+                expected_session_id:
+                  type: string
+                expected_workspace_id:
+                  type: string
+                cloud_user_id:
+                  type: string
+                cloud_workspace_id:
+                  type: string
+      responses:
+        '200':
+          description: Owner restored or already present
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  data:
+                    type: object
+                    required: [agent_id, recovered]
+                    properties:
+                      agent_id:
+                        type: string
+                      recovered:
+                        type: boolean
+                      audit_id:
+                        type: string
+        '409':
+          description: Registration, workspace, or ownership conflict
+
   /agents/{name}/takeover:
     post:
       summary: Explicitly take over an agent identity

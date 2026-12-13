@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { agentIdentityAudit, agentRecoveryCredentials, agents } from '../../db/tables.js';
 import { sha256Hex } from '../../lib/crypto.js';
-import { RELEASED_AGENT_STATUS } from '../../engine/agent.js';
+import { RELEASED_AGENT_STATUS, updateAgentById } from '../../engine/agent.js';
 import {
   attachDirectNodeSocket,
   contextUpdatesOfType,
@@ -45,6 +45,67 @@ describe('explicit agent identity recovery', () => {
     const body = await response.json() as { data?: { token?: string } };
     return body.data?.token ?? '';
   }
+
+  it('restores the owner of the exact Codex registration once and audits the winning write', async () => {
+    const workspace = await createWorkspace(stack.app, 'codex-owner-recovery');
+    const registration = await post('/v1/agents', workspace.workspaceKey, {
+      name: 'codex-incumbent',
+      direct_machine_prefix: 'original-machine',
+      metadata: { source: 'relay-desktop', session_kind: 'codex', session_id: 'session', objective: 'keep this' },
+    });
+    expect(registration.status).toBe(201);
+    const { data: { id, token } } = await registration.json() as { data: { id: string; token: string } };
+    const path = '/v1/agents/codex-incumbent/desktop-owner-recovery';
+    const body = {
+      expected_agent_id: id,
+      expected_address: `codex-incumbent@original-machine-${id}`,
+      expected_session_id: 'session',
+      expected_workspace_id: workspace.workspaceId,
+      cloud_user_id: 'original-owner',
+      cloud_workspace_id: 'cloud-workspace',
+    };
+    expect((await post(path, token, body)).status).toBeGreaterThanOrEqual(400);
+    for (const mismatch of [
+      { expected_agent_id: 'different-agent' },
+      { expected_address: 'codex-incumbent@other-machine' },
+      { expected_session_id: 'different-session' },
+      { expected_workspace_id: 'different-workspace' },
+    ]) {
+      expect((await post(path, workspace.workspaceKey, { ...body, ...mismatch })).status).toBe(409);
+    }
+    const db = stack.runtime.deps.db;
+    const [{ metadata: before }] = await db.select().from(agents).where(eq(agents.id, id));
+    await db.update(agents).set({ metadata: { ...before, cloud_user_id: 'different-owner' } }).where(eq(agents.id, id));
+    expect((await post(path, workspace.workspaceKey, body)).status).toBe(409);
+    await db.update(agents).set({ metadata: before }).where(eq(agents.id, id));
+    expect(await db.select().from(agentIdentityAudit).where(eq(agentIdentityAudit.agentId, id))).toEqual([]);
+
+    const attempts = await Promise.all([
+      post(path, workspace.workspaceKey, body),
+      post(path, workspace.workspaceKey, body),
+    ]);
+    expect(attempts.map(response => response.status)).toEqual([200, 200]);
+    const receipts = await Promise.all(attempts.map(response => response.json() as Promise<{
+      data: { agent_id: string; recovered: boolean; audit_id?: string };
+    }>));
+    expect(receipts.map(({ data }) => data.recovered).sort()).toEqual([false, true]);
+    const auditId = receipts.find(({ data }) => data.recovered)?.data.audit_id;
+    expect(auditId).toBeTruthy();
+    expect((await post(path, workspace.workspaceKey, { ...body, cloud_user_id: 'different-owner' })).status).toBe(409);
+
+    // A concurrent metadata update may still hold the pre-recovery snapshot.
+    await updateAgentById(db, workspace.workspaceId, id, { metadata: { ...before, objective: 'new objective' } });
+    const auth = await authenticate(token);
+    expect(auth.status).toBe(200);
+    await expect(auth.json()).resolves.toMatchObject({ data: {
+      id, address: body.expected_address, metadata: {
+        objective: 'new objective', session_id: 'session', owner_hash: await sha256Hex('original-owner'),
+        cloud_user_id: 'original-owner', cloud_workspace_id: 'cloud-workspace',
+      },
+    } });
+    expect(await db.select().from(agentIdentityAudit).where(eq(agentIdentityAudit.agentId, id)))
+      .toEqual([expect.objectContaining({ id: auditId, action: 'desktop_owner_recovered', authority: 'workspace_admin' })]);
+  });
 
   async function registerViaNode(
     workspace: { workspaceKey: string; workspaceId: string },

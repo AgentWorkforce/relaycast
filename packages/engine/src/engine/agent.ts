@@ -35,6 +35,8 @@ type Db = ReturnType<typeof getDb>;
 export const AGENT_IDENTITY_METADATA_KEY = 'identity_key';
 export const AGENT_IDENTITY_HASH_PATTERN = /^[a-f0-9]{64}$/;
 const AGENT_IDENTITY_METADATA_JSON_PATH = `$.${AGENT_IDENTITY_METADATA_KEY}`;
+export const DESKTOP_OWNER_RECOVERY_AUDIT_KEY = 'desktop_owner_recovery_audit_id';
+export const DESKTOP_OWNER_METADATA_KEYS = ['owner_hash', 'cloud_user_id', 'cloud_workspace_id'] as const;
 
 function hasValidRegistrationIdentity(
   metadata: Record<string, unknown> | undefined,
@@ -752,10 +754,22 @@ export async function updateAgentById(
     // legacy claim immediately after its atomic UPDATE.
     const currentMetadata = sql`COALESCE(${agents.metadata}, '{}')`;
     const nextMetadataJson = sqlx.json(db, sql`${nextMetadata}`);
-    setClause.metadata = sql`CASE
+    const withVerifier = sql`CASE
       WHEN ${sqlx.jsonType(db, currentMetadata, { bind: AGENT_IDENTITY_METADATA_JSON_PATH })} IS NULL
         THEN ${nextMetadataJson}
       ELSE ${sqlx.jsonSet(db, nextMetadataJson, { bind: AGENT_IDENTITY_METADATA_JSON_PATH }, sqlx.jsonGet(db, currentMetadata, { bind: AGENT_IDENTITY_METADATA_JSON_PATH }), 'text')}
+    END`;
+    // A concurrent update may have read the agent before its owner was
+    // recovered. Keep the audited owner even when that update lands last.
+    const auditPath = { bind: `$.${DESKTOP_OWNER_RECOVERY_AUDIT_KEY}` };
+    let withRecoveredOwner = withVerifier;
+    for (const field of [...DESKTOP_OWNER_METADATA_KEYS, DESKTOP_OWNER_RECOVERY_AUDIT_KEY]) {
+      const path = { bind: `$.${field}` };
+      withRecoveredOwner = sqlx.jsonSet(db, withRecoveredOwner, path, sqlx.jsonGet(db, currentMetadata, path), 'text');
+    }
+    setClause.metadata = sql`CASE
+      WHEN ${sqlx.jsonGet(db, currentMetadata, auditPath)} IS NULL THEN ${withVerifier}
+      ELSE ${withRecoveredOwner}
     END`;
   }
   if (updates.capabilities !== undefined) setClause.capabilities = updates.capabilities;
