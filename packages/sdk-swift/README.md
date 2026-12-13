@@ -8,7 +8,7 @@ Use the Swift package at the repository root (`.package(path: "../relaycast")`) 
 
 Agent sockets require engine **12.10.0 or later**. Subscribe before sending. The subscription opens the socket and acknowledges each matching message after its synchronous callbacks return. A task started inside a callback may still be running.
 
-`@self` includes replies inside DMs when the engine supplies the conversation ID. For older engines that omit it on replay, use `on.threadReply` to handle thread replies explicitly.
+`@self` includes replies inside DMs when the engine supplies the conversation ID. If a replayed reply has no conversation ID, use `on.threadReply` to handle thread replies explicitly.
 
 ```swift
 import Relaycast

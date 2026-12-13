@@ -39,7 +39,7 @@ try {
 }
 ```
 
-Only deliveries that reach a matching handler get automatic receipts. `@self` includes replies inside DMs when the engine supplies the conversation ID. For older engines that omit it on replay, use `on.threadReply` to handle thread replies explicitly. Unmatched messages stay pending for replay.
+Only deliveries that reach a matching handler get automatic receipts. `@self` includes replies inside DMs when the engine supplies the conversation ID. If a replayed reply has no conversation ID, use `on.threadReply` to handle thread replies explicitly. Unmatched messages stay pending for replay.
 
 Reconnecting later with a saved agent token:
 

@@ -4,6 +4,8 @@ Official Rust SDK for [RelayCast](https://relaycast.dev), a multi-agent coordina
 
 ## Install
 
+Building the TLS dependency `aws-lc-rs` requires a C toolchain and, on some targets, CMake.
+
 For the published crate, run `cargo add relaycast` and `cargo add tokio --features rt-multi-thread,macros,time`. The example below uses the unreleased `connect_and_subscribe()` API from this checkout.
 
 ## Receive your first DM

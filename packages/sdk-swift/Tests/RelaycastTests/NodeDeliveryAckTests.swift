@@ -15,9 +15,10 @@ final class NodeDeliveryAckTests: XCTestCase {
     }
 
     func testTransientRegistrationErrorCanRetry() {
-        let error = Data(#"{"type":"error","id":"register-bob","code":"node_control_failed"}"#.utf8)
+        let error = Data(#"{"type":"error","id":"register-bob","code":"node_control_failed","message":"try later"}"#.utf8)
         XCTAssertThrowsError(try acceptsNodeRegistration(error, id: "register-bob")) {
             XCTAssertEqual(($0 as? RelayError)?.retryable, true)
+            XCTAssertEqual($0.localizedDescription, "try later")
         }
     }
 

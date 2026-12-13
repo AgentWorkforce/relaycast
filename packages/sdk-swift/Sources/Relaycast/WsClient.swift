@@ -590,11 +590,17 @@ func acceptsNodeRegistration(_ data: Data, id: String) throws -> Bool {
     guard let reply = try? JSONDecoder().decode(WsEvent.self, from: data),
           reply.payload["id"] == .string(id) else { return false }
     guard reply.type == "reply", reply.payload["ok"] == .bool(true) else {
+        let message: String
+        if case .string(let reason)? = reply.payload["message"], !reason.isEmpty {
+            message = reason
+        } else {
+            message = "node.register rejected"
+        }
         if case .string(let code)? = reply.payload["code"] {
-            throw RelayError.api(code: code, message: "node.register rejected", statusCode: nil,
+            throw RelayError.api(code: code, message: message, statusCode: nil,
                                  retryable: code == "node_control_failed" || reply.payload["retryable"] == .bool(true))
         }
-        throw RelayError.invalidResponse("node.register rejected", statusCode: nil)
+        throw RelayError.invalidResponse(message, statusCode: nil)
     }
     let capability = "delivery.ack.delivery_id"
     guard case .object(let body) = reply.payload["data"],

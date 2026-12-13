@@ -268,7 +268,21 @@ impl WsClient {
 
         let token = self.token.clone();
         let registration = self.node_registration.clone();
-        let initial = open_socket(&url, &token, registration.as_ref()).await?;
+        let mut retries = 0;
+        let initial = loop {
+            match open_socket(&url, &token, registration.as_ref()).await {
+                Ok(socket) => break socket,
+                Err(err) if err.is_retryable() && retries < self.max_reconnect_attempts => {
+                    retries += 1;
+                    let _ = self
+                        .lifecycle_tx
+                        .send(WsLifecycleEvent::Reconnecting { attempt: retries });
+                    let delay = reconnect_delay_ms(retries, self.max_reconnect_delay_ms);
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        };
         let (command_tx, mut commands) = mpsc::channel(32);
         self.command_tx = Some(command_tx);
         let events = self.event_tx.clone();
@@ -495,7 +509,11 @@ async fn open_socket(
                 let code = frame["code"].as_str().unwrap_or("registration_rejected");
                 return Err(RelayError::RegistrationRejected {
                     code: code.to_owned(),
-                    message: "The engine refused registration".into(),
+                    message: frame["message"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("The engine refused registration")
+                        .to_owned(),
                     retryable: code == "node_control_failed" || frame["retryable"] == true,
                 });
             }
@@ -744,18 +762,23 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_registration_keeps_early_work_pending() {
-        let transient = json!({"type":"error","ok":false,"code":"node_control_failed"});
-        let error = rejected_registration(transient).await;
+        let transient =
+            json!({"type":"error","ok":false,"code":"node_control_failed","message":"try later"});
+        let error = rejected_registration(transient, 2).await;
+        assert!(error.to_string().contains("try later"));
         assert!(error.is_retryable());
         assert_eq!(error.code(), Some("node_control_failed"));
         let incompatible = json!({"type":"reply","ok":true,"data":{}});
-        let error = rejected_registration(incompatible).await;
+        let error = rejected_registration(incompatible, 1).await;
         assert!(!error.is_retryable());
         assert_eq!(error.code(), Some("unsupported_engine_capability"));
         assert!(error.to_string().contains("delivery.ack.delivery_id"));
     }
 
-    async fn rejected_registration(mut reply: Value) -> crate::error::RelayError {
+    async fn rejected_registration(
+        mut reply: Value,
+        connections: usize,
+    ) -> crate::error::RelayError {
         use super::{WsClient, WsClientOptions};
         use futures_util::{SinkExt, StreamExt};
         use tokio::net::TcpListener;
@@ -764,23 +787,26 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            let mut socket = accept_async(listener.accept().await.unwrap().0)
-                .await
-                .unwrap();
-            let request = socket.next().await.unwrap().unwrap();
-            let register: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
-            reply["id"] = register["id"].clone();
-            for frame in [
-                json!({"type":"deliver","agent":"bob","delivery_id":"del_2","seq":2,
+            for _ in 0..connections {
+                let mut socket = accept_async(listener.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+                let request = socket.next().await.unwrap().unwrap();
+                let register: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+                reply["id"] = register["id"].clone();
+                for frame in [
+                    json!({"type":"deliver","agent":"bob","delivery_id":"del_2","seq":2,
                        "payload":{"type":"message.created","data":{"id":"m2"}}}),
-                json!({"type":"reply","id":"other","ok":true,"data":{"capabilities":["delivery.ack.delivery_id"]}}),
-                reply,
-            ] {
-                socket.send(Message::text(frame.to_string())).await.unwrap();
+                    json!({"type":"reply","id":"other","ok":true,"data":{"capabilities":["delivery.ack.delivery_id"]}}),
+                    reply.clone(),
+                ] {
+                    socket.send(Message::text(frame.to_string())).await.unwrap();
+                }
             }
         });
         let mut client = WsClient::new(
             WsClientOptions::new("local")
+                .with_max_reconnect_attempts(1)
                 .with_base_url(base)
                 .with_node_registration(NodeRegistration {
                     node_id: "node".into(),
@@ -792,7 +818,10 @@ mod tests {
         let err = client.connect().await.unwrap_err();
         assert!(!client.is_connected().await);
         assert!(events.try_recv().is_err());
-        server.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
         err
     }
 

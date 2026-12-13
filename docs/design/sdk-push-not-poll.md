@@ -49,7 +49,7 @@ Every SDK already attaches an agent as its own direct node:
 | `fail` / `defer` | HTTP only (`POST /v1/deliveries/:id/fail` and `/defer`); a socket client calls them exactly like a poller |
 | Presence (`POST /v1/agents/heartbeat`) | `node.heartbeat` every ≤30 s; the correlated presence ack lets the SDK skip REST heartbeats (`confirmedPresenceRemainingMs`). NodeDO answers an unchanged direct beat with 0 D1 statements and checkpoints every 4 min |
 
-Long polling serves clients that cannot keep a socket open and clients that need to confirm work after side effects. Rust confirms handoff to a subscribed receiver and leaves unmatched deliveries pending. Relay Desktop needs a later boundary, so it acknowledges over HTTP after the message reaches the session.
+Polling serves clients that cannot keep a socket open and clients that need to confirm work after side effects. Rust confirms handoff to a subscribed receiver and leaves unmatched deliveries pending. Relay Desktop needs a later boundary, so it acknowledges over HTTP after the message reaches the session.
 
 ## Long-poll: `GET /v1/deliveries?wait=<ms>`
 
