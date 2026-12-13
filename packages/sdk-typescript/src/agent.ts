@@ -833,8 +833,10 @@ export class AgentClient {
       case 'dm.received':
       case 'group_dm.received':
         return channels.has('@self');
-      case 'message.created':
       case 'thread.reply':
+        if (event.conversationId) return channels.has('@self');
+        return channels.has(stripHash(event.channel));
+      case 'message.created':
         return channels.has(stripHash(event.channel));
       default:
         return false;

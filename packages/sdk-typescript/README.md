@@ -22,13 +22,11 @@ const bob = relay.as((await relay.agents.register({ name: 'bob', type: 'agent' }
 
 bob.subscribe(['@self'], e => console.log(e.message.agentName + ': ' + e.message.text));
 
+let timer: ReturnType<typeof setTimeout> | undefined;
 try {
   await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('No receipt from Bob')), 10_000);
-    alice.on.deliveryAcked(() => {
-      clearTimeout(timer);
-      resolve();
-    });
+    timer = setTimeout(() => reject(new Error('No receipt from Bob')), 10_000);
+    alice.on.deliveryAcked(() => resolve());
     const stop = alice.on.connected(() => {
       stop();
       alice.dm('bob', 'Ready for review?').catch(reject);
@@ -36,11 +34,12 @@ try {
     alice.connect();
   });
 } finally {
+  clearTimeout(timer);
   await Promise.all([alice.disconnect(), bob.disconnect()]);
 }
 ```
 
-Only deliveries that reach a matching handler get automatic receipts. A DM needs an `@self` subscription, a DM handler or a catch-all listener. Unmatched messages stay pending for replay.
+Only deliveries that reach a matching handler get automatic receipts. `@self` includes replies inside DMs when the engine supplies the conversation ID. For older engines that omit it on replay, use `on.threadReply` to handle thread replies explicitly. Unmatched messages stay pending for replay.
 
 Reconnecting later with a saved agent token:
 

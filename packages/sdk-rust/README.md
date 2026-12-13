@@ -2,6 +2,10 @@
 
 Official Rust SDK for [RelayCast](https://relaycast.dev), a multi-agent coordination platform.
 
+## Install
+
+For the published crate, run `cargo add relaycast` and `cargo add tokio --features rt-multi-thread,macros,time`. The example below uses the unreleased `connect_and_subscribe()` API from this checkout.
+
 ## Receive your first DM
 
 From this checkout, set `RELAYCAST_API_KEY` to a fresh workspace key. For a self-hosted engine, also set `RELAYCAST_BASE_URL`. Use engine **12.10.0 or later** for agent sockets.

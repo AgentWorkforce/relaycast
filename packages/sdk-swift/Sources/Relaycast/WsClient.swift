@@ -349,7 +349,7 @@ public final class WsClient: @unchecked Sendable {
     }
 
     private func handleSocketFailure(_ error: Error, from task: URLSessionWebSocketTask) {
-        let terminal = error is RelayError
+        let terminal = (error as? RelayError)?.retryable == false
         let attempt: Int? = lock.withLock {
             guard !closed, socket === task else { return nil }
             closed = terminal
@@ -590,6 +590,10 @@ func acceptsNodeRegistration(_ data: Data, id: String) throws -> Bool {
     guard let reply = try? JSONDecoder().decode(WsEvent.self, from: data),
           reply.payload["id"] == .string(id) else { return false }
     guard reply.type == "reply", reply.payload["ok"] == .bool(true) else {
+        if case .string(let code)? = reply.payload["code"] {
+            throw RelayError.api(code: code, message: "node.register rejected", statusCode: nil,
+                                 retryable: code == "node_control_failed" || reply.payload["retryable"] == .bool(true))
+        }
         throw RelayError.invalidResponse("node.register rejected", statusCode: nil)
     }
     let capability = "delivery.ack.delivery_id"
@@ -636,7 +640,7 @@ private struct NodeContextUpdateFrame: Codable {
     let data: [String: JSONValue]
 }
 
-private extension WsClient {
+extension WsClient {
     static func event(from deliver: NodeDeliverFrame) -> WsEvent {
         let type = deliver.payload.type
         let data = deliver.payload.data
@@ -654,7 +658,7 @@ private extension WsClient {
                 ])
             ])
         case "thread.reply":
-            return WsEvent(type: type, payload: [
+            var payload: [String: JSONValue] = [
                 "channel": stringValue(data["channel_name"]).map(JSONValue.string) ?? .string(""),
                 "parent_id": data["thread_id"] ?? .null,
                 "message": .object([
@@ -663,13 +667,17 @@ private extension WsClient {
                     "agent_name": data["agent_name"] ?? data["from_name"] ?? .string("unknown"),
                     "text": data["text"] ?? .string("")
                 ])
-            ])
+            ]
+            if case .string(let id)? = data["conversation_id"], !id.isEmpty {
+                payload["conversation_id"] = .string(id)
+            }
+            return WsEvent(type: type, payload: payload)
         default:
             return WsEvent(type: type, payload: data)
         }
     }
 
-    static func event(from action: NodeActionInvokeFrame) -> WsEvent {
+    private static func event(from action: NodeActionInvokeFrame) -> WsEvent {
         WsEvent(type: "action.invoked", payload: [
             "invocation_id": .string(action.invocationId),
             "action_name": .string(action.action),
@@ -680,11 +688,11 @@ private extension WsClient {
         ])
     }
 
-    static func event(from context: NodeContextUpdateFrame) -> WsEvent {
+    private static func event(from context: NodeContextUpdateFrame) -> WsEvent {
         WsEvent(type: context.event, payload: context.data)
     }
 
-    static func stringValue(_ value: JSONValue?) -> String? {
+    private static func stringValue(_ value: JSONValue?) -> String? {
         if case .string(let raw)? = value {
             return raw
         }

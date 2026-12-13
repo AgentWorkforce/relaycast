@@ -485,6 +485,9 @@ async fn open_socket(
         };
         if frame["id"] == id {
             if frame["type"] != "reply" || frame["ok"] != true {
+                if frame["code"] == "node_control_failed" || frame["retryable"] == true {
+                    return Err(RelayError::NotConnected);
+                }
                 return Err(RelayError::InvalidResponse("node.register rejected".into()));
             }
             if !frame["data"]["capabilities"]
@@ -714,7 +717,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn incompatible_registration_rejects_early_work_before_open() {
+    async fn rejected_registration_keeps_early_work_pending() {
+        use crate::error::RelayError;
+        let transient = json!({"type":"error","ok":false,"code":"node_control_failed"});
+        assert!(matches!(
+            rejected_registration(transient).await,
+            RelayError::NotConnected
+        ));
+        let incompatible = json!({"type":"reply","ok":true,"data":{}});
+        let error = rejected_registration(incompatible).await;
+        assert!(matches!(error, RelayError::InvalidResponse(_)));
+        assert!(error.to_string().contains("delivery.ack.delivery_id"));
+    }
+
+    async fn rejected_registration(mut reply: Value) -> crate::error::RelayError {
         use super::{WsClient, WsClientOptions};
         use futures_util::{SinkExt, StreamExt};
         use tokio::net::TcpListener;
@@ -728,11 +744,12 @@ mod tests {
                 .unwrap();
             let request = socket.next().await.unwrap().unwrap();
             let register: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+            reply["id"] = register["id"].clone();
             for frame in [
                 json!({"type":"deliver","agent":"bob","delivery_id":"del_2","seq":2,
                        "payload":{"type":"message.created","data":{"id":"m2"}}}),
                 json!({"type":"reply","id":"other","ok":true,"data":{"capabilities":["delivery.ack.delivery_id"]}}),
-                json!({"type":"reply","id":register["id"],"ok":true,"data":{}}),
+                reply,
             ] {
                 socket.send(Message::text(frame.to_string())).await.unwrap();
             }
@@ -748,10 +765,10 @@ mod tests {
         );
         let mut events = client.subscribe_events();
         let err = client.connect().await.unwrap_err();
-        assert!(err.to_string().contains("delivery.ack.delivery_id"));
         assert!(!client.is_connected().await);
         assert!(events.try_recv().is_err());
         server.await.unwrap();
+        err
     }
 
     #[test]

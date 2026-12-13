@@ -377,6 +377,32 @@ describe('AgentClient WebSocket integration', () => {
     ]);
   });
 
+  it('matches DM thread replies by conversation and ordinary replies by channel', async () => {
+    const agent = createAgent();
+    const inbox = vi.fn();
+    const channel = vi.fn();
+    agent.subscribe(['@self'], inbox);
+    agent.subscribe(['general'], channel);
+    const socket = await nextSocket();
+    await openRegistered(socket, ['delivery.ack.delivery_id']);
+    const reply = (seq: number, data: Record<string, string>) => ({
+      ...deliverFrame(seq),
+      payload: {
+        type: 'thread.reply',
+        data: { id: 'r' + seq, thread_id: 'root', from_name: 'Bob', text: 'reply', ...data },
+      },
+    });
+    socket.simulateMessage(reply(1, { channel_name: 'dm-abc', conversation_id: 'dm_abc' }));
+    socket.simulateMessage(reply(2, { channel_name: 'general' }));
+    socket.simulateMessage(reply(3, { channel_name: 'dm-unrelated' }));
+    await settleDeliveries();
+    expect(inbox).toHaveBeenCalledTimes(1);
+    expect(inbox.mock.calls[0]![0]).toMatchObject({ type: 'thread.reply', conversationId: 'dm_abc' });
+    expect(channel).toHaveBeenCalledTimes(1);
+    expect(channel.mock.calls[0]![0]).toMatchObject({ channel: 'general' });
+    expect(sentFrames(socket, 'delivery.ack').map(frame => frame.delivery_id)).toEqual(['del_1', 'del_2']);
+  });
+
   it('sends no delivery.accepted without a persistence hook, even when the engine lists the capability', async () => {
     const handler = vi.fn();
     for (const ws of [

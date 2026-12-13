@@ -1617,6 +1617,7 @@ function buildRoutableDeliveryEvent(
         id: row.delivery.messageId,
         channel_id: row.channelId,
         channel_name: row.channelName,
+        ...(row.conversationId ? { conversation_id: row.conversationId } : {}),
         agent_id: row.senderAgentId,
         agent_name: senderName,
         ...senderAddressField(row.metadata as Record<string, unknown> | null),

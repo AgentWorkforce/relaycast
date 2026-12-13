@@ -14,6 +14,26 @@ final class NodeDeliveryAckTests: XCTestCase {
         }
     }
 
+    func testTransientRegistrationErrorCanRetry() {
+        let error = Data(#"{"type":"error","id":"register-bob","code":"node_control_failed"}"#.utf8)
+        XCTAssertThrowsError(try acceptsNodeRegistration(error, id: "register-bob")) {
+            XCTAssertEqual(($0 as? RelayError)?.retryable, true)
+        }
+    }
+
+    func testDMThreadRepliesMatchSelfByConversationOnly() {
+        func reply(_ data: [String: JSONValue]) -> WsEvent {
+            WsClient.event(from: NodeDeliverFrame(type: "deliver", deliveryId: "d", agent: "bob", seq: 1,
+                                                   payload: NodeDeliverPayload(type: "thread.reply", data: data)))
+        }
+        let dm = reply(["channel_name": "dm-abc", "conversation_id": "dm_abc"])
+        let channel = reply(["channel_name": "dm-unrelated"])
+        XCTAssertTrue(AgentClient.event(dm, matches: ["@self"]))
+        XCTAssertFalse(AgentClient.event(dm, matches: ["dm-abc"]))
+        XCTAssertFalse(AgentClient.event(channel, matches: ["@self"]))
+        XCTAssertTrue(AgentClient.event(channel, matches: ["dm-unrelated"]))
+    }
+
     func testReceiptRequiresAMatchingListenerAndCallsEveryMatch() {
         let client = WsClient(options: WsClientOptions(token: "local"))
         let event = WsEvent(type: "dm.received")

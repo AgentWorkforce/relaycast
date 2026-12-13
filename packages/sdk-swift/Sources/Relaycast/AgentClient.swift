@@ -364,9 +364,11 @@ public final class AgentClient: @unchecked Sendable {
         }.filter { !$0.isEmpty }))
     }
 
-    private static func event(_ event: WsEvent, matches channels: [String]) -> Bool {
+    static func event(_ event: WsEvent, matches channels: [String]) -> Bool {
         switch event.type {
         case "dm.received", "group_dm.received":
+            return channels.contains("@self")
+        case "thread.reply" where event.payload["conversation_id"] != nil:
             return channels.contains("@self")
         case "message.created", "thread.reply":
             if case .string(let channel)? = event.payload["channel"] {

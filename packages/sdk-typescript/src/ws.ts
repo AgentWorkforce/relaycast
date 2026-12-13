@@ -1124,6 +1124,7 @@ export class WsClient {
           id: stableRelaycastEventId(String(data.id ?? '')),
           type: 'thread.reply',
           channel: data.channel_name,
+          ...(typeof data.conversation_id === 'string' ? { conversation_id: data.conversation_id } : {}),
           parent_id: data.thread_id,
           message: {
             id: data.id,

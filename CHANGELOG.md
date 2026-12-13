@@ -20,8 +20,8 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Breaking Changes
 
-- Upgrade engines serving Swift agent sockets to 12.10.0 or later first. Swift now requires individual delivery acknowledgements.
-- TypeScript and Swift leave messages pending when no listener matches. Subscribe before connecting to receive queued work. Unhandled messages can replay and count toward mailbox limits.
+- Upgrade engines serving Swift and Rust agent sockets to 12.10.0 or later first. Both SDKs now require individual delivery acknowledgements. Rust ships separately on crates.io.
+- TypeScript, Swift and Rust leave messages pending when no listener matches. Subscribe before connecting to receive queued work. Unhandled messages can replay and count toward mailbox limits.
 
 ## [13.0.0] - 2026-12-07
 
