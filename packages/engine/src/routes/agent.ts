@@ -771,6 +771,7 @@ agentRoutes.patch(
         status: body.status,
         persona: body.persona,
         metadata: nextMetadata,
+        metadataPatch: body.metadata ?? {},
         capabilities: body.capabilities,
       });
       if (!updated) {
