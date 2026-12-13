@@ -10,6 +10,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Added
 
+- Handle `RelayError::RegistrationRejected` when matching errors exhaustively. Its code and retry flag distinguish temporary registration failures from incompatible engines.
 - Use `AgentClient::connect_and_subscribe()` to attach a receiver before replay starts.
 - Support the purpose-specific `credential-intake:read` observer scope. This adds a public enum case; downstream exhaustive switches must handle it or include an appropriate fallback.
 
@@ -21,6 +22,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 - A client passed to `HttpClient::with_http_client` keeps its own TLS settings. The SDK no longer enables a reqwest TLS feature for it, so the application's own `reqwest` dependency must enable one.
 - `HttpClient::new` builds its HTTP client on the first request, so a build failure surfaces there as `RelayError::Http`.
 - **BREAKING:** Agent WebSockets fail to connect to engines without `delivery.ack.delivery_id`. Upgrade the engine to 12.10.0 or later first.
+- An explicit connection attempt returns `NotConnected` during automatic recovery and renews a cached node token only after a 401 response.
 - Only deliveries handed to a subscribed receiver are acknowledged. Other messages remain pending for replay.
 
 ## [12.1.0] - 2026-11-09

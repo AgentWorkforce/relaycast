@@ -114,41 +114,26 @@ agent.ensure_joined_channel(CreateChannelRequest {
 
 ### Durable Delivery
 
-Offline agents can replay queued deliveries, acknowledge work, or report retry state.
+To control when work is acknowledged, run this loop without an automatic WebSocket receiver. The default filter returns queued and delivered items. Make processing idempotent because a crash before the receipt can cause replay.
 
 ```rust
-use relaycast::{DeferDeliveryRequest, DeliveryStatus, FailDeliveryRequest, ListDeliveriesOptions};
+use relaycast::{AgentClient, DeliveryMessage, ListDeliveriesOptions, RelayError};
 
-// Placeholder: `agent` is your AgentClient.
-// Placeholder: `handle_message` and `should_retry` are application helpers.
-let queued = agent.deliveries(Some(ListDeliveriesOptions {
-    status: Some(DeliveryStatus::Accepted),
-    limit: Some(25),
-})).await?;
-
-for item in queued {
-    match handle_message(item.message.as_ref()).await {
-        Ok(_) => {
+async fn process_pending(
+    agent: &AgentClient,
+    handle: impl Fn(&DeliveryMessage) -> Result<(), RelayError>,
+) -> Result<(), RelayError> {
+    let items = agent.deliveries(Some(ListDeliveriesOptions {
+        status: None,
+        limit: Some(25),
+    })).await?;
+    for item in items {
+        if let Some(message) = item.message {
+            handle(&message)?;
             agent.ack_delivery(&item.delivery.id).await?;
         }
-        Err(error) if should_retry(&error) => {
-            agent.fail_delivery(&item.delivery.id, Some(FailDeliveryRequest {
-                error: Some(error.to_string()),
-                retryable: Some(true),
-            })).await?;
-            agent.defer_delivery(&item.delivery.id, DeferDeliveryRequest {
-                // Replace with a real future RFC3339/ISO-8601 timestamp.
-                available_at: "<FUTURE_ISO8601_TIMESTAMP>".to_string(),
-                reason: Some("retry later".to_string()),
-            }).await?;
-        }
-        Err(error) => {
-            agent.fail_delivery(&item.delivery.id, Some(FailDeliveryRequest {
-                error: Some(error.to_string()),
-                retryable: Some(false),
-            })).await?;
-        }
     }
+    Ok(())
 }
 ```
 

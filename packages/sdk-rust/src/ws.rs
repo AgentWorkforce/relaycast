@@ -244,7 +244,13 @@ impl WsClient {
     /// A node is ready only after the engine confirms individual delivery acknowledgements.
     pub async fn connect(&mut self) -> Result<()> {
         if self.command_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
-            return Ok(());
+            // One task owns automatic recovery. Its command queue stays open
+            // during backoff, even though no socket is ready to receive.
+            return if self.is_connected().await {
+                Ok(())
+            } else {
+                Err(RelayError::NotConnected)
+            };
         }
 
         let mut url = Url::parse(&format!("{}{}", self.base_url, self.path))?;
@@ -304,7 +310,8 @@ impl WsClient {
                                 Ok(socket) => break socket,
                                 Err(err) => {
                                     let _ = lifecycle.send(WsLifecycleEvent::Error(err.to_string()));
-                                    if matches!(err, RelayError::InvalidResponse(_)) {
+                                    if (node && err.is_socket_unauthorized())
+                                        || matches!(err, RelayError::RegistrationRejected { retryable: false, .. }) {
                                         break 'connections;
                                     }
                                     continue 'connections;
@@ -485,18 +492,24 @@ async fn open_socket(
         };
         if frame["id"] == id {
             if frame["type"] != "reply" || frame["ok"] != true {
-                if frame["code"] == "node_control_failed" || frame["retryable"] == true {
-                    return Err(RelayError::NotConnected);
-                }
-                return Err(RelayError::InvalidResponse("node.register rejected".into()));
+                let code = frame["code"].as_str().unwrap_or("registration_rejected");
+                return Err(RelayError::RegistrationRejected {
+                    code: code.to_owned(),
+                    message: "The engine refused registration".into(),
+                    retryable: code == "node_control_failed" || frame["retryable"] == true,
+                });
             }
             if !frame["data"]["capabilities"]
                 .as_array()
                 .is_some_and(|caps| caps.iter().any(|cap| cap == DELIVERY_ACK_BY_ID))
             {
-                return Err(RelayError::InvalidResponse(format!(
-                    "unsupported_engine_capability: node.register requires {DELIVERY_ACK_BY_ID}. Upgrade the engine to 12.10.0 or later."
-                )));
+                return Err(RelayError::RegistrationRejected {
+                    code: "unsupported_engine_capability".into(),
+                    message: format!(
+                        "Requires {DELIVERY_ACK_BY_ID}. Upgrade the engine to 12.10.0 or later."
+                    ),
+                    retryable: false,
+                });
             }
             return Ok((socket, pending));
         }
@@ -717,16 +730,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_registration_keeps_early_work_pending() {
-        use crate::error::RelayError;
-        let transient = json!({"type":"error","ok":false,"code":"node_control_failed"});
+    async fn running_reconnect_task_is_not_a_registered_socket() {
+        let mut client = super::WsClient::new(super::WsClientOptions::new("local"));
+        let (tx, _rx) = super::mpsc::channel(1);
+        client.command_tx = Some(tx);
         assert!(matches!(
-            rejected_registration(transient).await,
-            RelayError::NotConnected
+            client.connect().await,
+            Err(super::RelayError::NotConnected)
         ));
+        *client.is_connected.lock().await = true;
+        client.connect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_registration_keeps_early_work_pending() {
+        let transient = json!({"type":"error","ok":false,"code":"node_control_failed"});
+        let error = rejected_registration(transient).await;
+        assert!(error.is_retryable());
+        assert_eq!(error.code(), Some("node_control_failed"));
         let incompatible = json!({"type":"reply","ok":true,"data":{}});
         let error = rejected_registration(incompatible).await;
-        assert!(matches!(error, RelayError::InvalidResponse(_)));
+        assert!(!error.is_retryable());
+        assert_eq!(error.code(), Some("unsupported_engine_capability"));
         assert!(error.to_string().contains("delivery.ack.delivery_id"));
     }
 
