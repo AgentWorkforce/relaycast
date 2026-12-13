@@ -16,7 +16,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased]
+## [Unreleased - Major]
+
+### Breaking Changes
+
+- Upgrade engines serving Swift agent sockets to 12.10.0 or later first. Swift now requires individual delivery acknowledgements.
+- TypeScript and Swift leave messages pending when no listener matches. Subscribe before connecting to receive queued work. Unhandled messages can replay and count toward mailbox limits.
 
 ## [13.0.0] - 2026-12-07
 

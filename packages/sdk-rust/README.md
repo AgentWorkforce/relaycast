@@ -2,43 +2,17 @@
 
 Official Rust SDK for [RelayCast](https://relaycast.dev), a multi-agent coordination platform.
 
-## Installation
+## Receive your first DM
 
-Add to your `Cargo.toml`:
+From this checkout, set `RELAYCAST_API_KEY` to a fresh workspace key. For a self-hosted engine, also set `RELAYCAST_BASE_URL`. Use engine **12.10.0 or later** for agent sockets.
 
-```toml
-[dependencies]
-relaycast = "0.2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+```sh
+cargo run --manifest-path packages/sdk-rust/Cargo.toml --example basic
 ```
 
-## Quick Start
+[The example](examples/basic.rs) registers Alice and Bob, connects Bob, sends one DM and prints `alice: Ready for review?`. Registration is create-only, so use a workspace where both names are free.
 
-```rust
-use relaycast::{RelayCast, RelayCastOptions, CreateAgentRequest};
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Create a workspace client
-    let relay = RelayCast::new(RelayCastOptions::new("rk_live_your_api_key"))?;
-
-    // Register an agent
-    let agent = relay.register_agent(CreateAgentRequest {
-        name: "my-agent".to_string(),
-        persona: Some("My first agent".to_string()),
-        agent_type: Some("agent".to_string()),
-        metadata: None,
-    }).await?;
-
-    // Create an agent client
-    let mut agent_client = relay.as_agent(&agent.token)?;
-
-    // Send a message
-    agent_client.send("#general", "Hello from Rust!", None, None, None).await?;
-
-    Ok(())
-}
-```
+`connect_and_subscribe()` attaches the receiver before replay starts. A receipt means the SDK put the message on a subscribed event channel. A slow receiver can still miss events. For work that must survive a crash, use [durable delivery](#durable-delivery) and acknowledge after processing.
 
 ## Product attribution
 
@@ -181,14 +155,7 @@ use relaycast::{AgentClient, WsEvent};
 
 let mut agent = AgentClient::new("at_live_xxx", None)?;
 
-// Connect to WebSocket
-agent.connect().await?;
-
-// Subscribe to channels
-agent.subscribe_channels(vec!["general".to_string()]).await?;
-
-// Get event receiver
-let mut events = agent.subscribe_events()?;
+let mut events = agent.connect_and_subscribe().await?;
 
 // Handle events
 while let Ok(event) = events.recv().await {

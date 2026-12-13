@@ -1,20 +1,21 @@
 //! WebSocket client for real-time events.
 
-use futures_util::{Sink, SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, Mutex};
 use tokio::time::{Duration, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Message;
-use tracing::{debug, warn};
+use tracing::warn;
 use url::Url;
 
 use crate::error::{RelayError, Result};
 use crate::origin_actor::{
     sanitize_agent_relay_distinct_id, sanitize_origin_actor, AGENT_RELAY_DISTINCT_ID_QUERY,
 };
-use crate::types::WsEvent;
 use crate::tls;
+use crate::types::WsEvent;
 use crate::{ws_base_from_http, DEFAULT_BASE_URL};
 
 const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -179,8 +180,7 @@ impl WsClient {
     pub fn new(options: WsClientOptions) -> Self {
         // Single source of truth for HTTP(S)->WS(S) normalization (trims
         // whitespace + trailing slashes); see `ws_base_from_http` in lib.rs.
-        let base_url =
-            ws_base_from_http(options.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
+        let base_url = ws_base_from_http(options.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
 
         let (event_tx, _) = broadcast::channel(1024);
         let (raw_event_tx, _) = broadcast::channel(1024);
@@ -241,312 +241,134 @@ impl WsClient {
         *self.token.lock().await = token.into();
     }
 
-    /// Connect to the WebSocket server.
+    /// A node is ready only after the engine confirms individual delivery acknowledgements.
     pub async fn connect(&mut self) -> Result<()> {
-        if *self.is_connected.lock().await {
+        if self.command_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
             return Ok(());
         }
 
         let mut url = Url::parse(&format!("{}{}", self.base_url, self.path))?;
         {
-            let token = self.token.lock().await.clone();
             let mut query = url.query_pairs_mut();
-            query.append_pair("token", &token);
             query.append_pair("origin_client", &self.origin_client);
             query.append_pair("origin_version", &self.origin_version);
-            if let Some(ref origin_actor) = self.origin_actor {
-                query.append_pair("origin_actor", origin_actor);
+            if let Some(actor) = &self.origin_actor {
+                query.append_pair("origin_actor", actor);
             }
-            if let Some(ref id) = self.agent_relay_distinct_id {
+            if let Some(id) = &self.agent_relay_distinct_id {
                 query.append_pair(AGENT_RELAY_DISTINCT_ID_QUERY, id);
             }
         }
 
-        let (ws_stream, _) = tls::connect(&url).await.map_err(RelayError::WebSocket)?;
-
-        let (command_tx, mut command_rx) = mpsc::channel::<WsCommand>(32);
-        self.command_tx = Some(command_tx);
-
         let token = self.token.clone();
-        let event_tx = self.event_tx.clone();
-        let raw_event_tx = self.raw_event_tx.clone();
-        let lifecycle_tx = self.lifecycle_tx.clone();
-        let is_connected = self.is_connected.clone();
+        let registration = self.node_registration.clone();
+        let initial = open_socket(&url, &token, registration.as_ref()).await?;
+        let (command_tx, mut commands) = mpsc::channel(32);
+        self.command_tx = Some(command_tx);
+        let events = self.event_tx.clone();
+        let raw_events = self.raw_event_tx.clone();
+        let lifecycle = self.lifecycle_tx.clone();
+        // An older task finishing disconnect must not clear the new socket's state.
+        self.is_connected = Arc::new(Mutex::new(true));
+        let connected = self.is_connected.clone();
         let debug = self.debug;
-        let base_url = self.base_url.clone();
-        let origin_client = self.origin_client.clone();
-        let origin_version = self.origin_version.clone();
-        let origin_actor = self.origin_actor.clone();
-        let agent_relay_distinct_id = self.agent_relay_distinct_id.clone();
-        let max_reconnect_attempts = self.max_reconnect_attempts;
-        let max_reconnect_delay_ms = self.max_reconnect_delay_ms;
-        let path = self.path.clone();
-        let node_registration = self.node_registration.clone();
+        let max_attempts = self.max_reconnect_attempts;
+        let max_delay = self.max_reconnect_delay_ms;
 
-        *is_connected.lock().await = true;
-
-        // Spawn the WebSocket handler task
         tokio::spawn(async move {
-            let mut subscribed_channels: HashSet<String> = HashSet::new();
-            let mut current_stream = Some(ws_stream);
-            let mut reconnect_attempt = 0u32;
-            let mut should_stop = false;
+            let mut channels = HashSet::new();
+            let mut next = Some(initial);
+            let mut attempt = 0;
+            let node = registration.is_some();
 
-            'outer: while !should_stop {
-                let stream = if let Some(stream) = current_stream.take() {
-                    stream
+            'connections: loop {
+                let (stream, pending) = if let Some(initial) = next.take() {
+                    initial
                 } else {
-                    let mut reconnect_url = match Url::parse(&format!("{}{}", base_url, path)) {
-                        Ok(url) => url,
-                        Err(err) => {
-                            let _ = lifecycle_tx.send(WsLifecycleEvent::Error(err.to_string()));
-                            break 'outer;
-                        }
-                    };
-
-                    let current_token = token.lock().await.clone();
-                    {
-                        let mut query = reconnect_url.query_pairs_mut();
-                        query.append_pair("token", &current_token);
-                        query.append_pair("origin_client", &origin_client);
-                        query.append_pair("origin_version", &origin_version);
-                        if let Some(ref origin_actor) = origin_actor {
-                            query.append_pair("origin_actor", origin_actor);
-                        }
-                        if let Some(ref id) = agent_relay_distinct_id {
-                            query.append_pair(AGENT_RELAY_DISTINCT_ID_QUERY, id);
-                        }
+                    if attempt >= max_attempts {
+                        break;
                     }
-
-                    match tls::connect(&reconnect_url).await {
-                        Ok((stream, _)) => stream,
-                        Err(err) => {
-                            let _ = lifecycle_tx.send(WsLifecycleEvent::Error(err.to_string()));
-
-                            if reconnect_attempt >= max_reconnect_attempts {
-                                break 'outer;
-                            }
-                            reconnect_attempt += 1;
-                            let _ = lifecycle_tx.send(WsLifecycleEvent::Reconnecting {
-                                attempt: reconnect_attempt,
-                            });
-                            let delay_ms =
-                                reconnect_delay_ms(reconnect_attempt, max_reconnect_delay_ms);
-                            let reconnect_sleep =
-                                tokio::time::sleep(Duration::from_millis(delay_ms));
-                            tokio::pin!(reconnect_sleep);
-
-                            loop {
-                                tokio::select! {
-                                    _ = &mut reconnect_sleep => break,
-                                    cmd = command_rx.recv() => {
-                                        match cmd {
-                                            Some(WsCommand::Subscribe(channels)) => {
-                                                for ch in channels {
-                                                    subscribed_channels.insert(ch);
-                                                }
-                                            }
-                                            Some(WsCommand::Unsubscribe(channels)) => {
-                                                for ch in channels {
-                                                    subscribed_channels.remove(&ch);
-                                                }
-                                            }
-                                            Some(WsCommand::Disconnect) | None => {
-                                                should_stop = true;
-                                                break;
-                                            }
-                                        }
+                    attempt += 1;
+                    let _ = lifecycle.send(WsLifecycleEvent::Reconnecting { attempt });
+                    let reconnect = async {
+                        tokio::time::sleep(Duration::from_millis(reconnect_delay_ms(
+                            attempt, max_delay,
+                        )))
+                        .await;
+                        open_socket(&url, &token, registration.as_ref()).await
+                    };
+                    tokio::pin!(reconnect);
+                    loop {
+                        tokio::select! {
+                            result = &mut reconnect => match result {
+                                Ok(socket) => break socket,
+                                Err(err) => {
+                                    let _ = lifecycle.send(WsLifecycleEvent::Error(err.to_string()));
+                                    if matches!(err, RelayError::InvalidResponse(_)) {
+                                        break 'connections;
                                     }
+                                    continue 'connections;
+                                }
+                            },
+                            cmd = commands.recv() => {
+                                if update_subscriptions(&mut channels, cmd).is_none() {
+                                    break 'connections;
                                 }
                             }
-                            continue;
                         }
                     }
                 };
 
-                let (mut write, mut read) = stream.split();
-                reconnect_attempt = 0;
-                *is_connected.lock().await = true;
-                if let Some(registration) = &node_registration {
-                    if let Err(err) = send_node_register(&mut write, registration).await {
-                        let _ = lifecycle_tx.send(WsLifecycleEvent::Error(err.to_string()));
-                        *is_connected.lock().await = false;
+                let (mut write, read) = stream.split();
+                let mut read = futures_util::stream::iter(pending.into_iter().map(Ok)).chain(read);
+                if !node && !channels.is_empty() {
+                    let msg = json!({"type": "subscribe", "channels": channels});
+                    if let Err(err) = write.send(Message::text(msg.to_string())).await {
+                        let _ = lifecycle.send(WsLifecycleEvent::Error(err.to_string()));
                         continue;
                     }
                 }
-                let _ = lifecycle_tx.send(WsLifecycleEvent::Open);
-                let mut ack_by_delivery_id = false;
-                let register_id = node_registration
-                    .as_ref()
-                    .map(|registration| format!("register-{}", registration.node_id));
-
-                // Re-subscribe all known channels on every new socket.
-                if node_registration.is_none() && !subscribed_channels.is_empty() {
-                    let msg = serde_json::json!({
-                        "type": "subscribe",
-                        "channels": subscribed_channels.iter().cloned().collect::<Vec<_>>()
-                    });
-                    if let Err(err) = write.send(Message::Text(msg.to_string().into())).await {
-                        let _ = lifecycle_tx.send(WsLifecycleEvent::Error(err.to_string()));
-                        *is_connected.lock().await = false;
-                        continue;
-                    }
-                }
-
-                let mut ping_interval =
-                    tokio::time::interval(Duration::from_secs(PING_INTERVAL_SECS));
-                ping_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                attempt = 0;
+                *connected.lock().await = true;
+                let _ = lifecycle.send(WsLifecycleEvent::Open);
+                let mut ping = tokio::time::interval(Duration::from_secs(PING_INTERVAL_SECS));
+                ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
                 loop {
-                    tokio::select! {
-                        msg = read.next() => {
-                            match msg {
-                                Some(Ok(Message::Text(text))) => {
-                                    match serde_json::from_str::<serde_json::Value>(&text) {
-                                        Ok(value) => {
-                                            if let Some(register_id) = &register_id {
-                                                if let Some(enabled) = register_reply_acks_by_delivery_id(register_id, &value) {
-                                                    ack_by_delivery_id = enabled;
-                                                }
-                                            }
-                                            let event_value = normalize_node_message(value.clone()).unwrap_or_else(|| value.clone());
-                                            let _ = raw_event_tx.send(event_value.clone());
-                                            if node_registration.is_some() {
-                                                if let Some(ack) = node_delivery_ack(&value, ack_by_delivery_id) {
-                                                    if let Err(err) = write.send(Message::Text(ack.to_string().into())).await {
-                                                        let _ = lifecycle_tx.send(WsLifecycleEvent::Error(err.to_string()));
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            match serde_json::from_value::<WsEvent>(event_value) {
-                                                Ok(event) => {
-                                                    let _ = event_tx.send(event);
-                                                }
-                                                Err(err) => {
-                                                    if debug {
-                                                        warn!("[relaycast] Dropped typed WebSocket event: {}: {}", err, truncate_str(&text, 200));
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Err(err) => {
-                                            if debug {
-                                                warn!("[relaycast] Dropped non-JSON WebSocket message: {}: {}", err, truncate_str(&text, 200));
-                                            }
-                                        }
-                                    }
-                                }
-                                Some(Ok(Message::Close(_))) | None => {
-                                    debug!("WebSocket connection closed");
-                                    break;
-                                }
-                                Some(Err(err)) => {
-                                    let _ = lifecycle_tx.send(WsLifecycleEvent::Error(err.to_string()));
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                        cmd = command_rx.recv() => {
-                            match cmd {
-                                Some(WsCommand::Subscribe(channels)) => {
-                                    for ch in &channels {
-                                        subscribed_channels.insert(ch.clone());
-                                    }
-                                    if node_registration.is_none() {
-                                        let msg = serde_json::json!({
-                                            "type": "subscribe",
-                                            "channels": channels
-                                        });
-                                        if let Err(err) = write.send(Message::Text(msg.to_string().into())).await {
-                                            let _ = lifecycle_tx.send(WsLifecycleEvent::Error(err.to_string()));
-                                            break;
-                                        }
-                                    }
-                                }
-                                Some(WsCommand::Unsubscribe(channels)) => {
-                                    for ch in &channels {
-                                        subscribed_channels.remove(ch);
-                                    }
-                                    if node_registration.is_none() {
-                                        let msg = serde_json::json!({
-                                            "type": "unsubscribe",
-                                            "channels": channels
-                                        });
-                                        if let Err(err) = write.send(Message::Text(msg.to_string().into())).await {
-                                            let _ = lifecycle_tx.send(WsLifecycleEvent::Error(err.to_string()));
-                                            break;
-                                        }
-                                    }
-                                }
-                                Some(WsCommand::Disconnect) | None => {
-                                    should_stop = true;
-                                    let _ = write.send(Message::Close(None)).await;
-                                    break;
-                                }
-                            }
-                        }
-                        _ = ping_interval.tick() => {
-                            let ping = if let Some(registration) = &node_registration {
-                                node_heartbeat(registration)
-                            } else {
-                                serde_json::json!({"type": "ping"})
-                            };
-                            if let Err(err) = write.send(Message::Text(ping.to_string().into())).await {
-                                let _ = lifecycle_tx.send(WsLifecycleEvent::Error(err.to_string()));
+                    let outgoing = tokio::select! {
+                        msg = read.next() => match msg {
+                            Some(Ok(Message::Text(text))) => dispatch(&text, node, &events, &raw_events, debug),
+                            Some(Ok(Message::Close(_))) | None => break,
+                            Some(Err(err)) => {
+                                let _ = lifecycle.send(WsLifecycleEvent::Error(err.to_string()));
                                 break;
                             }
-                        }
-                    }
-                }
-
-                *is_connected.lock().await = false;
-                let _ = lifecycle_tx.send(WsLifecycleEvent::Close);
-
-                if should_stop {
-                    break 'outer;
-                }
-
-                if reconnect_attempt >= max_reconnect_attempts {
-                    break 'outer;
-                }
-                reconnect_attempt += 1;
-                let _ = lifecycle_tx.send(WsLifecycleEvent::Reconnecting {
-                    attempt: reconnect_attempt,
-                });
-                let delay_ms = reconnect_delay_ms(reconnect_attempt, max_reconnect_delay_ms);
-                let reconnect_sleep = tokio::time::sleep(Duration::from_millis(delay_ms));
-                tokio::pin!(reconnect_sleep);
-
-                loop {
-                    tokio::select! {
-                        _ = &mut reconnect_sleep => break,
-                        cmd = command_rx.recv() => {
-                            match cmd {
-                                Some(WsCommand::Subscribe(channels)) => {
-                                    for ch in channels {
-                                        subscribed_channels.insert(ch);
-                                    }
-                                }
-                                Some(WsCommand::Unsubscribe(channels)) => {
-                                    for ch in channels {
-                                        subscribed_channels.remove(&ch);
-                                    }
-                                }
-                                Some(WsCommand::Disconnect) | None => {
-                                    should_stop = true;
-                                    break;
-                                }
+                            _ => continue,
+                        },
+                        cmd = commands.recv() => match update_subscriptions(&mut channels, cmd) {
+                            Some(frame) if !node => Some(frame),
+                            Some(_) => continue,
+                            None => {
+                                let _ = write.send(Message::Close(None)).await;
+                                let _ = lifecycle.send(WsLifecycleEvent::Close);
+                                break 'connections;
                             }
+                        },
+                        _ = ping.tick() => Some(registration.as_ref().map(node_heartbeat)
+                            .unwrap_or_else(|| json!({"type": "ping"}))),
+                    };
+                    if let Some(frame) = outgoing {
+                        if let Err(err) = write.send(Message::text(frame.to_string())).await {
+                            let _ = lifecycle.send(WsLifecycleEvent::Error(err.to_string()));
+                            break;
                         }
                     }
                 }
+                *connected.lock().await = false;
+                let _ = lifecycle.send(WsLifecycleEvent::Close);
             }
-
-            *is_connected.lock().await = false;
+            *connected.lock().await = false;
         });
-
         Ok(())
     }
 
@@ -583,13 +405,6 @@ impl WsClient {
     }
 }
 
-impl Drop for WsClient {
-    fn drop(&mut self) {
-        // Note: We can't call async disconnect here, but the task will
-        // eventually clean up when the channels are dropped
-    }
-}
-
 fn reconnect_delay_ms(attempt: u32, max_delay_ms: u64) -> u64 {
     let exp = attempt.saturating_sub(1);
     let delay = 1_000u64.saturating_mul(2u64.saturating_pow(exp));
@@ -611,89 +426,146 @@ fn node_heartbeat(registration: &NodeRegistration) -> serde_json::Value {
     })
 }
 
-// The error type is `tungstenite::Error`, fixed by the `Sink` bound this
-// function is generic over, and Rust 1.98's tightened `result_large_err`
-// threshold now flags it. Boxing would mean allocating on a path that only ever
-// forwards `write.send()`, and would change the signature of an external
-// crate's error for every caller — so the size is acknowledged rather than
-// worked around.
-#[allow(clippy::result_large_err)]
-async fn send_node_register<S>(
-    write: &mut S,
-    registration: &NodeRegistration,
-) -> std::result::Result<(), tokio_tungstenite::tungstenite::Error>
-where
-    S: Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
-{
-    let msg = serde_json::json!({
-        "v": 1,
-        "id": format!("register-{}", registration.node_id),
-        "type": "node.register",
-        "node_id": registration.node_id,
-        "name": registration.name,
-        "capabilities": [],
-        "max_agents": 1,
-        "tags": ["implicit", "direct", "sdk"],
-        "version": SDK_VERSION,
-        "resume_cursor": null,
-    });
-    write.send(Message::Text(msg.to_string().into())).await
+fn update_subscriptions(channels: &mut HashSet<String>, cmd: Option<WsCommand>) -> Option<Value> {
+    match cmd? {
+        WsCommand::Subscribe(names) => {
+            channels.extend(names.iter().cloned());
+            Some(json!({"type": "subscribe", "channels": names}))
+        }
+        WsCommand::Unsubscribe(names) => {
+            for name in &names {
+                channels.remove(name);
+            }
+            Some(json!({"type": "unsubscribe", "channels": names}))
+        }
+        WsCommand::Disconnect => None,
+    }
 }
 
 const DELIVERY_ACK_BY_ID: &str = "delivery.ack.delivery_id";
 
-/// `Some` when `value` is this connection's `node.register` reply. The bool
-/// is whether that reply lists `delivery.ack.delivery_id`.
-fn register_reply_acks_by_delivery_id(register_id: &str, value: &serde_json::Value) -> Option<bool> {
-    if value.get("type")?.as_str()? != "reply" || value.get("id")?.as_str()? != register_id {
-        return None;
-    }
-    if !value.get("ok")?.as_bool()? {
-        return None;
-    }
-    let listed = value
-        .get("data")
-        .and_then(|data| data.get("capabilities"))
-        .and_then(|capabilities| capabilities.as_array())
-        .is_some_and(|capabilities| {
-            capabilities.iter().any(|capability| capability.as_str() == Some(DELIVERY_ACK_BY_ID))
-        });
-    Some(listed)
-}
+async fn open_socket(
+    base: &Url,
+    token: &Mutex<String>,
+    registration: Option<&NodeRegistration>,
+) -> Result<(tls::WsStream, Vec<Message>)> {
+    let mut url = base.clone();
+    let token = token.lock().await.clone();
+    url.query_pairs_mut().append_pair("token", &token);
+    let (mut socket, _) = tls::connect(&url).await.map_err(RelayError::WebSocket)?;
+    let Some(node) = registration else {
+        return Ok((socket, Vec::new()));
+    };
 
-fn node_delivery_ack(value: &serde_json::Value, ack_by_delivery_id: bool) -> Option<serde_json::Value> {
-    if value.get("type")?.as_str()? != "deliver" {
-        return None;
-    }
-    let agent = value.get("agent")?.as_str()?;
-    if ack_by_delivery_id {
-        if let Some(delivery_id) = value.get("delivery_id").and_then(|id| id.as_str()) {
-            if !delivery_id.is_empty() {
-                return Some(serde_json::json!({
-                    "v": 1,
-                    "type": "delivery.ack",
-                    "agent": agent,
-                    "delivery_id": delivery_id,
-                }));
+    let id = format!("register-{}", node.node_id);
+    let register = json!({
+        "v": 1, "type": "node.register", "id": id, "node_id": node.node_id,
+        "name": node.name, "capabilities": [], "max_agents": 1,
+        "tags": ["implicit", "direct", "sdk"], "version": SDK_VERSION, "resume_cursor": null,
+    });
+    socket.send(Message::text(register.to_string())).await?;
+
+    // Keep early deliveries on this socket only. As in the TS client, an
+    // overflow closes it without acknowledging anything, allowing replay.
+    let mut pending = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let message = tokio::time::timeout_at(deadline, socket.next())
+            .await
+            .map_err(|_| RelayError::NotConnected)?
+            .ok_or(RelayError::NotConnected)??;
+        let Message::Text(text) = &message else {
+            if message.is_close() {
+                return Err(RelayError::NotConnected);
             }
+            continue;
+        };
+        let Ok(frame) = serde_json::from_str::<Value>(text) else {
+            continue;
+        };
+        if frame["id"] == id {
+            if frame["type"] != "reply" || frame["ok"] != true {
+                return Err(RelayError::InvalidResponse("node.register rejected".into()));
+            }
+            if !frame["data"]["capabilities"]
+                .as_array()
+                .is_some_and(|caps| caps.iter().any(|cap| cap == DELIVERY_ACK_BY_ID))
+            {
+                return Err(RelayError::InvalidResponse(format!(
+                    "unsupported_engine_capability: node.register requires {DELIVERY_ACK_BY_ID}. Upgrade the engine to 12.10.0 or later."
+                )));
+            }
+            return Ok((socket, pending));
         }
+        if pending.len() >= 64 {
+            return Err(RelayError::NotConnected);
+        }
+        pending.push(message);
     }
-    Some(serde_json::json!({
-        "v": 1,
-        "type": "delivery.ack",
-        "agent": agent,
-        "up_to_seq": value.get("seq")?.as_u64()?,
-    }))
 }
 
-fn normalize_node_deliver(value: serde_json::Value) -> Option<serde_json::Value> {
+/// An automatic receipt is a handoff to a receiver, not proof of processing.
+fn dispatch(
+    text: &str,
+    node: bool,
+    events: &broadcast::Sender<WsEvent>,
+    raw: &broadcast::Sender<Value>,
+    debug: bool,
+) -> Option<Value> {
+    let Ok(frame) = serde_json::from_str::<Value>(text) else {
+        if debug {
+            warn!(
+                "[relaycast] Dropped non-JSON WebSocket message: {}",
+                truncate_str(text, 200)
+            );
+        }
+        return None;
+    };
+    let delivery = node && frame["type"] == "deliver";
+    let ack = if delivery && frame["seq"].as_u64()? > 0 {
+        let agent = frame["agent"].as_str()?;
+        let id = frame["delivery_id"].as_str()?;
+        if agent.is_empty() || id.is_empty() {
+            return None;
+        }
+        Some(json!({"v": 1, "type": "delivery.ack", "agent": agent, "delivery_id": id}))
+    } else {
+        None
+    };
+    let event = match normalize_node_message(&frame) {
+        Some(event) => event,
+        None if delivery => return None,
+        None => frame,
+    };
+    let raw_sent = raw.receiver_count() > 0 && raw.send(event.clone()).is_ok();
+    let typed_sent = match serde_json::from_value(event) {
+        // Unknown carries no payload, so only a raw receiver can take it.
+        Ok(WsEvent::Unknown) => {
+            let _ = events.send(WsEvent::Unknown);
+            false
+        }
+        Ok(event) => events.send(event).is_ok(),
+        Err(err) => {
+            if debug {
+                warn!(
+                    "[relaycast] Dropped typed WebSocket event: {}: {}",
+                    err,
+                    truncate_str(text, 200)
+                );
+            }
+            false
+        }
+    };
+    ack.filter(|_| raw_sent || typed_sent)
+}
+
+fn normalize_node_deliver(value: &Value) -> Option<Value> {
     if value.get("type")?.as_str()? != "deliver" {
         return None;
     }
     let payload = value.get("payload")?;
     let event_type = payload.get("type")?.as_str()?;
-    let data = payload.get("data")?.clone();
-    let data_obj = data.as_object()?;
+    let data_obj = payload.get("data")?.as_object()?;
 
     if event_type == "message.created" {
         return Some(serde_json::json!({
@@ -733,17 +605,20 @@ fn normalize_node_deliver(value: serde_json::Value) -> Option<serde_json::Value>
     }
 
     let mut event = data_obj.clone();
-    event.insert("type".to_string(), serde_json::Value::String(event_type.to_string()));
+    event.insert(
+        "type".to_string(),
+        serde_json::Value::String(event_type.to_string()),
+    );
     Some(serde_json::Value::Object(event))
 }
 
-fn normalize_node_message(value: serde_json::Value) -> Option<serde_json::Value> {
-    normalize_node_deliver(value.clone())
-        .or_else(|| normalize_node_context_update(value.clone()))
+fn normalize_node_message(value: &Value) -> Option<Value> {
+    normalize_node_deliver(value)
+        .or_else(|| normalize_node_context_update(value))
         .or_else(|| normalize_node_action_invoke(value))
 }
 
-fn normalize_node_action_invoke(value: serde_json::Value) -> Option<serde_json::Value> {
+fn normalize_node_action_invoke(value: &Value) -> Option<Value> {
     if value.get("type")?.as_str()? != "action.invoke" {
         return None;
     }
@@ -758,7 +633,7 @@ fn normalize_node_action_invoke(value: serde_json::Value) -> Option<serde_json::
     }))
 }
 
-fn normalize_node_context_update(value: serde_json::Value) -> Option<serde_json::Value> {
+fn normalize_node_context_update(value: &Value) -> Option<Value> {
     if value.get("type")?.as_str()? != "context.update" {
         return None;
     }
@@ -782,8 +657,8 @@ fn truncate_str(s: &str, max_chars: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{
-        node_delivery_ack, node_heartbeat, normalize_node_message, register_reply_acks_by_delivery_id,
-        truncate_str, NodeRegistration,
+        broadcast, dispatch, node_heartbeat, normalize_node_message, truncate_str,
+        NodeRegistration, Value,
     };
     use crate::types::WsEvent;
     use serde_json::json;
@@ -816,7 +691,7 @@ mod tests {
 
     #[test]
     fn normalizes_node_context_update_frames() {
-        let normalized = normalize_node_message(json!({
+        let normalized = normalize_node_message(&json!({
             "v": 1,
             "type": "context.update",
             "topic": "agent",
@@ -838,44 +713,77 @@ mod tests {
         assert!(matches!(event, WsEvent::DeliveryFailed(_)));
     }
 
-    #[test]
-    fn register_reply_enables_delivery_id_acks_only_for_this_registration() {
-        let reply = json!({
-            "v": 1,
-            "type": "reply",
-            "id": "register-node_1",
-            "ok": true,
-            "data": { "capabilities": ["delivery.accepted", "delivery.ack.delivery_id"] }
+    #[tokio::test]
+    async fn incompatible_registration_rejects_early_work_before_open() {
+        use super::{WsClient, WsClientOptions};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let request = socket.next().await.unwrap().unwrap();
+            let register: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+            for frame in [
+                json!({"type":"deliver","agent":"bob","delivery_id":"del_2","seq":2,
+                       "payload":{"type":"message.created","data":{"id":"m2"}}}),
+                json!({"type":"reply","id":"other","ok":true,"data":{"capabilities":["delivery.ack.delivery_id"]}}),
+                json!({"type":"reply","id":register["id"],"ok":true,"data":{}}),
+            ] {
+                socket.send(Message::text(frame.to_string())).await.unwrap();
+            }
         });
-        assert_eq!(register_reply_acks_by_delivery_id("register-node_1", &reply), Some(true));
-        assert_eq!(
-            register_reply_acks_by_delivery_id("register-node_1", &json!({
-                "type": "reply", "id": "register-node_1", "ok": true, "data": {}
-            })),
-            Some(false)
+        let mut client = WsClient::new(
+            WsClientOptions::new("local")
+                .with_base_url(base)
+                .with_node_registration(NodeRegistration {
+                    node_id: "node".into(),
+                    name: "node".into(),
+                    agent_name: "bob".into(),
+                }),
         );
-        assert_eq!(register_reply_acks_by_delivery_id("register-other", &reply), None);
+        let mut events = client.subscribe_events();
+        let err = client.connect().await.unwrap_err();
+        assert!(err.to_string().contains("delivery.ack.delivery_id"));
+        assert!(!client.is_connected().await);
+        assert!(events.try_recv().is_err());
+        server.await.unwrap();
     }
 
     #[test]
-    fn node_delivery_ack_names_the_row_when_the_engine_allows_it() {
-        let frame = json!({
-            "type": "deliver",
-            "agent": "bob",
-            "delivery_id": "del_2",
-            "seq": 2
+    fn only_receivers_of_valid_durable_messages_get_an_ack() {
+        let (events, mut typed) = broadcast::channel(8);
+        let (raw, _) = broadcast::channel(8);
+        let mut frame = json!({
+            "type": "deliver", "agent": "bob", "delivery_id": "del_2", "seq": 2,
+            "payload": {"type": "message.created", "data": {"id": "m2", "text": "two"}}
         });
-        assert_eq!(node_delivery_ack(&frame, true), Some(json!({
-            "v": 1,
-            "type": "delivery.ack",
-            "agent": "bob",
-            "delivery_id": "del_2"
-        })));
-        assert_eq!(node_delivery_ack(&frame, false), Some(json!({
-            "v": 1,
-            "type": "delivery.ack",
-            "agent": "bob",
-            "up_to_seq": 2
-        })));
+        let send = |frame: &Value| dispatch(&frame.to_string(), true, &events, &raw, false);
+        let ack = json!({"v": 1, "type": "delivery.ack", "agent": "bob", "delivery_id": "del_2"});
+        assert_eq!(send(&frame), Some(ack.clone()));
+        assert!(matches!(typed.try_recv(), Ok(WsEvent::MessageCreated(_))));
+        frame["seq"] = json!(0);
+        assert_eq!(send(&frame), None);
+        assert!(matches!(typed.try_recv(), Ok(WsEvent::MessageCreated(_))));
+        frame["seq"] = json!(2);
+        for missing in [json!(""), json!(null)] {
+            frame["delivery_id"] = missing;
+            assert_eq!(send(&frame), None);
+            assert!(typed.try_recv().is_err());
+        }
+        frame["delivery_id"] = json!("del_2");
+        frame["payload"]["type"] = json!("future.event");
+        assert_eq!(send(&frame), None);
+        assert!(matches!(typed.try_recv(), Ok(WsEvent::Unknown)));
+        frame["payload"]["type"] = json!("message.created");
+        drop(typed);
+        assert_eq!(send(&frame), None);
+        let mut receiver = raw.subscribe();
+        assert_eq!(send(&frame), Some(ack));
+        assert_eq!(receiver.try_recv().unwrap()["message"]["text"], "two");
     }
 }

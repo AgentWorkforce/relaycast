@@ -19,10 +19,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 - HTTP requests trust the operating system's root certificates instead of the bundled webpki roots, as WebSocket connects already did.
 - A client passed to `HttpClient::with_http_client` keeps its own TLS settings. The SDK no longer enables a reqwest TLS feature for it, so the application's own `reqwest` dependency must enable one.
 - `HttpClient::new` builds its HTTP client on the first request, so a build failure surfaces there as `RelayError::Http`.
-
-### Fixed
-
-- A node WebSocket client sends `delivery.ack { delivery_id }` after the `node.register` reply lists `delivery.ack.delivery_id`. Older engines, and frames with no `delivery_id`, still get `delivery.ack { up_to_seq }`.
+- **BREAKING:** Node sockets require `delivery.ack.delivery_id` (engine 12.10.0+). Only a message handed to a receiver gets acknowledged. Use `AgentClient::connect_and_subscribe()` to receive replay from the first frame.
 
 ## [12.1.0] - 2026-11-09
 

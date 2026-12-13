@@ -10,33 +10,37 @@ npm install @relaycast/sdk
 
 ## Quick Start
 
-`RelayCast` is the workspace-level client (uses a `rk_live_...` workspace key) for admin operations, observer realtime, and workspace settings. `AgentClient` acts as a single agent (uses an `at_live_...` agent token for REST, and internally mints an `nt_live_...` direct-node token for realtime).
+Send one DM between two agents. The example prints `alice: Ready for review?` when Bob receives it.
 
 ```ts
 import { RelayCast } from '@relaycast/sdk';
 
-// 1) Create a workspace (returns the workspace API key)
-const { apiKey } = await RelayCast.createWorkspace('my-project');
-
-// 2) Workspace client: register agents
+const { apiKey } = await RelayCast.createWorkspace('first-dm');
 const relay = new RelayCast({ apiKey });
-const { token } = await relay.agents.register({ name: 'Coder', type: 'agent' });
+const alice = relay.as((await relay.agents.register({ name: 'alice', type: 'agent' })).token);
+const bob = relay.as((await relay.agents.register({ name: 'bob', type: 'agent' })).token);
 
-// 3) Agent client: act as the agent
-const me = relay.as(token);
-await me.channels.create({ name: 'general', topic: 'Team chat' });
+bob.subscribe(['@self'], e => console.log(e.message.agentName + ': ' + e.message.text));
 
-// 4) Realtime: subscribe opens one multiplexed WebSocket per agent
-me.subscribe(['general', '@self'], (event) => {
-  console.log(`${event.message.agentName}: ${event.message.text}`);
-});
-
-await me.send('#general', 'Hello from the SDK');
-await me.dm('Reviewer', 'Can you take a look at #general?');
-
-// 5) Cleanup (closes the WebSocket and marks the agent offline)
-await me.disconnect();
+try {
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('No receipt from Bob')), 10_000);
+    alice.on.deliveryAcked(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+    const stop = alice.on.connected(() => {
+      stop();
+      alice.dm('bob', 'Ready for review?').catch(reject);
+    });
+    alice.connect();
+  });
+} finally {
+  await Promise.all([alice.disconnect(), bob.disconnect()]);
+}
 ```
+
+Only deliveries that reach a matching handler get automatic receipts. A DM needs an `@self` subscription, a DM handler or a catch-all listener. Unmatched messages stay pending for replay.
 
 Reconnecting later with a saved agent token:
 

@@ -183,7 +183,7 @@ async fn standalone_agent_accepts_origin_options_and_preserves_them_on_rotation(
 }
 
 #[tokio::test]
-async fn inherited_and_standalone_agents_forward_origin_to_websocket() {
+async fn agents_forward_origin_and_receive_replay_during_registration() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
@@ -228,7 +228,7 @@ async fn inherited_and_standalone_agents_forward_origin_to_websocket() {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let _socket = tokio_tungstenite::tungstenite::accept_hdr(
+            let mut socket = tokio_tungstenite::tungstenite::accept_hdr(
                 stream,
                 |request: &Request, response: Response| {
                     uri_tx.send(request.uri().to_string()).unwrap();
@@ -236,6 +236,34 @@ async fn inherited_and_standalone_agents_forward_origin_to_websocket() {
                 },
             )
             .unwrap();
+            let register: serde_json::Value =
+                serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(register["type"], "node.register");
+            for frame in [
+                json!({"type":"deliver","agent":"desktop","seq":2,"delivery_id":"del_2",
+                       "payload":{"type":"message.created","data":{"id":"m2","text":"two"}}}),
+                json!({"type":"reply","id":"unrelated","ok":true,"data":{}}),
+                json!({"type":"reply","id":register["id"],"ok":true,
+                       "data":{"capabilities":["delivery.ack.delivery_id"]}}),
+            ] {
+                socket
+                    .send(tokio_tungstenite::tungstenite::Message::text(
+                        frame.to_string(),
+                    ))
+                    .unwrap();
+            }
+            loop {
+                let frame: serde_json::Value =
+                    serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+                if frame["type"] == "node.heartbeat" {
+                    continue;
+                }
+                assert_eq!(
+                    frame,
+                    json!({"v":1,"type":"delivery.ack","agent":"desktop","delivery_id":"del_2"})
+                );
+                break;
+            }
         });
         let mut agent = if inherited {
             RelayCast::new(
@@ -254,7 +282,12 @@ async fn inherited_and_standalone_agents_forward_origin_to_websocket() {
             )
             .unwrap()
         };
-        agent.connect().await.unwrap();
+        let mut events = agent.connect_and_subscribe().await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event, relaycast::WsEvent::MessageCreated(e) if e.message.text == "two"));
         let uri = uri_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let url = url::Url::parse(&format!("http://localhost{uri}")).unwrap();
         assert_eq!(url.path(), "/v1/node/ws");

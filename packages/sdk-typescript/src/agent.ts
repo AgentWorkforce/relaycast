@@ -87,7 +87,7 @@ import type {
   WsResyncedEvent,
 } from './types.js';
 import { HttpClient, type RequestOptions } from './client.js';
-import { WsClient, type WsClientOptions, withInternalWsOrigin } from './ws.js';
+import { SKIP_DELIVERY, WsClient, type WsClientOptions, withInternalWsOrigin } from './ws.js';
 import type { Subscription } from './subscription.js';
 import { stableRelaycastEventId } from './event-id.js';
 import { SDK_VERSION } from './version.js';
@@ -502,9 +502,9 @@ export class AgentClient {
     // leaves the delivery unacked for re-delivery; on the workspace stream
     // the transport logs it. Swallowing it here would ack while the
     // application is still working, or after it failed.
-    const invoke = (event: RelaycastMessageEvent): Promise<void> | undefined => {
+    const invoke = (event: RelaycastMessageEvent): Promise<void> | typeof SKIP_DELIVERY => {
       if (!this.matchesSubscription(channelSet, event)) {
-        return undefined;
+        return SKIP_DELIVERY;
       }
       return Promise.resolve().then(() => onMessage(ensureRelaycastMessageEventId(event)));
     };

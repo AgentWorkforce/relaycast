@@ -12,12 +12,18 @@ Before this change the delivery row had three signals:
 | --- | --- | --- |
 | `queued` | the send's admission write | the row exists; delivery continues |
 | `delivered` | `markDeliveriesDelivered` after `nodeConnections.sendToProvider` returned `true` (a ws socket write accepted by the host) or an `http_push` 2xx | for ws: the host wrote bytes to a socket. Nothing about the receiver. |
-| `acked` | `POST /v1/deliveries/:id/ack`, `POST /v1/messages/:id/read`, the node frame `delivery.ack { up_to_seq }` (cumulative), `http_push` `on_2xx` / `response` ack modes | the recipient acknowledged |
+| `acked` | `POST /v1/deliveries/:id/ack`, `POST /v1/messages/:id/read`, node `delivery.ack` by ID or cumulative sequence, `http_push` `on_2xx` / `response` ack modes | the recipient acknowledged |
 
-Originally the TypeScript SDK sent a cumulative ack as soon as it dispatched
-a delivery. A handler could still be running when the sender saw the message
-as consumed. The current SDK's default waits for all handlers to succeed and
-acknowledges the individual delivery. [TypeScript acknowledgement contract](#typescript-automatic-acknowledgements)
+Agent SDKs acknowledge one delivery by ID. If Bob gets message 2 first after
+a reconnect, his receipt leaves message 1 available for replay. A message with
+no matching listener stays pending. Register listeners before connecting.
+
+| Client | When it acknowledges |
+| --- | --- |
+| TypeScript, default | All matching handlers and the promises they return succeed. |
+| TypeScript, `on-receipt` | Dispatch to a matching handler starts. |
+| Rust | The SDK hands the event to a subscribed raw or typed channel. The application may still lag behind. |
+| Swift | The matching synchronous callbacks return. Tasks they start may still be running. |
 
 **What the hosted NodeDO does with inbound frames.** relaycast-cloud's
 `NodeDO.webSocketMessage` hands the raw frame string to the engine's
@@ -165,7 +171,8 @@ with code `unsupported_engine_capability`, closes the socket and stops retrying.
 After upgrading the engine, restart the client. A raw node `WsClient` with
 automatic acknowledgements disabled can register with an older engine.
 
-Both modes send `delivery.ack { agent, delivery_id }`. The default
+Both modes send `delivery.ack { agent, delivery_id }` only when a handler
+matches. The persistence hook alone can send `delivery.accepted`. The default
 `after-handlers` waits for all handlers to succeed. `on-receipt` sends
 immediately after dispatch, so a subsequent handler failure can still leave
 that individual row acknowledged. A failed persistence hook prevents dispatch
@@ -186,9 +193,7 @@ positions can be crossed only within the current durable allocation high-water;
 an unallocated future sequence never advances the cursor. These predicates and
 the row's read effects are rechecked together in each atomic write. This prefix may
 include a row delivered on an earlier socket; it is not proof that every row
-was handled by the current connection. Rust and Swift use named acknowledgements
-when the current registration advertises them, retaining cumulative frames for
-older engines. The TypeScript requirements above remain unchanged.
+was handled by the current connection.
 
 One logical bare ACK binds to the immutable recipient ID at its first scoped
 Engine database observation, before the Engine control queue. Hosted internal
@@ -250,19 +255,19 @@ then emits a second one with `accepted: true` (unless the acceptance landed
 before the host's batch was read, in which case only the accepted one is
 sent). Only `accepted: true` means the client has the message.
 
-### Rust and Swift SDKs, Relay Desktop probe
+### Rust and Swift SDKs
 
-Neither SDK sends the acceptance frame yet; the engine treats them as legacy receivers
-(socket-write `delivered`, `accepted_at: null`, `wait_ms` runs out). To adopt:
-remember `data.capabilities` from the `node.register` reply; if it contains
-`"delivery.accepted"`, then on receipt of a `deliver` frame, after storing it
-and before invoking the handler, write the first JSON above with the frame's
-`agent` and `delivery_id`;
-keep `delivery.ack` after the handler, and name its `delivery_id` too when
-the reply listed `delivery.ack.delivery_id`. The Relay Desktop probe can assert the order on the socket:
-`node.register` reply lists the capability, `deliver` in,
-`delivery.accepted` out, handler, `delivery.ack` out — and no
-`delivery.accepted` at all when the reply does not list it.
+Upgrade engines serving agent sockets to 12.10.0 or later first. Both clients
+check their own `node.register` reply for `delivery.ack.delivery_id` on every
+connection before dispatching early deliveries. An incompatible reply stops
+automatic retries. Rust returns an error from `connect` on the first attempt
+and reports reconnect errors on the lifecycle stream. Swift reports the error
+through `on.error` and `on.permanentlyDisconnected`.
+
+Neither client sends a separate `delivery.accepted` frame. Use
+[Rust](../packages/sdk-rust/README.md) or [Swift](../packages/sdk-swift/README.md)
+realtime for event notifications. Where a receipt must prove durable storage,
+use the delivery API and acknowledge the ID after storing the message.
 
 ## Bounded wait on send: `wait_ms`
 

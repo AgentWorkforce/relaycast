@@ -33,8 +33,8 @@ Every SDK already attaches an agent as its own direct node:
 | SDK | Attach | Socket ack |
 |---|---|---|
 | TypeScript | `AgentClient.connect()` → `POST /v1/agent/node-token` → `/v1/node/ws` `node.register` (`max_agents: 1`, tags `implicit,direct,sdk`) | `autoAckDeliveries: true` |
-| Rust | `AgentClient` → `/v1/agent/node-token` → `WsClient` node mode | acks on arrival |
-| Swift | `AgentClient.connect()` → `/v1/agent/node-token` → `WsClient` node mode | acks on arrival |
+| Rust | `AgentClient` → `/v1/agent/node-token` → `WsClient` node mode | hands the event to a subscribed receiver |
+| Swift | `AgentClient.connect()` → `/v1/agent/node-token` → `WsClient` node mode | waits for matching synchronous callbacks |
 
 `ensureDirectNodeForAgent` creates that implicit node as `kind = 'ws', role = 'direct'`, one per agent. `direct_ws` is the legacy spelling of the same shape (`normalizeLegacyNodeShape` maps it to `ws` + `direct`); migration `0080_nodes_context_reachable_index.sql`, `nodeDeliver.ts` and the redrive sweeps treat `ws`, `fleet_ws` and `direct_ws` alike as `ws.node.v1` targets. A direct socket's behavior matches the HTTP queue:
 
@@ -169,4 +169,4 @@ Old clients keep their current cost until they update. relay-desktop auto-update
 
 - **Server-side empty answers for old clients.** The same notify signal could let `WorkspaceStreamDO` remember "agent's queue known empty since T" and answer a plain poll without `deliveries.list`, halving an unchanged old client's cost. It is a correctness-bearing cache (a lost notify hides rows until its TTL), so it is a separate decision.
 - **`reason` on `deliver` frames** (desktop item 3) is a separate engine change.
-- **Socket ack after side effects in the Rust SDK.** relay-desktop keeps its own socket because `WsClient` acks on arrival. A `WsClient` option to leave acking to the caller lets it drop `sdk_gaps`' socket and the safety read. Tracked as an SDK parity gap.
+- **Socket ack after side effects in the Rust SDK.** relay-desktop keeps its own socket because a channel handoff can precede processing. A `WsClient` option to leave acking to the caller lets it drop `sdk_gaps`' socket and the safety read. Tracked as an SDK parity gap.

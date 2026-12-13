@@ -94,16 +94,36 @@ impl AgentClient {
 
     /// Connect to the WebSocket server for real-time events.
     pub async fn connect(&mut self) -> Result<()> {
-        if self.ws.is_some() {
-            return Ok(());
+        if let Some(ws) = &mut self.ws {
+            return ws.connect().await;
         }
+        let mut ws = self.node_socket().await?;
+        ws.connect().await?;
+        self.ws = Some(ws);
+        Ok(())
+    }
 
+    /// Attach a receiver before the engine can replay pending messages.
+    pub async fn connect_and_subscribe(&mut self) -> Result<EventReceiver> {
+        if let Some(ws) = &mut self.ws {
+            let events = ws.subscribe_events();
+            ws.connect().await?;
+            return Ok(events);
+        }
+        let mut ws = self.node_socket().await?;
+        let events = ws.subscribe_events();
+        ws.connect().await?;
+        self.ws = Some(ws);
+        Ok(events)
+    }
+
+    async fn node_socket(&self) -> Result<WsClient> {
         let me = self.me().await?;
         let direct_node: DirectNodeToken = self
             .client
             .post("/v1/agent/node-token", Some(serde_json::json!({})), None)
             .await?;
-        let mut options = WsClientOptions::new(direct_node.token.clone())
+        let mut options = WsClientOptions::new(direct_node.token)
             .with_base_url(self.client.base_url())
             .with_origin(self.client.origin_client(), self.client.origin_version())
             .with_node_registration(NodeRegistration {
@@ -117,10 +137,7 @@ impl AgentClient {
         if let Some(id) = self.client.agent_relay_distinct_id() {
             options = options.with_agent_relay_distinct_id(id);
         }
-        let mut ws = WsClient::new(options);
-        ws.connect().await?;
-        self.ws = Some(ws);
-        Ok(())
+        Ok(WsClient::new(options))
     }
 
     /// Send a REST heartbeat to keep this agent online without a WebSocket ping.

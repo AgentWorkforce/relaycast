@@ -27,6 +27,9 @@ import {
   readCloseEvent,
 } from './attach-conflict.js';
 
+// A filtered subscription is different from a handler that ran and returned void.
+export const SKIP_DELIVERY = Symbol('skip delivery');
+
 export type EventHandler<T = WsClientEvent> = (event: T) => void;
 
 export interface WsClientOptions {
@@ -35,7 +38,7 @@ export interface WsClientOptions {
   path?: string;
   nodeRegistration?: () => Record<string, unknown> | Promise<Record<string, unknown>>;
   /**
-   * Send `delivery.ack` (consumed) for each `deliver` frame. With the default
+   * Acknowledge durable deliveries that reach a matching handler. With the default
    * `ackMode: 'after-handlers'` the ack goes out only once every handler for
    * that delivery has returned and every returned promise has resolved; a
    * handler that throws or rejects leaves the delivery unacked, so the server
@@ -782,20 +785,24 @@ export class WsClient {
    * rejected it rejects, but only once the others have settled too, so a
    * failed delivery is not reported (and its agent's next delivery not
    * started, nor a re-delivered copy re-run) while a sibling handler is
-   * still working on it. This is what a `delivery.ack` waits for.
+   * still working on it. No matching handler means no promise and no receipt.
    */
-  private emitCollect(event: string, data: WsClientEvent): Promise<void> {
+  private emitCollect(event: string, data: WsClientEvent): Promise<void> | undefined {
     const results: Promise<unknown>[] = [];
+    let handled = false;
     const run = (handler: EventHandler) => {
       try {
         const result = handler(data) as unknown;
+        if (result === SKIP_DELIVERY) return;
         if (result && typeof (result as Promise<unknown>).then === 'function') results.push(result as Promise<unknown>);
       } catch (err) {
         results.push(Promise.reject(err));
       }
+      handled = true;
     };
     this.handlers.get(event)?.forEach(run);
     this.handlers.get('*')?.forEach(run);
+    if (!handled) return;
     return Promise.allSettled(results).then((settled) => {
       const failed = settled.find((entry): entry is PromiseRejectedResult => entry.status === 'rejected');
       if (failed) throw failed.reason;
@@ -822,7 +829,7 @@ export class WsClient {
       const eventType = typeof parsed.event === 'string' ? parsed.event : null;
       if (eventType) {
         this.emitServerLikeEvent(eventType, isRecord(parsed.data) ? parsed.data : {})
-          .catch((err) => this.warn('context handler failed', err));
+          ?.catch((err) => this.warn('context handler failed', err));
       }
       return true;
     }
@@ -835,7 +842,7 @@ export class WsClient {
         handler_agent_id: typeof parsed.agent_id === 'string' ? parsed.agent_id : '',
         handler_agent_name: typeof parsed.agent_name === 'string' ? parsed.agent_name : undefined,
         input: isRecord(parsed.input) ? parsed.input : {},
-      }).catch((err) => this.warn('action handler failed', err));
+      })?.catch((err) => this.warn('action handler failed', err));
       return true;
     }
 
@@ -890,13 +897,13 @@ export class WsClient {
   private dispatchBestEffort(parsed: Record<string, unknown>): void {
     const agent = typeof parsed.agent === 'string' ? parsed.agent : null;
     const deliveryId = typeof parsed.delivery_id === 'string' ? parsed.delivery_id : null;
-    let completed: Promise<void>;
+    let completed: Promise<void> | undefined;
     try {
       completed = this.dispatchDeliver(parsed, agent);
     } catch (err) {
       completed = Promise.reject(err);
     }
-    completed.catch((err) => this.warn('best-effort delivery handler failed', { deliveryId, seq: 0, error: err }));
+    completed?.catch((err) => this.warn('best-effort delivery handler failed', { deliveryId, seq: 0, error: err }));
   }
 
   /**
@@ -983,6 +990,7 @@ export class WsClient {
     deliveryId: string | null,
   ): Promise<void> {
     const completed = this.dispatchDeliver(parsed, agent);
+    if (!completed) return;
     if (!this.autoAckDeliveries || agent === null || seq === null || deliveryId === null) {
       completed.catch((err) => this.warn('delivery handler failed', { deliveryId, seq, error: err }));
       return;
@@ -1003,9 +1011,9 @@ export class WsClient {
   }
 
   /** Hand a `deliver` frame's event to handlers; resolves once they all completed. */
-  private dispatchDeliver(parsed: Record<string, unknown>, recipient: string | null): Promise<void> {
+  private dispatchDeliver(parsed: Record<string, unknown>, recipient: string | null): Promise<void> | undefined {
     const payload = isRecord(parsed.payload) ? parsed.payload : null;
-    if (!payload || typeof payload.type !== 'string') return Promise.resolve();
+    if (!payload || typeof payload.type !== 'string') return;
     const data = isRecord(payload.data) ? payload.data : {};
     return this.emitServerLikeEvent(payload.type, data, recipient);
   }
@@ -1033,7 +1041,7 @@ export class WsClient {
    * message delivered to two agents hosted on this client is two deliveries,
    * each with its own handler run and ack.
    */
-  private emitServerLikeEvent(eventType: string, data: Record<string, unknown>, recipient: string | null = null): Promise<void> {
+  private emitServerLikeEvent(eventType: string, data: Record<string, unknown>, recipient: string | null = null): Promise<void> | undefined {
     const transformed = this.transformServerLikeEvent(eventType, data);
     const dedupeKey =
       typeof transformed.id === 'string' && transformed.id.length > 0 && typeof transformed.type === 'string'
@@ -1044,15 +1052,23 @@ export class WsClient {
     if (inFlight !== undefined) {
       // Settled by the run in progress; rerun only if that run failed (it
       // forgets the key first, so the rerun below records it afresh).
-      return inFlight.then(undefined, () => this.emitServerLikeEvent(eventType, data, recipient));
+      return inFlight.catch((error: unknown) => {
+        const retry = this.emitServerLikeEvent(eventType, data, recipient);
+        if (!retry) throw error;
+        return retry;
+      });
     }
     if (this.seenEventIds.has(dedupeKey)) return Promise.resolve();
     this.rememberEventId(dedupeKey);
-    let completed: Promise<void>;
+    let completed: Promise<void> | undefined;
     try {
       completed = this.emitTransformedEvent(transformed);
     } catch (err) {
       completed = Promise.reject(err);
+    }
+    if (!completed) {
+      this.seenEventIds.delete(dedupeKey);
+      return;
     }
     const tracked = completed.then(
       () => {
@@ -1068,7 +1084,7 @@ export class WsClient {
     return tracked;
   }
 
-  private emitTransformedEvent(transformed: Record<string, unknown>): Promise<void> {
+  private emitTransformedEvent(transformed: Record<string, unknown>): Promise<void> | undefined {
     const result = ServerEventSchema.safeParse(transformed);
     if (result.success) {
       return this.emitCollect(result.data.type, camelizeKeys(result.data, { opaqueBlocks: true }) as WsClientEvent);
@@ -1079,7 +1095,6 @@ export class WsClient {
     if (this.debug) {
       console.warn('[relaycast] Dropped node event: missing or invalid "type" field', transformed);
     }
-    return Promise.resolve();
   }
 
   /** Normalize a direct-node delivery into the public workspace event shape. */

@@ -2,57 +2,44 @@ import XCTest
 @testable import Relaycast
 
 final class NodeDeliveryAckTests: XCTestCase {
-    func testLateOldSocketRepliesAndDeliveriesCannotAdoptTheNewConnection() {
-        let oldSocket = NSObject()
-        let newSocket = NSObject()
-        let old = ObjectIdentifier(oldSocket)
-        let current = ObjectIdentifier(newSocket)
-        var state = NodeDeliveryAckState()
-        state.reset(socket: old)
-        state.registerReply(enabled: true, from: old)
-        XCTAssertEqual(state.ackByDeliveryId(for: old), true)
-
-        state.reset(socket: current)
-        XCTAssertEqual(state.ackByDeliveryId(for: current), false)
-        state.registerReply(enabled: true, from: old)
-        XCTAssertEqual(state.ackByDeliveryId(for: current), false)
-        XCTAssertNil(state.ackByDeliveryId(for: old))
-
-        state.registerReply(enabled: true, from: current)
-        state.registerReply(enabled: false, from: old)
-        XCTAssertEqual(state.ackByDeliveryId(for: current), true)
-        XCTAssertNil(state.ackByDeliveryId(for: old))
-        state.reset(socket: nil)
-        XCTAssertNil(state.ackByDeliveryId(for: current))
+    func testOnlyTheMatchingRegistrationCanOpenANode() throws {
+        let id = "register-bob"
+        let reply = Data(#"{"type":"reply","id":"register-bob","ok":true,"data":{"capabilities":["delivery.ack.delivery_id"]}}"#.utf8)
+        XCTAssertTrue(try acceptsNodeRegistration(reply, id: id))
+        XCTAssertFalse(try acceptsNodeRegistration(reply, id: "unrelated"))
+        for body in [#"{"type":"reply","id":"register-bob","ok":true,"data":{}}"#,
+                     #"{"type":"error","id":"register-bob"}"#,
+                     #"{"type":"reply","id":"register-bob","ok":false}"#] {
+            XCTAssertThrowsError(try acceptsNodeRegistration(Data(body.utf8), id: id))
+        }
     }
 
-    func testAckNamesTheRowWhenTheEngineListsTheCapability() {
-        let named = nodeDeliveryAckFrame(agent: "bob", seq: 2, deliveryId: "del_2", ackByDeliveryId: true)
-        XCTAssertEqual(named["delivery_id"], .string("del_2"))
-        XCTAssertNil(named["up_to_seq"])
-
-        let cumulative = nodeDeliveryAckFrame(agent: "bob", seq: 2, deliveryId: "del_2", ackByDeliveryId: false)
-        XCTAssertEqual(cumulative["up_to_seq"], .int(2))
-        XCTAssertNil(cumulative["delivery_id"])
+    func testReceiptRequiresAMatchingListenerAndCallsEveryMatch() {
+        let client = WsClient(options: WsClientOptions(token: "local"))
+        let event = WsEvent(type: "dm.received")
+        XCTAssertFalse(client.emit(event))
+        let stop = client.register(event: event.type, matching: { _ in false }) { _ in XCTFail("filtered") }
+        XCTAssertFalse(client.emit(event))
+        let both = expectation(description: "both listeners")
+        both.expectedFulfillmentCount = 2
+        let off = client.on.dmReceived { _ in both.fulfill() }
+        let offAll = client.on.any { _ in both.fulfill() }
+        XCTAssertTrue(client.emit(event))
+        wait(for: [both], timeout: 1)
+        off()
+        offAll()
+        XCTAssertFalse(client.emit(event))
+        stop()
     }
 
-    func testRegisterReplyEnablesNamedAcksOnlyForThisRegistration() throws {
-        let reply = try JSONSerialization.data(withJSONObject: [
-            "v": 1,
-            "type": "reply",
-            "id": "register-node_1",
-            "ok": true,
-            "data": ["capabilities": ["delivery.accepted", "delivery.ack.delivery_id"]]
-        ])
-        XCTAssertEqual(deliveryAckById(fromRegisterReply: reply, registerId: "register-node_1"), true)
-        XCTAssertNil(deliveryAckById(fromRegisterReply: reply, registerId: "register-other"))
-
-        let legacy = try JSONSerialization.data(withJSONObject: [
-            "type": "reply",
-            "id": "register-node_1",
-            "ok": true,
-            "data": [:]
-        ])
-        XCTAssertEqual(deliveryAckById(fromRegisterReply: legacy, registerId: "register-node_1"), false)
+    func testOnlyNamedDurableDeliveriesHaveReceipts() throws {
+        func frame(seq: Int, id: String) throws -> NodeDeliverFrame {
+            let data = Data(#"{"type":"deliver","agent":"bob","delivery_id":"\#(id)","seq":\#(seq),"payload":{"type":"dm.received","data":{}}}"#.utf8)
+            return try makeRelaycastDecoder().decode(NodeDeliverFrame.self, from: data)
+        }
+        XCTAssertEqual(try frame(seq: 2, id: "del_2").acknowledgement,
+                       ["v": 1, "type": "delivery.ack", "agent": "bob", "delivery_id": "del_2"])
+        XCTAssertNil(try frame(seq: 2, id: "").acknowledgement)
+        XCTAssertNil(try frame(seq: 0, id: "temporary").acknowledgement)
     }
 }

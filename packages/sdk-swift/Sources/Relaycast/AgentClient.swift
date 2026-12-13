@@ -203,14 +203,12 @@ public final class AgentClient: @unchecked Sendable {
 
     public func subscribe(_ channels: [String], onMessage: @escaping @Sendable (WsEvent) -> Void) -> Subscription {
         let normalized = normalizedSubscriptionChannels(channels)
-        connect()
+        let socket = webSocket()
+        let stops = ["message.created", "thread.reply", "dm.received", "group_dm.received"].map { type in
+            socket.register(event: type, matching: { Self.event($0, matches: normalized) }, handler: onMessage)
+        }
         subscribe(normalized)
-        let stops = [
-            on.messageCreated { event in if Self.event(event, matches: normalized) { onMessage(event) } },
-            on.threadReply { event in if Self.event(event, matches: normalized) { onMessage(event) } },
-            on.dmReceived { event in if Self.event(event, matches: normalized) { onMessage(event) } },
-            on.groupDMReceived { event in if Self.event(event, matches: normalized) { onMessage(event) } }
-        ]
+        connect()
         return Subscription(channels: normalized) {
             for stop in stops {
                 stop()

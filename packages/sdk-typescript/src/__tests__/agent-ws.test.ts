@@ -352,6 +352,31 @@ describe('AgentClient WebSocket integration', () => {
   const ack = (agent: string, form: { delivery_id: string }) => ({ v: 1, type: 'delivery.ack', agent, ...form });
   const accepted = (agent: string, form: { delivery_id: string }) => ({ v: 1, type: 'delivery.accepted', agent, ...form });
 
+  it.each(['after-handlers', 'on-receipt'] as const)('leaves unmatched messages replayable in %s mode', async (ackMode) => {
+    const agent = createAgent({ ws: { ackMode, autoAcceptDeliveries: true, acceptDelivery: vi.fn() } });
+    const handler = vi.fn();
+    agent.connect();
+    const socket = await nextSocket();
+    await openRegistered(socket, ['delivery.accepted', 'delivery.ack.delivery_id']);
+    socket.simulateMessage(deliverFrame(1));
+    await settleDeliveries();
+    agent.subscribe(['general'], handler);
+    socket.simulateMessage(deliverFrame(2));
+    await settleDeliveries();
+    expect(handler).not.toHaveBeenCalled();
+    expect(sentFrames(socket, 'delivery.accepted')).toHaveLength(2);
+    expect(sentFrames(socket, 'delivery.ack')).toEqual([]);
+
+    agent.subscribe(['@self'], handler);
+    socket.simulateMessage(deliverFrame(1));
+    socket.simulateMessage(deliverFrame(2));
+    await settleDeliveries();
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(sentFrames(socket, 'delivery.ack')).toEqual([
+      ack('worker', { delivery_id: 'del_1' }), ack('worker', { delivery_id: 'del_2' }),
+    ]);
+  });
+
   it('sends no delivery.accepted without a persistence hook, even when the engine lists the capability', async () => {
     const handler = vi.fn();
     for (const ws of [
@@ -964,6 +989,8 @@ describe('AgentClient WebSocket integration', () => {
     const writing = new Promise<void>((resolve) => { stored = resolve; });
     const persist = vi.fn().mockReturnValueOnce(writing);
     const agent = createAgent({ ws: { autoAcceptDeliveries: true, acceptDelivery: persist } });
+    const handled = vi.fn();
+    agent.on.dmReceived(handled);
     agent.connect();
     const ws = await nextSocket();
     const capabilities = ['delivery.accepted', 'delivery.ack.delivery_id'];
@@ -983,6 +1010,7 @@ describe('AgentClient WebSocket integration', () => {
     expect(sentFrames(reopened, 'delivery.ack')).toEqual([]);
     reopened.simulateMessage(deliverFrame(1));
     await settleDeliveries();
+    expect(handled).toHaveBeenCalledTimes(1);
     expect(sentFrames(reopened, 'delivery.accepted')).toEqual([accepted('worker', { delivery_id: 'del_1' })]);
     expect(sentFrames(reopened, 'delivery.ack')).toEqual([ack('worker', { delivery_id: 'del_1' })]);
   });
@@ -1207,9 +1235,12 @@ describe('AgentClient WebSocket integration', () => {
       expect(sentTypes(ws)).not.toContain('delivery.accepted');
       expect(sentTypes(ws)).not.toContain('delivery.ack');
 
-      // The next durable row is confirmed by its ID.
+      // A matching handler consumes the next durable row.
+      const handled = vi.fn();
+      agent.on.dmReceived(handled);
       ws.simulateMessage(deliverFrame(5));
       await settleDeliveries();
+      expect(handled).toHaveBeenCalledTimes(1);
       expect(sentFrames(ws, 'delivery.ack')).toEqual([
         ack('worker', { delivery_id: 'del_5' }),
       ]);
