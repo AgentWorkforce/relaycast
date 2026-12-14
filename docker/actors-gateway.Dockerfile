@@ -67,6 +67,9 @@ COPY --from=install /opt/relaycast /opt/relaycast
 
 RUN install -d -o node -g node /data /data/files
 
+COPY LICENSE NOTICE /opt/relaycast/
+COPY packages/engine/LICENSE /opt/relaycast/packages/engine/LICENSE
+COPY packages/actors-gateway/LICENSE /opt/relaycast/packages/actors-gateway/LICENSE
 WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 8787

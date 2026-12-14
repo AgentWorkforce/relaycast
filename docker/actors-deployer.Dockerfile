@@ -66,6 +66,9 @@ ENV NODE_ENV=production
 COPY --from=install --chown=bun:bun /opt/relaycast /opt/relaycast
 
 # The compiler writes its temporary build under $TMPDIR; nothing else is written.
+COPY LICENSE NOTICE /opt/relaycast/
+COPY packages/engine/LICENSE /opt/relaycast/packages/engine/LICENSE
+COPY packages/actors-workspace/LICENSE /opt/relaycast/packages/actors-workspace/LICENSE
 WORKDIR /opt/relaycast/packages/actors-workspace
 USER bun
 

@@ -64,6 +64,9 @@ COPY --chmod=0555 docker/entrypoint.mjs docker/entrypoint-core.mjs docker/start.
 
 RUN install -d -o node -g node /data /data/relaycast-files
 
+COPY LICENSE NOTICE /opt/relaycast/
+COPY packages/engine/LICENSE /opt/relaycast/packages/engine/LICENSE
+COPY docker/LICENSE /opt/relaycast/docker/LICENSE
 WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 8787

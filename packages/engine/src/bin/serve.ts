@@ -3,7 +3,7 @@ import { startPostgresServer, startServer } from '../entrypoints/node.js';
 import { credentialConfigFromEnv } from '../config/credentialEnv.js';
 import { ConfigError, secretFromEnv } from './secretEnv.js';
 import { postgresServeRequested } from './postgresServeGuard.js';
-import { engineVersion } from './version.js';
+import { engineLicense, engineVersion } from './version.js';
 import { MIN_INTERNAL_SECRET_LENGTH } from '../engine/internalAdmin.js';
 
 const HELP = `relaycast-engine — run a self-hosted Relaycast server (Node + SQLite)
@@ -23,6 +23,7 @@ Options:
   --port <n>         HTTP port (default: $PORT or 8787)
   --base-url <url>   Public origin for signed file URLs (default: http://localhost:<port>)
   --env <name>       Environment label (default: production)
+      --license      Print the engine license
   -v, --version      Print the engine version
   -h, --help         Show this help
 
@@ -101,6 +102,10 @@ const IDENTITY_EXIT_CODE = 65;
 
 async function main(): Promise<void> {
   const command = process.argv[2];
+  if (command === '--license') {
+    process.stdout.write(engineLicense());
+    return;
+  }
   if (command === 'migrate' || command === 'verify-db') {
     // Loaded lazily so the SQLite server path never imports pg.
     const cli = await import('../adapters/postgres/cli.js');
