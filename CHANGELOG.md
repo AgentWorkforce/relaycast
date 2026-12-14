@@ -20,6 +20,8 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Added
 
+- Workspace services can notify an approval requester through a private, idempotent DM addressed to the requester's immutable agent ID. The notification carries no approval credential.
+
 - Workspace administrators can restore the verified historical owner of an existing Codex Desktop registration with an atomic, audited update that preserves its agent token and message history. Later metadata edits preserve the recovered session binding.
 
 ## [13.0.0] - 2026-12-07
