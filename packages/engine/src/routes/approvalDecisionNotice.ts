@@ -5,6 +5,7 @@ import type { AppEnv } from '../env.js';
 import { isWorkspaceExpired } from '../auth/workspaceExpiry.js';
 import { agents } from '../db/tables.js';
 import { sendDm } from '../engine/dm.js';
+import { buildDmReceivedEventData } from '../engine/deliveryWire.js';
 import { resolveMailboxConfig } from '../engine/mailboxConfig.js';
 import { APPROVAL_NOTICE_AGENT_NAME } from '../engine/messageMetadata.js';
 import { generateId } from '../engine/snowflake.js';
@@ -60,17 +61,14 @@ export async function sendApprovalDecisionNotice(c: Context<AppEnv>, workspaceId
       reply_required: false,
     }, {
       recipientAgentId: recipientId, idempotencyKey: key, skipA2aIntercept: true,
-      hasWebhookSubscriptions: false,
       mailbox: resolveMailboxConfig(engine.config, workspaceId),
       resolveWorkspaceDeliveryPolicy: () => resolveWorkspaceDeliveryPolicyFor(engine.config, { id: workspaceId }),
-      afterAdmission: (sent, event) => {
-        runInBackground(c, engine.realtime.publishToWorkspaceStream({
-          workspaceId, event: { ...event.payload, seq: event.seq },
-        }), 'publish approval decision notice');
-        if (sent._delivery) runInBackground(c,
-          routeDeliveryOutcomes(c, [sent._delivery], 'dm.received', event.data, { workspaceId }), 'deliver approval decision notice');
-      },
     });
+    if (result._delivery && !result._idempotency_replayed) {
+      const eventData = buildDmReceivedEventData(result, { fromName: APPROVAL_NOTICE_AGENT_NAME });
+      runInBackground(c, routeDeliveryOutcomes(c, [result._delivery], 'dm.received', eventData, { workspaceId }),
+        'deliver approval decision notice');
+    }
     if (result._idempotency_replayed) c.header('Idempotency-Replayed', 'true');
     return jsonCreated(c, { message_id: result.id, delivery_id: result._delivery?.id ?? null });
   } catch (error) {

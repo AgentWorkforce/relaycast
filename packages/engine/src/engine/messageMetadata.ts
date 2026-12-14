@@ -3,6 +3,11 @@ const WEBHOOK_ORIGIN = 'inbound_webhook';
 /** The engine-provisioned identity that posts inbound webhook messages; reserved at registration. */
 export const WEBHOOK_AGENT_NAME = '__relay_webhook__';
 export const APPROVAL_NOTICE_AGENT_NAME = '__relay_approval_notice__';
+export const APPROVAL_NOTICE_ORIGIN = 'owner_approval_decision';
+
+export function isApprovalDecisionNotice(metadata: Record<string, unknown> | null | undefined): boolean {
+  return metadata?.__relaycast_origin === APPROVAL_NOTICE_ORIGIN;
+}
 
 export function sanitizeUserMessageMetadata(
   metadata: Record<string, unknown> | null | undefined,

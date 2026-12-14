@@ -13,6 +13,7 @@ import {
 import { runAtomicWrites } from '../ports/database.js';
 import { appliedReplyLinks, lockReplyLinks, repliedAtOnTransition, type ReplyLinkState } from './delivery.js';
 import * as sqlx from '../db/sqlx.js';
+import { isApprovalDecisionNotice } from './messageMetadata.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -64,6 +65,7 @@ export async function markReadAndApplyReplies(
   receipt: { message_id: string; agent_id: string; read_at: string };
   ackedDeliveryIds: string[];
   repliedDeliveryIds: string[];
+  approvalNotice?: true;
 } | null> {
   // Verify message exists and belongs to workspace
   const [msg] = await db
@@ -157,6 +159,7 @@ export async function markReadAndApplyReplies(
     },
     ackedDeliveryIds: transitioned.map((row) => row.id),
     repliedDeliveryIds: appliedReplyLinks(locked, transitioned),
+    ...(isApprovalDecisionNotice(msg.metadata) ? { approvalNotice: true } : {}),
   };
 }
 
