@@ -9163,6 +9163,81 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
 
   # ── Internal admin (self-host control plane) ─────────────────────────
+  /internal/workspaces/{id}/owner-approval-decisions:
+    servers:
+      - url: http://localhost:8787
+        description: Self-hosted engine (root, no /v1 prefix)
+    post:
+      tags: [Internal Admin]
+      summary: Enqueue a private owner approval decision notice
+      description: |
+        Address the notification to the stored requester's immutable agent
+        ID in this workspace. The system message only reports the decision
+        and directs the requester to its authenticated Cloud request lookup.
+        Repeating the same request, recipient and decision replays the receipt.
+      security:
+        - internalSecret: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The Relaycast workspace containing the requester's agent ID.
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: The literal prefix `owner-approval-decision:` followed by `request_id`.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [recipient_agent_id, request_id, decision]
+              properties:
+                recipient_agent_id:
+                  type: string
+                  pattern: '^[A-Za-z0-9_-]{1,128}$'
+                request_id:
+                  type: string
+                  pattern: '^apq_[A-Za-z0-9]{8,64}$'
+                decision:
+                  type: string
+                  enum: [approved, denied]
+      responses:
+        '201':
+          description: The original message and its delivery row ID, or null when no delivery row was admitted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                    enum: [true]
+                  data:
+                    type: object
+                    required: [message_id, delivery_id]
+                    properties:
+                      message_id:
+                        type: string
+                      delivery_id:
+                        type: string
+                        nullable: true
+        '400':
+          description: Invalid request or idempotency key.
+        '401':
+          description: Control-plane authentication is required.
+        '404':
+          description: The recipient is unavailable in the workspace.
+        '409':
+          description: The request has already been used with a different decision or recipient.
+
   /internal/capabilities:
     servers:
       - url: http://localhost:8787

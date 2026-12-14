@@ -92,6 +92,8 @@ interface SendDmOptions {
    * agent moves, and re-checked inside the admission write.
    */
   address?: string;
+  /** A server-selected recipient for a system notice, never a name or address alias. */
+  recipientAgentId?: string;
 }
 
 /**
@@ -546,7 +548,8 @@ async function replayAcceptedA2aEgress(db: Db, id: string): Promise<void> {
 }
 
 /** Shared exact recipient resolution for admission lock planning and the write. */
-export async function resolveDirectRecipient(db: Db, workspaceId: string, fromAgentId: string, to: string, address?: string) {
+export async function resolveDirectRecipient(db: Db, workspaceId: string, fromAgentId: string, to: string, address?: string,
+  recipientAgentId?: string) {
   const recipientQuery = db
     .select({ agent: agents, node: addressNodeSelection() })
     .from(agents)
@@ -558,7 +561,7 @@ export async function resolveDirectRecipient(db: Db, workspaceId: string, fromAg
     )))]
     : await recipientQuery.where(and(
       eq(agents.workspaceId, workspaceId),
-      to === '@self' ? eq(agents.id, fromAgentId) : eq(agents.name, to),
+      recipientAgentId ? eq(agents.id, recipientAgentId) : to === '@self' ? eq(agents.id, fromAgentId) : eq(agents.name, to),
     ));
   return recipient;
 }
@@ -585,7 +588,8 @@ export async function sendDm(
     ? `dmid_${await sha256Hex(JSON.stringify([workspaceId, fromAgentId, options.idempotencyKey]))}`
     : null;
   const directFingerprint = directRequestId
-    ? await sha256Hex(canonicalJson({ data, address: options.address ?? null }))
+    ? await sha256Hex(canonicalJson({ data, address: options.address ?? null,
+      ...(options.recipientAgentId ? { recipient_agent_id: options.recipientAgentId } : {}) }))
     : '';
   // The request claim is transport-independent. If the recipient changes
   // between direct and A2A routing, both attempts still contend on one ID.
@@ -702,7 +706,7 @@ export async function sendDm(
   const workspacePolicy = options.resolveWorkspaceDeliveryPolicy
     ? await options.resolveWorkspaceDeliveryPolicy() : options.workspaceDeliveryPolicy;
 
-  const recipient = await resolveDirectRecipient(db, workspaceId, fromAgentId, data.to, options.address);
+  const recipient = await resolveDirectRecipient(db, workspaceId, fromAgentId, data.to, options.address, options.recipientAgentId);
   const addressedRecipient = options.address !== undefined && recipient?.agent.locationNodeId
     ? {
       agentId: recipient.agent.id,
@@ -711,7 +715,7 @@ export async function sendDm(
     }
     : undefined;
   const toAgent = recipient?.agent;
-  if (!toAgent) {
+  if (!toAgent || (options.recipientAgentId && toAgent.status === 'released')) {
     throw codedError(`Agent "${data.to}" not found`, 'agent_not_found', 404);
   }
 

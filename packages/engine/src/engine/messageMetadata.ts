@@ -2,6 +2,7 @@ const INTERNAL_METADATA_PREFIX = '__relaycast_';
 const WEBHOOK_ORIGIN = 'inbound_webhook';
 /** The engine-provisioned identity that posts inbound webhook messages; reserved at registration. */
 export const WEBHOOK_AGENT_NAME = '__relay_webhook__';
+export const APPROVAL_NOTICE_AGENT_NAME = '__relay_approval_notice__';
 
 export function sanitizeUserMessageMetadata(
   metadata: Record<string, unknown> | null | undefined,
