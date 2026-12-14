@@ -1,7 +1,7 @@
 {
   "name": "@relaycast/observer-dashboard",
   "version": "13.0.0",
-  "license": "FSL-1.1-ALv2",
+  "license": "BUSL-1.1",
   "private": true,
   "scripts": {
     "dev": "next dev --port 3100",

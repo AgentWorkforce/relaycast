@@ -1656,11 +1656,16 @@ configured. No key is bundled. Disable capture with `DO_NOT_TRACK=1` or
 
 - **Server** (`packages/engine`, `docker`, `packages/actors-gateway`,
   `packages/actors-workspace`, `packages/observer-dashboard`,
-  `packages/observer-router`): [FSL-1.1-ALv2](https://fsl.software) from the
-  first release after this change. Self-host and modify it freely; you can't
-  offer it as a competing hosted service. Each release becomes Apache-2.0 two
-  years after it ships.
-- **Everything else** (SDKs, CLI, MCP server, types, React, A2A, OpenClaw):
+  `packages/observer-router`): [BUSL-1.1](../packages/engine/LICENSE) from the first release after this change.
+  Non-production use is free at any scale. Internal production use is free
+  for up to <<SEAT_CAP_TBD>> active human members across the organization and
+  its affiliates. Above that cap, for other production use or for a competing
+  offering at any scale, contact founders@agentrelay.com for a commercial
+  license. Each version converts to Apache-2.0 <<CHANGE_YEARS_TBD>> years
+  after first availability or on the fourth anniversary of its first public
+  distribution under BUSL-1.1, whichever comes first.
+- **Enterprise**: [ee/LICENSE](../ee/LICENSE).
+- **Clients** (SDKs, CLI, MCP server, types, React, A2A, OpenClaw):
   Apache-2.0.
 
 See [NOTICE](../NOTICE).

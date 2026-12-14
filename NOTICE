@@ -1,19 +1,35 @@
 Relaycast
 Copyright 2025-2026 Agent Workforce, Inc.
 
-Licensing: from the first release published after this change, the
-first-party code in the Relaycast server packages (packages/engine, docker, packages/actors-gateway, packages/actors-workspace, packages/observer-dashboard, packages/observer-router) is licensed under the Functional Source License,
-Version 1.1, ALv2 Future License (FSL-1.1-ALv2; see the LICENSE file in each of those directories). Each version
-converts to the Apache License, Version 2.0 two years after it is made
-available. Earlier releases and commits remain available under the Apache
-License, Version 2.0. Contributions made under the Apache License, Version 2.0
-before this change keep that license and their authors' notices, and are
-included in this work as Apache-2.0 licensed material.
+From the first release after this change, BUSL-1.1 applies to the server
+packages only (packages/engine, docker, packages/actors-gateway,
+packages/actors-workspace, packages/observer-dashboard, packages/observer-
+router). See each package LICENSE.
+This excludes ee/ and separately licensed material.
 
-Enterprise features (single sign-on, SCIM provisioning, audit logs, hard delete
-and retention controls) require an Agent Relay Enterprise agreement for
-production use. Contact founders@agentrelay.com.
+Non-production use is free at any scale. Internal production use is free
+for up to <<SEAT_CAP_TBD>> active human members across the organization and
+its affiliates. Above that cap, for other production use or for a competing
+offering at any scale, contact founders@agentrelay.com for a commercial
+license. Each version converts to Apache-2.0 <<CHANGE_YEARS_TBD>> years
+after first availability or on the fourth anniversary of its first public
+distribution under BUSL-1.1, whichever comes first.
 
-Everything else in this repository, including the SDKs, CLI, MCP server, types,
-React, A2A and OpenClaw packages, stays under the Apache License, Version 2.0
+Earlier releases and commits remain under the licenses applicable to them
+when published, including FSL-1.1-ALv2 and, where applicable, Apache-2.0.
+Apache-2.0 contributions retain that license and their authors' notices.
+
+Enterprise features (single sign-on, SCIM provisioning, audit logs, hard
+delete and retention controls, multi-team administration, and custom-domain
+desktop/headless build and release-feed tooling) are licensed under the
+Agent Relay Enterprise License (ee/LICENSE). Source is visible and free for
+development and evaluation. Production use requires an Agent Relay Enterprise
+agreement. Contact founders@agentrelay.com.
+
+Features still outside ee/ are reserved for Enterprise use and will move
+in a follow-up. See ee/LICENSE in AgentWorkforce/relay-control for the draft
+terms where this repository has no ee/ directory.
+
+Outside the server packages and ee/, the SDKs, CLI, MCP server, types,
+React, A2A and OpenClaw packages stay under the Apache License, Version 2.0
 (root LICENSE and each package's own LICENSE).

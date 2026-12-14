@@ -44,8 +44,9 @@ change that doesn't fit the project's direction.
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the
+For contributions outside `ee/`, you agree that your contributions are licensed under the
 [Apache License 2.0](LICENSE), the license of this repository, except that
 contributions to the server packages listed in [NOTICE](NOTICE) are licensed under
-the Functional Source License 1.1, ALv2 Future License (FSL-1.1-ALv2), the
+the Business Source License 1.1 (BUSL-1.1), the
 license of those packages.
+See [ee/LICENSE](ee/LICENSE) for the separate Enterprise terms.
