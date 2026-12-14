@@ -1,7 +1,7 @@
 {
   "name": "@relaycast/engine",
   "version": "13.0.0",
-  "license": "FSL-1.1-ALv2",
+  "license": "BUSL-1.1",
   "type": "module",
   "engines": {
     "node": ">=22.14.0"

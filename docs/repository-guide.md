@@ -1656,9 +1656,11 @@ configured. No key is bundled. Disable capture with `DO_NOT_TRACK=1` or
 
 - **Server** (`packages/engine`, `docker`, `packages/actors-gateway`,
   `packages/actors-workspace`, `packages/observer-dashboard`,
-  `packages/observer-router`): [FSL-1.1-ALv2](https://fsl.software) from the
-  first release after this change. Self-host and modify it freely; you can't
-  offer it as a competing hosted service. Each release becomes Apache-2.0 two
+  `packages/observer-router`): [BUSL-1.1](https://mariadb.com/bsl11/) from the
+  first release after this change. Free for non-production use and internal
+  production use up to 10 active agents across your organization; you can't
+  offer it as a competing hosted service, and production use over 10 active
+  agents requires a commercial license. Each release becomes Apache-2.0 four
   years after it ships.
 - **Everything else** (SDKs, CLI, MCP server, types, React, A2A, OpenClaw):
   Apache-2.0.
