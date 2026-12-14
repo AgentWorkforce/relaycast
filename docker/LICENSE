@@ -1,29 +1,37 @@
 Business Source License 1.1
 
-Licensor:             Agent Workforce, Inc.
-Licensed Work:        Relaycast Server (packages/engine, docker,
-                      packages/actors-gateway, packages/actors-workspace,
-                      packages/observer-dashboard, packages/observer-router),
-                      Copyright 2025-2026 Agent Workforce, Inc.
-Additional Use Grant: Subject to your compliance with this License, you may
-                      make production use of the Licensed Work solely for your
-                      internal business purposes with no more than ten (10)
-                      active agents at any time across your organization
-                      (including all legal entities that control, are
-                      controlled by, or are under common control with you),
-                      provided that you do not make the Licensed Work available
-                      to third parties as a commercial product, managed
-                      service, or hosted offering that substitutes for, or
-                      provides substantially similar functionality to, the
-                      Licensed Work or any commercial product or service
-                      offered by the Licensor. For production use exceeding ten
-                      (10) active agents, or any other production use not
-                      permitted above, you must obtain a commercial license
-                      from Agent Workforce, Inc. (founders@agentrelay.com).
-Change Date:          Four (4) years from the date each version of the Licensed
-                      Work is first made available by the Licensor.
-Change License:       Apache License, Version 2.0
-                      (https://www.apache.org/licenses/LICENSE-2.0)
+License text copyright © 2017 MariaDB Corporation Ab, All Rights Reserved.
+"Business Source License" is a trademark of MariaDB Corporation Ab.
+
+Parameters
+
+Licensor: Agent Workforce, Inc.
+Licensed Work: AgentWorkforce/relaycast/docker, each version separately,
+excluding separately licensed material. Copyright 2025-2026 Agent Workforce, Inc.
+
+Additional Use Grant:
+Subject to your compliance with this License, you may make production use of the
+Licensed Work free of charge solely for your organization's internal business
+purposes with no more than ten (10) active agents at any time across your
+organization (including all legal entities that control, are controlled by, or
+are under common control with you), provided that you do not make the Licensed
+Work available in production to third parties as a commercial product, managed
+service, or hosted offering that substitutes for, or provides substantially
+similar functionality to, the Licensed Work or any commercial product or service
+offered by the Licensor. For production use exceeding ten (10) active agents, or
+any other production use not permitted above, you must obtain a commercial
+license from Agent Workforce, Inc. (founders@agentrelay.com).
+
+Change Date: Four (4) years from the date each version of the Licensed Work is
+first made available by the Licensor.
+Change License: Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0)
+
+Notice
+
+The Business Source License (this document, or the "License") is not an Open
+Source license. However, the Licensed Work will eventually be made available
+under an Open Source License, as stated in this License.
 
 Terms
 
@@ -89,9 +97,3 @@ recipients of the licensed work to be provided by Licensor:
 3. To specify a Change Date.
 
 4. Not to modify this License in any other way.
-
-Notice
-
-The Business Source License (this document, or the "License") is not an Open
-Source license. However, the Licensed Work will eventually be made available
-under an Open Source License, as stated in this License.
