@@ -9174,7 +9174,10 @@ paths:
         Address the notification to the stored requester's immutable agent
         ID in this workspace. The system message only reports the decision
         and directs the requester to its authenticated Cloud request lookup.
-        Repeating the same request, recipient and decision replays the receipt.
+        Delivery uses the recipient mailbox and skips workspace event and
+        webhook fanout. Repeating the same request, recipient and decision
+        replays the committed receipt, including a null delivery ID when
+        mailbox admission declined to create a delivery.
       security:
         - internalSecret: []
       parameters:
