@@ -352,6 +352,57 @@ describe('AgentClient WebSocket integration', () => {
   const ack = (agent: string, form: { delivery_id: string }) => ({ v: 1, type: 'delivery.ack', agent, ...form });
   const accepted = (agent: string, form: { delivery_id: string }) => ({ v: 1, type: 'delivery.accepted', agent, ...form });
 
+  it.each(['after-handlers', 'on-receipt'] as const)('leaves unmatched messages replayable in %s mode', async (ackMode) => {
+    const agent = createAgent({ ws: { ackMode, autoAcceptDeliveries: true, acceptDelivery: vi.fn() } });
+    const handler = vi.fn();
+    agent.connect();
+    const socket = await nextSocket();
+    await openRegistered(socket, ['delivery.accepted', 'delivery.ack.delivery_id']);
+    socket.simulateMessage(deliverFrame(1));
+    await settleDeliveries();
+    agent.subscribe(['general'], handler);
+    socket.simulateMessage(deliverFrame(2));
+    await settleDeliveries();
+    expect(handler).not.toHaveBeenCalled();
+    expect(sentFrames(socket, 'delivery.accepted')).toHaveLength(2);
+    expect(sentFrames(socket, 'delivery.ack')).toEqual([]);
+
+    agent.subscribe(['@self'], handler);
+    socket.simulateMessage(deliverFrame(1));
+    socket.simulateMessage(deliverFrame(2));
+    await settleDeliveries();
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(sentFrames(socket, 'delivery.ack')).toEqual([
+      ack('worker', { delivery_id: 'del_1' }), ack('worker', { delivery_id: 'del_2' }),
+    ]);
+  });
+
+  it('matches DM thread replies by conversation and ordinary replies by channel', async () => {
+    const agent = createAgent();
+    const inbox = vi.fn();
+    const channel = vi.fn();
+    agent.subscribe(['@self'], inbox);
+    agent.subscribe(['general'], channel);
+    const socket = await nextSocket();
+    await openRegistered(socket, ['delivery.ack.delivery_id']);
+    const reply = (seq: number, data: Record<string, string>) => ({
+      ...deliverFrame(seq),
+      payload: {
+        type: 'thread.reply',
+        data: { id: 'r' + seq, thread_id: 'root', from_name: 'Bob', text: 'reply', ...data },
+      },
+    });
+    socket.simulateMessage(reply(1, { channel_name: 'dm-abc', conversation_id: 'dm_abc' }));
+    socket.simulateMessage(reply(2, { channel_name: 'general' }));
+    socket.simulateMessage(reply(3, { channel_name: 'dm-unrelated' }));
+    await settleDeliveries();
+    expect(inbox).toHaveBeenCalledTimes(1);
+    expect(inbox.mock.calls[0]![0]).toMatchObject({ type: 'thread.reply', conversationId: 'dm_abc' });
+    expect(channel).toHaveBeenCalledTimes(1);
+    expect(channel.mock.calls[0]![0]).toMatchObject({ channel: 'general' });
+    expect(sentFrames(socket, 'delivery.ack').map(frame => frame.delivery_id)).toEqual(['del_1', 'del_2']);
+  });
+
   it('sends no delivery.accepted without a persistence hook, even when the engine lists the capability', async () => {
     const handler = vi.fn();
     for (const ws of [
@@ -964,6 +1015,8 @@ describe('AgentClient WebSocket integration', () => {
     const writing = new Promise<void>((resolve) => { stored = resolve; });
     const persist = vi.fn().mockReturnValueOnce(writing);
     const agent = createAgent({ ws: { autoAcceptDeliveries: true, acceptDelivery: persist } });
+    const handled = vi.fn();
+    agent.on.dmReceived(handled);
     agent.connect();
     const ws = await nextSocket();
     const capabilities = ['delivery.accepted', 'delivery.ack.delivery_id'];
@@ -983,6 +1036,7 @@ describe('AgentClient WebSocket integration', () => {
     expect(sentFrames(reopened, 'delivery.ack')).toEqual([]);
     reopened.simulateMessage(deliverFrame(1));
     await settleDeliveries();
+    expect(handled).toHaveBeenCalledTimes(1);
     expect(sentFrames(reopened, 'delivery.accepted')).toEqual([accepted('worker', { delivery_id: 'del_1' })]);
     expect(sentFrames(reopened, 'delivery.ack')).toEqual([ack('worker', { delivery_id: 'del_1' })]);
   });
@@ -1207,9 +1261,12 @@ describe('AgentClient WebSocket integration', () => {
       expect(sentTypes(ws)).not.toContain('delivery.accepted');
       expect(sentTypes(ws)).not.toContain('delivery.ack');
 
-      // The next durable row is confirmed by its ID.
+      // A matching handler consumes the next durable row.
+      const handled = vi.fn();
+      agent.on.dmReceived(handled);
       ws.simulateMessage(deliverFrame(5));
       await settleDeliveries();
+      expect(handled).toHaveBeenCalledTimes(1);
       expect(sentFrames(ws, 'delivery.ack')).toEqual([
         ack('worker', { delivery_id: 'del_5' }),
       ]);

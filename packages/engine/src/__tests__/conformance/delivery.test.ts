@@ -2543,7 +2543,7 @@ describe('durable delivery api', () => {
     const ws = await createWorkspace(stack.app, 'mailbox-dm-thread-reply');
     const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
     const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
-    const { sock: bobSock } = await attachDirectNodeSocket(stack, ws.workspaceId, bob);
+    const { sock: bobSock, handle } = await attachDirectNodeSocket(stack, ws.workspaceId, bob);
 
     const root = await stack.app.request('/v1/dm', {
       method: 'POST',
@@ -2573,10 +2573,19 @@ describe('durable delivery api', () => {
               id: replyId,
               from_name: 'alice',
               text: 'dm thread reply',
+              conversation_id: expect.any(String),
             }),
           }),
         }),
       ]);
+    });
+
+    const live = latestDeliverOfType(bobSock, 'thread.reply');
+    await handle.handleClose();
+    const { sock } = await attachDirectNodeSocket(stack, ws.workspaceId, bob);
+    await stack.settle();
+    expect(latestDeliverOfType(sock, 'thread.reply').payload).toMatchObject({
+      data: { conversation_id: (live.payload.data as { conversation_id: string }).conversation_id },
     });
   });
 

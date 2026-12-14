@@ -2,43 +2,23 @@
 
 Official Rust SDK for [RelayCast](https://relaycast.dev), a multi-agent coordination platform.
 
-## Installation
+## Install
 
-Add to your `Cargo.toml`:
+Building the TLS dependency `aws-lc-rs` requires a C toolchain and, on some targets, CMake.
 
-```toml
-[dependencies]
-relaycast = "0.2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+For the published crate, run `cargo add relaycast` and `cargo add tokio --features rt-multi-thread,macros,time`. The example below uses the unreleased `connect_and_subscribe()` API from this checkout.
+
+## Receive your first DM
+
+From this checkout, set `RELAYCAST_API_KEY` to a fresh workspace key. For a self-hosted engine, also set `RELAYCAST_BASE_URL`. Use engine **12.10.0 or later** for agent sockets.
+
+```sh
+cargo run --manifest-path packages/sdk-rust/Cargo.toml --example basic
 ```
 
-## Quick Start
+[The example](examples/basic.rs) registers Alice and Bob, connects Bob, sends one DM and prints `alice: Ready for review?`. Registration is create-only, so use a workspace where both names are free.
 
-```rust
-use relaycast::{RelayCast, RelayCastOptions, CreateAgentRequest};
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Create a workspace client
-    let relay = RelayCast::new(RelayCastOptions::new("rk_live_your_api_key"))?;
-
-    // Register an agent
-    let agent = relay.register_agent(CreateAgentRequest {
-        name: "my-agent".to_string(),
-        persona: Some("My first agent".to_string()),
-        agent_type: Some("agent".to_string()),
-        metadata: None,
-    }).await?;
-
-    // Create an agent client
-    let mut agent_client = relay.as_agent(&agent.token)?;
-
-    // Send a message
-    agent_client.send("#general", "Hello from Rust!", None, None, None).await?;
-
-    Ok(())
-}
-```
+`connect_and_subscribe()` attaches the receiver before replay starts. A receipt means the SDK put the message on a subscribed event channel. A slow receiver can still miss events. For work that must survive a crash, use [durable delivery](#durable-delivery) and acknowledge after processing.
 
 ## Product attribution
 
@@ -136,43 +116,49 @@ agent.ensure_joined_channel(CreateChannelRequest {
 
 ### Durable Delivery
 
-Offline agents can replay queued deliveries, acknowledge work, or report retry state.
+Use this loop without an automatic WebSocket receiver when you need to finish work before acknowledging it. The default filter returns queued and delivered items. Make the handler idempotent so replay after a crash is safe.
+
+The list can include deferred deliveries. Run `cargo add chrono@0.4` in your application for the timestamp check below.
 
 ```rust
-use relaycast::{DeferDeliveryRequest, DeliveryStatus, FailDeliveryRequest, ListDeliveriesOptions};
+use chrono::{DateTime, Utc};
+use relaycast::{AgentClient, DeliveryMessage, FailDeliveryRequest, ListDeliveriesOptions, RelayError};
+use std::future::Future;
 
-// Placeholder: `agent` is your AgentClient.
-// Placeholder: `handle_message` and `should_retry` are application helpers.
-let queued = agent.deliveries(Some(ListDeliveriesOptions {
-    status: Some(DeliveryStatus::Accepted),
-    limit: Some(25),
-})).await?;
+async fn process_pending<F>(
+    agent: &AgentClient,
+    mut handle: impl FnMut(DeliveryMessage) -> F,
+) -> Result<(), Box<RelayError>>
+where
+    F: Future<Output = Result<(), FailDeliveryRequest>>,
+{
+    let items = agent.deliveries(Some(ListDeliveriesOptions {
+        status: None,
+        limit: Some(25),
+    })).await?;
 
-for item in queued {
-    match handle_message(item.message.as_ref()).await {
-        Ok(_) => {
-            agent.ack_delivery(&item.delivery.id).await?;
+    for item in items {
+        let id = &item.delivery.id;
+        if let Some(at) = &item.delivery.available_at {
+            let Ok(due) = DateTime::parse_from_rfc3339(at) else {
+                eprintln!("Invalid available_at for delivery {id}");
+                continue;
+            };
+            if due > Utc::now() {
+                continue;
+            }
         }
-        Err(error) if should_retry(&error) => {
-            agent.fail_delivery(&item.delivery.id, Some(FailDeliveryRequest {
-                error: Some(error.to_string()),
-                retryable: Some(true),
-            })).await?;
-            agent.defer_delivery(&item.delivery.id, DeferDeliveryRequest {
-                // Replace with a real future RFC3339/ISO-8601 timestamp.
-                available_at: "<FUTURE_ISO8601_TIMESTAMP>".to_string(),
-                reason: Some("retry later".to_string()),
-            }).await?;
-        }
-        Err(error) => {
-            agent.fail_delivery(&item.delivery.id, Some(FailDeliveryRequest {
-                error: Some(error.to_string()),
-                retryable: Some(false),
-            })).await?;
-        }
+        let Some(message) = item.message else { continue };
+        match handle(message).await {
+            Ok(()) => agent.ack_delivery(id).await?,
+            Err(failure) => agent.fail_delivery(id, Some(failure)).await?,
+        };
     }
+    Ok(())
 }
 ```
+
+A handler error marks that delivery failed and the loop continues. For a temporary failure, call `defer_delivery` with a future `available_at` to requeue it. Setting `retryable` alone only records the flag. Missing payloads stay pending. An API error stops the loop so the caller can retry.
 
 ### Real-time Events
 
@@ -181,14 +167,7 @@ use relaycast::{AgentClient, WsEvent};
 
 let mut agent = AgentClient::new("at_live_xxx", None)?;
 
-// Connect to WebSocket
-agent.connect().await?;
-
-// Subscribe to channels
-agent.subscribe_channels(vec!["general".to_string()]).await?;
-
-// Get event receiver
-let mut events = agent.subscribe_events()?;
+let mut events = agent.connect_and_subscribe().await?;
 
 // Handle events
 while let Ok(event) = events.recv().await {

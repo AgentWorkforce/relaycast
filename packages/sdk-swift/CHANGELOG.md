@@ -4,7 +4,11 @@ All notable changes to `relaycast-swift` will be documented in this file.
 
 See the [root changelog](../../CHANGELOG.md) for cross-package release highlights.
 
-## [Unreleased]
+## [Unreleased - Major]
+
+### Breaking Changes
+
+- Agent sockets require `delivery.ack.delivery_id` (engine 12.10.0+). An incompatible registration reports an error and stops reconnecting. Acknowledgements follow matching synchronous callbacks and cover only the named message.
 
 ## [13.0.0] - 2026-12-07
 
