@@ -60,6 +60,7 @@ export async function sendApprovalDecisionNotice(c: Context<AppEnv>, workspaceId
       reply_required: false,
     }, {
       recipientAgentId: recipientId, idempotencyKey: key, skipA2aIntercept: true,
+      hasWebhookSubscriptions: false,
       mailbox: resolveMailboxConfig(engine.config, workspaceId),
       resolveWorkspaceDeliveryPolicy: () => resolveWorkspaceDeliveryPolicyFor(engine.config, { id: workspaceId }),
       afterAdmission: (sent, event) => {

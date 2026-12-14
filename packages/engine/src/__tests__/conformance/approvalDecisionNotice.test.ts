@@ -1,6 +1,6 @@
 import { eq } from 'drizzle-orm';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { agents } from '../../db/tables.js';
+import { agents, pendingEvents } from '../../db/tables.js';
 import { APPROVAL_NOTICE_AGENT_NAME } from '../../engine/messageMetadata.js';
 import { attachDirectNodeSocket, createWorkspace, deliverFramesOfType, makeNodeStack, registerAgent, type TestStack } from './harness.js';
 
@@ -53,11 +53,14 @@ describe('owner approval decision notices', () => {
     expect(JSON.stringify(queued[0])).toContain('get_owner_approval_request');
     expect(JSON.stringify(queued[0])).not.toContain('approval_ref');
     expect(await deliveries(reusedName.token)).toEqual([]);
+    const webhookEvents = await stack.runtime.deps.db.select().from(pendingEvents)
+      .where(eq(pendingEvents.id, first.data.message_id));
+    expect(webhookEvents).toEqual([]);
     expect((await send(workspaceId, reusedName.agentId)).status).toBe(409);
     expect((await send(workspaceId, requester.agentId, 'denied')).status).toBe(409);
   });
 
-  it('requires control-plane authentication and refuses a recipient from another workspace', async () => {
+  it('requires control-plane authentication and refuses foreign or released recipients', async () => {
     const workspace = await createWorkspace(stack.app, 'approval-notice-sender');
     const foreign = await createWorkspace(stack.app, 'approval-notice-foreign');
     const localAgent = await registerAgent(stack.app, workspace.workspaceKey, 'local');
@@ -66,6 +69,8 @@ describe('owner approval decision notices', () => {
     expect((await send(workspace.workspaceId, localAgent.agentId, 'approved', workspace.workspaceKey)).status).toBe(401);
     expect((await send(workspace.workspaceId, foreignAgent.agentId)).status).toBe(404);
     expect(await deliveries(foreignAgent.token)).toEqual([]);
+    await stack.runtime.deps.db.update(agents).set({ status: 'released' }).where(eq(agents.id, localAgent.agentId));
+    expect((await send(workspace.workspaceId, localAgent.agentId)).status).toBe(404);
     const spoof = await stack.app.request('/v1/agents', {
       method: 'POST', headers: { authorization: `Bearer ${workspace.workspaceKey}`, 'content-type': 'application/json' },
       body: JSON.stringify({ name: APPROVAL_NOTICE_AGENT_NAME }),
