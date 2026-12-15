@@ -141,7 +141,7 @@ function belowDepthCapSql(db: EngineDb, workspaceId: string, agentId: unknown, d
         AND d.status IN ('queued', 'delivered')
         AND d.expires_at > ${sqlx.now(db)}
       LIMIT ${depthCap}
-    )
+    ) AS active_deliveries
   ) < ${depthCap}`;
 }
 
@@ -285,6 +285,8 @@ export function buildChannelDeliveryWrite(
           expiresAt: sql`(${sqlx.now(db)} + ${ttlSeconds(input.ttlMs)})`,
           deliveredAt: sqlx.nullFor(db, deliveries.deliveredAt),
           acceptedAt: sqlx.nullFor(db, deliveries.acceptedAt),
+          settlement: sqlx.nullFor(db, deliveries.settlement),
+          explicitConsume: sqlx.nullFor(db, deliveries.explicitConsume),
           ackedAt: sqlx.nullFor(db, deliveries.ackedAt),
           repliedAt: sqlx.nullFor(db, deliveries.repliedAt),
           replyMessageId: sqlx.nullFor(db, deliveries.replyMessageId),
@@ -374,6 +376,8 @@ export function buildGroupDmDeliveryWrite(
           expiresAt: sql`(${sqlx.now(db)} + ${ttlSeconds(input.ttlMs)})`,
           deliveredAt: sqlx.nullFor(db, deliveries.deliveredAt),
           acceptedAt: sqlx.nullFor(db, deliveries.acceptedAt),
+          settlement: sqlx.nullFor(db, deliveries.settlement),
+          explicitConsume: sqlx.nullFor(db, deliveries.explicitConsume),
           ackedAt: sqlx.nullFor(db, deliveries.ackedAt),
           repliedAt: sqlx.nullFor(db, deliveries.repliedAt),
           replyMessageId: sqlx.nullFor(db, deliveries.replyMessageId),
@@ -459,6 +463,8 @@ export function buildDirectDeliveryWrite(
           expiresAt: sql`(${sqlx.now(db)} + ${ttlSeconds(input.ttlMs)})`,
           deliveredAt: sqlx.nullFor(db, deliveries.deliveredAt),
           acceptedAt: sqlx.nullFor(db, deliveries.acceptedAt),
+          settlement: sqlx.nullFor(db, deliveries.settlement),
+          explicitConsume: sqlx.nullFor(db, deliveries.explicitConsume),
           ackedAt: sqlx.nullFor(db, deliveries.ackedAt),
           repliedAt: sqlx.nullFor(db, deliveries.repliedAt),
           replyMessageId: sqlx.nullFor(db, deliveries.replyMessageId),

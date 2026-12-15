@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { migrationPlan } from '../../migration/plan.js';
 import { blockDigest, normalizeValue, tableDigest, type MigrationRow, type TableDigest } from '../../migration/rows.js';
-import { FakeWorkspaceActor, jsonRequest } from './fakeActor.js';
+import { FakeActorDatabase, FakeWorkspaceActor, TEST_CREDENTIAL_TAGS, jsonRequest } from './fakeActor.js';
+
+import { ACTOR_MIGRATIONS, ACTOR_MIGRATION_SUPERSESSIONS } from '../migrations.generated.js';
+import { ACTOR_MIGRATIONS_TABLE, applyActorMigrations } from '../migrations.js';
+import { planMigrations } from '../../../db/migrationPlan.js';
+import { ActorImport, ACTOR_IMPORT_TABLE, ACTOR_IMPORT_CHUNKS_TABLE } from '../import.js';
+import { ActorCredentialTag, ACTOR_CREDENTIAL_TAG_TABLE } from '../credential-tag.js';
 
 const WORKSPACE_ID = '241764880589606913';
 const RUN = 'run-0001-import';
@@ -224,6 +230,58 @@ describe('workspace actor import', () => {
     expect(guard()).toHaveLength(1);
     expect((await step(target, { op: 'abort', run_id: RUN })).status).toBe(200);
     expect(guard()).toHaveLength(1);
+  });
+
+  it.each(['in_progress', 'verified'])('preserves upgraded sender guards across a pre-0093 %s import abort and later import/open', async (phase) => {
+    const sql = new FakeActorDatabase();
+    try {
+      sql.exec(`CREATE TABLE ${ACTOR_MIGRATIONS_TABLE} (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`);
+      const before = ACTOR_MIGRATIONS.filter(([name]) => name < '0093');
+      const statements = new Map(before);
+      for (const name of planMigrations(before.map(([name]) => name), new Set(), ACTOR_MIGRATION_SUPERSESSIONS)) {
+        for (const statement of statements.get(name)!) sql.exec(statement);
+        sql.exec(`INSERT INTO ${ACTOR_MIGRATIONS_TABLE} VALUES (?, 0)`, name);
+      }
+      for (const table of [ACTOR_IMPORT_TABLE, ACTOR_IMPORT_CHUNKS_TABLE, ACTOR_CREDENTIAL_TAG_TABLE]) sql.exec(table.ddl);
+      const importer = new ActorImport(sql, new ActorCredentialTag(sql));
+      const tag = await TEST_CREDENTIAL_TAGS.tag(WORKSPACE_ID);
+      sql.exec(`CREATE TRIGGER import_version_guard BEFORE UPDATE ON workspaces BEGIN SELECT RAISE(ABORT, 'old definition'); END`);
+      const tables = migrationPlan().map((table) => ({ name: table.name, columns: [...table.columns] }));
+      expect((await importer.run({ op: 'begin', run_id: RUN, tables }, tag)).status).toBe(201);
+      // A new activation installs 0093 while the older import still owns state.
+      expect(applyActorMigrations(sql, { trackingTableExists: true }).applied).toEqual(['0093_op_sender_incarnation.sql']);
+      sql.exec(`CREATE TRIGGER import_version_guard BEFORE UPDATE ON workspaces BEGIN SELECT RAISE(ABORT, 'new definition'); END`);
+      const empty = new FakeWorkspaceActor(WORKSPACE_ID);
+      await step(empty, { op: 'status' });
+      const exported = await exportFrom(empty);
+      // Finish must preserve a new activation's same-name definition rather
+      // than reinstall the obsolete begin snapshot or fail on duplicate names.
+      if (phase === 'verified') expect((await importer.run({ op: 'finish', run_id: RUN, manifest: exported.manifest }, tag)).status).toBe(200);
+      expect((await importer.run({ op: 'abort', run_id: RUN }, tag)).status).toBe(200);
+      const guards = ['sender_epoch_immutable', 'sender_binding_immutable', 'agents_retire_sender_epoch', 'agents_delete_retire_sender_epoch', 'messages_scrub_sender_receipt'];
+      const installed = () => (sql.exec(`SELECT name FROM sqlite_master WHERE type='trigger'`) as {name:string}[]).map((row) => row.name);
+      expect(installed()).toEqual(expect.arrayContaining(guards));
+      // The recorded upgrade is not replayed on the next activation. A fresh
+      // complete import/open must retain the same guards, not merely the names.
+      const target = new FakeWorkspaceActor(WORKSPACE_ID, {}, { sql, alarm: empty.alarm, sockets: empty.sockets });
+      expect((await importAll(target, exported)).status).toBe(200);
+      expect((await step(target, { op: 'open', run_id: RUN })).status).toBe(200);
+      expect(installed()).toEqual(expect.arrayContaining(guards));
+      sql.raw.exec(`INSERT INTO workspaces(id,name,api_key_hash) VALUES ('w','workspace','hash');
+        INSERT INTO agents(id,workspace_id,name,canonical_name,token_hash,status) VALUES ('a','w','alice','alice','hash','online');
+        INSERT INTO sender_incarnations(id,workspace_id,agent_id,public_key,enrollment_ref,enrollment_revision,logical_runtime_id,issued_at,observed_at,valid_until) VALUES ('e','w','a','key','ref','rev','host',1,1,9999999999);`);
+      expect(() => sql.raw.exec(`UPDATE workspaces SET name='changed' WHERE id='w'`)).toThrow(/new definition/);
+      empty.sql.raw.close();
+      expect(() => sql.raw.exec(`UPDATE sender_incarnations SET public_key='other' WHERE id='e'`)).toThrow(/immutable/);
+      sql.raw.exec(`UPDATE agents SET status='released' WHERE id='a'`);
+      expect(sql.raw.prepare(`SELECT retired_at,fence FROM sender_incarnations WHERE id='e'`).get()).toMatchObject({ retired_at: expect.any(Number), fence: 1 });
+      sql.raw.exec(`INSERT INTO channels(id,workspace_id,name) VALUES ('c','w','channel');
+        INSERT INTO messages(id,workspace_id,channel_id,agent_id,body) VALUES ('m','w','c','a','private');
+        INSERT INTO direct_dm_idempotency(id,workspace_id,fingerprint,message_id,response,sender_binding) VALUES ('request','w','fp','m','{"text":"private"}','{}');`);
+      expect(() => sql.raw.exec(`UPDATE direct_dm_idempotency SET fingerprint='other' WHERE id='request'`)).toThrow(/immutable/);
+      sql.raw.exec(`DELETE FROM messages WHERE id='m'`);
+      expect(sql.raw.prepare(`SELECT response FROM direct_dm_idempotency WHERE id='request'`).get()).toEqual({ response: '{}' });
+    } finally { sql.raw.close(); }
   });
 
   it('replays begin, finish and open for the same run, so a lost response or a rerun succeeds', async () => {

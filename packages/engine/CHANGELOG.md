@@ -11,19 +11,73 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `POST /v1/agents/:name/device-tokens` (workspace key) mints or re-mints one device's token for a person (`type: human`) agent: body `{ agent_id, device: { id, name, kind: desktop|cli|web }, ttl_seconds? }`, response `{ agent_id, device, token, expires_at }`. One live token per (agent, device id), shown once and stored only as a hash in the new `agent_device_tokens` table (SQLite migration 0094, Postgres 0021; additive). `DELETE /v1/agents/:name/device-tokens/:device_id` revokes one at once. Tokens are `at_live_dv_…` / `ar_ad_…` agent credentials; their shape selects the device table, so authentication stays one indexed lookup and ordinary agent tokens are unaffected.
+- Sends by a person agent store the server-owned `__relaycast_sender_device` and serve it as `agent_device` beside `agent_address` (DMs, group DMs, channel posts, thread replies, deliveries, webhooks and realtime events); `kind: unknown` for the shared token or an unbound node / workspace-key send (a person send through a device-bound node token carries that device instead). Caller-supplied `__relaycast_` keys are still dropped. Non-person senders carry no `agent_device`.
+
+### Changed
+
+- A person agent's sender address is `<person>@<device id>`, or `<person>@direct` for an unknown device; the person's direct node `machine_id` is still recorded for the roster but no longer used for the sender address. An address to a person matches whatever its machine part (display only).
+- Identity recovery, takeover, `revoke-token` and agent deletion/release delete all of the agent's device tokens; `rotate-token` does not. A device token, and a node token minted with one, is refused (403 `device_token_forbidden`) by `rotate-token`, `POST /v1/agents/:name/recover` (as bearer auth), the node socket's `agent.recover`, `POST /v1/agent/recovery-credential` and `POST /v1/credentials/upgrade` (legacy `at_live_dv_`; `ar_ad_` answers 409 `credential_not_legacy`), so it never obtains the shared token. Device ids `unknown` and `direct` are reserved.
+- A node token minted through `POST /v1/agent/node-token` with a device token is bound to that device (new nullable `nodes.device_token_hash`, in the same migrations): it authenticates only while that exact device token is live, so a device revoke, re-mint or expiry, a takeover, `revoke-token` or agent deletion ends it. Each node socket remembers the binding of the token that opened it (the actor runtime keeps it in the signed socket grant and in `_actor_sockets.device_token_hash`, added in place on existing actors). A revocation closes exactly the sockets opened with that device, whatever the node row's binding is by then. An expired device's socket is closed at its next heartbeat. A socket opened with a device-bound node token cannot `agent.recover` or `agent.register`. An upgraded legacy node token is also refused on the node WebSocket once its device is gone. A host that passes no binding (`connectionDeviceTokenHash` undefined) is judged by the node row's binding, never as unbound; `null` means tracked and unbound. Revocations name the device tokens they killed, and `NodeConnectionRegistry.disconnectNodeDeviceSockets` (optional) closes the sockets opened with them. Heartbeats check a bound socket's device through a cache (until its expiry or 5 minutes), not on every beat. The actor runtime re-checks the device when a grant connects, and tears down a replayed socket whose device is gone. Agent delete closes the direct node's sockets. A post over a bound node token as its person carries that device as `agent_device`. Node tokens minted with the shared token are unchanged.
+- A direct node posts to a channel only as its own agent (its implicit node's agent, or the agent located on it): any other `from` answers 403 `from_not_allowed`. Agents can no longer be bound or placed on another agent's direct node. Broker nodes are unchanged.
+- A device token cannot register an A2A agent (`POST /v1/a2a/register`, 403 `device_token_forbidden`).
+- `agent_device` is also served on reconnect replay of channel posts and group DMs and in workspace DM history. `ar_ad_` tokens are redacted in logs and observer text.
+
+### Fixed
+
+- Replayed DM thread replies include the same `conversation_id` as live replies so clients can route them to DM subscribers.
+
+## [13.0.0] - 2026-12-07
+
+### Breaking Changes
+
+- Custom durable WebSocket adapters must implement `sendDurableDeliveryBatchToProvider` on the actual socket owner; otherwise durable work stays queued, with no split send/mark fallback.
+- Out-of-process socket owners must use the `sendDurableDeliveryBatch` node-control export and keep writes and delivered-state commits inside their cumulative-ACK barrier. Callers must chunk pages: more than 50 frames is rejected.
+- Connection-scoped bare cumulative ACKs require the actual current `providerConnectionId`. Missing owner identity keeps these ACKs closed; a supersession flag alone is insufficient.
+- Hosts retrying one logical control frame must retain its opaque `createNodeControlFrameContext` across attempts, preventing recipient-generation changes.
+- Upgrade the matching hosted adapter with Engine.
+
+### Added
+
+- Agents can immediately add or remove their own immutable workspace leader membership through agent-token `POST`/`DELETE /v1/workspace/leaders/self`, without approval.
+- Workspace leader changes are audited, including no-op requests, while preserving administrator patterns and other agents.
+
+- Bind original DMs and replies to approved sender incarnations with proof of possession; deployments must opt in and use canonical enrollment.
+- Prevent replay across sender generations.
+- Add a purpose-scoped historical observer for qualified sender metadata.
+
+- Optional authenticated sender `reply_required` intent for direct DM/channel sends, immutably persisted with idempotency conflict detection. Receivers explicitly opt in through Fleet `relay:reply-intent-v1`, HTTP delivery `reply_intent_v1`, or polling `include_reply_intent=true`; omission remains unknown and legacy payloads stay unchanged.
+
+### Fixed
+
+- A bare cumulative ACK never consumes a queued predecessor. Failed rows keep their metadata and pin the replay cursor while allowing exact higher delivered rows to be acknowledged. Pruned positions can be crossed only below the freshly checked allocation counter; future unallocated sequences cannot advance it. Each atomic ACK page rechecks current status and read effects against concurrent fail/defer operations. Named `delivery_id` ACK semantics are unchanged.
+- Socket-owner send/mark serialization prevents a fast cumulative ACK from being discarded while a successful delivered-state commit is still pending. Mark failures remain replay-uncertain.
+- `POST /v1/messages/:id/read` now sends the sender `delivery.acked` and wakes a send waiting with `wait_ms` for each delivery the read moves to `acked`. Previously the sender's view stayed at `delivered` and the send ran out its full budget.
+- A repeated read sends no duplicate notification; a reply applied by the same read still sends `delivery.replied`, even if sending `delivery.acked` failed.
+- Recover verified qualified receipts independently of fresh delivery-policy and Control resolver outages, with immutable admission-time delivery responses.
+- Recover semantically identical unsigned reply retries after cache loss.
+- Refuse qualified replies involving external A2A proxies.
+- Retain millisecond authority observations and positive subsecond lifetimes without regressing an older same-revision snapshot.
+- Preserve channel context on qualified reply streams and durable replay.
+- Preserve current schema guards when an unfinished actor import crosses an upgrade.
+- Advertise sender challenge deadlines at their persisted second boundary.
+
+### Security
+
+- Sender delivery receipts (`delivery.delivered`, `delivery.acked`, `delivery.replied`) now carry the message's `channel_id` and `channel` (channel posts) or `conversation_id` (DMs), so observer-token channel and DM filters apply to them on the live workspace stream and in `GET /v1/workspace/events`. Previously these receipts had no channel or conversation context, so an observer limited to other channels, or without DM access, still received the message id, delivery id, recipient and timing for every delivery in the workspace. This affects every ack path (`POST /v1/deliveries/:id/ack`, `POST /v1/messages/:id/read`, node `delivery.ack`, `http_push` ack modes) and the delivered and replied receipts.
+- Sender delivery receipts without channel or DM context are visible only to observers with access to every channel and DM. Older receipts are matched to their message's channel or DM on `GET /v1/workspace/events`.
+- Observer `agent_ids` and `created_after` filters now match a sender delivery receipt by its message's author and creation time, not its recipient or the receipt's time.
+- `observerAllowsEvent` takes an optional third argument, the receipt's message (`{ agent_id, created_at }`). Custom `RealtimeBus` implementations must pass the new optional `observerMessage` from `publishToWorkspaceStream` through to it; without it, those filters reject sender receipts.
+
+## [12.16.0] - 2026-11-27
+
+### Added
+
 - `summarizeIdentityFailure(result, mode, expectedRole?)`, `DB_LOGIN_ERROR_CODE` (`AR_DB_LOGIN`) and `DB_LOGIN_DOCS_URL` from `@relaycast/engine/adapters/postgres`: a pure one-line summary of a failed `verifyIdentity` result. A master/superuser-shaped login (any of `not_superuser`, `not_createrole`, `not_createdb`, `not_replication`, `not_bypassrls`, `no_privileged_memberships` failed, or a reachable `rds_superuser`/`azure_pg_admin`/`cloudsqlsuperuser`/`alloydbsuperuser`) is named as such with the reason and the `configure-rds.sh` fix; a login other than the expected role names both; anything else lists the failed checks. `migrate`, `verify-db` and the other verified commands print it on stderr before the identity check list, and `PostgresIdentityError` (new optional `expectedRole` argument and `summary` property) leads its message with it. `verifyIdentity`, its checks and SQL, the check list, the `refusing: ...` line and exit code `65` are unchanged.
-- `POST /v1/agents/:name/device-tokens` (workspace key) mints or re-mints one device's token for a person (`type: human`) agent: body `{ agent_id, device: { id, name, kind: desktop|cli|web }, ttl_seconds? }`, response `{ agent_id, device, token, expires_at }`. One live token per (agent, device id), shown once and stored only as a hash in the new `agent_device_tokens` table (SQLite migration 0091, Postgres 0015; additive). `DELETE /v1/agents/:name/device-tokens/:device_id` revokes one at once. Tokens are `at_live_dv_…` / `ar_ad_…` agent credentials; their shape selects the device table, so authentication stays one indexed lookup and ordinary agent tokens are unaffected.
-- Sends by a person agent store the server-owned `__relaycast_sender_device` and serve it as `agent_device` beside `agent_address` (DMs, group DMs, channel posts, thread replies, deliveries, webhooks and realtime events); `kind: unknown` for the shared token or a node / workspace-key send. Caller-supplied `__relaycast_` keys are still dropped. Non-person senders carry no `agent_device`.
 
 ### Changed
 
 - Upgraded `better-sqlite3` to `^13.2.0` (Node-API prebuilds) and declared `"engines": { "node": ">=22.14.0" }` for Node.js 22.14+, 24, and 26 compatibility.
-- A person agent's sender address is `<person>@<device id>`, or `<person>@direct` for an unknown device; the person's direct node `machine_id` is still recorded for the roster but no longer used for the sender address. An address to a person matches whatever its machine part (display only).
-- Identity recovery, takeover, `revoke-token` and agent deletion delete all of the agent's device tokens; `rotate-token` does not. A device token, and a node token minted with one, is refused (403 `device_token_forbidden`) by `rotate-token`, `POST /v1/agents/:name/recover`, the node socket's `agent.recover`, `POST /v1/agent/recovery-credential` and `POST /v1/credentials/upgrade`, so it never obtains the shared token. Device ids `unknown` and `direct` are reserved.
-- A node token minted through `POST /v1/agent/node-token` with a device token is bound to that device (new nullable `nodes.device_token_hash`, in the same migrations): it authenticates only while that exact device token is live, so a device revoke, re-mint or expiry, a takeover, `revoke-token` or agent deletion ends it. Each node socket remembers the binding of the token that opened it (the actor runtime keeps it in the signed socket grant and in `_actor_sockets.device_token_hash`, added in place on existing actors). A revocation closes exactly the sockets opened with that device, whatever the node row's binding is by then. An expired device's socket is closed at its next heartbeat. A socket opened with a device-bound node token cannot `agent.recover` or `agent.register`. An upgraded legacy node token is also refused on the node WebSocket once its device is gone. A host that passes no binding (`connectionDeviceTokenHash` undefined) is judged by the node row's binding, never as unbound; `null` means tracked and unbound. Revocations name the device tokens they killed, and `NodeConnectionRegistry.disconnectNodeDeviceSockets` (optional) closes the sockets opened with them. Heartbeats check a bound socket's device through a cache (until its expiry or 5 minutes), not on every beat. The actor runtime re-checks the device when a grant connects, and tears down a replayed socket whose device is gone. Agent delete closes the direct node's sockets. A post over a bound node token as its person carries that device as `agent_device`. Node tokens minted with the shared token are unchanged.
-- A direct node posts to a channel only as its own agent (its implicit node's agent, or the agent located on it): any other `from` answers 403 `from_not_allowed`. Broker nodes are unchanged.
-- A device token cannot register an A2A agent (`POST /v1/a2a/register`, 403 `device_token_forbidden`).
-- `agent_device` is also served on reconnect replay of channel posts and group DMs and in workspace DM history. `ar_ad_` tokens are redacted in logs and observer text.
 
 ### Fixed
 

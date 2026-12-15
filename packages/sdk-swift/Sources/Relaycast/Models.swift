@@ -241,6 +241,7 @@ public struct ObserverTokenFilters: Codable, Equatable, Sendable {
 }
 
 public enum ObserverScope: String, Codable, Equatable, Sendable {
+    case credentialIntakeRead = "credential-intake:read"
     case streamRead = "stream:read"
     case messagesRead = "messages:read"
     case threadsRead = "threads:read"

@@ -1,6 +1,7 @@
 import { nodeFrameKindFor } from '@relaycast/types';
 import type { EngineConfig, EngineDb, EngineDeps } from '../ports/index.js';
 import { transformForClient, type WsEvent } from './wsTransform.js';
+import type { ObserverEventMessage } from './observerToken.js';
 import {
   appendAndPublishWorkspaceEvent,
   appendAndPublishWorkspaceEventBatch,
@@ -71,6 +72,8 @@ export interface ScopedAgentEvent {
   agentId: string;
   type: string;
   data: Record<string, unknown>;
+  /** The message a sender delivery receipt describes, for observer filters only (never published). */
+  observerMessage?: ObserverEventMessage;
 }
 
 /** Build the raw workspace event frame published to observers and logged. */
@@ -188,6 +191,7 @@ export async function publishEventsToAgents(
       type: event.type,
       payload: transformForClient(buildEvent(event.type, event.workspaceId, event.data)),
     },
+    ...(event.observerMessage ? { observerMessage: event.observerMessage } : {}),
   }));
   const contextEvents = events
     .filter((event) => nodeFrameKindFor(event.type) === 'context')

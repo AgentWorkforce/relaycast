@@ -37,12 +37,14 @@ export interface WorkspaceRetentionSettings {
 }
 
 /**
- * Admin-set leader patterns, stored in `workspaces.leaders`. Each entry is an
- * exact agent name or a glob (`*`, `?`) matched against registered agent names.
- * Owned by `GET/PUT /v1/workspace/leaders`; not part of the workspace shape.
+ * Administrator name patterns and explicit immutable self memberships, stored
+ * in `workspaces.leaders`. Name patterns are exact names or globs (`*`, `?`).
+ * Owned by the leaders endpoints; not part of the public workspace shape.
  */
 export interface WorkspaceLeadersSettings {
   patterns: string[];
+  /** Explicit self memberships, matched only by immutable agent id. */
+  agent_ids?: string[];
 }
 
 export type WorkspaceProvenanceRecord = WorkspaceProvenance;
@@ -779,6 +781,8 @@ export const messages = sqliteTable(
     // The message this one explicitly answers (DM `reply_to_message_id`, or a
     // thread reply's parent); drives the sender's `replied` delivery state.
     replyToMessageId: text('reply_to_message_id'),
+    /** Authenticated sender's immutable intent; null means unknown/legacy. */
+    replyRequired: integer('reply_required', { mode: 'boolean' }),
     body: text('body').notNull(),
     blocks: text('blocks', { mode: 'json' }),
     metadata: text('metadata', { mode: 'json' }).$type<Record<string, unknown>>().default({}),
@@ -831,6 +835,7 @@ export const directDmIdempotency = sqliteTable(
     workspaceId: text('workspace_id')
       .notNull()
       .references(() => workspaces.id, { onDelete: 'cascade' }),
+    senderBinding: text('sender_binding', { mode: 'json' }).$type<Record<string, unknown>>(),
     messageId: text('message_id').notNull(),
     fingerprint: text('fingerprint').notNull(),
     response: text('response', { mode: 'json' }).$type<Record<string, unknown>>().notNull(),
@@ -838,7 +843,9 @@ export const directDmIdempotency = sqliteTable(
   },
   (table) => [
     index('idx_direct_dm_idempotency_workspace_created').on(table.workspaceId, table.createdAt),
+    index('idx_direct_dm_sender_message').on(table.workspaceId, table.messageId).where(sql`${table.senderBinding} IS NOT NULL`),
     index('idx_direct_dm_idempotency_retention').on(table.createdAt, table.id),
+    index('idx_direct_dm_unbound_retention').on(table.createdAt, table.id).where(sql`${table.senderBinding} IS NULL`),
   ],
 );
 
@@ -1406,6 +1413,8 @@ export const deliveries = sqliteTable(
     deliveredAt: integer('delivered_at', { mode: 'timestamp' }),
     // The receiving software's acceptance (`delivery.accepted` / http_push 2xx).
     acceptedAt: integer('accepted_at', { mode: 'timestamp' }),
+    settlement: text('settlement'),
+    explicitConsume: text('explicit_consume'),
     ackedAt: integer('acked_at', { mode: 'timestamp' }),
     // The recipient's DM reply in the same conversation (DMs only).
     repliedAt: integer('replied_at', { mode: 'timestamp' }),
@@ -1596,3 +1605,48 @@ export const a2aInbound = sqliteTable('a2a_inbound', {
   response: text('response', { mode: 'json' }).$type<import('../engine/dm.js').AcceptedDmResult>(),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 }, table => [index('idx_a2a_inbound_workspace').on(table.workspaceId), index('idx_a2a_inbound_message').on(table.messageId), index('idx_a2a_inbound_retention').on(table.createdAt, table.id)]);
+
+// OP sender lifecycle facts only. Control retains canonical enrollment/grants.
+// No agent FK: historical epochs and request tombstones survive hard deletion.
+// An agent DELETE trigger terminally retires its remaining epochs.
+export const senderIncarnations = sqliteTable('sender_incarnations', {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id').notNull(),
+    publicKey: text('public_key').notNull(),
+    enrollmentRef: text('enrollment_ref').notNull(),
+    enrollmentRevision: text('enrollment_revision').notNull(),
+    logicalRuntimeId: text('logical_runtime_id').notNull(),
+    allowedTranslatorId: text('allowed_translator_id'),
+    previousId: text('previous_id'),
+    issuedAt: integer('issued_at', { mode: 'timestamp' }).notNull(),
+    observedAt: integer('observed_at', { mode: 'timestamp_ms' }).notNull(),
+    validUntil: integer('valid_until', { mode: 'timestamp_ms' }).notNull(),
+    retiredAt: integer('retired_at', { mode: 'timestamp' }),
+    fence: integer('fence').notNull().default(0),
+  }, (table) => [
+    uniqueIndex('sender_incarnations_key_unique').on(table.workspaceId, table.agentId, table.publicKey),
+    uniqueIndex('sender_incarnations_active_unique').on(table.workspaceId, table.agentId).where(sql`${table.retiredAt} IS NULL`),
+  ]);
+export const senderChallenges = sqliteTable('sender_challenges', {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id').notNull(),
+    fingerprint: text('fingerprint').notNull(),
+    challenge: text('challenge').notNull(),
+    expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
+    consumedAt: integer('consumed_at', { mode: 'timestamp' }),
+  }, (table) => [
+    index('sender_challenges_expiry').on(table.expiresAt),
+    index('sender_challenges_workspace').on(table.workspaceId),
+    index('sender_challenges_unused_expiry').on(table.expiresAt, table.id).where(sql`${table.consumedAt} IS NULL`),
+  ]);
+export const senderEnrollmentOperations = sqliteTable('sender_enrollment_operations', {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id').notNull(),
+    fingerprint: text('fingerprint').notNull(),
+    response: text('response', { mode: 'json' }).$type<Record<string, unknown>>().notNull(),
+  }, (table) => [
+    index('sender_enrollment_operations_actor').on(table.workspaceId, table.agentId),
+  ]);

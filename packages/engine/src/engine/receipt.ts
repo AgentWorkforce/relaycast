@@ -50,9 +50,10 @@ export async function markRead(
 }
 
 /**
- * {@link markRead}, plus the ids of the reader's deliveries whose pending reply
- * link (a reply sent while the row was still `queued`) the read's own `acked`
- * transition applied, so the caller can tell the sender `replied`.
+ * {@link markRead}, plus the ids of the reader's deliveries this read moved to
+ * `acked`, and of those whose pending reply link (a reply sent while the row
+ * was still `queued`) that same transition applied, so the caller can tell the
+ * sender `acked`, then `replied`.
  */
 export async function markReadAndApplyReplies(
   db: Db,
@@ -61,6 +62,7 @@ export async function markReadAndApplyReplies(
   agentId: string,
 ): Promise<{
   receipt: { message_id: string; agent_id: string; read_at: string };
+  ackedDeliveryIds: string[];
   repliedDeliveryIds: string[];
 } | null> {
   // Verify message exists and belongs to workspace
@@ -98,15 +100,15 @@ export async function markReadAndApplyReplies(
   // The three read-state writes (receipt + delivery transition + lastReadId)
   // run as one atomic unit when the adapter supports it.
   const results = await runAtomicWrites(db, (writeDb) => [
+    // Match the ACK lock order: lock deliveries before writing read receipts.
+    // The locked reply-link state also identifies links this transition applies.
+    lockReplyLinks(writeDb, scope),
+
     // Upsert read receipt (idempotent)
     writeDb
       .insert(readReceipts)
       .values({ messageId, agentId })
       .onConflictDoNothing(),
-
-    // Lock the row and read its link just before the transition, so a link
-    // seen pending is exactly one the transition applies.
-    lockReplyLinks(writeDb, scope),
 
     // Transition delivery status to acked. Reading consumes the message, so
     // clear any in-flight mailbox state; otherwise a delivery would linger in
@@ -145,7 +147,7 @@ export async function markReadAndApplyReplies(
       ),
     );
 
-  const locked = results[1] as ReplyLinkState[];
+  const locked = results[0] as ReplyLinkState[];
   const transitioned = results[2] as { id: string; repliedAt: Date | null }[];
   return {
     receipt: {
@@ -153,6 +155,7 @@ export async function markReadAndApplyReplies(
       agent_id: receipt.agentId,
       read_at: receipt.readAt.toISOString(),
     },
+    ackedDeliveryIds: transitioned.map((row) => row.id),
     repliedDeliveryIds: appliedReplyLinks(locked, transitioned),
   };
 }

@@ -344,6 +344,8 @@ export type NodeDeliveryAuth =
   };
 
 export interface HttpPushNodeDelivery {
+  /** Explicit receiver opt-in to immutable sender reply intent on delivery payloads. */
+  replyIntentV1?: boolean;
   url: string;
   ackMode?: NodeAckMode;
   auth?: NodeDeliveryAuth;
@@ -786,6 +788,11 @@ export type Delivery = Camelize<Raw.Delivery>;
 export type DeliveryItem = Camelize<Raw.DeliveryItem>;
 export type DeliveryMessage = Camelize<Raw.DeliveryMessage>;
 export type DeliveryStatus = Raw.DeliveryStatus;
+export type DeliveryCapabilities = Raw.DeliveryCapabilities;
+export type SettleDeliveryEvidence = Omit<Camelize<Extract<Raw.DeliveryEvidenceRequest, { kind: 'native_accepted' }>>, 'kind'>;
+export type ConsumeDeliveryEvidence = Omit<Camelize<Extract<Raw.DeliveryEvidenceRequest, { kind: 'explicit_consume' }>>, 'kind'>;
+export type RecordedSettlement = Camelize<Extract<Raw.RecordedDeliveryEvidence, { kind: 'native_accepted' }>>;
+export type RecordedConsume = Camelize<Extract<Raw.RecordedDeliveryEvidence, { kind: 'explicit_consume' }>>;
 export type FailDeliveryRequest = Camelize<Raw.FailDeliveryRequest>;
 export type DeferDeliveryRequest = Camelize<Raw.DeferDeliveryRequest>;
 export type DeliveryAcceptedEvent = Camelize<Raw.DeliveryAcceptedEvent>;

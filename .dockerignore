@@ -35,6 +35,13 @@
 !packages/actors-workspace/src/**
 !packages/actors-workspace/deploy/
 !packages/actors-workspace/deploy/**
+!LICENSE
+!NOTICE
+!docker/LICENSE
+!packages/engine/LICENSE
+!packages/actors-workspace/LICENSE
+!packages/actors-gateway/LICENSE
+!docker/entrypoint-core.mjs
 # Never part of a build context, whatever the allowlist above re-includes.
 **/node_modules
 **/.turbo

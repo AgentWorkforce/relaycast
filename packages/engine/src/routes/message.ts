@@ -50,6 +50,8 @@ export const messageRoutes = new Hono<AppEnv>();
 
 const postMessageSchema = z.object({
   text: z.string().min(1),
+  /** Explicit authenticated sender intent; omission remains unknown. */
+  reply_required: z.boolean().optional(),
   blocks: z.array(z.unknown()).nullable().optional(),
   attachments: z.array(z.string()).optional(),
   data: z.record(z.string(), z.unknown()).nullable().optional(),
@@ -100,7 +102,10 @@ messageRoutes.post(
       if (!parsed.ok) {
         return parsed.response;
       }
-      const { text, blocks, attachments, data, content_type, mode, from } = parsed.data;
+      const { text, blocks, attachments, data, content_type, mode, from, reply_required } = parsed.data;
+      if (reply_required !== undefined && !agent) {
+        return jsonError(c, 'reply_intent_not_allowed', 'Explicit reply intent requires an authenticated agent token', 403);
+      }
       const wait = resolveSendWaitMs(c, parsed.data.wait_ms);
       if (!wait.ok) return wait.response;
       const ownerApproval = parseOwnerApproval(parsed.data.owner_approval);
@@ -177,6 +182,9 @@ messageRoutes.post(
         return jsonError(c, INVALID_OWNER_APPROVAL,
           'owner_approval is accepted on channel posts and POST /v1/dm only, not on a DM channel', 400);
       }
+      if (reply_required !== undefined && dmAccess !== 'not_dm') {
+        return jsonError(c, 'reply_intent_not_allowed', 'Explicit reply intent on a DM requires POST /v1/dm', 400);
+      }
       const senderAgentName = sender.name;
 
       const mailbox = resolveMailboxConfig(c.get('engine').config, workspace.id);
@@ -193,7 +201,7 @@ messageRoutes.post(
         scope: `channel-message:${channel.id}`,
         key: idempotencyKey,
         status: 201,
-        fingerprint: JSON.stringify({ channelId: channel.id, text, blocks, attachments, data, content_type, mode, from, owner_approval }),
+        fingerprint: JSON.stringify({ channelId: channel.id, text, blocks, attachments, data, content_type, mode, from, owner_approval, ...(reply_required !== undefined ? { reply_required } : {}) }),
         kv: c.get('engine').kv,
         operation: () => {
           assertMessageAdmitted(c);
@@ -202,7 +210,7 @@ messageRoutes.post(
             workspace.id,
             channel.id,
             senderAgentId,
-            { text, blocks, attachments, data, content_type, mode, owner_approval },
+            { text, blocks, attachments, data, content_type, mode, owner_approval, ...(reply_required !== undefined ? { reply_required } : {}) },
             // An agent posting as itself carries its token's device. A node posting
             // as `from` carries the device its token is bound to, but only for the
             // person whose direct node it is; otherwise the device is unknown.

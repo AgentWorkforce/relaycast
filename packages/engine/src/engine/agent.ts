@@ -1,6 +1,6 @@
 import { nodeLivenessAuthority, inspectNodeLiveness, inspectNodesLiveness, invalidateDirectPresence } from './nodeLiveness.js';
 import type { NodeLivenessSnapshot } from '../ports/nodeLiveness.js';
-import { eq, and, exists, gt, lt, ne, or, sql, inArray, type SQL } from 'drizzle-orm';
+import { eq, and, exists, gt, lt, ne, or, sql, inArray, isNull, type SQL } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { agents, agentNodeBindings, agentRecoveryCredentials, channels, channelMembers, dmParticipants, deliveries, nodes } from '../db/tables.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
@@ -36,6 +36,9 @@ type Db = ReturnType<typeof getDb>;
 export const AGENT_IDENTITY_METADATA_KEY = 'identity_key';
 export const AGENT_IDENTITY_HASH_PATTERN = /^[a-f0-9]{64}$/;
 const AGENT_IDENTITY_METADATA_JSON_PATH = `$.${AGENT_IDENTITY_METADATA_KEY}`;
+export const DESKTOP_OWNER_RECOVERY_AUDIT_KEY = 'desktop_owner_recovery_audit_id';
+export const DESKTOP_OWNER_METADATA_KEYS = ['owner_hash', 'cloud_user_id', 'cloud_workspace_id'] as const;
+const DESKTOP_SESSION_BINDING_KEYS = ['source', 'session_kind', 'session_id'] as const;
 
 function hasValidRegistrationIdentity(
   metadata: Record<string, unknown> | undefined,
@@ -727,9 +730,9 @@ export async function updateAgent(
 }
 
 /**
- * Update one exact agent row while preserving its identity verifier at write
- * time. Callers that already resolved an agent must use the id form so a
- * delete-and-recreate under the same name cannot redirect their mutation.
+ * Update one exact agent row while preserving its identity verifier and any
+ * recovered Desktop binding at write time. Callers that already resolved an
+ * agent must use the id form so a replacement cannot receive their update.
  */
 export async function updateAgentById(
   db: Db,
@@ -739,10 +742,13 @@ export async function updateAgentById(
     status?: string;
     persona?: string | null;
     metadata?: Record<string, unknown>;
+    /** Fields the HTTP caller supplied, before merging the stored snapshot. */
+    metadataPatch?: Record<string, unknown>;
     capabilities?: Record<string, unknown> | null;
   },
 ) {
   const setClause: Record<string, unknown> = {};
+  let recoveredBindingGuard: SQL | undefined;
   if (updates.status !== undefined) setClause.status = updates.status;
   if (updates.persona !== undefined) setClause.persona = updates.persona;
   if (updates.metadata !== undefined) {
@@ -753,31 +759,63 @@ export async function updateAgentById(
     // legacy claim immediately after its atomic UPDATE.
     const currentMetadata = sql`COALESCE(${agents.metadata}, '{}')`;
     const nextMetadataJson = sqlx.json(db, sql`${nextMetadata}`);
-    setClause.metadata = sql`CASE
+    const withVerifier = sql`CASE
       WHEN ${sqlx.jsonType(db, currentMetadata, { bind: AGENT_IDENTITY_METADATA_JSON_PATH })} IS NULL
         THEN ${nextMetadataJson}
       ELSE ${sqlx.jsonSet(db, nextMetadataJson, { bind: AGENT_IDENTITY_METADATA_JSON_PATH }, sqlx.jsonGet(db, currentMetadata, { bind: AGENT_IDENTITY_METADATA_JSON_PATH }), 'text')}
+    END`;
+    // Compare explicit changes against the binding present at write time.
+    // A merged PATCH snapshot can carry old fields the caller never sent.
+    const requested = updates.metadataPatch ?? updates.metadata;
+    const audit = sqlx.jsonGet(db, currentMetadata, { bind: `$.${DESKTOP_OWNER_RECOVERY_AUDIT_KEY}` });
+    const bindingChecks: SQL[] = [];
+    for (const field of DESKTOP_SESSION_BINDING_KEYS) {
+      if (!Object.hasOwn(requested, field)) continue;
+      const value = requested[field];
+      const current = sqlx.jsonGet(db, currentMetadata, { bind: `$.${field}` });
+      bindingChecks.push(typeof value === 'string' ? eq(current, value) : sql`false`);
+    }
+    if (bindingChecks.length) recoveredBindingGuard = or(isNull(audit), and(...bindingChecks));
+
+    let withRecoveredBinding = withVerifier;
+    for (const field of [
+      ...DESKTOP_SESSION_BINDING_KEYS,
+      ...DESKTOP_OWNER_METADATA_KEYS,
+      DESKTOP_OWNER_RECOVERY_AUDIT_KEY,
+    ]) {
+      const path = { bind: `$.${field}` };
+      withRecoveredBinding = sqlx.jsonSet(db, withRecoveredBinding, path, sqlx.jsonGet(db, currentMetadata, path), 'text');
+    }
+    setClause.metadata = sql`CASE
+      WHEN ${audit} IS NULL THEN ${withVerifier}
+      ELSE ${withRecoveredBinding}
     END`;
   }
   if (updates.capabilities !== undefined) setClause.capabilities = updates.capabilities;
 
   if (Object.keys(setClause).length === 0) return null;
 
+  // A released row is a tombstone kept only so history stays attributable.
+  const liveAgent = and(
+    eq(agents.workspaceId, workspaceId),
+    eq(agents.id, agentId),
+    ne(agents.status, RELEASED_AGENT_STATUS),
+  );
   const [updated] = await db
     .update(agents)
     .set(setClause)
-    // A released row is a tombstone kept only so history stays attributable —
-    // it is not a live agent and must not be updatable, matching the roster and
-    // presence reads that already exclude it. Without this, an id-scoped write
-    // against a released agent silently succeeds against the tombstone.
-    .where(and(
-      eq(agents.workspaceId, workspaceId),
-      eq(agents.id, agentId),
-      ne(agents.status, RELEASED_AGENT_STATUS),
-    ))
+    .where(and(liveAgent, recoveredBindingGuard))
     .returning();
 
-  if (!updated) return null;
+  if (!updated) {
+    if (recoveredBindingGuard) {
+      const [existing] = await db.select({ id: agents.id }).from(agents).where(liveAgent);
+      if (existing) {
+        throw codedError('The recovered Desktop session binding cannot change', 'desktop_owner_conflict', 409);
+      }
+    }
+    return null;
+  }
   const [node] = updated.locationNodeId
     ? await db.select(addressNodeSelection()).from(nodes).where(eq(nodes.id, updated.locationNodeId))
     : [];

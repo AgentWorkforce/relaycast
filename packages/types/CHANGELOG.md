@@ -11,9 +11,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- `validateAgentName`, `canonicalizeAgentName`, `AGENT_NAME_MAX_LENGTH`, `AGENT_NAME_PATTERN`, and `AgentNameValidationResult` for enforcing printable non-whitespace ASCII agent names and case-insensitive canonical uniqueness across engine and downstream callers.
+- Thread replies can carry an optional `conversation_id` when the thread belongs to a DM.
 - `AgentDeviceSchema` / `AgentDevice` (`{ id, name, kind: desktop|cli|web|unknown }`) and an optional `agent_device` beside `agent_address` on message and delivery schemas.
 - `parseCredential` classifies agent device tokens (`at_live_dv_…`, `ar_ad_…`) as kind `agent` with `agentDevice: true`; `encodeArCredential` takes `agentDevice`. `AR_AGENT_DEVICE_CODE` and `LEGACY_AGENT_DEVICE_PREFIX` name the shapes, and `redactCredentials` redacts `ar_ad_` tokens.
+
+## [13.0.0] - 2026-12-07
+
+### Added
+
+- Dedicated `credential-intake:read` observer scope for qualified sender metadata; DM access still requires `dms:read` and explicit DM filters.
+- `DeliveryDeliveredEventSchema` (sender-side), `DeliveryAckedEventSchema` and `DeliveryRepliedEventSchema` accept the optional `channel_id` and `channel` (channel posts) or `conversation_id` (DMs) the engine now sends on sender delivery receipts.
+- Optional authenticated sender `reply_required` intent for direct DM/channel sends, immutably persisted with idempotency conflict detection. Receivers explicitly opt in through Fleet `relay:reply-intent-v1`, HTTP delivery `reply_intent_v1`, or polling `include_reply_intent=true`; omission remains unknown and legacy payloads stay unchanged.
+
+## [12.16.0] - 2026-11-27
+
+### Added
+
+- `validateAgentName`, `canonicalizeAgentName`, `AGENT_NAME_MAX_LENGTH`, `AGENT_NAME_PATTERN`, and `AgentNameValidationResult` for enforcing printable non-whitespace ASCII agent names and case-insensitive canonical uniqueness across engine and downstream callers.
 
 ## [12.15.0] - 2026-11-24
 

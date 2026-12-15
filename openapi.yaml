@@ -101,9 +101,16 @@ info:
     `delivery.ack.delivery_id` is the named acknowledgement:
     `delivery.ack { agent, delivery_id }` consumes exactly that one delivery and
     leaves the agent's `delivery_ack_seq` cursor untouched, so lower
-    unacknowledged rows are still replayed, whereas the cumulative
-    `delivery.ack { agent, up_to_seq }` settles every lower unsettled row. Older
-    engines accept only `up_to_seq` and reject the named frame.
+    unacknowledged rows are still replayed. The cumulative
+    `delivery.ack { agent, up_to_seq }` from the current registered socket settles
+    delivered rows up to the first queued or unknown predecessor. A failed row
+    stays failed and pins the replay cursor, without preventing individual higher
+    delivered rows from being acknowledged. Already acked, dead-lettered and pruned
+    positions can be crossed only below the durable allocation high-water. Future
+    unallocated positions never advance the cursor. This can include deliveries on an earlier socket.
+    Older engines accept only `up_to_seq` and reject the named frame. The TypeScript SDK
+    requires `delivery.ack.delivery_id` on each node registration when automatic
+    acknowledgements are enabled in either mode (engine support began in 12.10.0).
 
     Node action capabilities negotiate authenticated caller provenance with
     capability metadata `{ "relay.action-caller": "v1" }`. Only an exact
@@ -221,19 +228,85 @@ components:
         The device a person (`type: human`) agent sent from, stamped by the
         server from the per-device token it authenticated with
         (`POST /agents/{name}/device-tokens`); `kind: unknown` for the
-        agent's shared token. Present only for person senders. Never taken
-        from caller metadata: any `__relaycast_` key a caller sends is dropped.
+        agent's shared token or an unbound node/workspace-key send. Present
+        only for person senders. Never taken from caller metadata: any
+        `__relaycast_` key a caller sends is dropped.
       required: [id, name, kind]
       properties:
         id:
           type: string
-          description: Address-safe device id; also the machine part of the person's `agent_address`.
+          description: Address-safe device id; also the machine part of the person's `agent_address` (`direct` when `kind` is `unknown`, such as for shared-token sends).
         name:
           type: string
           maxLength: 80
         kind:
           type: string
           enum: [desktop, cli, web, unknown]
+    SenderEnrollment:
+      type: object
+      additionalProperties: false
+      required: [operation, enrollment_request_id, approved_enrollment_ref, runtime_public_key, expected_current_id]
+      properties:
+        operation:
+          type: string
+          enum: [enroll, renew, retire]
+        enrollment_request_id:
+          type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
+        approved_enrollment_ref:
+          type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
+        runtime_public_key:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: Unpadded base64url raw Ed25519 public key, 32 bytes
+        expected_current_id:
+          type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
+          nullable: true
+    SenderEnrollmentProof:
+      type: object
+      additionalProperties: false
+      required: [operation, enrollment_request_id, approved_enrollment_ref, runtime_public_key, expected_current_id, challenge_id, signature]
+      properties:
+        operation:
+          type: string
+          enum: [enroll, renew, retire]
+        enrollment_request_id:
+          type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
+        approved_enrollment_ref:
+          type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
+        runtime_public_key:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: Unpadded base64url raw Ed25519 public key, 32 bytes
+        expected_current_id:
+          type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
+          nullable: true
+        challenge_id:
+          type: string
+          minLength: 1
+          maxLength: 255
+          pattern: '^[!-~]+$'
+        signature:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{86}$'
+          description: Unpadded base64url Ed25519 signature, 64 bytes
     WorkspaceProvenanceInput:
       type: object
       description: >-
@@ -1444,6 +1517,157 @@ components:
           format: date-time
           nullable: true
 
+    DeliveryEvidenceInput:
+      type: object
+      description: Recipient-attested evidence. Opaque IDs and adapter names are limited to 256 UTF-8 bytes. Source time and authority must both be null or both be supplied.
+      required: [message_id, evidence_id, kind, adapter, session_id, turn_id, source_at, source_authority, observed_at]
+      properties:
+        kind:
+          type: string
+          enum: [native_accepted, explicit_consume]
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        evidence_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        adapter:
+          type: string
+          minLength: 1
+          maxLength: 256
+        session_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        turn_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        source_at:
+          type: string
+          format: date-time
+          nullable: true
+        source_authority:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        observed_at:
+          type: string
+          format: date-time
+    DeliverySettlementRequest:
+      type: object
+      additionalProperties: false
+      description: Recipient-attested evidence. Opaque IDs and adapter names are limited to 256 UTF-8 bytes. Source time and authority must both be null or both be supplied.
+      required: [message_id, evidence_id, kind, adapter, session_id, turn_id, source_at, source_authority, observed_at]
+      properties:
+        kind:
+          type: string
+          enum: [native_accepted]
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        evidence_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        adapter:
+          type: string
+          minLength: 1
+          maxLength: 256
+        session_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        turn_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        source_at:
+          type: string
+          format: date-time
+          nullable: true
+        source_authority:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        observed_at:
+          type: string
+          format: date-time
+
+    DeliveryConsumeRequest:
+      type: object
+      additionalProperties: false
+      description: Recipient-attested evidence. Opaque IDs and adapter names are limited to 256 UTF-8 bytes. Source time and authority must both be null or both be supplied.
+      required: [message_id, evidence_id, kind, adapter, session_id, turn_id, source_at, source_authority, observed_at]
+      properties:
+        kind:
+          type: string
+          enum: [explicit_consume]
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        evidence_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        adapter:
+          type: string
+          minLength: 1
+          maxLength: 256
+        session_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        turn_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        source_at:
+          type: string
+          format: date-time
+          nullable: true
+        source_authority:
+          type: string
+          minLength: 1
+          maxLength: 256
+          nullable: true
+        observed_at:
+          type: string
+          format: date-time
+        consume_turn_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Attested later turn in the session that accepted the original input.
+
+    RecordedDeliveryEvidence:
+      allOf:
+        - $ref: '#/components/schemas/DeliveryEvidenceInput'
+        - type: object
+          required: [delivery_id, recipient_agent_id, recorded_at]
+          properties:
+            delivery_id:
+              type: string
+            recipient_agent_id:
+              type: string
+            recorded_at:
+              type: string
+              format: date-time
+            consume_turn_id:
+              type: string
+              minLength: 1
+              maxLength: 256
+              description: Later turn in the original session, for explicit_consume only.
+
     MessageDeliveryReceipt:
       type: object
       description: One recipient's delivery and read state for a message, as its sender sees it.
@@ -1501,6 +1725,21 @@ components:
           format: date-time
           nullable: true
           description: When the recipient marked the message read. Acking a delivery also reads it.
+
+        settlement:
+          description: Native-acceptance evidence. Null when unavailable or withheld from observers.
+          anyOf:
+            - $ref: '#/components/schemas/RecordedDeliveryEvidence'
+            - type: object
+              nullable: true
+              enum: [null]
+        explicit_consume:
+          description: Separately attested consume evidence. Null when unavailable or withheld from observers.
+          anyOf:
+            - $ref: '#/components/schemas/RecordedDeliveryEvidence'
+            - type: object
+              nullable: true
+              enum: [null]
 
     MessageDeliveries:
       type: object
@@ -1734,6 +1973,9 @@ components:
                   $ref: '#/components/schemas/AgentDevice'
                 text:
                   type: string
+                reply_required:
+                  type: boolean
+                  description: Immutable sender intent, present only for known boolean intent when include_reply_intent=true was requested. Omitted is unknown.
                 thread_id:
                   type: string
                   nullable: true
@@ -1842,6 +2084,9 @@ components:
             HTTP push receivers must authenticate that ack with the bound agent token. `on_2xx`
             acks on any 2xx HTTP response; `response` acks when the response body declares an ack,
             for example `{ "ack": true }`.
+        reply_intent_v1:
+          type: boolean
+          description: Explicit receiver compatibility opt-in for immutable reply_required on durable message delivery payloads. False or omitted preserves the legacy shape.
         use_proxy:
           type: boolean
           description: >
@@ -2034,6 +2279,7 @@ components:
               - agents:read
               - nodes:read
               - deliveries:read
+              - credential-intake:read
               - activity:read
               - files:read
               - reactions:read
@@ -2368,6 +2614,24 @@ components:
           type: string
           description: Agent id.
 
+    WorkspaceLeaderSelfReceipt:
+      type: object
+      required: [agent_id, agent_name, action, no_op, timestamp]
+      properties:
+        agent_id:
+          type: string
+          description: Immutable id derived only from the authenticated agent token.
+        agent_name:
+          type: string
+        action:
+          type: string
+          enum: [add, remove]
+        no_op:
+          type: boolean
+          description: True when the explicit membership already had the requested state.
+        timestamp:
+          type: string
+          format: date-time
     WorkspaceLeaders:
       type: object
       required: [leaders, patterns]
@@ -2375,8 +2639,8 @@ components:
         leaders:
           type: array
           description: >-
-            Every registered (not released) agent in the workspace whose name
-            matches at least one pattern, sorted by name, each agent once.
+            Every registered (not released) agent explicitly listed by immutable id
+            or whose name matches a pattern, sorted by name, each agent once.
             Resolved at read time, so agents registered after the last `PUT`
             are included and removed agents drop out.
           items:
@@ -2467,6 +2731,110 @@ components:
           $ref: '#/components/schemas/Error'
 
 paths:
+  /agent/sender-incarnation/challenge:
+    post:
+      summary: Create an OP runtime possession challenge
+      description: Opt-in agent-authenticated challenge. Requires a configured canonical enrollment resolver. No workspace/node credential fallback. See docs/op-sender-incarnation-v3.md for exact proof transcripts.
+      security:
+        - agentToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SenderEnrollment'
+      responses:
+        '200':
+          description: Challenge ID, nonce, expiry and exact Engine workspace/actor under data
+        '403':
+          description: Invalid possession or principal
+        '503':
+          description: Canonical enrollment authority unavailable or disabled
+  /agent/sender-incarnation/enroll:
+    post:
+      summary: Enroll, renew or retire an approved logical runtime incarnation
+      description: Requires a single-use challenge signed by the runtime key and independent Control approval. Expected-current CAS and stable enrollment request IDs prevent replacement races and replay. Renewal preserves the current epoch; replacement never revives an old key.
+      security:
+        - agentToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SenderEnrollmentProof'
+      responses:
+        '200':
+          description: Original public sender_incarnation result; exact retry does not revive retirement
+        '403':
+          description: Possession proof refused
+        '409':
+          description: Enrollment/request identity conflict
+        '503':
+          description: Authority or transactional adapter unavailable
+  /agent/sender-incarnations/{id}:
+    get:
+      summary: Read this actor's public runtime verification key
+      security:
+        - agentToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Public immutable incarnation/key and retirement state; no enrollment or grant authority
+        '403':
+          description: Another actor or unknown incarnation
+  /agent/sender-incarnation/outcome:
+    post:
+      summary: Recover an exact original qualified send outcome
+      description: Authenticated immutable actor lookup. A newer credential can recover an old outcome without performing a new send or regranting permission.
+      security:
+        - agentToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [request_key, incarnation_id, original_proof_sha256]
+              properties:
+                request_key:
+                  type: string
+                incarnation_id:
+                  type: string
+                original_proof_sha256:
+                  type: string
+                  pattern: '^[a-f0-9]{64}$'
+      responses:
+        '200':
+          description: Missing or accepted original message ID and raw public receipt under data.outcome
+        '409':
+          description: Changed epoch or original intent
+        '410':
+          description: Deleted original with retained no-reissue claim
+  /messages/{id}/sender-incarnation:
+    get:
+      summary: Observe original OP sender incarnation metadata
+      description: Observer token only; requires credential-intake:read AND dms:read with include_dms enabled and all actor/conversation/date filters. Returns unknown for legacy messages. Bound metadata contains accepted/current text digests and independent local lifecycle/as-of Control observations, never message text or a grant. Final Control verification must enforce current canonical authority and exact accepted request content.
+      security:
+        - observerToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Unknown or immutable sender binding plus bounded current observations
+        '403':
+          description: Missing purpose scope or non-observer credential
+        '404':
+          description: Message absent or outside permitted DM/filter scope
   /health:
     get:
       summary: Health check
@@ -3567,7 +3935,9 @@ paths:
         replaces its stored value whole (no deep merge). `skills` replaces
         `metadata.skills`. Platform-managed metadata keys such as
         `identity_key` are rejected; use the dedicated legacy identity claim
-        endpoint for the one supported backfill operation. A `status` write
+        endpoint to backfill a verifier. Metadata updates preserve the source,
+        session kind, and session ID of a recovered Desktop registration. An
+        update that supplies a conflicting value is rejected. A `status` write
         does not renew `last_seen`. The response `status` is derived presence,
         and workspace WebSocket plus outbound webhook subscribers receive that
         same value as `agent.status.<status>`. Persisted `active` or legacy
@@ -3625,6 +3995,8 @@ paths:
           description: >-
             Invalid update, including reserved_agent_metadata_key when
             metadata contains the platform-managed identity_key field
+        '409':
+          description: Desktop metadata conflicts with the recovered session binding (desktop_owner_conflict)
 
     delete:
       summary: Delete agent
@@ -3845,6 +4217,66 @@ paths:
           description: Recovery authority does not match the exact identity. A per-device person token is always refused with `device_token_forbidden`.
         '409':
           description: Identity changed before recovery completed
+
+  /agents/{name}/desktop-owner-recovery:
+    post:
+      summary: Restore the historical owner of a Codex Desktop registration
+      description: >-
+        The workspace administrator must verify the original owner from a
+        historical binding independent of the current agent token. Relaycast
+        checks the exact agent, workspace, machine address, session and owner
+        before changing ownership metadata and recording an audit entry.
+      tags: [Agents]
+      security:
+        - workspaceKey: []
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expected_agent_id, expected_address, expected_session_id, expected_workspace_id, cloud_user_id, cloud_workspace_id]
+              properties:
+                expected_agent_id:
+                  type: string
+                expected_address:
+                  type: string
+                expected_session_id:
+                  type: string
+                expected_workspace_id:
+                  type: string
+                cloud_user_id:
+                  type: string
+                cloud_workspace_id:
+                  type: string
+      responses:
+        '200':
+          description: Owner restored or already present
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  data:
+                    type: object
+                    required: [agent_id, recovered]
+                    properties:
+                      agent_id:
+                        type: string
+                      recovered:
+                        type: boolean
+                      audit_id:
+                        type: string
+        '409':
+          description: Registration, workspace, or ownership conflict
 
   /agents/{name}/takeover:
     post:
@@ -4706,6 +5138,9 @@ paths:
                   description: User metadata stored with the message. Internal `__relaycast_*` keys are stripped and cannot override sender identity.
                 content_type:
                   type: string
+                reply_required:
+                  type: boolean
+                  description: Explicit authenticated agent sender intent. Omission is unknown; false remains false. Immutable and bound to the Idempotency-Key. Node-token attribution, group DM and A2A do not authorize explicit intent.
                 mode:
                   type: string
                   enum: [wait, steer]
@@ -4930,6 +5365,21 @@ paths:
       security:
         - agentToken: []
       parameters:
+        - name: Relay-Sender-Incarnation
+          in: header
+          description: Optional qualified runtime epoch. Presence requires complete v3 proof, Idempotency-Key and no query parameters; never an authenticator alone.
+          schema:
+            type: string
+        - name: Relay-Sender-Proof
+          in: header
+          description: Unpadded base64url v3 JSON original-intent proof with Ed25519 signature; see protocol for exact transcript.
+          schema:
+            type: string
+        - name: Relay-Sender-Translation
+          in: header
+          description: Purpose-scoped Gate HMAC assertion of original intent and final accepted bytes/target. Caller assertions cannot substitute for authenticated Gate translation.
+          schema:
+            type: string
         - name: id
           in: path
           required: true
@@ -5137,6 +5587,21 @@ paths:
       security:
         - agentToken: []
       parameters:
+        - name: Relay-Sender-Incarnation
+          in: header
+          description: Optional qualified runtime epoch. Presence requires complete v3 proof, Idempotency-Key and no query parameters; never an authenticator alone.
+          schema:
+            type: string
+        - name: Relay-Sender-Proof
+          in: header
+          description: Unpadded base64url v3 JSON original-intent proof with Ed25519 signature; see protocol for exact transcript.
+          schema:
+            type: string
+        - name: Relay-Sender-Translation
+          in: header
+          description: Purpose-scoped Gate HMAC assertion of original intent and final accepted bytes/target. Caller assertions cannot substitute for authenticated Gate translation.
+          schema:
+            type: string
         - name: Idempotency-Key
           in: header
           schema:
@@ -5144,7 +5609,7 @@ paths:
         - name: wait_ms
           in: query
           required: false
-          description: Query form of the body's `wait_ms`; the body wins when both are given.
+          description: Unqualified sends only. Query form of the body's `wait_ms`; the body wins when both are given. Qualified signed sends reject all query strings.
           schema:
             type: integer
             minimum: 0
@@ -5178,6 +5643,9 @@ paths:
                   description: >-
                     Public structured message metadata. For Ratify over A2A,
                     place the versioned envelope at `com.agentrelay.ratify`.
+                reply_required:
+                  type: boolean
+                  description: Explicit authenticated agent sender intent. Omission is unknown; false remains false. Immutable and bound to the Idempotency-Key. Node-token attribution, group DM and A2A do not authorize explicit intent.
                 mode:
                   type: string
                   enum: [wait, steer]
@@ -5206,8 +5674,13 @@ paths:
                     the row's `state`; when the budget ends first it answers
                     with the row as it stands (`state: queued`, even after a
                     socket write — raw `status: delivered`, `accepted_at:
-                    null`) while delivery continues. Not part of the idempotency fingerprint; a
-                    replay never parks. Hosts without a delivery waiter (the
+                    null`) while delivery continues. For unqualified sends, wait_ms is not
+                    part of the idempotency fingerprint. Qualified sender proofs freeze
+                    every raw body byte, including wait_ms; changing it on a retry
+                    conflicts (409). Qualified sends do not park or overlay live
+                    state: their initial response, retry and outcome lookup return
+                    the same admission-time receipt. Qualified sends also forbid query strings.
+                    A replay never parks. Hosts without a delivery waiter (the
                     workspace actor) answer at once.
                 owner_approval:
                   description: Optional delegate owner approval claim; `null` is the same as omitting it.
@@ -5690,12 +6163,120 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
 
+  /workspace/leaders/self:
+    post:
+      summary: Add caller workspace leader membership
+      description: >-
+        Immediately add only the authenticated agent's explicit immutable id,
+        without approval. Atomic with a durable audit event, including no-ops.
+        Never changes other ids or administrator patterns. A name pattern may
+        still confer leadership after self membership is removed. Agent hosts
+        refresh cached leaders separately. Accepts no body or an empty object;
+        any body fields or query parameters are rejected and bodies are limited to 128 bytes.
+        Workspace keys and node tokens are refused.
+      tags: [Workspaces]
+      security:
+        - agentToken: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              maxProperties: 0
+      responses:
+        '200':
+          description: Audited membership state, including a no-op success
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WorkspaceLeaderSelfReceipt'
+        '400':
+          description: Body was not empty or contained fields
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Body exceeds 128 bytes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid agent token (workspace keys and node tokens refused)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/Throttled'
+    delete:
+      summary: Remove caller workspace leader membership
+      description: >-
+        Immediately remove only the authenticated agent's explicit immutable id,
+        without approval. Atomic with a durable audit event, including no-ops.
+        Never changes other ids or administrator patterns. A name pattern may
+        still confer leadership after self membership is removed. Agent hosts
+        refresh cached leaders separately. Accepts no body or an empty object;
+        any body fields or query parameters are rejected and bodies are limited to 128 bytes.
+        Workspace keys and node tokens are refused.
+      tags: [Workspaces]
+      security:
+        - agentToken: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              maxProperties: 0
+      responses:
+        '200':
+          description: Audited membership state, including a no-op success
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WorkspaceLeaderSelfReceipt'
+        '400':
+          description: Body was not empty or contained fields
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Body exceeds 128 bytes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid agent token (workspace keys and node tokens refused)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/Throttled'
+
   /workspace/leaders:
     get:
       summary: Get workspace leaders
       description: >-
-        Resolve the workspace's admin-set leader patterns against the
-        registered agents. GET accepts a workspace key, agent token or node
+        Resolve the union of explicit immutable self memberships and the
+        workspace's admin-set leader patterns against registered agents. GET accepts a workspace key, agent token or node
         token; PUT requires the workspace key.
       tags:
         - Workspaces
@@ -5735,7 +6316,8 @@ paths:
     put:
       summary: Set workspace leaders
       description: >-
-        Replace the workspace's leader patterns. PUT requires the workspace
+        Replace only the workspace's administrator leader patterns, preserving
+        explicit immutable self memberships. PUT requires the workspace
         key (agent tokens get 401; node tokens get 401 `node_token_forbidden`).
         Returns the same shape as `GET`, resolved against the current roster.
       tags:
@@ -5976,7 +6558,13 @@ paths:
   /messages/{id}/read:
     post:
       summary: Mark message as read
-      description: Mark a message as read for the authenticated agent
+      description: >-
+        Mark a message as read for the authenticated agent. Reading consumes the
+        agent's own `queued` or `delivered` delivery of the message (`acked`): the
+        sender receives `delivery.acked` and a send waiting on it (`wait_ms`) is
+        answered, as with `POST /v1/deliveries/{id}/ack`. Unlike an ack, a read
+        does not stamp `accepted_at`: it stays null if the receiving software
+        never accepted the row. A repeated read reports nothing.
       tags:
         - Read Receipts
       security:
@@ -6038,7 +6626,13 @@ paths:
         once the receiving software accepted the row — the only value that
         means the client has it; `false` for the host's socket write),
         `delivery.acked` (the recipient consumed it) and `delivery.replied`
-        (the recipient explicitly answered it; `reply_message_id`) as they happen;
+        (the recipient explicitly answered it; `reply_message_id`) as they happen,
+        each naming the message's `channel_id` / `channel` or DM
+        `conversation_id` so observer channel and DM filters apply (a receipt
+        without that context reaches only observers admitted to every channel
+        and DM); observer `agent_ids` and `created_after` filters match the
+        message's author and creation time, as here, not the recipient named
+        in the receipt;
         `delivery.failed` already reports rejected, expired and unreachable
         rows. A send's `message.id` and `delivery.id` are the lookup keys here;
         the send's `Idempotency-Key` is the dedupe handle for retries.
@@ -6096,6 +6690,145 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
 
+  /deliveries/capabilities:
+    get:
+      summary: Discover durable delivery evidence capabilities
+      tags: [Deliveries]
+      security:
+        - agentToken: []
+      responses:
+        '200':
+          description: Supported capabilities for the serving adapter; an empty list selects legacy semantics.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                  data:
+                    type: object
+                    required: [capabilities]
+                    properties:
+                      capabilities:
+                        type: array
+                        items:
+                          type: string
+                          enum: [delivery.settle_without_read.v1]
+
+  /deliveries/{id}/settle:
+    post:
+      summary: Settle one delivery without read or cursor advancement
+      tags: [Deliveries]
+      security:
+        - agentToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeliverySettlementRequest'
+      responses:
+        '200':
+          description: Canonical evidence, including on identical retry.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/RecordedDeliveryEvidence'
+        '400':
+          description: Invalid evidence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Delivery missing or outside the authenticated recipient and message binding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Conflicting evidence, terminal delivery, or settlement required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: Adapter does not support this capability
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /deliveries/{id}/consume:
+    post:
+      summary: Record explicit consumption for an already settled delivery
+      tags: [Deliveries]
+      security:
+        - agentToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeliveryConsumeRequest'
+      responses:
+        '200':
+          description: Canonical evidence, including on identical retry.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/RecordedDeliveryEvidence'
+        '400':
+          description: Invalid evidence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Delivery missing or outside the authenticated recipient and message binding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Conflicting evidence, terminal delivery, or settlement required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: Adapter does not support this capability
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /deliveries:
     get:
       summary: List durable deliveries
@@ -6112,10 +6845,20 @@ paths:
       security:
         - agentToken: []
       parameters:
+        - name: include_reply_intent
+          in: query
+          required: false
+          description: Opt in to immutable sender intent in message.reply_required. Only literal true/false are accepted; false and omission preserve the legacy shape.
+          schema:
+            type: boolean
         - name: status
           in: query
           required: false
-          description: Filter by a single delivery status.
+          description: >-
+            Filter the recipient queue by stored legacy-compatible status.
+            `delivered` selects outstanding rows that have been handed off.
+            V1-settled rows are excluded from all queue filters. Their evidence
+            is available in the sender's message delivery snapshot.
           schema:
             type: string
             enum: [queued, delivered, acked, failed, dead_lettered]
@@ -6240,7 +6983,8 @@ paths:
         `consumed`; `accepted_at` is stamped if the receiver never sent
         `delivery.accepted`). The first ack emits `delivery.delivered` to the
         acking agent and `delivery.acked` (`delivery_id`, `message_id`,
-        recipient `agent_id` / `agent_name`, `status`, `at`) to the message
+        recipient `agent_id` / `agent_name`, the message's `channel_id` /
+        `channel` or DM `conversation_id`, `status`, `at`) to the message
         sender, and answers a send parked on the row; repeats emit nothing.
       tags:
         - Deliveries

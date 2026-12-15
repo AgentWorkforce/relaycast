@@ -485,6 +485,43 @@ describe('workspace actor realtime', () => {
     expect(actor.sockets.violations).toEqual([]);
   });
 
+  it('projects negotiated reply intent, resets it on rehydration and recovers it by explicit poll', async () => {
+    const actor = new FakeWorkspaceActor(WORKSPACE_ID);
+    const { key, alice } = await workspaceWithAgents(actor);
+    const enrolled = await call<{ token: string }>(actor, 'POST', '/v1/nodes', { node_id: 'intent-broker', name: 'intent-broker', capabilities: ['spawn:claude'] }, key);
+    expect(enrolled.status).toBe(201);
+    const granted = await actor.handle(upgradeRequest('/v1/node/ws', enrolled.json.data.token));
+    const principal = SocketGrantSchema.parse(JSON.parse(granted.body)).data.metadata;
+    const socket = await actor.connect(principal);
+    const register = {
+      v: 1, id: 'intent-register', type: 'node.register', node_id: 'intent-broker', name: 'intent-broker',
+      capabilities: [{ name: 'spawn:claude', kind: 'capacity' }, { name: 'relay:reply-intent-v1', kind: 'capacity' }],
+      max_agents: 4, tags: [], version: 'actor-test/1', resume_cursor: null,
+    };
+    await actor.message(socket, register);
+    await actor.message(socket, { v: 1, type: 'agent.register', name: 'recipient', resumable: true });
+    const reply = socket.ofType('reply').at(-1) as { data: { token: string } };
+    expect(reply.data.token).toBeTypeOf('string');
+    expect((await call(actor, 'POST', '/v1/dm', { to: 'recipient', text: 'before sleep', reply_required: false }, alice)).status).toBe(201);
+    const first = socket.ofType('deliver').filter(frame => (frame.payload as { type: string }).type === 'dm.received');
+    expect(first).toHaveLength(1);
+    expect((first[0].payload as { data: object }).data).toHaveProperty('reply_required', false);
+    const woken = actor.restart();
+    expect((await call(woken, 'POST', '/v1/dm', { to: 'recipient', text: 'after sleep', reply_required: true }, alice)).status).toBe(201);
+    const after = socket.ofType('deliver').filter(frame => (frame.payload as { type: string }).type === 'dm.received');
+    expect(after).toHaveLength(2);
+    expect((after[1].payload as { data: object }).data).not.toHaveProperty('reply_required');
+    const polled = await call<Array<{ message: object }>>(woken, 'GET', '/v1/deliveries?include_reply_intent=true', undefined, reply.data.token);
+    expect(polled.status).toBe(200);
+    expect(polled.json.data.map(row => row.message)).toEqual([
+      expect.objectContaining({ reply_required: false }), expect.objectContaining({ reply_required: true }),
+    ]);
+    await woken.message(socket, register);
+    const replay = socket.ofType('deliver').filter(frame => (frame.payload as { type: string }).type === 'dm.received');
+    expect(replay.slice(-2).map(frame => (frame.payload as { data: { reply_required: boolean } }).data.reply_required)).toEqual([false, true]);
+    expect(actor.sockets.violations).toEqual([]);
+  });
+
   it('restores surviving sockets before tearing down vanished ones, so a live provider keeps its node online', async () => {
     const actor = new FakeWorkspaceActor(WORKSPACE_ID);
     const { key } = await workspaceWithAgents(actor);

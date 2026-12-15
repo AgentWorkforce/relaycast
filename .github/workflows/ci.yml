@@ -149,3 +149,14 @@ jobs:
         run: cargo test --manifest-path packages/sdk-rust/Cargo.toml
       - name: Clippy
         run: cargo clippy --manifest-path packages/sdk-rust/Cargo.toml -- -D warnings
+
+  swift-sdk:
+    name: Swift SDK
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test
+        run: swift test --jobs 2

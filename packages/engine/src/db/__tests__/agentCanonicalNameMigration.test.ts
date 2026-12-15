@@ -38,7 +38,10 @@ describe('0089_agent_canonical_name migration', () => {
       expect(runMigrations(handle).applied).toEqual([
         '0089_agent_canonical_name.sql',
         '0090_messages_channel_length_id_index.sql',
-        '0091_agent_device_tokens.sql',
+        '0091_delivery_settlement.sql',
+        '0092_message_reply_intent.sql',
+        '0093_op_sender_incarnation.sql',
+        '0094_agent_device_tokens.sql',
       ]);
 
       const rows = handle.sqlite

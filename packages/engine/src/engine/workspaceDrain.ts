@@ -98,6 +98,10 @@ const DRAIN_STEPS: readonly DrainStep[] = [
     ].join(' AND '),
   },
   { table: 'nodes', chunk: 200 },
+  // Append sender cleanup after the existing tenant cleanup order.
+  { table: 'sender_challenges', chunk: 500 },
+  { table: 'sender_enrollment_operations', chunk: 500 },
+  { table: 'sender_incarnations', chunk: 500 },
 ];
 
 /** Tables the drain pages through, children included (for coverage checks). */
