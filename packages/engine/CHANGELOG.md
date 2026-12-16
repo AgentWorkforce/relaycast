@@ -7,11 +7,19 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased - Patch]
+## [Unreleased - Minor]
+
+### Added
+
+- DM history (`GET /v1/dm/{conversation_id}/messages`) returns `thread_id`, `reply_count` and `last_reply_at` per message.
+- Thread reads (`GET /v1/messages/{id}/replies`) return `conversation_id` on DM-backed parents and replies, and `last_reply_at` on the parent.
+- Deliveries return `reply_to_message_id`, plus `conversation_id` for DM messages. The workspace `thread.reply` event message carries `reply_to_message_id`, the immediate parent; `parent_id` remains the canonical root.
 
 ### Fixed
 
 - Replayed DM thread replies include the same `conversation_id` as live replies so clients can route them to DM subscribers.
+- DM thread replies page in numeric snowflake order, so DM threads spanning the 2025-10 change from 17- to 18-digit ids no longer misorder or skip replies at cursors. Channel thread reads are unchanged. No schema change: the existing `idx_messages_thread` still seeks the thread.
+- Thread reads and reply stats only count replies in the parent's workspace and channel.
 
 ## [13.0.0] - 2026-12-07
 

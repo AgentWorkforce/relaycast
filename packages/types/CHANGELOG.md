@@ -12,6 +12,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - Thread replies can carry an optional `conversation_id` when the thread belongs to a DM.
+- `MessageWithMetaSchema` accepts optional `conversation_id` and `last_reply_at`; `DmMessageSchema` accepts `thread_id`, `reply_count` and `last_reply_at`; `DeliveryMessageSchema` accepts `reply_to_message_id` and `conversation_id`.
 
 ## [13.0.0] - 2026-12-07
 
