@@ -903,6 +903,7 @@ describe('person queue disposition contract (synthetic)', () => {
     expect(q.getPage(ctx, null).some((m) => m.delivery_handles)).toBe(false);
     expect((await q.dispose(ctx, body([pending]))).status).toBe(503);
     expect((await q.dispose(ctx, body([committed]))).status).toBe(503);
+    expect((await q.dispose(ctx, body([committed], ROOT1))).status).toBe(503);
     expect(q.snapshot()).toEqual(before);
     expect(q.senderStatus('d-ord')).toBe('delivered');
     q.setDispositionWrites('enabled');
