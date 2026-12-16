@@ -3642,6 +3642,13 @@ paths:
         Broker heartbeats do not renew hosted agents' presence. External node
         adapters must pass the HTTP PresenceTracker to node control to enable
         these acknowledgements.
+        When called with a per-device person token (`POST /agents/{name}/device-tokens`),
+        the issued node token is bound to that exact device credential: revoking,
+        re-minting, or expiring that device token (or recovering, taking over,
+        revoking, or deleting the person agent) immediately invalidates the
+        bound node token and closes sockets opened with it. A bound node token
+        cannot recover credentials or register new agents. Node tokens minted
+        with the shared agent token remain unbound.
       tags:
         - Agents
         - Nodes
@@ -5275,9 +5282,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '403':
           description: >-
-            `owner_approval_not_allowed`: a node token attached
-            `owner_approval` for a `from` agent that is not hosted on that
-            node.
+            `from_not_allowed`: a direct node attempted to post as an agent
+            other than its own agent (implicit direct nodes may post only as
+            the agent named by their node ID; explicit direct nodes may post
+            only as the agent located on them). `owner_approval_not_allowed`: a
+            node token attached `owner_approval` for a `from` agent that is not
+            hosted on that node.
           content:
             application/json:
               schema:

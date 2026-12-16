@@ -8,7 +8,7 @@ import type {
   WsResyncedEvent,
   WsRegistrationRejectedEvent,
 } from './types.js';
-import { NODE_CAPABILITY_DELIVERY_ACK_BY_ID, ServerEventSchema } from '@relaycast/types';
+import { AgentDeviceSchema, NODE_CAPABILITY_DELIVERY_ACK_BY_ID, ServerEventSchema } from '@relaycast/types';
 import {
   SDK_ORIGIN,
   applyAgentRelayIdentityQuery,
@@ -137,6 +137,11 @@ function readInternalWsOrigin(options: WsClientOptions): InternalOrigin | undefi
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function agentDeviceField(value: unknown): { agent_device?: ReturnType<typeof AgentDeviceSchema.parse> } {
+  const parsed = AgentDeviceSchema.safeParse(value);
+  return parsed.success ? { agent_device: parsed.data } : {};
 }
 
 export function withInternalWsOrigin<T extends WsClientOptions>(
@@ -1110,6 +1115,8 @@ export class WsClient {
             id: data.id,
             agent_id: data.agent_id,
             agent_name: data.from_name,
+            ...(typeof data.agent_address === 'string' ? { agent_address: data.agent_address } : {}),
+            ...agentDeviceField(data.agent_device),
             text: data.text,
             ...(data.blocks !== undefined ? { blocks: data.blocks } : {}),
             attachments: Array.isArray(data.attachments) ? data.attachments : [],
@@ -1130,6 +1137,8 @@ export class WsClient {
             id: data.id,
             agent_id: data.agent_id,
             agent_name: data.from_name,
+            ...(typeof data.agent_address === 'string' ? { agent_address: data.agent_address } : {}),
+            ...agentDeviceField(data.agent_device),
             // The immediate parent; `parent_id` is the canonical thread root.
             ...(typeof data.reply_to_message_id === 'string' ? { reply_to_message_id: data.reply_to_message_id } : {}),
             text: data.text,
@@ -1144,6 +1153,8 @@ export class WsClient {
             id: data.id,
             agent_id: data.agent_id,
             agent_name: data.from_name,
+            ...(typeof data.agent_address === 'string' ? { agent_address: data.agent_address } : {}),
+            ...agentDeviceField(data.agent_device),
             text: data.text,
             ...(data.blocks !== undefined ? { blocks: data.blocks } : {}),
           },
@@ -1173,6 +1184,10 @@ export class WsClient {
             id: message.id ?? data.id,
             agent_id: message.agent_id ?? data.from_agent_id ?? data.agent_id,
             agent_name: message.agent_name ?? data.from_name,
+            ...(typeof (message.agent_address ?? data.agent_address) === 'string'
+              ? { agent_address: message.agent_address ?? data.agent_address }
+              : {}),
+            ...agentDeviceField(message.agent_device ?? data.agent_device),
             text: message.text ?? data.text,
             ...((message.blocks !== undefined || data.blocks !== undefined)
               ? { blocks: message.blocks !== undefined ? message.blocks : data.blocks }

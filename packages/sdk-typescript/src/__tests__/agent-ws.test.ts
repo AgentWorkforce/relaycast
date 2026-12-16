@@ -2495,4 +2495,88 @@ describe('AgentClient WebSocket integration', () => {
     expect(mockFetch.mock.calls[1]![0]).toBe('http://localhost:8080/v1/agents/heartbeat');
     expect(mockFetch.mock.calls[2]![0]).toBe('http://localhost:8080/v1/agents/disconnect');
   });
+
+  it('preserves valid agent_device stamps across direct-node message, thread, DM and group-DM deliveries', async () => {
+    const agent = createAgent();
+    const channelEvents: unknown[] = [];
+    const threadEvents: unknown[] = [];
+    const dmEvents: unknown[] = [];
+    const groupDmEvents: unknown[] = [];
+    agent.on.messageCreated((event) => { channelEvents.push(event); });
+    agent.on.threadReply((event) => { threadEvents.push(event); });
+    agent.on.dmReceived((event) => { dmEvents.push(event); });
+    agent.on.groupDmReceived((event) => { groupDmEvents.push(event); });
+    agent.connect();
+    const ws = await nextSocket();
+    await openRegistered(ws);
+
+    const device = { id: 'ada-laptop', name: "Ada's Laptop", kind: 'desktop' as const };
+    ws.simulateMessage({
+      v: 1,
+      type: 'deliver',
+      delivery_id: 'del_ch',
+      agent: 'bob',
+      agent_id: 'agent_bob',
+      seq: 1,
+      payload: {
+        type: 'message.created',
+        data: { id: 'm_1', channel_name: 'general', agent_id: 'agent_ada', from_name: 'ada', agent_address: 'ada@ada-laptop', agent_device: device, text: 'hi' },
+      },
+    });
+    ws.simulateMessage({
+      v: 1,
+      type: 'deliver',
+      delivery_id: 'del_th',
+      agent: 'bob',
+      agent_id: 'agent_bob',
+      seq: 2,
+      payload: {
+        type: 'thread.reply',
+        data: { id: 'm_2', thread_id: 'm_1', channel_name: 'general', agent_id: 'agent_ada', from_name: 'ada', agent_address: 'ada@ada-laptop', agent_device: device, text: 'reply' },
+      },
+    });
+    ws.simulateMessage({
+      v: 1,
+      type: 'deliver',
+      delivery_id: 'del_dm',
+      agent: 'bob',
+      agent_id: 'agent_bob',
+      seq: 3,
+      payload: {
+        type: 'dm.received',
+        data: { conversation_id: 'dm_1', id: 'm_3', agent_id: 'agent_ada', from_name: 'ada', agent_address: 'ada@ada-laptop', agent_device: device, text: 'dm' },
+      },
+    });
+    ws.simulateMessage({
+      v: 1,
+      type: 'deliver',
+      delivery_id: 'del_gdm',
+      agent: 'bob',
+      agent_id: 'agent_bob',
+      seq: 4,
+      payload: {
+        type: 'group_dm.received',
+        data: { conversation_id: 'gdm_1', message: { id: 'm_4', agent_id: 'agent_ada', agent_name: 'ada', agent_address: 'ada@ada-laptop', agent_device: device, text: 'group' } },
+      },
+    });
+    ws.simulateMessage({
+      v: 1,
+      type: 'deliver',
+      delivery_id: 'del_bad',
+      agent: 'bob',
+      agent_id: 'agent_bob',
+      seq: 5,
+      payload: {
+        type: 'dm.received',
+        data: { conversation_id: 'dm_1', id: 'm_5', agent_id: 'agent_ada', from_name: 'ada', agent_device: { id: 'x', kind: 'bogus' }, text: 'bad' },
+      },
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(channelEvents[0]).toMatchObject({ message: { agentAddress: 'ada@ada-laptop', agentDevice: device } });
+    expect(threadEvents[0]).toMatchObject({ message: { agentAddress: 'ada@ada-laptop', agentDevice: device } });
+    expect(dmEvents[0]).toMatchObject({ message: { agentAddress: 'ada@ada-laptop', agentDevice: device } });
+    expect(groupDmEvents[0]).toMatchObject({ message: { agentAddress: 'ada@ada-laptop', agentDevice: device } });
+    expect((dmEvents[1] as { message: Record<string, unknown> }).message).not.toHaveProperty('agentDevice');
+  });
 });
