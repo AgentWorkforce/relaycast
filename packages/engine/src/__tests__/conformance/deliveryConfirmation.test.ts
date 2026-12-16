@@ -1032,6 +1032,7 @@ describe('delivery confirmation', () => {
     expect(sent.data.delivery).toEqual({
       id: frame.delivery_id, status: 'delivered', state: 'delivered', accepted_at: expect.any(String),
       replied_at: null, reply_message_id: null, error: null, expires_at: expect.any(String),
+      read_at: null, explicit_consume: null,
     });
     expect(elapsed).toBeLessThan(1000);
     await stack.settle();
@@ -1152,15 +1153,13 @@ describe('delivery confirmation', () => {
       read_at: consumedAt, explicit_consume: { kind: 'explicit_consume', evidence_id: 'consumed', recorded_at: consumedAt },
     });
     const carol = data.deliveries.find((row) => row.id !== frame.delivery_id);
-    expect(carol).toMatchObject({ state: 'delivered' });
-    expect(carol).not.toHaveProperty('read_at');
-    expect(carol).not.toHaveProperty('explicit_consume');
+    expect(carol).toMatchObject({ state: 'delivered', read_at: null, explicit_consume: null });
     await stack.settle();
     // The evidence went to the sender's response alone, not into any frame.
     expect(JSON.stringify(node.sock.received)).not.toContain('explicit_consume');
   });
 
-  it('carries an explicit consume on a waited DM send only, never on a legacy ack, an unwaited send or a replay', async () => {
+  it('reports explicit consume on a waited DM send, null after a legacy ack or read, and omits it on an unwaited send or a replay', async () => {
     const ws = await createWorkspace(stack.app, 'consume-dm-wait');
     const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
     const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
@@ -1195,13 +1194,17 @@ describe('delivery confirmation', () => {
 
     const replay = await send('waited', 1000);
     expect(replay.headers.get('Idempotency-Replayed')).toBe('true');
-    const acking = send('acked', 1000);
-    const frames = await untilDelivered(bobSock, 'dm.received', 2);
-    expect((await stack.app.request(`/v1/deliveries/${String(frames[1]!.delivery_id)}/ack`,
-      authed(bob.token, { method: 'POST' }))).status).toBe(200);
-    const acked = await delivery(await acking);
-    expect(acked).toMatchObject({ state: 'consumed' });
-    for (const row of [await delivery(replay), acked, await delivery(await send('unwaited'))]) {
+    // Read but without evidence: both null, even though the sender's snapshot shows the legacy read time.
+    for (const [index, legacy] of (['ack', 'read'] as const).entries()) {
+      const settling = send(legacy, 1000);
+      const next = (await untilDelivered(bobSock, 'dm.received', index + 2))[index + 1]!;
+      const path = legacy === 'ack' ? `deliveries/${String(next.delivery_id)}/ack` : `messages/${String(next.msg_id)}/read`;
+      expect((await stack.app.request(`/v1/${path}`, authed(bob.token, { method: 'POST' }))).status).toBe(200);
+      expect(await delivery(await settling)).toMatchObject({ state: 'consumed', read_at: null, explicit_consume: null });
+      expect((await receipts(alice.token, String(next.msg_id)))[0]).toMatchObject({ read_at: expect.any(String), explicit_consume: null });
+    }
+    // Not read at all: both omitted.
+    for (const row of [await delivery(replay), await delivery(await send('unwaited'))]) {
       expect(row).not.toHaveProperty('read_at');
       expect(row).not.toHaveProperty('explicit_consume');
     }
@@ -1227,14 +1230,17 @@ describe('delivery confirmation', () => {
     const first = await send();
     expect(first.status).toBe(201);
     expect(Date.now() - started).toBeGreaterThanOrEqual(990);
-    const firstBody = await first.json();
+    const firstBody = await first.json() as { data: { delivery: SentDelivery & Record<string, unknown> } };
+    // The wait read the row, so it reports the absent consume; the stored receipt did not and omits both.
+    const { read_at: readAt, explicit_consume: explicitConsume, ...storedDelivery } = firstBody.data.delivery;
+    expect([readAt, explicitConsume]).toEqual([null, null]);
     await stack.settle();
 
     // A replay repeats the stored receipt and never parks, whatever wait_ms says.
     started = Date.now();
     const replay = await send();
     expect(replay.headers.get('Idempotency-Replayed')).toBe('true');
-    expect(await replay.json()).toEqual(firstBody);
+    expect(await replay.json()).toEqual({ ...firstBody, data: { ...firstBody.data, delivery: storedDelivery } });
     expect(Date.now() - started).toBeLessThan(500);
 
     // Without a DeliveryWaiters provider (the workspace actor, Cloudflare), a
@@ -1243,7 +1249,10 @@ describe('delivery confirmation', () => {
     started = Date.now();
     const immediate = await bare.request('/v1/dm', authed(alice.token, { method: 'POST', body: JSON.stringify({ to: 'bob', text: 'no waiter', wait_ms: 2000 }) }));
     expect(immediate.status).toBe(201);
-    expect(((await immediate.json()) as { data: { delivery: SentDelivery } }).data.delivery).toMatchObject({ state: 'queued' });
+    const unread = ((await immediate.json()) as { data: { delivery: SentDelivery } }).data.delivery;
+    expect(unread).toMatchObject({ state: 'queued' });
+    expect(unread).not.toHaveProperty('read_at');
+    expect(unread).not.toHaveProperty('explicit_consume');
     expect(Date.now() - started).toBeLessThan(500);
     await stack.settle();
   });

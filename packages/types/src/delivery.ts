@@ -174,13 +174,14 @@ export const SentDeliverySchema = z.object({
   /** Failure reason once `state` is `failed`. */
   error: z.string().nullable(),
   expires_at: z.string().nullable(),
-  /** `explicit_consume.recorded_at`; present only with `explicit_consume`. */
-  read_at: z.string().optional(),
+  /** `explicit_consume.recorded_at`, else `null` (a legacy ack or read does not set it here); present only with `explicit_consume`. */
+  read_at: z.string().nullable().optional(),
   /**
-   * Present only when the send waited (`wait_ms`) and an explicit consume was recorded by the time it
-   * answered. Absence is not evidence either way; read `GET /v1/messages/:id/deliveries`.
+   * Set when the send waited (`wait_ms`) and read this row before answering: the recorded explicit consume,
+   * or `null` when none was recorded yet. Omitted when the row was not read (no wait, a replay, a host that
+   * cannot park). `GET /v1/messages/:id/deliveries` has the later state.
    */
-  explicit_consume: RecordedDeliveryEvidenceSchema.optional(),
+  explicit_consume: RecordedDeliveryEvidenceSchema.nullable().optional(),
 });
 export type SentDelivery = z.infer<typeof SentDeliverySchema>;
 

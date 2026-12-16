@@ -287,11 +287,12 @@ short enough to sit inside a tool call.
   `POST /v1/messages/:id/read`), `http_push` 2xx, the
   REST fail route, and the host-side socket write (which re-reads and keeps
   waiting, since it is not an acceptance).
-- A row whose explicit consume is recorded when the send answers also carries
-  `explicit_consume` and `read_at` (its `recorded_at`). Both are omitted
-  otherwise, including for legacy acks and reads, sends that do not wait and
-  replays. They do not extend the wait: acceptance still ends it, so absence is
-  not evidence. Read `GET /v1/messages/:id/deliveries` for the later state.
+- Every row the wait read also carries `explicit_consume` and `read_at` (its
+  `recorded_at`). Both are `null` when no explicit consume was recorded when the
+  send answered, including after a legacy ack or read. Both are omitted when the
+  row was not read: a send that does not wait, a replay, or a host that cannot
+  park. They do not extend the wait: acceptance still ends it, so a consume can
+  follow a `null`. Read `GET /v1/messages/:id/deliveries` for the later state.
 - Idempotent replays never park and repeat the stored receipt (`queued`).
 - Hosts without a `DeliveryWaiters` that can park (the workspace actor; a
   Cloudflare host until its waiter implements `waitForDeliveryState`) answer

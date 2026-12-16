@@ -11,7 +11,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- `POST /v1/dm` and `POST /v1/channels/:name/messages` with `wait_ms` include optional `read_at` and `explicit_consume` on a delivery whose explicit consume was recorded by the time the send answers. They are omitted otherwise, and the wait ends on the same conditions as before.
+- `POST /v1/dm` and `POST /v1/channels/:name/messages` with `wait_ms` include `read_at` and `explicit_consume` on each delivery the wait read: the explicit consume recorded by the time the send answers, or `null` for both when there is none, including after a legacy ack or read. Sends that do not wait and replays omit them, and the wait ends on the same conditions as before.
 
 ### Fixed
 

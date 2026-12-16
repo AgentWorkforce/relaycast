@@ -1436,15 +1436,21 @@ components:
             read_at:
               type: string
               format: date-time
+              nullable: true
               description: >-
-                `explicit_consume.recorded_at`. Present only with `explicit_consume`.
+                `explicit_consume.recorded_at`, else `null`; a legacy ack or read does not
+                set it here. Present only with `explicit_consume`.
             explicit_consume:
               description: >-
-                Present only when the send waited (`wait_ms`) and an explicit consume was
-                recorded by the time it answered. Absence is not evidence either way;
-                read `GET /messages/{id}/deliveries`.
-              allOf:
+                Set when the send waited (`wait_ms`) and read this row before answering:
+                the recorded explicit consume, or `null` when none was recorded yet.
+                Omitted when the row was not read (no wait, a replay, a host that cannot
+                park). `GET /messages/{id}/deliveries` has the later state.
+              anyOf:
                 - $ref: '#/components/schemas/RecordedDeliveryEvidence'
+                - type: object
+                  nullable: true
+                  enum: [null]
 
     DeliveryState:
       type: string
@@ -1506,15 +1512,21 @@ components:
         read_at:
           type: string
           format: date-time
+          nullable: true
           description: >-
-            `explicit_consume.recorded_at`. Present only with `explicit_consume`.
+            `explicit_consume.recorded_at`, else `null`; a legacy ack or read does not
+            set it here. Present only with `explicit_consume`.
         explicit_consume:
           description: >-
-            Present only when the send waited (`wait_ms`) and an explicit consume was
-            recorded by the time it answered. Absence is not evidence either way;
-            read `GET /messages/{id}/deliveries`.
-          allOf:
+            Set when the send waited (`wait_ms`) and read this row before answering:
+            the recorded explicit consume, or `null` when none was recorded yet.
+            Omitted when the row was not read (no wait, a replay, a host that cannot
+            park). `GET /messages/{id}/deliveries` has the later state.
+          anyOf:
             - $ref: '#/components/schemas/RecordedDeliveryEvidence'
+            - type: object
+              nullable: true
+              enum: [null]
 
     DeliveryEvidenceInput:
       type: object

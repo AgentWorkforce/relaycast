@@ -18,6 +18,7 @@ export function sentDeliveryReceipt(
     repliedAt?: Date | string | null;
     replyMessageId?: string | null;
     error?: string | null;
+    /** `null` when the row was read and has none; leave unset when it was not read. */
     consumeEvidence?: RecordedDeliveryEvidence | null;
   },
 ): SentDelivery {
@@ -31,9 +32,9 @@ export function sentDeliveryReceipt(
     reply_message_id: record.replyMessageId ?? null,
     error: record.error ?? null,
     expires_at: isoOrNull(record.expiresAt),
-    ...(record.consumeEvidence
-      ? { read_at: record.consumeEvidence.recorded_at, explicit_consume: record.consumeEvidence }
-      : {}),
+    ...(record.consumeEvidence === undefined
+      ? {}
+      : { read_at: record.consumeEvidence?.recorded_at ?? null, explicit_consume: record.consumeEvidence }),
   };
 }
 
