@@ -1050,7 +1050,16 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     // the early drain and incoming frames on this check.
     const deviceVerified: Promise<boolean> | null = conn.deviceTokenHash && options.earlyDrain !== false
       ? (async () => {
-        if (await deviceTokenLive(this.db, conn.deviceTokenHash!)) return true;
+        try {
+          if (await deviceTokenLive(this.db, conn.deviceTokenHash!)) return true;
+        } catch (err) {
+          console.warn('[node.realtime] post-attach device check failed; closing socket', {
+            workspaceId, nodeId, error: String(err),
+          });
+          try { socket.close(1011, 'device check failed'); } catch { /* already closed */ }
+          await this.onNodeConnectionClose(connectionId);
+          return false;
+        }
         try { socket.close(1008, 'device token revoked'); } catch { /* already closed */ }
         await this.onNodeConnectionClose(connectionId);
         return false;

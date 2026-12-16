@@ -235,7 +235,11 @@ components:
       properties:
         id:
           type: string
-          description: Address-safe device id; also the machine part of the person's `agent_address` (`direct` when `kind` is `unknown`, such as for shared-token sends).
+          description: >-
+            Address-safe device id; also the machine part of the person's
+            `agent_address`, except when `kind` is `unknown` (shared-token or
+            unbound sends), where `agent_device.id` is `unknown` while
+            `agent_address` uses `@direct`.
         name:
           type: string
           maxLength: 80

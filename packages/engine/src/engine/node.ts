@@ -25,7 +25,7 @@ import {
 } from '@relaycast/types';
 import type { getDb } from '../db/index.js';
 import { actionInvocations, actions, agents, agentDeviceTokens, agentNodeBindings, channelMembers, channels, nodeProviders, nodes, workspaces } from '../db/tables.js';
-import { deviceTokenLiveCached, disconnectDeadNodeDeviceSockets, liveNodeBinding, nodeDeviceJoin, nodeIsDeviceBound } from './agentDevice.js';
+import { deviceTokenLive, deviceTokenLiveCached, disconnectDeadNodeDeviceSockets, liveNodeBinding, nodeBindingDead, nodeDeviceJoin, nodeIsDeviceBound } from './agentDevice.js';
 import { isWorkspaceExpired, WORKSPACE_EXPIRED_CODE, WORKSPACE_EXPIRED_MESSAGE } from '../auth/workspaceExpiry.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
@@ -4136,10 +4136,16 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
     ? cumulativeFrameSubject(args, frameProviderName, message.agent)
     : undefined;
 
+  // Deferred socket teardowns scheduled during `agent.recover`. Running them
+  // AFTER `serializeNodeOp` releases avoids a self-deadlock when an unbound
+  // socket on an agent's direct node recovers that agent while a registered
+  // device-bound socket is still open on the same node (its close handler
+  // also takes `serializeNodeOp` for the same nodeId).
+  let postLockDeviceDisconnect: { nodeId: string; revokedDevices: string[] } | null = null;
   // Serialize all control operations for a node so a concurrent register and
   // teardown (or two providers attaching at once) can't race the duplicate
   // check, the provider-row upsert, or the aggregate recompute.
-  return serializeNodeOp(args.workspaceId, args.nodeId, async () => {
+  await serializeNodeOp(args.workspaceId, args.nodeId, async () => {
   try {
     // Decided under the node lock: a frame queued on a socket that a
     // reconnect's `node.register` has since superseded would act on the live
@@ -4175,6 +4181,16 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
     }
     switch (message.type) {
       case 'node.register': {
+        // A socket opened with a device-bound node token registers only while
+        // that device token is live (fresh read: register is rare).
+        // Untracked host (`undefined`) falls back to the node row's binding
+        // with a fresh read; tracked unbound (`null`) stays exempt.
+        if (args.connectionDeviceTokenHash === undefined
+          ? await nodeBindingDead(args.db, args.workspaceId, args.nodeId)
+          : args.connectionDeviceTokenHash !== null && !await deviceTokenLive(args.db, args.connectionDeviceTokenHash)) {
+          closeSocket(args.socket, 'device token revoked');
+          throw codedError('Node token is no longer valid', 'node_token_invalid', 401);
+        }
         const provider = resolveProviderIdentity(message, args.nodeId, args.connectionId);
         if (args.connectionId && args.registry.providerAttachConflict) {
           const conflict = args.registry.providerAttachConflict(
@@ -4465,14 +4481,12 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
           },
         );
         // Recovery deletes all device tokens of the recovered agent: close any
-        // open sockets on its direct node bound to those invalidated devices.
-        await disconnectDeadNodeDeviceSockets(
-          args.db,
-          args.registry,
-          args.workspaceId,
-          directNodeIdForAgent(recovered.agent_id),
+        // open sockets on its direct node bound to those invalidated devices
+        // once this node's `serializeNodeOp` lock has been released.
+        postLockDeviceDisconnect = {
+          nodeId: directNodeIdForAgent(recovered.agent_id),
           revokedDevices,
-        );
+        };
         // Inventory only clears a hold for an agent it newly routes. A
         // presence-only disconnect leaves the binding active, so the next
         // sync would keep the hold. Recovery is the node putting that agent
@@ -4748,6 +4762,16 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
     });
   }
   });
+  if (postLockDeviceDisconnect !== null) {
+    const { nodeId, revokedDevices } = postLockDeviceDisconnect;
+    await disconnectDeadNodeDeviceSockets(
+      args.db,
+      args.registry,
+      args.workspaceId,
+      nodeId,
+      revokedDevices,
+    );
+  }
 }
 
 async function publicNodes(db: Db, rows: NodeRow[], now: number, status?: 'online' | 'offline', limit?: number) {

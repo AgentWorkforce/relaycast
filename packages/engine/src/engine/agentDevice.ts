@@ -1,4 +1,4 @@
-import { and, eq, exists, gt, inArray, isNotNull, isNull, or } from 'drizzle-orm';
+import { and, eq, exists, gt, inArray, isNotNull, isNull, ne, or } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { agentDeviceTokens, agents, nodes } from '../db/tables.js';
 import { issueAgentDeviceCredential } from '../auth/credentials.js';
@@ -70,7 +70,11 @@ async function personAgent(db: Db, workspaceId: string, agentName: string) {
   const [agent] = await db
     .select({ id: agents.id, type: agents.type })
     .from(agents)
-    .where(and(eq(agents.workspaceId, workspaceId), eq(agents.name, agentName)));
+    .where(and(
+      eq(agents.workspaceId, workspaceId),
+      eq(agents.name, agentName),
+      ne(agents.status, 'released'),
+    ));
   if (!agent) throw codedError(`Agent "${agentName}" not found`, 'agent_not_found', 404);
   return agent;
 }
