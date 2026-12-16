@@ -615,7 +615,10 @@ describe('agent device tokens', () => {
       expect(await errorCode(recovered)).toBe('device_token_forbidden');
       // Over the node socket too.
       const sock = new FakeSocket();
-      const handle = stack.runtime.realtime.attachNodeSocket(ws.workspaceId, bound.node_id, sock);
+      const auth = await authenticateNodeWs({ auth: stack.runtime.deps.auth, db: stack.runtime.deps.db }, bound.token);
+      expect(auth.ok).toBe(true);
+      if (!auth.ok) throw new Error('expected bound node auth');
+      const handle = attachAuthenticatedNodeSocket(stack.runtime.realtime, auth, sock);
       await handle.handleMessage(JSON.stringify({
         v: 1, id: 'reg', type: 'node.register', node_id: bound.node_id, name: `direct-${ada.agentId}`,
         capabilities: [], max_agents: 1, tags: [], version: 't', resume_cursor: null,
@@ -635,6 +638,77 @@ describe('agent device tokens', () => {
       await expect(createNodeToken(stack.runtime.handle.db as never, ws.workspaceId, {
         node_id: bound.node_id, name: `direct-${ada.agentId}`, kind: 'ws', role: 'direct', capabilities: [], max_agents: 1,
       }, { expectedTokenHash: await sha256Hex(bound.token) })).rejects.toMatchObject({ code: 'reserved_node_id' });
+    });
+
+    it('rejects binding or inventory-placing another agent onto a foreign implicit direct node', async () => {
+      const { ws, ada, bob } = await seedWithChannel();
+      const laptopToken = await mintToken(ws, ada.agentId, laptop);
+      const bound = await mintNodeToken(laptopToken);
+      const { bindAgentToNode, reconcileInventory } = await import('../../engine/node.js');
+      // Direct bind of bob onto ada's implicit direct node is refused.
+      await expect(bindAgentToNode(stack.runtime.handle.db as never, ws.workspaceId, `direct-${ada.agentId}`, 'bob'))
+        .rejects.toMatchObject({ code: 'agent_location_conflict', status: 409 });
+      // Inventory placement of bob onto ada's implicit direct node is also refused.
+      await expect(reconcileInventory(
+        stack.runtime.handle.db as never,
+        stack.runtime.realtime,
+        ws.workspaceId,
+        bound.node_id,
+        'default',
+        [{ agent_id: bob.agentId, name: 'bob', status: 'active' }],
+      )).rejects.toMatchObject({ code: 'agent_location_conflict', status: 409 });
+    });
+
+    it('closes invalidated device sockets after node-control agent.recover', async () => {
+      const { ws, ada } = await seedWithChannel();
+      const { directNodeIdForAgent } = await import('../../engine/node.js');
+      const laptopToken = await mintToken(ws, ada.agentId, laptop);
+      const bound = await mintNodeToken(laptopToken);
+      // Attach a device-bound socket on ada's direct node.
+      const auth = await authenticateNodeWs({ auth: stack.runtime.deps.auth, db: stack.runtime.deps.db }, bound.token);
+      expect(auth.ok).toBe(true);
+      if (!auth.ok) throw new Error('expected bound node auth');
+      const boundSock = new FakeSocket();
+      attachAuthenticatedNodeSocket(stack.runtime.realtime, auth, boundSock);
+      expect(boundSock.closed).toBe(false);
+
+      // Recover ada over an unbound origin-node socket.
+      const sharedNode = await mintNodeToken(ada.token);
+      const unboundAuth = await authenticateNodeWs({ auth: stack.runtime.deps.auth, db: stack.runtime.deps.db }, sharedNode.token);
+      expect(unboundAuth.ok).toBe(true);
+      if (!unboundAuth.ok) throw new Error('expected unbound node auth');
+      const originSock = new FakeSocket();
+      const originHandle = attachAuthenticatedNodeSocket(stack.runtime.realtime, unboundAuth, originSock);
+      await originHandle.handleMessage(JSON.stringify({
+        v: 1, id: 'reg', type: 'node.register', node_id: directNodeIdForAgent(ada.agentId), name: `direct-${ada.agentId}`,
+        capabilities: [], max_agents: 1, tags: [], version: 't', resume_cursor: null,
+      }));
+      await originHandle.handleMessage(JSON.stringify({
+        v: 1, id: 'rec', type: 'agent.recover', name: 'ada', expected_agent_id: ada.agentId, session_ref: 's1',
+      }));
+      const reply = originSock.ofType('reply').find((frame) => frame.id === 'rec');
+      expect(reply?.ok).toBe(true);
+      expect(boundSock.closed).toBe(true);
+      expect((await request('GET', '/v1/agent', laptopToken)).status).toBe(401);
+    });
+
+    it('closes a bound socket attached right after its device token was revoked', async () => {
+      const { ws, ada } = await seed();
+      const laptopToken = await mintToken(ws, ada.agentId, laptop);
+      const bound = await mintNodeToken(laptopToken);
+      const auth = await authenticateNodeWs({ auth: stack.runtime.deps.auth, db: stack.runtime.deps.db }, bound.token);
+      expect(auth.ok).toBe(true);
+      if (!auth.ok) throw new Error('expected bound node auth');
+      // Revoke between authenticateNodeWs and attachAuthenticatedNodeSocket.
+      await request('DELETE', `/v1/agents/ada/device-tokens/${laptop.id}`, ws.workspaceKey);
+      const sock = new FakeSocket();
+      const handle = attachAuthenticatedNodeSocket(stack.runtime.realtime, auth, sock);
+      await handle.handleMessage(JSON.stringify({
+        v: 1, id: 'reg', type: 'node.register', node_id: bound.node_id, name: `direct-${ada.agentId}`,
+        capabilities: [], max_agents: 1, tags: [], version: 't', resume_cursor: null,
+      }));
+      expect(sock.closed).toBe(true);
+      expect(sock.ofType('reply')).toHaveLength(0);
     });
   });
 
@@ -664,5 +738,83 @@ describe('agent device tokens', () => {
     }
     // A non-person's machine part still filters.
     expect(await errorCode(await post('/v1/dm', ada.token, { address: 'bob@somewhere-else', text: 'x' }))).toBe('address_not_found');
+  });
+
+  it('rejects unknown fields (such as camelCase ttlSeconds) on device-token mint requests', async () => {
+    const { ws, ada } = await seed();
+    const badTop = await post('/v1/agents/ada/device-tokens', ws.workspaceKey, {
+      agent_id: ada.agentId,
+      device: laptop,
+      ttlSeconds: 60,
+    });
+    expect(badTop.status).toBe(400);
+    const badNested = await post('/v1/agents/ada/device-tokens', ws.workspaceKey, {
+      agent_id: ada.agentId,
+      device: { ...laptop, extra: true },
+    });
+    expect(badNested.status).toBe(400);
+  });
+
+  it('captures every replaced device-token hash across concurrent re-mints', async () => {
+    const { ws, ada } = await seed();
+    const { issueAgentDeviceToken } = await import('../../engine/agentDevice.js');
+    const { sha256Hex } = await import('../../lib/crypto.js');
+    const first = await issueAgentDeviceToken(stack.runtime.handle.db as never, ws.workspaceId, 'ada', {
+      expectedAgentId: ada.agentId,
+      device: laptop,
+    });
+    const firstHash = await sha256Hex(first.token);
+    const [second, third] = await Promise.all([
+      issueAgentDeviceToken(stack.runtime.handle.db as never, ws.workspaceId, 'ada', {
+        expectedAgentId: ada.agentId,
+        device: laptop,
+      }),
+      issueAgentDeviceToken(stack.runtime.handle.db as never, ws.workspaceId, 'ada', {
+        expectedAgentId: ada.agentId,
+        device: laptop,
+      }),
+    ]);
+    const secondHash = await sha256Hex(second.token);
+    const thirdHash = await sha256Hex(third.token);
+    const replaced = new Set([second.replacedTokenHash, third.replacedTokenHash]);
+    // Both the initial token and whichever concurrent mint ran first must be
+    // reported as replaced so neither socket is missed.
+    expect(replaced.size).toBe(2);
+    expect(replaced.has(firstHash)).toBe(true);
+    expect(replaced.has(secondHash) || replaced.has(thirdHash)).toBe(true);
+  });
+
+  it('disconnects known killed device hashes even when the optional liveness sweep fails', async () => {
+    const { ws, ada } = await seed();
+    const { disconnectDeadNodeDeviceSockets } = await import('../../engine/agentDevice.js');
+    const { directNodeIdForAgent } = await import('../../engine/node.js');
+    const disconnected: string[][] = [];
+    const fakeRegistry = {
+      nodeConnectionDeviceTokenHashes: () => ['open_other'],
+      disconnectNodeDeviceSockets: async (_ws: string, _node: string, hashes: readonly string[]) => {
+        disconnected.push([...hashes]);
+      },
+    } as never;
+    const brokenDb = {
+      select: () => { throw new Error('transient db outage'); },
+    } as never;
+    await disconnectDeadNodeDeviceSockets(brokenDb, fakeRegistry, ws.workspaceId, directNodeIdForAgent(ada.agentId), ['killed_hash']);
+    expect(disconnected).toEqual([['killed_hash']]);
+  });
+
+  it('deletes device tokens when release tombstones a person agent locally', async () => {
+    const { ws, ada } = await seed();
+    const laptopToken = await mintToken(ws, ada.agentId, laptop);
+    expect((await request('GET', '/v1/agent', laptopToken)).status).toBe(200);
+    const released = await post('/v1/agents/release', ws.workspaceKey, {
+      name: 'ada',
+      delete_agent: true,
+    });
+    expect(released.status).toBe(201);
+    const remaining = stack.runtime.handle.sqlite
+      .prepare('SELECT COUNT(*) AS n FROM agent_device_tokens WHERE agent_id = ?')
+      .get(ada.agentId) as { n: number };
+    expect(remaining.n).toBe(0);
+    expect((await request('GET', '/v1/agent', laptopToken)).status).toBe(401);
   });
 });

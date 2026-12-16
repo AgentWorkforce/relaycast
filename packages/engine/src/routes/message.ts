@@ -39,7 +39,7 @@ import {
   parseQueryParams,
 } from '../lib/httpResponse.js';
 import { parsePaginationQuery, positiveIntQueryParam } from '../lib/httpQuery.js';
-import { directNodeIdForAgent } from '../engine/node.js';
+import { directNodeIdForAgent, IMPLICIT_DIRECT_NODE_ID_PREFIX } from '../engine/node.js';
 import {
   getMessagesBySessionRef,
   SessionRefSchema,
@@ -150,10 +150,14 @@ messageRoutes.post(
         if (!fromAgent) {
           return jsonNotFound(c, 'agent_not_found', `Agent "${from}" not found in this workspace`);
         }
-        // A direct node is one agent's own delivery host: it posts only as that
-        // agent (its implicit node, or the agent located on it), never as
-        // someone else. Broker nodes host many agents and keep `from` as before.
-        if (node.role === 'direct' && node.id !== directNodeIdForAgent(fromAgent.id) && fromAgent.locationNodeId !== node.id) {
+        // A direct node is one agent's own delivery host: an implicit direct
+        // node posts only as the agent whose id it names, and an explicit
+        // direct node posts only as the agent located on it. Broker nodes host
+        // many agents and keep `from` as before.
+        const isOwnDirectAgent = node.id.startsWith(IMPLICIT_DIRECT_NODE_ID_PREFIX)
+          ? node.id === directNodeIdForAgent(fromAgent.id)
+          : fromAgent.locationNodeId === node.id;
+        if (node.role === 'direct' && !isOwnDirectAgent) {
           return jsonError(c, 'from_not_allowed', 'A direct node may post only as its own agent', 403);
         }
         // The by-message proof names this agent as the sender, and Cloud trusts

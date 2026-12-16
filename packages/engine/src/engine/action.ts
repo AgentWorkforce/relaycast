@@ -1,7 +1,7 @@
 import { invalidateDirectPresence, nodeLive, nodeReady, providerLive } from './nodeLiveness.js';
 import { and, asc, eq, gt, inArray, isNotNull, isNull, like, lt, lte, or, sql, type AnyColumn } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
-import { actions, actionInvocations, agents, agentNodeBindings, channelMembers, dmParticipants, nodes } from '../db/tables.js';
+import { actions, actionInvocations, agentDeviceTokens, agents, agentNodeBindings, channelMembers, dmParticipants, nodes } from '../db/tables.js';
 import { waitForPendingInvocationRetry } from './invocationRetry.js';
 import { generateId } from './snowflake.js';
 import {
@@ -1809,6 +1809,16 @@ async function dispatchRelease(args: {
           invocationCompleted,
           generationStillCurrent,
         )));
+      // A tombstone keeps the agent row so the FK cascade never fires: drop
+      // any per-device tokens in the same atomic unit.
+      writes.push(writeDb
+        .delete(agentDeviceTokens)
+        .where(and(
+          eq(agentDeviceTokens.workspaceId, args.workspaceId),
+          eq(agentDeviceTokens.agentId, agent.id),
+          invocationCompleted,
+          generationStillCurrent,
+        )));
 
       // Tombstone after the invocation has won its completion CAS. The whole
       // batch/transaction rolls back together, while this ordering lets the
@@ -3349,6 +3359,16 @@ async function completeReleaseNodeInvocation(
         completedAt,
         and(invocationCompleted, generationStillCurrent),
       ));
+      // A tombstone keeps the agent row so the FK cascade never fires: drop
+      // any per-device tokens while the release generation is still current.
+      writes.push(writeDb
+        .delete(agentDeviceTokens)
+        .where(and(
+          eq(agentDeviceTokens.workspaceId, workspaceId),
+          eq(agentDeviceTokens.agentId, agent.id),
+          invocationCompleted,
+          generationStillCurrent,
+        )));
       writes.push(writeDb
         .update(agents)
         .set({

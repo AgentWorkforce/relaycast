@@ -23,7 +23,6 @@ import * as agentEngine from '../engine/agent.js';
 import { agentRetentionSchema, retainAgents } from '../engine/agentRetention.js';
 import * as agentIdentityEngine from '../engine/agentIdentity.js';
 import * as agentDeviceEngine from '../engine/agentDevice.js';
-import { forgetDeviceLiveness } from '../engine/agentDevice.js';
 import * as nodeEngine from '../engine/node.js';
 import * as actionEngine from '../engine/action.js';
 import * as directoryEngine from '../engine/directory.js';
@@ -119,9 +118,9 @@ const issueDeviceTokenSchema = z.object({
     id: z.string().min(1).max(64),
     name: z.string().min(1).max(400),
     kind: z.string().min(1),
-  }),
+  }).strict(),
   ttl_seconds: z.number().int().optional(),
-});
+}).strict();
 
 const revokeAgentTokenSchema = z.object({
   expected_agent_id: z.string().min(1),
@@ -491,7 +490,7 @@ agentRoutes.post(
         );
       }
 
-      const droppedDevices = await agentDeviceEngine.agentDeviceTokenHashes(db, target.workspaceId, target.id);
+      let droppedDevices: string[] = [];
       const result = await agentIdentityEngine.rotateAgentIdentity(db, {
         workspaceId: target.workspaceId,
         agentId: target.id,
@@ -503,6 +502,8 @@ agentRoutes.post(
         sessionRef: parsed.data.session_ref ?? target.sessionRef,
         nodeId,
         originActor: c.get('originActor'),
+      }, 'recover', {
+        onRevokedDeviceTokens: (hashes) => { droppedDevices = hashes; },
       });
       // Recovery drops the agent's device tokens, and with them any bound node token.
       await disconnectIfBindingDead(c, target.workspaceId, target.id, droppedDevices);
@@ -562,7 +563,7 @@ agentRoutes.post(
         );
       }
 
-      const takenDevices = await agentDeviceEngine.agentDeviceTokenHashes(db, workspace.id, target.id);
+      let takenDevices: string[] = [];
       const result = await agentIdentityEngine.takeOverAgentIdentity(db, {
         workspaceId: workspace.id,
         agentId: target.id,
@@ -573,6 +574,8 @@ agentRoutes.post(
         sessionRef: parsed.data.session_ref,
         nodeId: parsed.data.node_id,
         originActor: c.get('originActor'),
+      }, {
+        onRevokedDeviceTokens: (hashes) => { takenDevices = hashes; },
       });
       await disconnectIfBindingDead(c, workspace.id, target.id, takenDevices);
       await fanoutToAgents(c, [target.id], 'agent.identity_taken_over', {
@@ -614,26 +617,13 @@ async function disconnectIfBindingDead(
   agentId: string,
   killed: readonly string[] = [],
 ): Promise<void> {
-  try {
-    const nodeId = nodeEngine.directNodeIdForAgent(agentId);
-    const registry = c.get('engine').nodeConnections;
-    if (!registry.disconnectNodeDeviceSockets) {
-      if (killed.length > 0 || await agentDeviceEngine.nodeBindingDead(c.get('db'), workspaceId, nodeId)) {
-        await registry.disconnectNode(workspaceId, nodeId);
-      }
-      return;
-    }
-    forgetDeviceLiveness(killed);
-    const dead = new Set(killed);
-    const opened = registry.nodeConnectionDeviceTokenHashes?.(workspaceId, nodeId) ?? [];
-    if (opened.length > 0) {
-      const live = await agentDeviceEngine.liveDeviceTokenHashes(c.get('db'), workspaceId, opened);
-      for (const hash of opened) if (!live.has(hash)) dead.add(hash);
-    }
-    if (dead.size > 0) await registry.disconnectNodeDeviceSockets(workspaceId, nodeId, [...dead]);
-  } catch (err) {
-    console.warn('[agent.device] bound node disconnect failed', { workspaceId, error: String(err) });
-  }
+  await agentDeviceEngine.disconnectDeadNodeDeviceSockets(
+    c.get('db'),
+    c.get('engine').nodeConnections,
+    workspaceId,
+    nodeEngine.directNodeIdForAgent(agentId),
+    killed,
+  );
 }
 
 // POST /v1/agents/:name/device-tokens - mint (or re-mint) one device's token
@@ -703,7 +693,7 @@ agentRoutes.post(
           409,
         );
       }
-      const revokedDevices = await agentDeviceEngine.agentDeviceTokenHashes(db, workspace.id, target.id);
+      let revokedDevices: string[] = [];
       const result = await agentIdentityEngine.revokeAgentIdentityTokens(db, {
         workspaceId: workspace.id,
         agentId: target.id,
@@ -714,6 +704,8 @@ agentRoutes.post(
         sessionRef: parsed.data.session_ref,
         nodeId: parsed.data.node_id,
         originActor: c.get('originActor'),
+      }, {
+        onRevokedDeviceTokens: (hashes) => { revokedDevices = hashes; },
       });
       await disconnectIfBindingDead(c, workspace.id, target.id, revokedDevices);
       emitServerEvent(c, workspace.id, 'agent.token.revoked', {
@@ -1007,17 +999,15 @@ agentRoutes.delete(
       const db = c.get('db');
       const workspace = c.get('workspace');
       const name = c.req.param('name');
-      const [doomed] = await db.select({ id: agents.id }).from(agents)
-        .where(and(eq(agents.workspaceId, workspace.id), eq(agents.name, name)));
-      const deleted = await agentEngine.deleteAgent(db, workspace.id, name);
+      const deleted = await agentEngine.deleteAgent(db, workspace.id, name, {
+        // Its direct node row is gone with its device tokens; close the exact
+        // tombstoned agent's direct-node sockets as soon as deletion commits.
+        onDeleted: (agentId) => c.get('engine').nodeConnections
+          .disconnectNode(workspace.id, nodeEngine.directNodeIdForAgent(agentId))
+          .catch((err) => console.warn('[agent.delete] direct node disconnect failed', { error: String(err) })),
+      });
       if (!deleted) {
         return agentNotFound(c, name);
-      }
-      // Its direct node row is gone with its device tokens; close that node's
-      // sockets too, so no device (or other holder) keeps node transport.
-      if (doomed) {
-        await c.get('engine').nodeConnections.disconnectNode(workspace.id, nodeEngine.directNodeIdForAgent(doomed.id))
-          .catch((err) => console.warn('[agent.delete] direct node disconnect failed', { error: String(err) }));
       }
       emitServerEvent(c, workspace.id, 'agent.deleted', {
         agent_name: name,

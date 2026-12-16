@@ -387,8 +387,10 @@ export interface NodeConnectionRegistry {
 
   /**
    * Close only this node's sockets opened with one of these device-token
-   * bindings. Optional: a host without per-socket binding closes the whole
-   * node when the row's binding is dead instead.
+   * bindings. Optional: without per-socket selective close, callers fall back
+   * to `disconnectNode` (disconnecting the whole node) whenever a mutation
+   * reports any killed device-token hash — even if the node row's current
+   * binding is still live — or when the node row's binding is dead.
    */
   disconnectNodeDeviceSockets?(workspaceId: string, nodeId: string, deviceTokenHashes: readonly string[]): Promise<void>;
 

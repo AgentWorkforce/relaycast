@@ -11,7 +11,7 @@ import { codedError } from '../lib/httpError.js';
 import type { RegistrationAdmission } from './registrationAdmission.js';
 import { directNodeIdForAgent, isOnlineCandidate } from './node.js';
 import { addressNodeSelection, formatAgentAddress } from './address.js';
-import { deleteAgentDeviceTokens } from './agentDevice.js';
+import { deleteAgentDeviceTokens, forgetDeviceLiveness } from './agentDevice.js';
 import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import {
   AGENT_RECOVERY_PROOF_HASH_PATTERN,
@@ -888,7 +888,12 @@ export async function claimLegacyAgentIdentity(
   };
 }
 
-export async function deleteAgent(db: Db, workspaceId: string, name: string) {
+export async function deleteAgent(
+  db: Db,
+  workspaceId: string,
+  name: string,
+  options?: { onDeleted?: (agentId: string) => Promise<void> | void },
+) {
   const [agent] = await db
     .select()
     .from(agents)
@@ -961,6 +966,12 @@ export async function deleteAgent(db: Db, workspaceId: string, name: string) {
     ));
     return writes;
   }, { requireAtomic: true });
+  const deletedDeviceHashes = (releaseResults[5] as Array<{ tokenHash: string }> | undefined)?.map((row) => row.tokenHash) ?? [];
+  forgetDeviceLiveness(deletedDeviceHashes);
+  // Trigger socket cleanup from the committed deletion result before cache work
+  // so a later lookup/invalidation failure cannot skip closing the tombstoned
+  // agent's direct-node sockets.
+  await options?.onDeleted?.(agent.id);
   await invalidateDirectPresence(db, workspaceId, [agent.id]);
   // Capture memberships at deletion, not a preflight read that can race joins.
   const removed = releaseResults[1] as Array<{ channelId: string }>;

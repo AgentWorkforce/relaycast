@@ -24,6 +24,7 @@ import {
   observerTokens,
 } from '../../db/tables.js';
 import { handleNodeControlMessage, handleProviderDisconnect, IMPLICIT_DIRECT_NODE_ID_PREFIX, markNodeOffline } from '../../engine/node.js';
+import { deviceTokenLive } from '../../engine/agentDevice.js';
 import { agentLivenessRefresh, RELEASED_AGENT_STATUS } from '../../engine/agent.js';
 import { serializeNodeOp } from '../../engine/nodeLock.js';
 import { sendDurableDeliveryBatch } from '../../engine/deliverySocket.js';
@@ -1043,9 +1044,22 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
       this.nodeConnIndex.set(nodeKey, conns);
     }
     conns.add(connectionId);
+    // Re-check a device-bound socket's opening token AFTER it is registered in
+    // `nodeConnections`: any revocation that ran before registration is caught
+    // here, and any revocation after finds this socket in the sweep. Gate both
+    // the early drain and incoming frames on this check.
+    const deviceVerified: Promise<boolean> | null = conn.deviceTokenHash && options.earlyDrain !== false
+      ? (async () => {
+        if (await deviceTokenLive(this.db, conn.deviceTokenHash!)) return true;
+        try { socket.close(1008, 'device token revoked'); } catch { /* already closed */ }
+        await this.onNodeConnectionClose(connectionId);
+        return false;
+      })()
+      : null;
     const handle: SocketHandle = {
       connectionId,
       handleMessage: async (raw) => {
+        if (deviceVerified && !(await deviceVerified)) return;
         conn.lastSeen = Date.now();
         const attachesBefore = conn.attaches;
         await handleNodeControlMessage({
@@ -1082,7 +1096,11 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     // Best-effort early flush (covers non-spawn frames that need no capacity);
     // the authoritative drain fires after node.register and after heartbeat
     // liveness/capacity transitions once the node is dispatchable. See drainNode.
-    if (options.earlyDrain !== false) this.background(this.drainNode(workspaceId, nodeId));
+    if (options.earlyDrain !== false) {
+      this.background(deviceVerified
+        ? deviceVerified.then((live) => (live ? this.drainNode(workspaceId, nodeId) : undefined))
+        : this.drainNode(workspaceId, nodeId));
+    }
     return handle;
   }
 

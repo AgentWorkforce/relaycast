@@ -3339,18 +3339,18 @@ paths:
         '403':
           description: >-
             A workspace key on a deployment whose workspace keys a control
-            plane owns (`workspace_key_rotation_disabled`), or a per-device
-            person token, which is always refused (`device_token_forbidden`).
+            plane owns (`workspace_key_rotation_disabled`), or a legacy
+            `at_live_dv_` per-device person token (`device_token_forbidden`).
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: >-
-            The credential is already an `ar_` credential
-            (`credential_not_legacy`), was superseded by a rotation
-            (`credential_superseded`; upgrade with the current credential), or
-            the deployment does not issue `ar_` credentials
+            The credential is already an `ar_` credential, including an `ar_ad_`
+            per-device person token (`credential_not_legacy`), was superseded by
+            a rotation (`credential_superseded`; upgrade with the current
+            credential), or the deployment does not issue `ar_` credentials
             (`credential_upgrade_unavailable`).
           content:
             application/json:
@@ -3819,6 +3819,10 @@ paths:
       responses:
         '403':
           description: A per-device person token (`POST /agents/{name}/device-tokens`) cannot manage credentials (`device_token_forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '200':
           description: Recovery verifier enrolled
           content:
@@ -4214,7 +4218,15 @@ paths:
                   data:
                     $ref: '#/components/schemas/AgentIdentityRecovery'
         '403':
-          description: Recovery authority does not match the exact identity. A per-device person token is always refused with `device_token_forbidden`.
+          description: >-
+            Recovery authority does not match the exact identity, or a
+            per-device person bearer token was used to authorize recovery
+            (`device_token_forbidden`; a valid matching `recovery_proof` is
+            checked first and can still authorize recovery).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: Identity changed before recovery completed
 
@@ -4350,22 +4362,29 @@ paths:
           application/json:
             schema:
               type: object
+              additionalProperties: false
               required: [agent_id, device]
               properties:
                 agent_id:
                   type: string
+                  minLength: 1
                   description: The agent's id; a mismatch (the name now names another agent) is a 409.
                 device:
                   type: object
+                  additionalProperties: false
                   required: [id, name, kind]
                   properties:
                     id:
                       type: string
                       pattern: '^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$'
+                      not:
+                        enum: [direct, unknown]
                       description: Lowercase letters, digits and dashes; not `unknown` or `direct`.
                     name:
                       type: string
-                      description: Control characters become spaces; trimmed to 80 characters.
+                      minLength: 1
+                      maxLength: 400
+                      description: Raw input up to 400 characters; control characters become spaces, whitespace is collapsed, and the normalized name is trimmed to at most 80 characters and must not be blank.
                     kind:
                       type: string
                       enum: [desktop, cli, web]
@@ -4381,9 +4400,11 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [ok, data]
                 properties:
                   ok:
                     type: boolean
+                    enum: [true]
                   data:
                     type: object
                     required: [agent_id, device, token, expires_at]
@@ -4397,11 +4418,23 @@ paths:
                         format: date-time
                         nullable: true
         '400':
-          description: Invalid device or ttl_seconds
+          description: Invalid device, unknown field, or invalid ttl_seconds
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: Agent not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: agent_id does not match (`agent_identity_conflict`) or the agent is not a person agent (`not_a_person_agent`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /agents/{name}/device-tokens/{device_id}:
     delete:
       summary: Revoke a device token
@@ -4429,9 +4462,11 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [ok, data]
                 properties:
                   ok:
                     type: boolean
+                    enum: [true]
                   data:
                     type: object
                     required: [revoked]
@@ -4439,6 +4474,10 @@ paths:
                       revoked: { type: boolean }
         '404':
           description: Agent not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /agents/{name}/revoke-token:
     post:
       summary: Immediately revoke an agent credential
@@ -5570,18 +5609,23 @@ paths:
         on the server to the authenticated agent identity so callers do not
         need to guess their own routed name.
 
-        `address` is `agent@machine`: `machine` must be the agent's current
-        broker node (by node name or `machine_id`), or a self-connected direct
-        node's `machine_id`; `direct` remains an alias for direct nodes. An
-        address that no longer matches — the agent
-        moved, was released, or its node was deleted — returns
-        `404 address_not_found` instead of reaching the agent elsewhere, and
-        the check is repeated inside the admission write. Names may contain
-        `@`: every `@` is tried as the separator. `direct` never matches a
-        broker; a broker named `direct` is addressed by its `machine_id`.
-        Agents learn addresses from `address` on agent resources and from
-        `message.agent_address` on DMs and thread replies when the server
-        recorded one. The field is omitted when the sender has no location node.
+        `address` is `agent@machine`: for non-person agents, `machine` must be
+        the agent's current broker node (by node name or `machine_id`), or a
+        self-connected direct node's `machine_id`; `direct` remains an alias
+        for direct nodes. For person (`type: human`) recipients, the `machine`
+        suffix is display-only (for example `<person>@<device id>` or
+        `<person>@direct`) — any machine part reaches the person's current node,
+        while the agent, workspace, unreleased status and node binding are still
+        checked inside the admission write. For non-person agents, an address
+        that no longer matches — the agent moved, was released, or its node was
+        deleted — returns `404 address_not_found` instead of reaching the agent
+        elsewhere, and the check is repeated inside the admission write. Names
+        may contain `@`: every `@` is tried as the separator. `direct` never
+        matches a broker for non-person agents; a broker named `direct` is
+        addressed by its `machine_id`. Agents learn addresses from `address` on
+        agent resources and from `message.agent_address` on DMs and thread
+        replies when the server recorded one. The field is omitted when the
+        sender has no location node.
       tags:
         - Direct Messages
       security:
@@ -6038,6 +6082,10 @@ paths:
       responses:
         '403':
           description: A per-device person token (`POST /agents/{name}/device-tokens`) cannot manage credentials (`device_token_forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '200':
           description: Token rotated
           content:

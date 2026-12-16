@@ -25,7 +25,7 @@ import {
 } from '@relaycast/types';
 import type { getDb } from '../db/index.js';
 import { actionInvocations, actions, agents, agentDeviceTokens, agentNodeBindings, channelMembers, channels, nodeProviders, nodes, workspaces } from '../db/tables.js';
-import { deviceTokenLiveCached, liveNodeBinding, nodeDeviceJoin, nodeIsDeviceBound } from './agentDevice.js';
+import { deviceTokenLiveCached, disconnectDeadNodeDeviceSockets, liveNodeBinding, nodeDeviceJoin, nodeIsDeviceBound } from './agentDevice.js';
 import { isWorkspaceExpired, WORKSPACE_EXPIRED_CODE, WORKSPACE_EXPIRED_MESSAGE } from '../auth/workspaceExpiry.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
@@ -2199,6 +2199,13 @@ export async function bindAgentToNode(
       .from(agents)
       .where(and(eq(agents.workspaceId, workspaceId), eq(agents.name, agentName)));
     if (!agent) throw codedError(`Agent "${agentName}" not found`, 'agent_not_found', 404);
+    if (node.id.startsWith(IMPLICIT_DIRECT_NODE_ID_PREFIX) && node.id !== directNodeIdForAgent(agent.id)) {
+      throw codedError(
+        `Agent "${agentName}" cannot be bound to another agent's direct node`,
+        'agent_location_conflict',
+        409,
+      );
+    }
 
     // A bind moves the agent's routable location onto this node. Delivery
     // routing joins bindings only where `agents.location_node_id` matches the
@@ -2944,7 +2951,11 @@ export async function recoverAgentViaNode(
   nodeId: string,
   providerName: string,
   message: FleetAgentRecoverMessage,
-  options: { deliveryCursorSupported?: boolean; connectionDeviceTokenHash?: string | null } = {},
+  options: {
+    deliveryCursorSupported?: boolean;
+    connectionDeviceTokenHash?: string | null;
+    onRevokedDeviceTokens?: (hashes: string[]) => void;
+  } = {},
 ): Promise<AgentRegisterReplyData> {
   // Recovery operates on an already-registered identity pinned to immutable
   // `expected_agent_id` + `origin_node_id`, so keep only reserved-name checks
@@ -2980,9 +2991,11 @@ export async function recoverAgentViaNode(
       );
     }
     // A node token minted with a person's device token speaks for that device
-    // only: it never recovers (and so never obtains) the shared token. Either
-    // the token that opened this socket or the node's current one may be bound.
-    if (node.deviceTokenHash || options.connectionDeviceTokenHash) {
+    // only: it never recovers (and so never obtains) the shared token. Follow
+    // the same opening-binding rule as `agent.register`: consult the node row
+    // only when the host does not track per-socket binding (`undefined`).
+    if (options.connectionDeviceTokenHash
+      || (options.connectionDeviceTokenHash === undefined && Boolean(node.deviceTokenHash))) {
       throw codedError('A device token cannot manage agent credentials', 'device_token_forbidden', 403);
     }
 
@@ -3061,6 +3074,7 @@ export async function recoverAgentViaNode(
       }, 'recover', {
         requireAtomic: !hasInteractiveTransaction,
         alreadyAtomic: hasInteractiveTransaction,
+        onRevokedDeviceTokens: options.onRevokedDeviceTokens,
       });
 
       return {
@@ -3305,6 +3319,13 @@ export async function reconcileInventory(
           409,
         );
       }
+    }
+    if (!rejection && nodeId.startsWith(IMPLICIT_DIRECT_NODE_ID_PREFIX) && nodeId !== directNodeIdForAgent(existing.id)) {
+      rejection = codedError(
+        `Agent "${item.name}" cannot be placed on another agent's direct node`,
+        'agent_location_conflict',
+        409,
+      );
     }
     if (!rejection && existing.id !== item.agent_id) {
       rejection = codedError(
@@ -4430,6 +4451,7 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
         return;
       }
       case 'agent.recover': {
+        let revokedDevices: string[] = [];
         const recovered = await recoverAgentViaNode(
           args.db,
           args.workspaceId,
@@ -4439,7 +4461,17 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
           {
             deliveryCursorSupported: supportsProviderDeliveryReadiness(args.registry),
             connectionDeviceTokenHash: args.connectionDeviceTokenHash,
+            onRevokedDeviceTokens: (hashes) => { revokedDevices = hashes; },
           },
+        );
+        // Recovery deletes all device tokens of the recovered agent: close any
+        // open sockets on its direct node bound to those invalidated devices.
+        await disconnectDeadNodeDeviceSockets(
+          args.db,
+          args.registry,
+          args.workspaceId,
+          directNodeIdForAgent(recovered.agent_id),
+          revokedDevices,
         );
         // Inventory only clears a hold for an agent it newly routes. A
         // presence-only disconnect leaves the binding active, so the next

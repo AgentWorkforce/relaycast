@@ -495,6 +495,18 @@ export class ActorRealtime implements RealtimeBus, ConnectionRegistry, NodeConne
         earlyDrain: false,
         deviceTokenHash: row.deviceTokenHash,
       });
+      // Restore the expired socket's provider binding only when no surviving
+      // socket owns that provider, so `handleClose()` cleans up persisted
+      // provider/agent state without disrupting a healthy sibling.
+      if (row.providerName && this.inner.providerConnectionId(row.workspaceId, row.nodeId, row.providerName) === undefined) {
+        this.inner.restoreNodeConnectionState(row.socketId, {
+          providerName: row.providerName,
+          instanceId: row.instanceId ?? undefined,
+          deliveryReadyAgentIds: row.deliveryMode === null ? undefined : row.deliveryMode === 'immediate' ? null : row.deliveryReady ?? [],
+          callerAwareActions: row.callerAwareActions,
+          lastSeen: row.lastSeen,
+        });
+      }
       await stale.handleClose();
     }
 

@@ -149,4 +149,28 @@ describe('actor runtime device binding', () => {
     expect((await call(woken, 'DELETE', `/v1/agents/ada/device-tokens/${laptop.id}`, undefined, ada.key)).status).toBe(200);
     expect(socket.closed).not.toBeNull();
   });
+
+  it('cleans up an expired socket provider when a surviving sibling holds no provider', async () => {
+    const actor = new FakeWorkspaceActor(WORKSPACE_ID);
+    const ada = await person(actor);
+    // Mint both grants before registering so the second node-token mint does
+    // not reset the node status before the registered socket brings it online.
+    const bound = await grantFor(actor, ada.device);
+    const unbound = await grantFor(actor, ada.shared);
+    // A: device-bound socket registers the provider and brings the node online.
+    const expired = await actor.connect(bound.principal);
+    await actor.message(expired, register(bound));
+    // B: shared-token socket connects without registering a provider.
+    const idleSibling = await actor.connect(unbound.principal);
+    expect(actor.sql.raw.prepare('SELECT status FROM nodes WHERE id = ?').get(bound.node_id))
+      .toEqual({ status: 'online' });
+    // A's device expires while the actor sleeps; B survives unregistered.
+    actor.sql.raw.prepare('UPDATE agent_device_tokens SET expires_at = ?').run(Math.floor(Date.now() / 1000) - 10);
+    const woken = actor.restart();
+    expect((await call(woken, 'GET', '/v1/agents', undefined, ada.key)).status).toBe(200);
+    expect(expired.closed?.code).toBe(UNAUTHORIZED_CLOSE_CODE);
+    expect(idleSibling.closed).toBeNull();
+    expect(woken.sql.raw.prepare('SELECT status FROM nodes WHERE id = ?').get(bound.node_id))
+      .toEqual({ status: 'offline' });
+  });
 });

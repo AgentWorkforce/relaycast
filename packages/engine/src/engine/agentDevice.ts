@@ -4,6 +4,8 @@ import { agentDeviceTokens, agents, nodes } from '../db/tables.js';
 import { issueAgentDeviceCredential } from '../auth/credentials.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
+import { databaseUniqueViolation, runAtomicWrites } from '../ports/database.js';
+import type { NodeConnectionRegistry } from '../ports/realtime.js';
 import { generateId } from './snowflake.js';
 import type { AgentDeviceStamp } from '../ports/auth.js';
 
@@ -100,40 +102,57 @@ export async function issueAgentDeviceToken(
   if (agent.type !== 'human') {
     throw codedError('Device tokens are issued only for person (type "human") agents', 'not_a_person_agent', 409);
   }
-  const [previous] = await db
-    .select({ tokenHash: agentDeviceTokens.tokenHash })
-    .from(agentDeviceTokens)
-    .where(and(
-      eq(agentDeviceTokens.workspaceId, workspaceId),
-      eq(agentDeviceTokens.agentId, agent.id),
-      eq(agentDeviceTokens.deviceId, device.id),
-    ));
   const token = await issueAgentDeviceCredential(db, workspaceId);
   const tokenHash = await sha256Hex(token);
   const now = new Date(Math.floor(Date.now() / 1000) * 1000);
   const expiresAt = input.ttlSeconds === undefined ? null : new Date(now.getTime() + input.ttlSeconds * 1000);
-  await db
-    .insert(agentDeviceTokens)
-    .values({
-      id: `adt_${generateId()}`,
-      workspaceId,
-      agentId: agent.id,
-      deviceId: device.id,
-      deviceName: device.name,
-      deviceKind: device.kind,
-      tokenHash,
-      expiresAt,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .onConflictDoUpdate({
-      target: [agentDeviceTokens.workspaceId, agentDeviceTokens.agentId, agentDeviceTokens.deviceId],
-      set: { deviceName: device.name, deviceKind: device.kind, tokenHash, expiresAt, updatedAt: now },
-    });
-  return {
-    agent_id: agent.id, device, token, expires_at: expiresAt?.toISOString() ?? null,
-    replacedTokenHash: previous?.tokenHash ?? null,
-  };
+  // Capture the exact replaced token hash in the same atomic unit as the
+  // replacement so two concurrent re-mints never both return the older hash
+  // and miss disconnecting the first re-mint's newly opened socket.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const results = await runAtomicWrites(db, (writeDb) => [
+        writeDb
+          .delete(agentDeviceTokens)
+          .where(and(
+            eq(agentDeviceTokens.workspaceId, workspaceId),
+            eq(agentDeviceTokens.agentId, agent.id),
+            eq(agentDeviceTokens.deviceId, device.id),
+          ))
+          .returning({ tokenHash: agentDeviceTokens.tokenHash }),
+        writeDb
+          .insert(agentDeviceTokens)
+          .values({
+            id: `adt_${generateId()}`,
+            workspaceId,
+            agentId: agent.id,
+            deviceId: device.id,
+            deviceName: device.name,
+            deviceKind: device.kind,
+            tokenHash,
+            expiresAt,
+            createdAt: now,
+            updatedAt: now,
+          }),
+      ], { requireAtomic: true });
+      const replaced = (results[0] as Array<{ tokenHash: string }> | undefined)?.[0]?.tokenHash ?? null;
+      return {
+        agent_id: agent.id, device, token, expires_at: expiresAt?.toISOString() ?? null,
+        replacedTokenHash: replaced,
+      };
+    } catch (err) {
+      const violation = databaseUniqueViolation(err);
+      if (attempt < 2 && violation?.table === 'agent_device_tokens'
+        && violation.columns.length === 3
+        && violation.columns[0] === 'workspace_id'
+        && violation.columns[1] === 'agent_id'
+        && violation.columns[2] === 'device_id') {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw codedError('Concurrent device token issuance conflicted; retry', 'device_token_conflict', 409);
 }
 
 /** Revoke one device's token at once. The agent and the revoked token's hash when one was deleted, else null. */
@@ -171,7 +190,8 @@ export function deleteAgentDeviceTokens(db: Db, workspaceId: string, agentId: st
         .select({ id: agents.id })
         .from(agents)
         .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, agentId), eq(agents.tokenHash, onlyIfTokenHash))))]),
-    ));
+    ))
+    .returning({ tokenHash: agentDeviceTokens.tokenHash });
 }
 
 /** The stamp of an authenticated device-token row. */
@@ -287,4 +307,45 @@ export async function deviceTokenLiveCached(db: Db, tokenHash: string, now = Dat
 /** Forget cached liveness for these device tokens (revocation in this process). */
 export function forgetDeviceLiveness(tokenHashes: readonly string[]): void {
   for (const hash of tokenHashes) deviceLiveness.delete(hash);
+}
+
+/**
+ * Close a direct node's sockets opened with a device token that is no longer
+ * live, so that device loses node transport at once, not at its next heartbeat.
+ * `killed` are the device-token hashes this operation revoked, replaced or
+ * deleted. A host that tracks open sockets in memory also sweeps any others it
+ * holds whose device is gone (expired); a failure in that optional liveness
+ * sweep never skips disconnecting the hashes already known to be in `killed`.
+ * A host without per-socket disconnect closes the whole direct node whenever
+ * `killed` is non-empty or the row's current binding is dead.
+ */
+export async function disconnectDeadNodeDeviceSockets(
+  db: Db,
+  registry: NodeConnectionRegistry,
+  workspaceId: string,
+  nodeId: string,
+  killed: readonly string[] = [],
+): Promise<void> {
+  try {
+    forgetDeviceLiveness(killed);
+    if (!registry.disconnectNodeDeviceSockets) {
+      if (killed.length > 0 || await nodeBindingDead(db, workspaceId, nodeId)) {
+        await registry.disconnectNode(workspaceId, nodeId);
+      }
+      return;
+    }
+    const dead = new Set(killed);
+    const opened = registry.nodeConnectionDeviceTokenHashes?.(workspaceId, nodeId) ?? [];
+    if (opened.length > 0) {
+      try {
+        const live = await liveDeviceTokenHashes(db, workspaceId, opened);
+        for (const hash of opened) if (!live.has(hash)) dead.add(hash);
+      } catch (err) {
+        console.warn('[agent.device] bound node liveness sweep failed', { workspaceId, error: String(err) });
+      }
+    }
+    if (dead.size > 0) await registry.disconnectNodeDeviceSockets(workspaceId, nodeId, [...dead]);
+  } catch (err) {
+    console.warn('[agent.device] bound node disconnect failed', { workspaceId, error: String(err) });
+  }
 }
