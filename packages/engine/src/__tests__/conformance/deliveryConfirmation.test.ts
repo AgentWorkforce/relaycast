@@ -1132,6 +1132,7 @@ describe('delivery confirmation', () => {
       evidence_id: 'accepted', adapter: 'codex', session_id: 'session', turn_id: 'turn',
       source_at: null, source_authority: null, observed_at: '2026-11-30T06:15:00Z',
     };
+    let consumedAt = '';
     for (const [path, body] of [
       ['settle', { ...evidence, kind: 'native_accepted' }],
       ['consume', { ...evidence, evidence_id: 'consumed', kind: 'explicit_consume' }],
@@ -1140,6 +1141,7 @@ describe('delivery confirmation', () => {
         method: 'POST', body: JSON.stringify(body),
       }));
       expect(result.status).toBe(200);
+      consumedAt = (await result.json() as { data: { recorded_at: string } }).data.recorded_at;
     }
     await node.handle.handleMessage(JSON.stringify({ v: 1, type: 'delivery.accepted', agent: 'carol', up_to_seq: 1 }));
     const response = await posting;
@@ -1147,7 +1149,62 @@ describe('delivery confirmation', () => {
     const { data } = await response.json() as { data: { deliveries: SentDelivery[] } };
     expect(data.deliveries.find((row) => row.id === frame.delivery_id)).toMatchObject({
       status: 'delivered', state: 'consumed', accepted_at: expect.any(String),
+      read_at: consumedAt, explicit_consume: { kind: 'explicit_consume', evidence_id: 'consumed', recorded_at: consumedAt },
     });
+    const carol = data.deliveries.find((row) => row.id !== frame.delivery_id);
+    expect(carol).toMatchObject({ state: 'delivered' });
+    expect(carol).not.toHaveProperty('read_at');
+    expect(carol).not.toHaveProperty('explicit_consume');
+    await stack.settle();
+    // The evidence went to the sender's response alone, not into any frame.
+    expect(JSON.stringify(node.sock.received)).not.toContain('explicit_consume');
+  });
+
+  it('carries an explicit consume on a waited DM send only, never on a legacy ack, an unwaited send or a replay', async () => {
+    const ws = await createWorkspace(stack.app, 'consume-dm-wait');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const { sock: bobSock } = await attachDirectNodeSocket(stack, ws.workspaceId, bob);
+    const send = (key: string, waitMs?: number) => stack.app.request('/v1/dm', authed(alice.token, {
+      method: 'POST', headers: { 'Idempotency-Key': key },
+      body: JSON.stringify({ to: 'bob', text: key, ...(waitMs ? { wait_ms: waitMs } : {}) }),
+    }));
+    const delivery = async (response: Response) => (await response.json() as { data: { delivery: SentDelivery } }).data.delivery;
+
+    const sending = send('waited', 1000);
+    const [frame] = await untilDelivered(bobSock, 'dm.received');
+    const messageId = String(frame!.msg_id);
+    // Let the socket-write wake pass, then record both without a wake between them.
+    await vi.waitFor(async () => expect((await receipts(alice.token, messageId))[0]).toMatchObject({ delivered_at: expect.any(String) }));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const evidence = {
+      message_id: messageId, adapter: 'codex', session_id: 'session', turn_id: null,
+      source_at: null, source_authority: null, observed_at: '2026-11-30T06:15:00Z',
+    };
+    const record = (request: Parameters<typeof deliveryEngine.recordDeliveryEvidence>[4]) => deliveryEngine.recordDeliveryEvidence(
+      stack.runtime.deps.db, ws.workspaceId, bob.agentId, String(frame!.delivery_id), request);
+    await record({ ...evidence, kind: 'native_accepted', evidence_id: 'accepted' });
+    await record({ ...evidence, kind: 'explicit_consume', evidence_id: 'consumed' });
+    const waited = await delivery(await sending);
+    const [snapshot] = await receipts(alice.token, messageId);
+    expect(snapshot!.explicit_consume).not.toBeNull();
+    expect(waited).toMatchObject({
+      state: 'consumed', read_at: snapshot!.read_at, explicit_consume: snapshot!.explicit_consume,
+    });
+    expect(waited).not.toHaveProperty('agent_id');
+
+    const replay = await send('waited', 1000);
+    expect(replay.headers.get('Idempotency-Replayed')).toBe('true');
+    const acking = send('acked', 1000);
+    const frames = await untilDelivered(bobSock, 'dm.received', 2);
+    expect((await stack.app.request(`/v1/deliveries/${String(frames[1]!.delivery_id)}/ack`,
+      authed(bob.token, { method: 'POST' }))).status).toBe(200);
+    const acked = await delivery(await acking);
+    expect(acked).toMatchObject({ state: 'consumed' });
+    for (const row of [await delivery(replay), acked, await delivery(await send('unwaited'))]) {
+      expect(row).not.toHaveProperty('read_at');
+      expect(row).not.toHaveProperty('explicit_consume');
+    }
     await stack.settle();
   });
 

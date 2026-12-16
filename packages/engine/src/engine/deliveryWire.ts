@@ -1,4 +1,4 @@
-import type { DeliveryState, FleetWireJsonValue, SentDelivery } from '@relaycast/types';
+import type { DeliveryState, FleetWireJsonValue, RecordedDeliveryEvidence, SentDelivery } from '@relaycast/types';
 import type { DeliveryFanoutRecord } from './deliveryWrites.js';
 import { deliveryStateOf } from './deliveryState.js';
 
@@ -18,6 +18,7 @@ export function sentDeliveryReceipt(
     repliedAt?: Date | string | null;
     replyMessageId?: string | null;
     error?: string | null;
+    consumeEvidence?: RecordedDeliveryEvidence | null;
   },
 ): SentDelivery {
   return {
@@ -30,6 +31,9 @@ export function sentDeliveryReceipt(
     reply_message_id: record.replyMessageId ?? null,
     error: record.error ?? null,
     expires_at: isoOrNull(record.expiresAt),
+    ...(record.consumeEvidence
+      ? { read_at: record.consumeEvidence.recorded_at, explicit_consume: record.consumeEvidence }
+      : {}),
   };
 }
 

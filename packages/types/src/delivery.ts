@@ -114,26 +114,6 @@ export const DeferDeliveryRequestSchema = z.object({
 });
 export type DeferDeliveryRequest = z.infer<typeof DeferDeliveryRequestSchema>;
 
-// A delivery row as reported to the sender in a send response: enough to
-// correlate later `delivery.*` events and `GET /v1/messages/:id/deliveries`.
-export const SentDeliverySchema = z.object({
-  id: z.string(),
-  agent_id: z.string(),
-  status: DeliveryStatusSchema,
-  /** Derived sender-facing state; `queued` at send time unless the send waited (`wait_ms`). `delivered` means the receiving software accepted it. */
-  state: DeliveryStateSchema,
-  /** When the receiving software accepted the row (`delivery.accepted`); `null` until then. */
-  accepted_at: z.string().nullable(),
-  /** When the recipient's explicit answer was recorded against the delivered row (a reply sent while the row was still queued is recorded when the row is delivered); `null` until then. */
-  replied_at: z.string().nullable(),
-  /** The recipient's reply once `replied_at` is set. */
-  reply_message_id: z.string().nullable(),
-  /** Failure reason once `state` is `failed`. */
-  error: z.string().nullable(),
-  expires_at: z.string().nullable(),
-});
-export type SentDelivery = z.infer<typeof SentDeliverySchema>;
-
 export const DELIVERY_SETTLEMENT_CAPABILITY = 'delivery.settle_without_read.v1';
 export const DeliveryCapabilitiesSchema = z.object({ capabilities: z.array(z.string()) });
 export type DeliveryCapabilities = z.infer<typeof DeliveryCapabilitiesSchema>;
@@ -176,6 +156,33 @@ export const RecordedDeliveryEvidenceSchema = z.discriminatedUnion('kind', [
   consumeEvidence.extend(recordedEvidenceFields),
 ]).refine(hasConsistentSource);
 export type RecordedDeliveryEvidence = z.infer<typeof RecordedDeliveryEvidenceSchema>;
+
+// A delivery row as reported to the sender in a send response: enough to
+// correlate later `delivery.*` events and `GET /v1/messages/:id/deliveries`.
+export const SentDeliverySchema = z.object({
+  id: z.string(),
+  agent_id: z.string(),
+  status: DeliveryStatusSchema,
+  /** Derived sender-facing state; `queued` at send time unless the send waited (`wait_ms`). `delivered` means the receiving software accepted it. */
+  state: DeliveryStateSchema,
+  /** When the receiving software accepted the row (`delivery.accepted`); `null` until then. */
+  accepted_at: z.string().nullable(),
+  /** When the recipient's explicit answer was recorded against the delivered row (a reply sent while the row was still queued is recorded when the row is delivered); `null` until then. */
+  replied_at: z.string().nullable(),
+  /** The recipient's reply once `replied_at` is set. */
+  reply_message_id: z.string().nullable(),
+  /** Failure reason once `state` is `failed`. */
+  error: z.string().nullable(),
+  expires_at: z.string().nullable(),
+  /** `explicit_consume.recorded_at`; present only with `explicit_consume`. */
+  read_at: z.string().optional(),
+  /**
+   * Present only when the send waited (`wait_ms`) and an explicit consume was recorded by the time it
+   * answered. Absence is not evidence either way; read `GET /v1/messages/:id/deliveries`.
+   */
+  explicit_consume: RecordedDeliveryEvidenceSchema.optional(),
+});
+export type SentDelivery = z.infer<typeof SentDeliverySchema>;
 
 // One recipient's delivery and read state for a message, as the sender sees it
 // through `GET /v1/messages/:id/deliveries`.

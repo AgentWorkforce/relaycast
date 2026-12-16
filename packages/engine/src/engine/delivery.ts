@@ -1123,6 +1123,7 @@ export async function readDeliveryStates(
   replyMessageId: string | null;
   error: string | null;
   expiresAt: Date | null;
+  consumeEvidence: RecordedDeliveryEvidence | null;
 }>> {
   const ids = [...new Set(deliveryIds)];
   const rows = await queryInChunks(ids, (chunk) => db
@@ -1151,6 +1152,7 @@ export async function readDeliveryStates(
     replyMessageId: row.repliedAt ? row.replyMessageId : null,
     error: row.error,
     expiresAt: row.expiresAt,
+    consumeEvidence: parseRecordedEvidence(row.explicitConsume),
   }]));
 }
 

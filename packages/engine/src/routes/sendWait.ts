@@ -26,6 +26,7 @@ function liveFields(live: LiveDeliveryState) {
     replyMessageId: live.replyMessageId,
     error: live.error,
     expiresAt: live.expiresAt,
+    consumeEvidence: live.consumeEvidence,
   };
 }
 

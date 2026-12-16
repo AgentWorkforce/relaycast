@@ -1433,6 +1433,18 @@ components:
               type: string
               format: date-time
               nullable: true
+            read_at:
+              type: string
+              format: date-time
+              description: >-
+                `explicit_consume.recorded_at`. Present only with `explicit_consume`.
+            explicit_consume:
+              description: >-
+                Present only when the send waited (`wait_ms`) and an explicit consume was
+                recorded by the time it answered. Absence is not evidence either way;
+                read `GET /messages/{id}/deliveries`.
+              allOf:
+                - $ref: '#/components/schemas/RecordedDeliveryEvidence'
 
     DeliveryState:
       type: string
@@ -1491,6 +1503,18 @@ components:
           type: string
           format: date-time
           nullable: true
+        read_at:
+          type: string
+          format: date-time
+          description: >-
+            `explicit_consume.recorded_at`. Present only with `explicit_consume`.
+        explicit_consume:
+          description: >-
+            Present only when the send waited (`wait_ms`) and an explicit consume was
+            recorded by the time it answered. Absence is not evidence either way;
+            read `GET /messages/{id}/deliveries`.
+          allOf:
+            - $ref: '#/components/schemas/RecordedDeliveryEvidence'
 
     DeliveryEvidenceInput:
       type: object
