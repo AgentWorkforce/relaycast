@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { and, eq } from 'drizzle-orm';
-import { agents, channelMembers, dmParticipants } from '../../db/tables.js';
+import { agents, channelMembers, dmParticipants, readReceipts } from '../../db/tables.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   attachDirectNodeSocket,
@@ -279,7 +279,7 @@ describe('delivery confirmation', () => {
     const write = async (path: string, body: unknown, token = bob.token) => {
       const response = await stack.app.request(`/v1/deliveries/${second.data.delivery!.id}/${path}`,
         authed(token, { method: 'POST', body: JSON.stringify(body) }));
-      return { status: response.status, body: await response.json() };
+      return { status: response.status, body: await response.json() as { data: { recorded_at: string } } };
     };
     const explicit = { ...evidence, kind: 'explicit_consume', evidence_id: 'consume-2', consume_turn_id: 'turn-3' };
     expect(await write('consume', explicit)).toMatchObject({ status: 409, body: { error: { code: 'settlement_required' } } });
@@ -337,12 +337,112 @@ describe('delivery confirmation', () => {
     expect(consumed).toMatchObject({ status: 200, body: { data: explicit } });
     expect(await write('consume', explicit)).toEqual(consumed);
     expect((await receipts(alice.token, second.data.id))[0]).toMatchObject({
-      state: 'consumed', read_at: null, acked_at: null, explicit_consume: explicit,
+      state: 'consumed', read_at: consumed.body.data.recorded_at, acked_at: null, explicit_consume: explicit,
     });
+    expect(await dmCursor()).toBe(first.data.id);
+    const consumedReceipt = await receipts(alice.token, second.data.id);
+    await reconnected.handle.handleClose();
+    const again = await enrollBrokerNode(ws, node.id, true);
+    await again.handle.handleMessage(JSON.stringify({
+      v: 1, type: 'inventory.sync', agents: [{ agent_id: bob.agentId, name: 'bob', session_ref: 'sess-bob' }],
+    }));
+    await stack.settle();
+    expect(again.sock.ofType('deliver')).toEqual([]);
+    expect(await receipts(alice.token, second.data.id)).toEqual(consumedReceipt);
+    expect(await cursor()).toBe(2);
     const read = await stack.app.request(`/v1/messages/${second.data.id}/read`, authed(bob.token, { method: 'POST' }));
     expect(read.status).toBe(200);
     expect(await dmCursor()).toBe(second.data.id);
-    expect((await receipts(alice.token, second.data.id))[0]).toMatchObject({ read_at: expect.any(String), explicit_consume: explicit });
+    expect((await receipts(alice.token, second.data.id))[0]).toMatchObject({
+      read_at: consumed.body.data.recorded_at, explicit_consume: explicit,
+    });
+  });
+
+  it('reports an explicit consume as the sender read_at without touching the legacy receipt, cursor or ACK', async () => {
+    const ws = await createWorkspace(stack.app, 'consume-read-at');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const carol = await registerAgent(stack.app, ws.workspaceKey, 'carol');
+    const minted = await stack.app.request('/v1/observer-tokens', authed(ws.workspaceKey, {
+      method: 'POST', body: JSON.stringify({ name: 'obs', scopes: ['dms:read'], filters: { include_dms: true } }),
+    }));
+    expect(minted.status).toBe(201);
+    const observer = (await minted.json() as { data: { token: string } }).data.token;
+
+    const db = stack.runtime.deps.db;
+    const legacyReceipts = (messageId: string) => db.select({ readAt: readReceipts.readAt }).from(readReceipts)
+      .where(and(eq(readReceipts.messageId, messageId), eq(readReceipts.agentId, bob.agentId)));
+    const cursors = async (conversationId: string) => [
+      await db.select({ seq: agents.deliveryAckSeq }).from(agents).where(eq(agents.id, bob.agentId)),
+      await db.select({ id: dmParticipants.lastReadId }).from(dmParticipants)
+        .where(and(eq(dmParticipants.agentId, bob.agentId), eq(dmParticipants.conversationId, conversationId))),
+    ];
+    const exchange = async () => {
+      const sent = await sendDm(alice.token, { to: 'bob', text: 'request' });
+      const evidence = {
+        message_id: sent.data.id, evidence_id: 'accept', kind: 'native_accepted',
+        adapter: 'codex', session_id: 'session', turn_id: 'turn',
+        source_at: null, source_authority: null, observed_at: '2026-11-30T06:15:00Z',
+      };
+      const write = async (path: string, body: unknown) => {
+        const response = await stack.app.request(`/v1/deliveries/${sent.data.delivery!.id}/${path}`,
+          authed(bob.token, { method: 'POST', body: JSON.stringify(body) }));
+        return { status: response.status, data: (await response.json() as { data: { recorded_at: string } }).data };
+      };
+      expect((await write('settle', evidence)).status).toBe(200);
+      return {
+        messageId: sent.data.id,
+        conversationId: sent.data.conversation_id,
+        receipt: async (token = alice.token) => (await receipts(token, sent.data.id))[0]!,
+        read: async () => expect((await stack.app.request(`/v1/messages/${sent.data.id}/read`,
+          authed(bob.token, { method: 'POST' }))).status).toBe(200),
+        consume: (patch: Record<string, unknown> = {}) =>
+          write('consume', { ...evidence, kind: 'explicit_consume', evidence_id: 'consume', ...patch }),
+      };
+    };
+
+    // Consume with no legacy read at all, then a late one.
+    const late = await exchange();
+    const before = await cursors(late.conversationId);
+    // Acceptance and the recipient polling its queue are not consumption.
+    expect((await stack.app.request('/v1/deliveries', authed(bob.token))).status).toBe(200);
+    expect(await late.receipt()).toMatchObject({ read_at: null, explicit_consume: null });
+    const consumed = await late.consume();
+    expect(consumed.status).toBe(200);
+    const recordedAt = consumed.data.recorded_at;
+    expect(await late.receipt()).toMatchObject({ read_at: recordedAt, acked_at: null });
+    expect(await cursors(late.conversationId)).toEqual(before);
+    expect(await legacyReceipts(late.messageId)).toEqual([]);
+    expect(await late.consume()).toEqual(consumed);
+    expect((await late.consume({ evidence_id: 'other' })).status).toBe(409);
+    expect((await late.receipt()).read_at).toBe(recordedAt);
+    // Nobody but the sender gains it; an observer sees neither evidence nor its time.
+    for (const token of [bob.token, carol.token]) {
+      expect((await stack.app.request(`/v1/messages/${late.messageId}/deliveries`, authed(token))).status).toBe(404);
+    }
+    expect(await late.receipt(observer)).toMatchObject({ read_at: null, settlement: null, explicit_consume: null });
+
+    const legacyTime = new Date('2026-01-01T00:00:00.000Z');
+    const backdate = (messageId: string) => db.update(readReceipts).set({ readAt: legacyTime })
+      .where(and(eq(readReceipts.messageId, messageId), eq(readReceipts.agentId, bob.agentId)));
+    await late.read();
+    await backdate(late.messageId);
+    expect((await late.receipt()).read_at).toBe(recordedAt);
+    expect((await late.receipt(observer)).read_at).toBe(legacyTime.toISOString());
+
+    // A legacy read before the consume shows as is, then the consume supersedes it; the receipt keeps its own time.
+    const early = await exchange();
+    await early.read();
+    await backdate(early.messageId);
+    expect(await early.receipt()).toMatchObject({ read_at: legacyTime.toISOString(), explicit_consume: null });
+    const afterRead = await cursors(early.conversationId);
+    const superseding = await early.consume();
+    expect(superseding.status).toBe(200);
+    expect((await early.receipt()).read_at).toBe(superseding.data.recorded_at);
+    expect(await cursors(early.conversationId)).toEqual(afterRead);
+    expect(await legacyReceipts(early.messageId)).toEqual([{ readAt: legacyTime }]);
+    const readers = await stack.app.request(`/v1/messages/${early.messageId}/readers`, authed(alice.token));
+    expect(await readers.json()).toMatchObject({ data: [{ agent_id: bob.agentId, read_at: legacyTime.toISOString() }] });
   });
 
   it('preserves the first exact reply around settlement and respects terminal failure and expiry', async () => {

@@ -1699,7 +1699,11 @@ components:
           type: string
           format: date-time
           nullable: true
-          description: When the recipient marked the message read. Acking a delivery also reads it.
+          description: >-
+            `explicit_consume.recorded_at` once an explicit consume is recorded;
+            otherwise when the recipient marked the message read (acking a delivery
+            also reads it). Only a non-null `explicit_consume` attests runtime
+            consumption. Observers receive the read-receipt time only.
 
         settlement:
           description: Native-acceptance evidence. Null when unavailable or withheld from observers.

@@ -1234,7 +1234,10 @@ export const MESSAGE_DELIVERIES_MAX = 500;
 
 /**
  * The sender-side view of a message's deliveries: every recipient's row joined
- * to that recipient's read receipt. One read, no IN list, capped at
+ * to that recipient's read receipt. A recorded explicit consume supplies
+ * `read_at` (its stable `recorded_at`) ahead of the receipt; nothing is written
+ * to the receipt itself. `withholdEvidence` (observers) nulls the evidence and
+ * reports the receipt alone. One read, no IN list, capped at
  * {@link MESSAGE_DELIVERIES_MAX} rows in creation order. Returns `null` when
  * the message is not in the workspace; `sender_agent_id` lets the caller
  * decide who may see the result.
@@ -1243,6 +1246,7 @@ export async function getMessageDeliveries(
   db: Db,
   workspaceId: string,
   messageId: string,
+  opts: { withholdEvidence?: boolean } = {},
 ): Promise<{
   message_id: string;
   sender_agent_id: string | null;
@@ -1302,25 +1306,29 @@ export async function getMessageDeliveries(
   return {
     message_id: message.id,
     sender_agent_id: message.agentId ?? null,
-    deliveries: rows.map((row) => ({
-      id: row.id,
-      agent_id: row.agentId,
-      agent_name: row.agentName,
-      status: projectedDeliveryStatus(row),
-      state: deliveryStateOf(row),
-      created_at: toIso(row.createdAt) ?? new Date(0).toISOString(),
-      delivered_at: toIso(row.deliveredAt),
-      accepted_at: toIso(row.acceptedAt),
-      acked_at: toIso(row.ackedAt),
-      replied_at: toIso(row.repliedAt),
-      // A pending link (recorded while queued) is not a reply yet.
-      reply_message_id: row.repliedAt ? row.replyMessageId : null,
-      dead_lettered_at: toIso(row.deadLetteredAt),
-      error: row.error,
-      read_at: toIso(row.readAt),
-      settlement: parseRecordedEvidence(row.settlement),
-      explicit_consume: parseRecordedEvidence(row.explicitConsume),
-    })),
+    deliveries: rows.map((row) => {
+      const settlement = opts.withholdEvidence ? null : parseRecordedEvidence(row.settlement);
+      const explicitConsume = opts.withholdEvidence ? null : parseRecordedEvidence(row.explicitConsume);
+      return {
+        id: row.id,
+        agent_id: row.agentId,
+        agent_name: row.agentName,
+        status: projectedDeliveryStatus(row),
+        state: deliveryStateOf(row),
+        created_at: toIso(row.createdAt) ?? new Date(0).toISOString(),
+        delivered_at: toIso(row.deliveredAt),
+        accepted_at: toIso(row.acceptedAt),
+        acked_at: toIso(row.ackedAt),
+        replied_at: toIso(row.repliedAt),
+        // A pending link (recorded while queued) is not a reply yet.
+        reply_message_id: row.repliedAt ? row.replyMessageId : null,
+        dead_lettered_at: toIso(row.deadLetteredAt),
+        error: row.error,
+        read_at: explicitConsume?.recorded_at ?? toIso(row.readAt),
+        settlement,
+        explicit_consume: explicitConsume,
+      };
+    }),
   };
 }
 

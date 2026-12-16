@@ -12,6 +12,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - Replayed DM thread replies include the same `conversation_id` as live replies so clients can route them to DM subscribers.
+- `GET /v1/messages/:id/deliveries` reports a recorded explicit consume's `recorded_at` as `read_at`, so senders see the read without a separate `POST /v1/messages/:id/read`. Read receipts, cursors and ACKs are unchanged, and observers still see only the read-receipt time.
 
 ## [13.0.0] - 2026-12-07
 

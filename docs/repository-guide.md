@@ -856,8 +856,9 @@ each with `delivery_id`, `message_id`, the recipient's `agent_id` / `agent_name`
 `at`; `delivery.failed` already reports rejected, expired and unreachable rows.
 `GET /messages/:id/deliveries` returns `{ message_id, deliveries: [{ id, agent_id, agent_name,
 status, state, created_at, delivered_at, accepted_at, acked_at, replied_at, reply_message_id,
-dead_lettered_at, error, read_at }] }` (creation order, at most 500; `read_at` comes from the
-read receipt, which an ack also records). Retries dedupe on the send's `Idempotency-Key`; the
+dead_lettered_at, error, read_at }] }` (creation order, at most 500; `read_at` is
+`explicit_consume.recorded_at` once an explicit consume is recorded, else the read receipt, which
+an ack also records). Retries dedupe on the send's `Idempotency-Key`; the
 response's `message.id` and `delivery.id` are the keys for that route. An agent token sees only
 messages it sent — anything else is `404 message_not_found`; a workspace key sees any message;
 an observer token needs the scope and filters `GET /messages/:id` needs. The recipient's own

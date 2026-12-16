@@ -211,13 +211,13 @@ deliveryRoutes.get(
           return jsonNotFound(c, 'message_not_found', 'Message not found');
         }
       }
-      const result = await deliveryEngine.getMessageDeliveries(db, workspace.id, messageId);
+      const result = await deliveryEngine.getMessageDeliveries(db, workspace.id, messageId, {
+        withholdEvidence: Boolean(observer),
+      });
       if (!result || (agent && result.sender_agent_id !== agent.id)) {
         return jsonNotFound(c, 'message_not_found', 'Message not found');
       }
-      return jsonOk(c, { message_id: result.message_id, deliveries: observer ? result.deliveries.map((row) => ({
-        ...row, settlement: null, explicit_consume: null,
-      })) : result.deliveries });
+      return jsonOk(c, { message_id: result.message_id, deliveries: result.deliveries });
     } catch (err: unknown) {
       return errorResponse(c, err);
     }

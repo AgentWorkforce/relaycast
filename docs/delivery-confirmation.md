@@ -96,7 +96,8 @@ Carried on: `POST /v1/dm` → `delivery`, `POST /v1/channels/:name/messages` →
 `deliveries[]` (`{ id, agent_id, status, state, accepted_at, replied_at, reply_message_id, error, expires_at }`),
 `GET /v1/messages/:id/deliveries` → `deliveries[]` (adds `created_at`,
 `delivered_at`, `acked_at`, `replied_at`, `reply_message_id`,
-`dead_lettered_at`, `read_at`).
+`dead_lettered_at`, `read_at`). `read_at` is `explicit_consume.recorded_at` once
+an explicit consume is recorded, else the read receipt's time.
 
 ## Wire contract: `delivery.accepted` (broker / SDK → relaycast)
 

@@ -197,7 +197,11 @@ export const MessageDeliveryReceiptSchema = z.object({
   reply_message_id: z.string().nullable(),
   dead_lettered_at: z.string().nullable(),
   error: z.string().nullable(),
-  /** When the recipient marked the message read (or acked it, which also reads it); `null` until then. */
+  /**
+   * `explicit_consume.recorded_at` once an explicit consume is recorded; otherwise when the recipient
+   * marked the message read (or acked it, which also reads it). `null` until either. Only a non-null
+   * `explicit_consume` attests runtime consumption; `read_at` alone does not.
+   */
   read_at: z.string().nullable(),
   settlement: RecordedDeliveryEvidenceSchema.nullable().optional(),
   explicit_consume: RecordedDeliveryEvidenceSchema.nullable().optional(),

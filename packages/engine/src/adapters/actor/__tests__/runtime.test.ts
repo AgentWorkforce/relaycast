@@ -78,15 +78,16 @@ describe('workspace actor runtime', () => {
     expect(await call(restarted, 'POST', `${path}/settle`, evidence, bob)).toEqual(settled);
     const queue = await call<{ id: string }[]>(restarted, 'GET', '/v1/deliveries', undefined, bob);
     expect(queue.json.data.map((row) => row.id)).toEqual([first.json.data.delivery.id]);
-    const consumed = await call(restarted, 'POST', `${path}/consume`, {
+    const consumed = await call<{ recorded_at: string }>(restarted, 'POST', `${path}/consume`, {
       ...evidence, evidence_id: 'consumed', kind: 'explicit_consume',
     }, bob);
     expect(consumed.status).toBe(200);
     const snapshot = await call(restarted, 'GET', `/v1/messages/${messageId}/deliveries`, undefined, alice);
     expect(snapshot.json.data).toMatchObject({ deliveries: [{
       id: delivery.id, state: 'consumed', settlement: settled.json.data,
-      explicit_consume: consumed.json.data, read_at: null, acked_at: null,
+      explicit_consume: consumed.json.data, read_at: consumed.json.data.recorded_at, acked_at: null,
     }] });
+    expect(await call(restarted.restart(), 'GET', `/v1/messages/${messageId}/deliveries`, undefined, alice)).toEqual(snapshot);
   });
 
   it('applies the schema inside the first call and only reads it on later activations', async () => {

@@ -1005,8 +1005,9 @@ export class AgentClient {
 
   /**
    * Every recipient's delivery and read state for a message this agent sent
-   * (`GET /v1/messages/{id}/deliveries`). A message sent by another agent is
-   * not found.
+   * (`GET /v1/messages/{id}/deliveries`). `readAt` is
+   * `explicitConsume.recordedAt` once recorded, else the read receipt's time.
+   * A message sent by another agent is not found.
    */
   async messageDeliveries(messageId: string): Promise<MessageDeliveriesResponse> {
     return this.client.get(
