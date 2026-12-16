@@ -331,6 +331,27 @@ describe('owner_approval on messages', () => {
     expect(((await proof.json()) as { data: Record<string, unknown> }).data.owner_approval).toEqual(push);
   });
 
+  // One decision per message, with the targets Cloud's push-joined.pglite.test.ts takes on to redemption.
+  it.each([
+    ['branch push', `AgentWorkforce/relay:feat/#12@${'a'.repeat(40)}`],
+    ['PR-open', 'AgentWorkforce/relay:pr-open:feat/#12->main'],
+  ])('delivers one %s decision with its action unchanged', async (_name, target) => {
+    const { alice, bob, carol } = await seed();
+    const decision = { v: 1, owner_id: 'hum_k', actions: [{ class: 'push', target }], approval_ref: 'apv_synthetic0001' };
+    const sent = await dm(alice.token, { to: 'bob', text: 'go ahead', owner_approval: decision });
+    expect(sent.status).toBe(201);
+    const messageId = ((await sent.json()) as { data: { id: string } }).data.id;
+    expect((await storedApproval(messageId)).ownerApproval).toEqual(decision);
+    const queued = await deliveries(bob.token);
+    expect(queued).toHaveLength(1);
+    expect(JSON.stringify(queued[0])).toContain('"has_owner_approval":true');
+    const proof = await byMessage(bob.token, messageId);
+    expect(proof.status).toBe(200);
+    expect(((await proof.json()) as { data: Record<string, unknown> }).data.owner_approval).toEqual(decision);
+    // The proof is the recipient's alone.
+    expect((await byMessage(carol.token, messageId)).status).toBe(404);
+  });
+
   it('accepts config_change targets and round-trips them through by-message', async () => {
     const { alice, bob } = await seed();
     const config = {
