@@ -4772,6 +4772,8 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
     );
   }
   if (postLockPendingDelivery !== null) {
+    // Recovery reply was already sent; keep post-teardown replay best-effort so
+    // a transient read failure never rejects `handleMessage` unhandled.
     await deliverPendingToNode(
       args.db,
       args.registry,
@@ -4779,7 +4781,14 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
       args.nodeId,
       postLockPendingDelivery,
       args.completionDeps,
-    );
+    ).catch((err: unknown) => {
+      console.warn('[node.control] post-recover pending delivery replay failed', {
+        workspaceId: args.workspaceId,
+        nodeId: args.nodeId,
+        provider: postLockPendingDelivery!.providerName,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    });
   }
 }
 
