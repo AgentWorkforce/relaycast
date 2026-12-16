@@ -13,6 +13,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Both acknowledgement modes leave unmatched deliveries pending for replay. A filtered subscription or a persistence hook alone no longer marks a message consumed. Register handlers before connecting.
 
+### Added
+
+- `send` and `dm` with `waitMs` return `readAt` and `explicitConsume` on each delivery the wait read: the explicit consume recorded by the time the send answers, or `null` for both. Other sends and replays omit them.
+
 ## [13.0.0] - 2026-12-07
 
 ### Breaking Changes

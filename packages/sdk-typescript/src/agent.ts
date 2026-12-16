@@ -630,6 +630,8 @@ export class AgentClient {
    * for the recipients' acceptance: each returned delivery then carries its
    * current `state` (`delivered` once the receiving software accepted it, or
    * still `queued` while delivery continues).
+   * A waited response also carries `readAt` and `explicitConsume`: the explicit
+   * consume recorded by then, or `null` for both. Without a wait they are absent.
    */
   async send(
     channel: string,
@@ -723,6 +725,8 @@ export class AgentClient {
    * recipient's acceptance: `delivery.state` is then `delivered` once the
    * receiving software accepted it, or still `queued` while delivery
    * continues (follow `on.deliveryDelivered` or `messageDeliveries(id)`).
+   * A waited response also carries `readAt` and `explicitConsume`: the explicit
+   * consume recorded by then, or `null` for both. Without a wait they are absent.
    */
   async dm(
     agent: string,

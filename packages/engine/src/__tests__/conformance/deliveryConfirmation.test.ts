@@ -1191,6 +1191,10 @@ describe('delivery confirmation', () => {
       state: 'consumed', read_at: snapshot!.read_at, explicit_consume: snapshot!.explicit_consume,
     });
     expect(waited).not.toHaveProperty('agent_id');
+    // The recipient gains nothing: not in its frames, its queue, or the sender's snapshot route.
+    expect(JSON.stringify(bobSock.received)).not.toContain('explicit_consume');
+    expect(await (await stack.app.request('/v1/deliveries', authed(bob.token))).text()).not.toContain('explicit_consume');
+    expect((await stack.app.request(`/v1/messages/${messageId}/deliveries`, authed(bob.token))).status).toBe(404);
 
     const replay = await send('waited', 1000);
     expect(replay.headers.get('Idempotency-Replayed')).toBe('true');

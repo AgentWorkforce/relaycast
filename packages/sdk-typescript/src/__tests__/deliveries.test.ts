@@ -80,6 +80,22 @@ describe('AgentClient durable delivery', () => {
       ]);
     });
 
+    it('camelizes explicit consume on waited sends and keeps null distinct from absent', async () => {
+      const consumed = { ...wireEvidence, ...recorded, kind: 'explicit_consume' };
+      mockFetch.mockImplementationOnce(() => mockResponse({ id: 'm_1', delivery: { id: 'del 1', read_at: observedAt, explicit_consume: consumed } }))
+        .mockImplementationOnce(() => mockResponse({
+          id: 'm_2', deliveries_truncated: false,
+          deliveries: [{ id: 'del 2', read_at: null, explicit_consume: null }],
+        }))
+        .mockImplementationOnce(() => mockResponse({ id: 'm_3', delivery: { id: 'del 3' } }));
+      expect((await me.dm('bob', 'waited', { waitMs: 1000 })).delivery).toEqual({
+        id: 'del 1', readAt: observedAt,
+        explicitConsume: { ...evidence, kind: 'explicit_consume', deliveryId: 'del 1', recipientAgentId: 'agent-1', recordedAt: observedAt },
+      });
+      expect((await me.send('#general', 'waited', { waitMs: 1000 })).deliveries).toEqual([{ id: 'del 2', readAt: null, explicitConsume: null }]);
+      expect((await me.dm('bob', 'unwaited')).delivery).toEqual({ id: 'del 3' });
+    });
+
     it('surfaces recipient denial without making another request', async () => {
       mockFetch.mockImplementation(() => mockResponse({ code: 'delivery_not_found', message: 'Delivery not found' }, false, 404));
       await expect(me.settleDelivery('foreign-delivery', evidence)).rejects.toMatchObject({ statusCode: 404 });
