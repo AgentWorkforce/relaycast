@@ -216,7 +216,8 @@ class SyntheticQueue {
         || !dm.active || !dm.participants.includes(ctx.personId)) {
       return err(403, 'forbidden');
     }
-    if (!this.backendQualified || this.signingKid === null) return err(503, 'queue_ack_unavailable');
+    // Capability preflight covers backend, key ring and floor, before any handle is opened.
+    if (!this.capable()) return err(503, 'queue_ack_unavailable');
     const binding = this.open(body.handles[0]!);
     if (!binding || binding.exp <= this.now || binding.iat > this.now + CLOCK_SKEW_MS
         || binding.exp - binding.iat > MAX_HANDLE_TTL_MS
@@ -562,7 +563,7 @@ describe('person queue disposition contract (synthetic)', () => {
     expect(q.writes).toBe(0);
   });
 
-  it('rechecks engine scope, active DM, recipient and expiry inside the serialized transition', async () => {
+  it('rechecks the fence, engine scope, active DM, recipient and expiry inside the serialized transition', async () => {
     const { q, ctx } = fixture();
     const page = q.getPage(ctx, null);
     const h = handleFor(page, ORDINARY)!;
@@ -583,6 +584,9 @@ describe('person queue disposition contract (synthetic)', () => {
     const dm = q.dms.get(DM)!;
     expect(await whileQueued(() => { dm.participants = [PEER, 'agent-3']; }, () => { dm.participants = [P, PEER]; })).toEqual(forbidden);
     expect(await whileQueued(() => { dm.workspaceId = 'ws-2'; }, () => { dm.workspaceId = W; })).toEqual(forbidden);
+    // Writes disabled after preflight: the fence inside the transaction refuses the transition.
+    expect(await whileQueued(() => q.setDispositionWrites('disabled'), () => q.setDispositionWrites('enabled')))
+      .toEqual({ status: 503, body: { error: 'queue_ack_unavailable', message: 'queue_ack_unavailable' } });
     const issuedAt = q.now;
     expect(await whileQueued(() => { q.now = issuedAt + MAX_HANDLE_TTL_MS; }, () => { q.now = issuedAt; })).toEqual(unavailable);
     // The delivery's own expiry passing while queued leaves the row to the expiry sweep.
@@ -613,9 +617,12 @@ describe('person queue disposition contract (synthetic)', () => {
     const before = q.snapshot();
     expect(await q.dispose(ctx, body([handleFor(page, ROOT1)!]))).toEqual({ status: 409, body: { error: 'delivery_conflict', message: 'delivery_conflict' } });
     untouched(q, before);
+    // The disposed row's own expiry passes afterwards; the expiry sweep must leave it alone.
+    q.state.rows.get('d-ord')!.expiresAt = q.now + 1;
     await q.dispose(ctx, body([handleFor(page, ORDINARY)!]));
+    q.now += 2;
     q.expireDue();
-    expect(q.state.rows.get('d-ord')!.status).toBe('disposed');
+    expect(q.state.rows.get('d-ord')).toMatchObject({ status: 'disposed', settledAt: null });
     q.legacyAck(P, 'd-ord');
     expect(q.state.rows.get('d-ord')).toMatchObject({ status: 'acked', disposition: { priorStatus: 'delivered' } });
     expect(q.state.readReceipts.has(`${ORDINARY}:${P}`)).toBe(true);
@@ -692,6 +699,10 @@ describe('person queue disposition contract (synthetic)', () => {
     expect(handleFor(q.getPage(ctx, null), ROOT1)).toBeUndefined();
     expect((await q.dispose(ctx, body([pending]))).status).toBe(503);
     expect((await q.dispose(ctx, body([committed]))).status).toBe(503);
+    // Capability is refused before any handle is opened: a closed server never answers 404,
+    // which would tell the client to re-fetch.
+    expect((await q.dispose(ctx, body([b64u(randomBytes(64))]))).status).toBe(503);
+    expect((await q.dispose(ctx, body([committed], ROOT1))).status).toBe(503);
     expect(q.snapshot()).toEqual(before);
     expect(q.senderStatus('d-ord')).toBe('delivered');
     q.setDispositionWrites('enabled');

@@ -99,7 +99,7 @@ Paths are under `packages/engine/src/`. "Active" means `status IN ('queued','del
 
 - `engine/delivery.ts:362` `ackDelivery`, behind `routes/delivery.ts:143`.
 - `engine/delivery.ts:501` `readCursorWrites`. It writes `read_receipts`, `channel_members.last_read_id` and the DM participant cursor.
-- `engine/delivery.ts:540` `ackRows`. The status UPDATE is at :566. It guards **NOT IN** `('acked','dead_lettered')` at :550.
+- `engine/delivery.ts:540` `ackRows`. The status UPDATE is at :567. It guards **NOT IN** `('acked','dead_lettered')` at :550.
 - `engine/delivery.ts:600` `ackNodeDelivery` and `:770` `ackDeliveriesUpToSeq`, through the `delivery.ack` frame at `engine/node.ts:4569`.
 - Cumulative barrier: raw **NOT IN** at `engine/delivery.ts:686`, plus `cumulativeAckCursor` :647.
 - `engine/receipt.ts:58` `markReadAndApplyReplies` (active, :99), behind `routes/receipt.ts:22`.
@@ -264,6 +264,7 @@ The model's tests cover a mixed heartbeat refusing the raise, a below-floor boot
   - Replay after queue-row pruning, with retention aged from `disposedAt`; replay proof and disposition retention independent of each other.
 - **Fencing and rollback.**
   - Reader-floor fencing and a monotonic floor.
+  - Capability refused with 503 before any handle is opened, and writes disabled while a request is queued refused inside the transition.
   - Writer rollback through outstanding handles.
 - **Unsupported servers and old clients.**
   - Unsupported servers closed: no handles, 503.
