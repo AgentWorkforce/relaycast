@@ -7,7 +7,7 @@ The executable reference is [`packages/engine/src/__tests__/personQueueContract.
 ## Ownership and coordination
 
 - Relaycast owns handle issuance and resolution. Layered-relaycast owns the engine. That ownership is separate from #766.
-- #766 (`ba1053b7`, merged as `2ff1ea85`) touches delivery and retention. It adds `conversation_id` and `reply_to_message_id` to the queue payload in `listDeliveriesUnlabeled` (`packages/engine/src/engine/delivery.ts:149`) and adds `beforeSnowflake`/`snowflakeAsc` to `packages/engine/src/engine/retention.ts`.
+- #766 (`ba1053b7`, merged as `2ff1ea85`) touches `engine/delivery.ts` and `engine/retention.ts` but not delivery retention. In `listDeliveriesUnlabeled` (`packages/engine/src/engine/delivery.ts:149`) it joins `dm_conversations` into the message select (:201–205) and adds `reply_to_message_id` and a conditional `conversation_id` to the queue payload (:230–231). In `packages/engine/src/engine/retention.ts` it adds the message-paging helpers `beforeSnowflake` (:163) and `snowflakeAsc` (:168), used only by `engine/thread.ts` for numeric reply paging. It does not touch `boundedRetention.ts`, `rowidRetention.ts` or the settled-delivery predicates this proposal widens.
 - Coordinate migration numbering with cs#26. The next free files are SQLite `0094_*` and pg `0021_*`, plus a regenerated `packages/engine/src/adapters/actor/migrations.generated.ts`.
 - Coordinate native settlement semantics with #732 (see [Recipient settlement v1](delivery-settlement-v1.md)).
 - Layered-control owns the Control adapter and the Web client follow-ups.
@@ -20,7 +20,7 @@ P is the existing signed-in workspace conversation path from the person contract
 | Call | Behaviour |
 | --- | --- |
 | `GET P/roots`, `GET P/threads/{root}` | Side-effect free. These calls may add optional `delivery_handles: string[]` to eligible inbound messages that the engine verified and returned in that page. The delivery lookup is scoped by workspace, recipient, DM conversation and root (null for `P/roots`), never by message id alone. Control forwards only those rows, never scan-only rows. |
-| `POST P/acks` | Body is `{"thread_id":null\|"<canonical decimal root>","handles":["<one handle>"]}`. Exactly one handle. Unknown keys are rejected. Maximum 32 KiB. Each handle is 1–512 ASCII base64url characters. |
+| `POST P/acks` | Body is `{"thread_id":null\|"<root>","handles":["<one handle>"]}`. A root is a canonical positive signed int64 in decimal: `^[1-9][0-9]{0,18}$` and at most `9223372036854775807`. Zero, a sign, leading zeros, a JSON number and anything above int64 max are 400. Exactly one handle. Unknown keys are rejected. Maximum 32 KiB. Each handle is 1–512 ASCII base64url characters. |
 | 200 | `{"changed":1,"unchanged":0}` or, for an authorized replay, `{"changed":0,"unchanged":1}`. |
 | Errors (`{error,message}`) | 400 `invalid_ack`, 413 `payload_too_large`, 401 `unauthenticated`, 403 `forbidden`, 404 `delivery_unavailable`, 409 `delivery_conflict`, 503 `queue_ack_unavailable`. |
 
@@ -32,7 +32,7 @@ The model evaluates checks in this order. Every failure changes zero rows.
 2. Body size (413).
 3. Shape and cardinality (400).
 4. Membership, DM participants and browser checks (403).
-5. Capability: backend, key ring and floor (503).
+5. Capability, before any handle is opened: qualified backend, a signing key ring, floor at least `DISPOSITION_READER_VERSION` and `disposition_writes='enabled'` (503). A garbage handle while writes are disabled gets 503, not 404.
 6. Handle open, expiry and binding (404).
 7. Inside the serialized transaction, in order: the floor fence (503); engine-owned authority re-read (403: workspace membership, DM exists in the bound workspace, DM active, recipient still a participant); handle expiry re-checked against transaction time (404); the row binding (404); disposition proof (200 `unchanged`); the row state and the delivery's own `expires_at` (200 or 409).
 
@@ -40,7 +40,7 @@ A revocation or expiry that lands after preflight but before the transition runs
 
 ## Inventory of existing readers and writers
 
-Paths are under `packages/engine/src/`. "Active" means `status IN ('queued','delivered')`. "Settled" means `status IN ('acked','failed','dead_lettered')`. No migration has a CHECK constraint on `deliveries.status`, so a new status value can be stored. Every reader below must be reviewed for it. **NOT IN** marks a guard written as `NOT IN (...)` that a new status would pass through.
+Paths are under `packages/engine/src/`. "Active" means `status IN ('queued','delivered')`. "Settled" means `status IN ('acked','failed','dead_lettered')` today. Release A adds `disposed`. No migration has a CHECK constraint on `deliveries.status`, so a new status value can be stored. Every reader below must be reviewed for it. **NOT IN** marks a guard written as `NOT IN (...)` that a new status would pass through.
 
 ### Dispatch, retry and redrive
 
@@ -87,11 +87,13 @@ Paths are under `packages/engine/src/`. "Active" means `status IN ('queued','del
 
 ### Retention and pruning
 
+Settled delivery retention is keyed on `(created_at, id)` for every settled status. A row is expired when `created_at * 1000 < now_ms - delivery_ttl_days * 86_400_000` (strict; default 90 days). The bounded query pre-filters `created_at < ceil(cutoff / 1000)` (`engine/boundedRetention.ts:160`). No settlement or evidence timestamp is a retention key.
+
 - `engine/rowidRetention.ts:53` `SETTLED_DELIVERIES` (raw settled).
 - `engine/rowidRetention.ts:82` `recoverExpiredActiveDeliveries` (raw DELETE of active rows, :94–105).
 - `engine/rowidRetention.ts:137` `pruneRowidPages` re-checks status at :227.
-- `engine/boundedRetention.ts:43` (raw settled) and `:92` `pruneBounded`.
-- Partial index `idx_deliveries_settled_retention` (`db/schema.ts`, `deliveries` table at :1344; pg `db/migrations-pg/0000_init.sql:854–869`).
+- `engine/boundedRetention.ts:43` `predicate` (raw settled) and `:92` `pruneBounded`. The candidate and delete queries both use `sqlx.indexedBy` (:147, :175), which emits `INDEXED BY idx_deliveries_settled_retention` on SQLite. SQLite fails a query whose WHERE does not imply the partial index predicate.
+- Partial index `idx_deliveries_settled_retention` on `(created_at, id) WHERE status IN ('acked','failed','dead_lettered')`: `db/schema.ts:1406`, `db/migrations/0050_compact_maintenance_indexes.sql:22`, `db/schema.pg.ts:1618` and `db/migrations-pg/0000_init.sql:861`.
 - `engine/workspaceDrain.ts:54`.
 - FK cascades from `messages`, `agents` and `workspaces` delete delivery rows outside retention.
 
@@ -99,7 +101,7 @@ Paths are under `packages/engine/src/`. "Active" means `status IN ('queued','del
 
 - `engine/delivery.ts:362` `ackDelivery`, behind `routes/delivery.ts:143`.
 - `engine/delivery.ts:501` `readCursorWrites`. It writes `read_receipts`, `channel_members.last_read_id` and the DM participant cursor.
-- `engine/delivery.ts:540` `ackRows`. The status UPDATE is at :566. It guards **NOT IN** `('acked','dead_lettered')` at :550.
+- `engine/delivery.ts:540` `ackRows`. The status UPDATE starts at :567, after the cursor writes at :566. It guards **NOT IN** `('acked','dead_lettered')` at :550.
 - `engine/delivery.ts:600` `ackNodeDelivery` and `:770` `ackDeliveriesUpToSeq`, through the `delivery.ack` frame at `engine/node.ts:4569`.
 - Cumulative barrier: raw **NOT IN** at `engine/delivery.ts:686`, plus `cumulativeAckCursor` :647.
 - `engine/receipt.ts:58` `markReadAndApplyReplies` (active, :99), behind `routes/receipt.ts:22`.
@@ -111,13 +113,13 @@ These ACK paths cannot provide queue-only disposition. Each one couples the tran
 
 ### Sender projections
 
-- `engine/delivery.ts:96` `projectedDeliveryStatus` and `:100` `serializeDelivery`.
-- `engine/deliveryState.ts` `deliveryStateOf`.
-- `engine/delivery.ts:1116` `readDeliveryStates`, via `routes/sendWait.ts:60`.
-- `engine/delivery.ts:1246` `getMessageDeliveries`, behind `routes/delivery.ts:197`.
-- `engine/deliveryReceipts.ts:38` `notifySenderDeliveryReceipts` (filter :73–76).
-- `engine/dm.ts:918–922` embeds the **raw** `status` in the DM send receipt. `engine/dm.ts:939–948` holds the outbox recipients.
-- `engine/senderIncarnation.ts:308`.
+- `engine/delivery.ts:96` `projectedDeliveryStatus`, used by `:100` `serializeDelivery`. `serializeDelivery` answers `listDeliveries` (:219), `ackDelivery` (:370), `failDelivery` (:401), `deferDelivery` (:439) and `resolveTransition` (:2164).
+- `engine/delivery.ts:1116` `readDeliveryStates` (projection at :1150). `awaitSentDeliveries` reads it at `routes/sendWait.ts:74` and :95 and overlays it onto `sentDeliveryReceipt`.
+- `engine/delivery.ts:1246` `getMessageDeliveries` (projection at :1313), behind `routes/delivery.ts:197` `GET /v1/messages/:id/deliveries`.
+- `engine/deliveryState.ts:13` `deliveryStateOf` has no `disposed` branch. It falls through to `replied_at`/`accepted_at`, so its input must already carry `prior_status`.
+- `engine/deliveryWire.ts:13` `sentDeliveryReceipt` passes the record's raw `status` through. Every caller must hand it a projected status.
+- `engine/deliveryReceipts.ts:38` `notifySenderDeliveryReceipts` filters on raw `status === 'delivered'` (:73–76).
+- Not leak paths: `engine/dm.ts:918–922` stamps the DM send receipt in the batch that creates the row, so it can never observe `disposed`. `engine/senderIncarnation.ts:338` replays that frozen stamp. `engine/dm.ts:939–948` and `engine/senderIncarnation.ts:308` are webhook recipient lists with no status.
 
 ### Regression scripts with raw status SQL
 
@@ -142,7 +144,7 @@ These are under `packages/engine/scripts/`, not `src/`.
 
 ## Persisted state (proposed)
 
-- **Status `disposed`** on `deliveries`, plus a nullable `queue_disposition` JSON column holding `{prior_status, disposed_at}`. This is never `acked`, never `ackedAt` and never `settlement`. Disposition never sets `settled_at`, `acked_at`, `accepted_at` or any other evidence timestamp. Settled history retention for a `disposed` row ages from `queue_disposition.disposed_at`. The distinct status keeps every active-only reader (dispatch, replay, listing, capacity, backlog) excluding the row with no change. Disposition writes nothing else: no read receipt, no cursor, no `accepted_at`, no `explicit_consume`, no presence or `last_seen`, no reply link, no cumulative seq, no event, no receipt and no notification.
+- **Status `disposed`** on `deliveries`, plus a nullable `queue_disposition` JSON column holding `{prior_status, disposed_at}`. This is never `acked`, never `ackedAt` and never `settlement`. `deliveries` has no `settled_at` column, and this proposal adds none. Disposition writes only `status` and `queue_disposition` on the delivery row. It never sets `delivered_at`, `accepted_at`, `acked_at`, `dead_lettered_at`, `replied_at`, `reply_message_id`, `settlement`, `explicit_consume` or `created_at`. A `disposed` row ages under settled history retention by `(created_at, id)`, like every other settled row. A disposition on an old delivery can therefore make it immediately prunable. The distinct status keeps every active-only reader (dispatch, replay, listing, capacity, backlog) excluding the row with no change. Disposition writes nothing else: no read receipt, no cursor, no `accepted_at`, no `explicit_consume`, no presence or `last_seen`, no reply link, no cumulative seq, no event, no receipt and no notification.
 - **Table `queue_disposition_replays`**, keyed by `delivery_id`. It holds `workspace_id`, `recipient_id`, `dm_conversation_id`, `message_id`, `root_id` (null for top level), `disposed_at` and `replay_until`. It has no FK cascade from `deliveries` or `messages`. This replay proof survives queue-row pruning.
 - **Table `engine_reader_floor`** (single row): `reader_version`, `disposition_writes` (`enabled|disabled`) and `updated_at`.
 - **Table `engine_reader_heartbeats`**: `instance_id`, `reader_version` and `heartbeat_at`.
@@ -158,14 +160,14 @@ Every NOT IN guard above passes `disposed` through. If only the status were adde
 - schedule futile actor alarms;
 - block every cumulative ACK prefix;
 - never prune them;
-- leak `status:"disposed"` to senders through `dm.ts:918`.
+- emit `status:"disposed"` to senders through `serializeDelivery`, `readDeliveryStates`, `getMessageDeliveries` and `sentDeliveryReceipt`.
 
 Release A therefore must:
 
 1. Exclude `disposed` from expiry, dead-letter, fail, defer and actor alarms.
 2. Treat `disposed` as crossable in the cumulative barrier and in `cumulativeAckCursor`.
-3. Add `disposed` to the settled retention predicates, keyed on `queue_disposition.disposed_at` rather than any settlement or evidence timestamp. This includes `idx_deliveries_settled_retention`, which needs a migration.
-4. Project `prior_status` in every sender projection and never emit `disposed`.
+3. Add `disposed` to the settled retention statuses, keyed on `(created_at, id)` as today. The `boundedRetention.ts:43` predicate, `rowidRetention.ts:53` `SETTLED_DELIVERIES` and the `idx_deliveries_settled_retention` partial predicate must list the same four statuses. The index change needs a SQLite and pg migration, plus the regenerated actor migrations. It must land in release A with or before the predicate change, because SQLite `INDEXED BY` fails a query predicate wider than the index.
+4. In `projectedDeliveryStatus`, map only a current `disposed` status to `prior_status`. Apply that projection in `getMessageDeliveries` and `readDeliveryStates`. Preserve later genuine evidence and leave the insertion receipt unchanged.
 5. Keep later genuine evidence: a legacy ACK, `markRead`, settlement or a reply on a disposed row behaves as it would on the prior status, with its normal effects. A pending reply link stays inert until such genuine evidence arrives.
 6. Update the regression scripts.
 
@@ -173,7 +175,7 @@ Release A therefore must:
 
 The engine has no fence today. `db/migrationPlan.ts` and `db/migrate.ts` let a binary run against a database that holds migrations it does not know. Disposition writes are fenced as follows.
 
-1. **Release A (reader-aware) ships first, with issuance and writes absent.** On boot and on every heartbeat it writes its `reader_version` to `engine_reader_heartbeats` and reads the floor. It refuses to serve, failing closed, if its version is below `reader_version`.
+1. **Release A (reader-aware) ships first, with issuance and writes absent.** On boot and on every heartbeat it reads the floor first. If its version is below `reader_version`, it refuses to serve, failing closed, and writes no heartbeat. Otherwise it records its `reader_version` in `engine_reader_heartbeats` with one conditional upsert whose predicate repeats the floor check. A floor raised between the read and the write therefore still refuses.
 2. **Raise the floor** to `DISPOSITION_READER_VERSION` with a conditional update. The update succeeds only if every heartbeat in the liveness window is at least that version. Pre-A binaries write no heartbeat, so the heartbeat check cannot see them. Excluding them needs both of these on every deployment that shares the database, self-host included:
    - **Enforceable deployment admission.** A mechanism that stops a pre-A binary from starting against the database or receiving traffic. Examples are a pinned minimum version in deployment tooling, or a schema change that pre-A readers fail closed on. D1 gradual deployment must be at 100% with no older version in the rollout. Every durable-actor class must be redeployed.
    - **Drain or fence of old readers.** Every pre-A process and in-flight Worker version must be stopped or fenced off before the raise, not just superseded.
@@ -184,7 +186,7 @@ The engine has no fence today. `db/migrationPlan.ts` and `db/migrate.ts` let a b
 5. **Issuance** happens only while the same predicate holds, as last read within one heartbeat. Otherwise GET returns no handles.
 6. **Monotonic floor.** Lowering below `DISPOSITION_READER_VERSION` is refused while any `disposed` row, `queue_disposition` value or replay row exists.
 
-The model's tests cover a mixed heartbeat refusing the raise, a below-floor boot refused, and lowering refused after a disposition.
+The model's tests cover a mixed heartbeat refusing the raise, a below-floor boot or heartbeat refused with no heartbeat recorded, and lowering refused after a disposition.
 
 ## Rollback through outstanding handles
 
@@ -197,10 +199,17 @@ The model's tests cover a mixed heartbeat refusing the raise, a below-floor boot
 
 ## Handles and keys
 
-- **Format.** A handle is `base64url(version | kid_len | kid | iv(12) | tag(16) | AES-256-GCM(ciphertext))`. The AAD is `version | kid_len | kid`. The plaintext binds workspace, recipient person, DM conversation, message, delivery, scope (null or root), `iat` and `exp`. No raw IDs appear in clear.
+- **Format.** A handle is `base64url(version | kid_len | kid | iv(12) | tag(16) | AES-256-GCM(ciphertext))`. The AAD is `version | kid_len | kid`. Parsing is strict:
+  - canonical unpadded base64url, meaning re-encoding reproduces the input;
+  - `version = 1`;
+  - `kid_len >= 1`, with a kid of base64url-alphabet ASCII;
+  - total length at least `2 + kid_len + 12 + 16 + 1`;
+  - decryption with `authTagLength: 16`, so a shorter tag cannot verify.
+
+  The plaintext binds workspace, recipient person, DM conversation, message, delivery, scope (null or root), `iat` and `exp`. No raw IDs appear in clear.
 - **Issuance** happens in memory on GET for eligible inbound rows only: recipient is the viewer, the row's workspace, DM conversation and root match the request scope, status is active, settlement is null, `expires_at` has not passed, and the row is on the loaded page. `exp - iat` is at most 15 minutes.
 - **Resolution** rejects all of these with 404 `delivery_unavailable` and the same body, without disclosing binding details:
-  - a non-canonical base64url encoding, a wrong version or an unknown kid;
+  - a non-canonical base64url encoding, a truncated or malformed layout, an empty or non-alphabet kid, a wrong version or an unknown kid;
   - a failed authentication tag (tampering) or a forgery under another key;
   - `exp <= now`;
   - `iat > now + skew`;
@@ -222,7 +231,7 @@ The model's tests cover a mixed heartbeat refusing the raise, a below-floor boot
 - **Conflicts.** `acked`, `failed`, `dead_lettered` and settled rows with no disposition proof return 409 `delivery_conflict` and keep their evidence. So does an active row past its own `expires_at`, which is left to the expiry sweep.
 - **Replay after pruning.** When the queue row is gone, a matching replay row with `now <= replay_until` returns `unchanged`. Otherwise the result is 404.
 - **Replay window.** `replay_until = disposed_at + 15 min + skew + max replica lag`. Every valid handle was minted before the disposition, because disposed rows are never reissued. That holds only while issuance reads stay within the replica-lag bound, which is a backend proof item.
-- **Independent retention.** The disposition record lives on the delivery row under settled history retention, now including `disposed` and aged from `disposed_at`. Replay proof lives in `queue_disposition_replays` until `replay_until`. Pruning one never deletes the other. Tombstones are pruned only after `replay_until`.
+- **Independent retention.** The disposition record lives on the delivery row under settled history retention, now including `disposed` and aged by `(created_at, id)`. An old delivery can be pruned in the first maintenance run after its disposition. Replay proof lives in `queue_disposition_replays` until `replay_until`, and it answers that lost response until the handle expires. Pruning one never deletes the other. Tombstones are pruned only after `replay_until`.
 - **Exact scope.** Disposition applies to the one recipient delivery, shared across that person's devices. Distinct rows, the peer's rows and unrelated deliveries are untouched.
 
 ## Client rules
@@ -243,33 +252,39 @@ The model's tests cover a mixed heartbeat refusing the raise, a below-floor boot
 - **Fixture shape and GET.** Two roots, an ordinary message, two replies and an unloaded page. Zero-write GET issuance, with no handle for the viewer's own row or the unloaded row. Row lookup scoped by conversation and root, and no handle for an expired row.
 - **Disposition, replay and concurrency.**
   - Disposing only the returned ordinary row, then one reply.
-  - Unchanged read, acceptance, consume, reply-link, presence and cumulative records, with `settledAt` and `ackedAt` still null.
+  - Only `status` and the disposition record change. Read, acceptance, consume, reply-link, presence and cumulative records stay as they were, as do `ackedAt`, `deadLetteredAt` and `createdAt`.
   - No reissuance; identical replay; lost response.
   - Concurrent handles and devices with exactly one change.
 - **Validation and scope.**
   - Zero, two and malformed bodies rejected with 400 before writes.
-  - 413 for an oversized body.
+  - `thread_id` bounded to a canonical positive signed int64. Int64 max is accepted. Int64 max + 1, 19 nines, 20 digits, zero, signs and leading zeros are rejected.
+  - 413 for an oversized body, and the full check order: 401, 413, 400, 403, 503 (floor and backend), then 404.
   - Foreign workspace, DM and root, and mixed scope, rejected with 404.
 - **Handles and keys.**
   - Forged, tampered, unknown-kid, overlong-lifetime and expired handles rejected.
+  - Strict layout: every truncated prefix, an appended byte, a 12-byte tag, kid length 0 or overflow, a non-alphabet kid, version 2 and non-canonical base64url spellings rejected.
   - Expiry and re-fetch, with the delivery unchanged by handle expiry.
   - Key rotation with replica acknowledgement, overlap and refusal of early removal.
 - **Authority.**
   - Revoked membership, an ended DM, failed browser checks and missing authentication.
-  - Revocation while queued: membership, DM active, participant, DM workspace, handle expiry and delivery expiry re-checked inside the serialized transition, with zero writes.
+  - Revocation while queued: floor fence, membership, DM active, participant, DM workspace, handle expiry and delivery expiry re-checked inside the serialized transition, with zero writes.
 - **Failure and evidence.**
   - Complete rollback when a failure is injected before commit.
-  - 409 for a dead-lettered row that keeps its evidence; disposed rows excluded from expiry; a later genuine legacy ACK still lands.
+  - 409 for a dead-lettered row that keeps its evidence (`deadLetteredAt`); disposed rows excluded from expiry; a later genuine legacy ACK still lands.
   - A matching replay after that later ACK returns `unchanged` through disposition proof, with no write and the ACK evidence intact.
-  - Replay after queue-row pruning, with retention aged from `disposedAt`; replay proof and disposition retention independent of each other.
+  - The engine retention boundary. Settled rows, disposed included, are pruned in `(created_at, id)` order when `created_at * 1000 < now - 90 days`. A row exactly at the cutoff is retained, active rows are never pruned, and a fresh disposition does not extend retention.
+  - An old delivery pruned immediately after disposition. Its replay tombstone answers `unchanged` until handle expiry and is kept through `replay_until`. Replay expiry never removes a retained disposition.
 - **Fencing and rollback.**
   - Reader-floor fencing and a monotonic floor.
   - Writer rollback through outstanding handles.
 - **Unsupported servers and old clients.**
-  - Unsupported servers closed: no handles, 503.
-  - An old server's 404 with no fallback.
-  - Only identical retries after a lost response.
-  - An old client that omits handles changes nothing.
+  - Unsupported servers closed: no handles, and a 503 the client model takes no action on.
+  - Client model:
+    - missing handles send nothing;
+    - an old server's `not_found` 404 gets no retry, re-fetch or fallback;
+    - transport loss retries only the identical request, bounded, then gives up;
+    - `delivery_unavailable` triggers a re-fetch, and the fresh page carries a new handle.
+  - An old client that ignores handles leaves the queue intact, and its legacy ACK lands with no disposition.
 
 ## Backend proof gate (unverified)
 
@@ -278,7 +293,7 @@ Before Control #502 is enabled, a separate Relaycast capability outside #766 mus
 - participant-scoped lookup, scoped by conversation and root;
 - authority and expiry re-checked inside the serialized transition, including revocation while queued;
 - an authorized replay after later genuine evidence returning `unchanged` without overwriting it;
-- disposition never setting `settled_at` or any evidence timestamp, with retention aged from `disposed_at`;
+- disposition never setting `accepted_at`, `acked_at`, `dead_lettered_at`, `replied_at`, `settlement`, `explicit_consume` or `created_at`, with `disposed` rows aged by `(created_at, id)` through the widened partial index under SQLite `INDEXED BY`;
 - the conditional single-row transition under concurrent devices, with two valid handles producing one change;
 - complete rollback when a failure is injected before commit;
 - an authorized replay after a lost committed response, returning `unchanged` even after queue pruning;
