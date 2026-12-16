@@ -74,6 +74,7 @@ export function transformForClient(event: WsEvent): Record<string, unknown> {
           agent_id: d.agent_id as string,
           agent_name: d.from_name as string,
           ...(typeof d.agent_address === 'string' ? { agent_address: d.agent_address } : {}),
+          ...(typeof d.reply_to_message_id === 'string' ? { reply_to_message_id: d.reply_to_message_id } : {}),
           text: d.text as string,
           ...(d.blocks !== undefined ? { blocks: d.blocks } : {}),
         },

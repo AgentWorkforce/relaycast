@@ -38,6 +38,7 @@ import {
 } from './workspaceDeliveryPolicy.js';
 import { A2A_EGRESS_RETRY_WINDOW_MS, dispatchA2aEgress, expireA2aEgressForReuse } from './a2aEgress.js';
 import { buildDmReceivedEventData } from './deliveryWire.js';
+import { fetchThreadReplyStats } from './thread.js';
 import { buildReplyLinkWrite, repliedByReplyLinkWrite } from './delivery.js';
 import { buildWorkspaceEventWrite } from './workspaceEvents.js';
 import { seqLockedWrite } from './seqLock.js';
@@ -1209,6 +1210,7 @@ export async function getDmMessages(
         agentName: agents.name,
         body: messages.body,
         metadata: messages.metadata,
+        threadId: messages.threadId,
         replyToMessageId: messages.replyToMessageId,
         createdAt: messages.createdAt,
       })
@@ -1218,7 +1220,12 @@ export async function getDmMessages(
       .orderBy(orderBy)
       .limit(pageLimit));
 
-  const attachmentMap = await fetchAttachmentsBatch(db, workspaceId, rows.map((r) => r.id));
+  const pageIds = rows.map((r) => r.id);
+  const [attachmentMap, threadStats] = await Promise.all([
+    fetchAttachmentsBatch(db, workspaceId, pageIds),
+    // Only top-level messages can be thread roots.
+    fetchThreadReplyStats(db, workspaceId, conv.channelId, rows.filter((r) => !r.threadId).map((r) => r.id)),
+  ]);
 
   return rows.map((r) => ({
     id: r.id,
@@ -1230,6 +1237,9 @@ export async function getDmMessages(
     metadata: publicMessageMetadata(r.metadata),
     attachments: attachmentMap.get(r.id) || [],
     reply_to_message_id: r.replyToMessageId,
+    thread_id: r.threadId,
+    reply_count: threadStats.get(r.id)?.replyCount ?? 0,
+    last_reply_at: threadStats.get(r.id)?.lastReplyAt ?? null,
     created_at: r.createdAt.toISOString(),
   }));
 }

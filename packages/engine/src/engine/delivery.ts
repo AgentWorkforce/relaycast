@@ -198,9 +198,11 @@ async function listDeliveriesUnlabeled(
       hasAttachments: messages.hasAttachments,
       hasOwnerApproval: messageHasOwnerApproval(),
       replyRequired: messages.replyRequired,
+      conversationId: dmConversations.id,
     })
     .from(messages)
     .leftJoin(agents, eq(messages.agentId, agents.id))
+    .leftJoin(dmConversations, eq(dmConversations.channelId, messages.channelId))
     .where(inArray(messages.id, messageIds));
   const msgById = new Map(msgRows.map((m) => [m.id, m]));
   // Only messages flagged with attachments need hydration; text-only replays
@@ -225,6 +227,8 @@ async function listDeliveriesUnlabeled(
           ...senderAddressField(msg.metadata),
           text: msg.body,
           thread_id: msg.threadId ?? null,
+          reply_to_message_id: msg.replyToMessageId ?? null,
+          ...(msg.conversationId ? { conversation_id: msg.conversationId } : {}),
           created_at: msg.createdAt.toISOString(),
           attachments: attachmentsByMessageId.get(msg.id) ?? [],
           ...ownerApprovalFlag(msg.hasOwnerApproval),

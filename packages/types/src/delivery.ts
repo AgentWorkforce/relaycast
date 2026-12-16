@@ -37,6 +37,10 @@ export const DeliveryMessageSchema = z.object({
   agent_address: z.string().optional(),
   text: z.string(),
   thread_id: z.string().nullable(),
+  /** The message this one explicitly answers: a DM's `reply_to_message_id`, or a thread reply's immediate parent. */
+  reply_to_message_id: z.string().nullable().optional(),
+  /** DM conversation id when the message belongs to a direct or group DM. Omitted for channel messages. */
+  conversation_id: z.string().optional(),
   created_at: z.string(),
   /** Stored files attached to the message; `GET /v1/files/{file_id}` returns a `download_url` for the bytes. */
   attachments: z.array(FileAttachmentSchema).optional(),

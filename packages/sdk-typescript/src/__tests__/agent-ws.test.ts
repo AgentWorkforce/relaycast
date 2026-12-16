@@ -392,12 +392,18 @@ describe('AgentClient WebSocket integration', () => {
         data: { id: 'r' + seq, thread_id: 'root', from_name: 'Bob', text: 'reply', ...data },
       },
     });
-    socket.simulateMessage(reply(1, { channel_name: 'dm-abc', conversation_id: 'dm_abc' }));
+    socket.simulateMessage(reply(1, { channel_name: 'dm-abc', conversation_id: 'dm_abc', reply_to_message_id: 'mid' }));
     socket.simulateMessage(reply(2, { channel_name: 'general' }));
     socket.simulateMessage(reply(3, { channel_name: 'dm-unrelated' }));
     await settleDeliveries();
     expect(inbox).toHaveBeenCalledTimes(1);
-    expect(inbox.mock.calls[0]![0]).toMatchObject({ type: 'thread.reply', conversationId: 'dm_abc' });
+    // A nested reply keeps both the canonical root and its immediate parent.
+    expect(inbox.mock.calls[0]![0]).toMatchObject({
+      type: 'thread.reply',
+      conversationId: 'dm_abc',
+      parentId: 'root',
+      message: { id: 'r1', replyToMessageId: 'mid' },
+    });
     expect(channel).toHaveBeenCalledTimes(1);
     expect(channel.mock.calls[0]![0]).toMatchObject({ channel: 'general' });
     expect(sentFrames(socket, 'delivery.ack').map(frame => frame.delivery_id)).toEqual(['del_1', 'del_2']);

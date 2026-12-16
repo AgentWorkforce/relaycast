@@ -247,6 +247,10 @@ export const MessageWithMetaSchema = z.object({
   attachments: z.array(FileAttachmentSchema),
   created_at: z.string(),
   reply_count: z.number(),
+  /** Newest reply time, on a thread read's parent; `null` when it has no replies. */
+  last_reply_at: z.string().nullable().optional(),
+  /** The DM conversation, on thread reads of a DM message. Omitted for channel messages. */
+  conversation_id: z.string().optional(),
   reactions: z.array(ReactionGroupSchema),
   read_by_count: z.number(),
   mentions: z.array(z.string()).optional(),
