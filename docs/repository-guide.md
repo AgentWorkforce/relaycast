@@ -804,13 +804,13 @@ reveal other recipients.
 A trusted delegate can attach an owner approval to a channel post or DM with `owner_approval`
 (`{ v: 1, owner_id, actions: [{ class, target, conditions?, note? }], quote?, quoted_at?,
 quote_source?, expires_at?, approval_ref? }`; classes `merge`, `pr_ops`, `deploy`, `release`,
-`secret_change`, `destructive`, `spend`, `external_comms`, `prompt_approval`, `config_change`). A
+`secret_change`, `destructive`, `spend`, `external_comms`, `prompt_approval`, `config_change`, `push`). A
 `prompt_approval` target is `<agent id>:<request ref>:approve` or `:deny` and takes no conditions;
 a `pr_ops` target is `owner/repo#N:<op>` (a non-empty op without spaces); a `config_change`
-target is exactly `<agent id>:<setting>=<value>` (non-empty setting and value, no `*`). Each action takes up to 5 conditions for Cloud to check at
+target is exactly `<agent id>:<setting>=<value>` (non-empty setting and value, no `*`); a `push` target is `owner/repo:<branch>@<40-hex sha>` or `owner/repo:pr-open:<head>[-><base>]`. Each action takes up to 5 conditions for Cloud to check at
 redeem: `ci_green`, `head_sha` (`sha`: 40 lowercase hex), `reviews_approved` (`min`: 1-10) and
 `mergeable` on pull request targets only (`owner/repo#N`, or a `pr_ops` target), and
-`not_before` (`at`: RFC 3339) on any other target; `config_change` accepts only `not_before`. Approval strings may not contain
+`not_before` (`at`: RFC 3339) on any other target; `config_change` and `push` accept only `not_before`. Approval strings may not contain
 U+0000. Any other shape is `400 invalid_owner_approval`, as is an approval on a DM or group DM
 channel posted through `POST /channels/:name/messages` (use `POST /dm`) or on a DM to an external
 A2A agent, which has no node to have it attested. A node token may attach one only for a `from`
