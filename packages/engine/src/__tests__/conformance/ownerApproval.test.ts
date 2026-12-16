@@ -207,6 +207,9 @@ describe('owner_approval on messages', () => {
       ['with * as the branch', `o/r:*@${'a'.repeat(40)}`],
       ['without a repository', `feat/x@${'a'.repeat(40)}`],
       ['without a pr-open head', 'o/r:pr-open:'],
+      ['with an empty pr-open head', 'o/r:pr-open:->main'],
+      ['with an empty pr-open base', 'o/r:pr-open:feat/x->'],
+      ['with two pr-open bases', 'o/r:pr-open:a->b->c'],
       ['naming a pull request', 'o/r#12'],
     ] as const).map(([label, target]): [string, unknown] => [
       `a push target ${label}`,

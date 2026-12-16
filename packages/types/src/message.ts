@@ -135,7 +135,7 @@ const CONFIG_CHANGE_TARGET = /^[^\s:*]+:[^\s=*]+=[^*]+$/;
  * branch, and `owner/repo:pr-open:<head>` or `...:<head>-><base>` opens a pull
  * request. Shape only: Cloud decides which branches may be pushed.
  */
-const PUSH_TARGET = /^[^\s/#:*]+\/[^\s/#:*]+:(?:pr-open:[^\s:*]+|[^\s:*]+@[0-9a-f]{40})$/;
+const PUSH_TARGET = /^[^\s/#:*]+\/[^\s/#:*]+:(?:pr-open:(?:(?!->)[^\s:*])+(?:->(?:(?!->)[^\s:*])+)?|[^\s:*]+@[0-9a-f]{40})$/;
 /** Classes whose targets are not pull requests: only `not_before` applies. */
 const NOT_BEFORE_ONLY_CLASSES: ReadonlySet<string> = new Set(['config_change', 'push']);
 const PULL_REQUEST_CONDITIONS: ReadonlySet<string> = new Set(['ci_green', 'head_sha', 'reviews_approved', 'mergeable']);
