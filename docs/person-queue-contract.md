@@ -92,7 +92,7 @@ Settled delivery retention is keyed on `(created_at, id)` for every settled stat
 - `engine/rowidRetention.ts:53` `SETTLED_DELIVERIES` (raw settled).
 - `engine/rowidRetention.ts:82` `recoverExpiredActiveDeliveries` (raw DELETE of active rows, :94–105).
 - `engine/rowidRetention.ts:137` `pruneRowidPages` re-checks status at :227.
-- `engine/boundedRetention.ts:43` `predicate` (raw settled) and `:92` `pruneBounded`. The candidate and delete queries both use `sqlx.indexedBy` (:147, :175), which emits `INDEXED BY idx_deliveries_settled_retention` on SQLite. SQLite fails a query whose WHERE does not imply the partial index predicate.
+- `engine/boundedRetention.ts:43` `predicate` (raw settled) and `:92` `pruneBounded`. The high-water read (:147) and the candidate page (:175) both use `sqlx.indexedBy`, which emits `INDEXED BY idx_deliveries_settled_retention` on SQLite. SQLite fails a query whose WHERE does not imply the partial index predicate. The DELETE (:196) names no index and repeats the predicate (:195).
 - Partial index `idx_deliveries_settled_retention` on `(created_at, id) WHERE status IN ('acked','failed','dead_lettered')`: `db/schema.ts:1406`, `db/migrations/0050_compact_maintenance_indexes.sql:22`, `db/schema.pg.ts:1618` and `db/migrations-pg/0000_init.sql:861`.
 - `engine/workspaceDrain.ts:54`.
 - FK cascades from `messages`, `agents` and `workspaces` delete delivery rows outside retention.
@@ -154,7 +154,7 @@ These are under `packages/engine/scripts/`, not `src/`.
 
 Every NOT IN guard above passes `disposed` through. If only the status were added, an older reader would:
 
-- dead-letter disposed rows on expiry and overwrite the outcome;
+- dead-letter a row disposed between the active-only candidate read (`engine/delivery.ts:1375`, :1498) and the guarded UPDATE of the expiry and unreachable sweeps, overwriting the outcome;
 - move them back to `queued` on defer (redelivery);
 - overwrite them on fail;
 - schedule futile actor alarms;
