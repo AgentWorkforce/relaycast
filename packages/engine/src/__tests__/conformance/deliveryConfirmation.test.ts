@@ -1164,27 +1164,39 @@ describe('delivery confirmation', () => {
     const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
     const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
     const { sock: bobSock } = await attachDirectNodeSocket(stack, ws.workspaceId, bob);
-    const send = (key: string, waitMs?: number) => stack.app.request('/v1/dm', authed(alice.token, {
+    const send = (key: string, waitMs?: number, app: Pick<TestStack['app'], 'request'> = stack.app) => app.request('/v1/dm', authed(alice.token, {
       method: 'POST', headers: { 'Idempotency-Key': key },
       body: JSON.stringify({ to: 'bob', text: key, ...(waitMs ? { wait_ms: waitMs } : {}) }),
     }));
     const delivery = async (response: Response) => (await response.json() as { data: { delivery: SentDelivery } }).data.delivery;
 
-    const sending = send('waited', 1000);
-    const [frame] = await untilDelivered(bobSock, 'dm.received');
-    const messageId = String(frame!.msg_id);
-    // Let the socket-write wake pass, then record both without a wake between them.
-    await vi.waitFor(async () => expect((await receipts(alice.token, messageId))[0]).toMatchObject({ delivered_at: expect.any(String) }));
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const evidence = {
-      message_id: messageId, adapter: 'codex', session_id: 'session', turn_id: null,
-      source_at: null, source_authority: null, observed_at: '2026-11-30T06:15:00Z',
-    };
-    const record = (request: Parameters<typeof deliveryEngine.recordDeliveryEvidence>[4]) => deliveryEngine.recordDeliveryEvidence(
-      stack.runtime.deps.db, ws.workspaceId, bob.agentId, String(frame!.delivery_id), request);
-    await record({ ...evidence, kind: 'native_accepted', evidence_id: 'accepted' });
-    await record({ ...evidence, kind: 'explicit_consume', evidence_id: 'consumed' });
-    const waited = await delivery(await sending);
+    // Projection test: the evidence is written straight through the engine, not the settle / consume routes
+    // (the parked channel test covers those). The waiter is the barrier: it runs only once the send has read
+    // the row and parked, records both, then wakes it, so the next read is the first that can see them.
+    let messageId = '';
+    const waitForDeliveryState = vi.fn(async () => {
+      const [frame] = await untilDelivered(bobSock, 'dm.received');
+      messageId = String(frame!.msg_id);
+      const evidence = {
+        message_id: messageId, adapter: 'codex', session_id: 'session', turn_id: null,
+        source_at: null, source_authority: null, observed_at: '2026-11-30T06:15:00Z',
+      };
+      for (const request of [
+        { ...evidence, kind: 'native_accepted', evidence_id: 'accepted' },
+        { ...evidence, kind: 'explicit_consume', evidence_id: 'consumed' },
+      ] as const) {
+        expect(await deliveryEngine.recordDeliveryEvidence(
+          stack.runtime.deps.db, ws.workspaceId, bob.agentId, String(frame!.delivery_id), request,
+        )).toMatchObject({ changed: true });
+      }
+      return 'notified' as const;
+    });
+    const controlled = createEngine({
+      ...stack.runtime.deps,
+      deliveryWaiters: { wait: async () => 'timeout', notify: async () => {}, waitForDeliveryState },
+    });
+    const waited = await delivery(await send('waited', 1000, controlled));
+    expect(waitForDeliveryState).toHaveBeenCalledTimes(1);
     const [snapshot] = await receipts(alice.token, messageId);
     expect(snapshot!.explicit_consume).not.toBeNull();
     expect(waited).toMatchObject({
