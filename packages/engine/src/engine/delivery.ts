@@ -4,7 +4,7 @@ import { parseMessageMentions } from './mentions.js';
 import { eq, and, asc, exists, isNull, isNotNull, inArray, lt, ne, not, notInArray, lte, gt, sql, getTableColumns, type AnyColumn, type SQL } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { deliveries, messages, agents, nodes, readReceipts, channelMembers, channels, dmConversations } from '../db/tables.js';
-import type { DeliveryEvidenceRequest, DeliveryState, DeliveryStatus, RecordedDeliveryEvidence } from '@relaycast/types';
+import type { DeliveryEvidenceRequest, DeliveryState, DeliveryStatus, RecordedDeliveryEvidence, RecordedExplicitConsume } from '@relaycast/types';
 import { requireTransactionCapability, runAtomic, runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import type { EngineUpdateSet } from '../ports/engineDb.js';
 import type { DurableDeliveryFrame, NodeConnectionRegistry } from '../ports/realtime.js';
@@ -1054,6 +1054,12 @@ function parseRecordedEvidence(value: string | null): RecordedDeliveryEvidence |
   return value === null ? null : JSON.parse(value) as RecordedDeliveryEvidence;
 }
 
+/** The explicit consume in `value`; any other kind of evidence is not one. */
+function parseRecordedConsume(value: string | null): RecordedExplicitConsume | null {
+  const evidence = parseRecordedEvidence(value);
+  return evidence?.kind === 'explicit_consume' ? evidence : null;
+}
+
 export async function recordDeliveryEvidence(
   db: Db,
   workspaceId: string,
@@ -1123,7 +1129,7 @@ export async function readDeliveryStates(
   replyMessageId: string | null;
   error: string | null;
   expiresAt: Date | null;
-  consumeEvidence: RecordedDeliveryEvidence | null;
+  consumeEvidence: RecordedExplicitConsume | null;
 }>> {
   const ids = [...new Set(deliveryIds)];
   const rows = await queryInChunks(ids, (chunk) => db
@@ -1152,7 +1158,7 @@ export async function readDeliveryStates(
     replyMessageId: row.repliedAt ? row.replyMessageId : null,
     error: row.error,
     expiresAt: row.expiresAt,
-    consumeEvidence: parseRecordedEvidence(row.explicitConsume),
+    consumeEvidence: parseRecordedConsume(row.explicitConsume),
   }]));
 }
 

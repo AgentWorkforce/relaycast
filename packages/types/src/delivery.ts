@@ -156,6 +156,9 @@ export const RecordedDeliveryEvidenceSchema = z.discriminatedUnion('kind', [
   consumeEvidence.extend(recordedEvidenceFields),
 ]).refine(hasConsistentSource);
 export type RecordedDeliveryEvidence = z.infer<typeof RecordedDeliveryEvidenceSchema>;
+/** Recorded evidence of an explicit consume alone; native acceptance is not one. */
+export const RecordedExplicitConsumeSchema = consumeEvidence.extend(recordedEvidenceFields).refine(hasConsistentSource);
+export type RecordedExplicitConsume = z.infer<typeof RecordedExplicitConsumeSchema>;
 
 // A delivery row as reported to the sender in a send response: enough to
 // correlate later `delivery.*` events and `GET /v1/messages/:id/deliveries`.
@@ -181,7 +184,7 @@ export const SentDeliverySchema = z.object({
    * or `null` when none was recorded yet. Omitted when the row was not read (no wait, a replay, a host that
    * cannot park). `GET /v1/messages/:id/deliveries` has the later state.
    */
-  explicit_consume: RecordedDeliveryEvidenceSchema.nullable().optional(),
+  explicit_consume: RecordedExplicitConsumeSchema.nullable().optional(),
 });
 export type SentDelivery = z.infer<typeof SentDeliverySchema>;
 

@@ -1447,7 +1447,7 @@ components:
                 Omitted when the row was not read (no wait, a replay, a host that cannot
                 park). `GET /messages/{id}/deliveries` has the later state.
               anyOf:
-                - $ref: '#/components/schemas/RecordedDeliveryEvidence'
+                - $ref: '#/components/schemas/RecordedExplicitConsume'
                 - type: object
                   nullable: true
                   enum: [null]
@@ -1523,7 +1523,7 @@ components:
             Omitted when the row was not read (no wait, a replay, a host that cannot
             park). `GET /messages/{id}/deliveries` has the later state.
           anyOf:
-            - $ref: '#/components/schemas/RecordedDeliveryEvidence'
+            - $ref: '#/components/schemas/RecordedExplicitConsume'
             - type: object
               nullable: true
               enum: [null]
@@ -1678,6 +1678,16 @@ components:
               minLength: 1
               maxLength: 256
               description: Later turn in the original session, for explicit_consume only.
+
+    RecordedExplicitConsume:
+      description: Recorded evidence of an explicit consume alone; native acceptance is not one.
+      allOf:
+        - $ref: '#/components/schemas/RecordedDeliveryEvidence'
+        - type: object
+          properties:
+            kind:
+              type: string
+              enum: [explicit_consume]
 
     MessageDeliveryReceipt:
       type: object

@@ -12,7 +12,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - Thread replies can carry an optional `conversation_id` when the thread belongs to a DM.
-- `SentDeliverySchema` accepts optional, nullable `read_at` and `explicit_consume`. A waited send reports them, `null` when no explicit consume is recorded; other sends omit them.
+- `SentDeliverySchema` accepts optional, nullable `read_at` and `explicit_consume`. A waited send reports them, `null` when no explicit consume is recorded; other sends omit them. `RecordedExplicitConsumeSchema` is the evidence it accepts; native acceptance is rejected.
 
 ## [13.0.0] - 2026-12-07
 

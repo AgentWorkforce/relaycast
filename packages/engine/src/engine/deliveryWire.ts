@@ -1,4 +1,4 @@
-import type { DeliveryState, FleetWireJsonValue, RecordedDeliveryEvidence, SentDelivery } from '@relaycast/types';
+import type { DeliveryState, FleetWireJsonValue, RecordedExplicitConsume, SentDelivery } from '@relaycast/types';
 import type { DeliveryFanoutRecord } from './deliveryWrites.js';
 import { deliveryStateOf } from './deliveryState.js';
 
@@ -19,7 +19,7 @@ export function sentDeliveryReceipt(
     replyMessageId?: string | null;
     error?: string | null;
     /** `null` when the row was read and has none; leave unset when it was not read. */
-    consumeEvidence?: RecordedDeliveryEvidence | null;
+    consumeEvidence?: RecordedExplicitConsume | null;
   },
 ): SentDelivery {
   return {
