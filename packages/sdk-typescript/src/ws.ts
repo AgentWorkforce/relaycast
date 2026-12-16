@@ -1130,6 +1130,8 @@ export class WsClient {
             id: data.id,
             agent_id: data.agent_id,
             agent_name: data.from_name,
+            // The immediate parent; `parent_id` is the canonical thread root.
+            ...(typeof data.reply_to_message_id === 'string' ? { reply_to_message_id: data.reply_to_message_id } : {}),
             text: data.text,
             ...(data.blocks !== undefined ? { blocks: data.blocks } : {}),
           },

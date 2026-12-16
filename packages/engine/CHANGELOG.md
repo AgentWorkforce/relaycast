@@ -11,6 +11,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- DM history (`GET /v1/dm/{conversation_id}/messages`) returns `thread_id`, `reply_count` and `last_reply_at` per message.
+- Thread reads (`GET /v1/messages/{id}/replies`) return `conversation_id` on DM-backed parents and replies, and `last_reply_at` on the parent.
+- Deliveries return `reply_to_message_id`, plus `conversation_id` for DM messages. The workspace `thread.reply` event message carries `reply_to_message_id`, the immediate parent; `parent_id` remains the canonical root.
 - `POST /v1/agents/:name/device-tokens` (workspace key) mints or re-mints one device's token for a person (`type: human`) agent: body `{ agent_id, device: { id, name, kind: desktop|cli|web }, ttl_seconds? }`, response `{ agent_id, device, token, expires_at }`. One live token per (agent, device id), shown once and stored only as a hash in the new `agent_device_tokens` table (SQLite migration 0094, Postgres 0021; additive). `DELETE /v1/agents/:name/device-tokens/:device_id` revokes one at once. Tokens are `at_live_dv_…` / `ar_ad_…` agent credentials; their shape selects the device table, so authentication stays one indexed lookup and ordinary agent tokens are unaffected.
 - Sends by a person agent store the server-owned `__relaycast_sender_device` and serve it as `agent_device` beside `agent_address` (DMs, group DMs, channel posts, thread replies, deliveries, webhooks and realtime events); `kind: unknown` for the shared token or an unbound node / workspace-key send (a person send through a device-bound node token carries that device instead). Caller-supplied `__relaycast_` keys are still dropped. Non-person senders carry no `agent_device`.
 
@@ -26,6 +29,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - Replayed DM thread replies include the same `conversation_id` as live replies so clients can route them to DM subscribers.
+- DM thread replies page in numeric snowflake order, so DM threads spanning the 2025-10 change from 17- to 18-digit ids no longer misorder or skip replies at cursors. Channel thread reads are unchanged. No schema change: the existing `idx_messages_thread` still seeks the thread.
+- Thread reads and reply stats only count replies in the parent's workspace and channel.
 
 ## [13.0.0] - 2026-12-07
 

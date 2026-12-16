@@ -103,6 +103,12 @@ export const GroupDmMessageResponseSchema = z.object({
 export type GroupDmMessageResponse = z.infer<typeof GroupDmMessageResponseSchema>;
 
 export const DmMessageSchema = CoreMessagePayloadSchema.extend({
+  /** Thread root id when this DM is a thread reply (`POST /v1/messages/{id}/replies`); null on top-level DMs. */
+  thread_id: z.string().nullable().optional(),
+  /** Number of thread replies under this message (0 unless it is a thread root). */
+  reply_count: z.number().optional(),
+  /** `created_at` of the newest thread reply under this message; null when it has none. */
+  last_reply_at: z.string().nullable().optional(),
   created_at: z.string(),
 });
 export type DmMessage = z.infer<typeof DmMessageSchema>;

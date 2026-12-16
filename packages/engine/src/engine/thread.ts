@@ -1,5 +1,6 @@
 import { prepareAuthorityFanout } from './deliveryWrites.js';
-import { eq, and, sql, lt, gt } from 'drizzle-orm';
+import { eq, and, sql, lt, gt, count, max, type SQL } from 'drizzle-orm';
+import { toIso } from '../lib/serialize.js';
 import type { getDb } from '../db/index.js';
 import { messages, channels, agents, dmConversations, nodes } from '../db/tables.js';
 import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
@@ -24,8 +25,46 @@ import {
 import type { AgentDeviceStamp } from '../ports/auth.js';
 import * as sqlx from '../db/sqlx.js';
 import { buildReplyLinkWrite, repliedByReplyLinkWrite } from './delivery.js';
+import { afterSnowflake, beforeSnowflake, snowflakeAsc } from './retention.js';
 
 type Db = ReturnType<typeof getDb>;
+
+export type ThreadReplyStats = { replyCount: number; lastReplyAt: string | null };
+
+/**
+ * Reply count and newest reply time for each candidate thread root in one
+ * channel, in one grouped query seeking idx_messages_thread by thread_id. The
+ * ids bind as one JSON array (`sqlx.inJsonArray`), so a full 100-message
+ * history page stays within D1's 100-parameter limit. SQLite cannot estimate a
+ * json_each list and would otherwise scan the workspace's messages, hence
+ * INDEXED BY. Ids with no replies are absent.
+ */
+export async function fetchThreadReplyStats(
+  db: Db,
+  workspaceId: string,
+  channelId: string,
+  rootIds: readonly string[],
+): Promise<Map<string, ThreadReplyStats>> {
+  const stats = new Map<string, ThreadReplyStats>();
+  if (rootIds.length === 0) return stats;
+  const rows = await db
+    .select({
+      threadId: sql<string | null>`${messages.threadId}`,
+      replyCount: count(),
+      lastReplyAt: max(messages.createdAt),
+    })
+    .from(sql`${messages} ${sqlx.indexedBy(db, 'idx_messages_thread')}`)
+    .where(and(
+      sqlx.inJsonArray(db, messages.threadId, [...new Set(rootIds)]),
+      eq(messages.workspaceId, workspaceId),
+      eq(messages.channelId, channelId),
+    ))
+    .groupBy(messages.threadId);
+  for (const row of rows) {
+    if (row.threadId) stats.set(row.threadId, { replyCount: Number(row.replyCount), lastReplyAt: toIso(row.lastReplyAt) });
+  }
+  return stats;
+}
 
 export async function postReply(
   db: Db,
@@ -221,32 +260,40 @@ export async function getThread(
       metadata: messages.metadata,
       hasAttachments: messages.hasAttachments,
       createdAt: messages.createdAt,
+      conversationId: dmConversations.id,
     })
     .from(messages)
     .leftJoin(agents, eq(messages.agentId, agents.id))
+    .leftJoin(dmConversations, eq(dmConversations.channelId, messages.channelId))
     .where(and(eq(messages.id, parentId), eq(messages.workspaceId, workspaceId)));
 
   if (!parent) {
     throw codedError('Parent message not found', 'message_not_found', 404);
   }
+  // Replies share the parent's channel, so they share its DM conversation.
+  const conversationField = parent.conversationId ? { conversation_id: parent.conversationId } : {};
 
-  // Get reply count
-  const [replyCount] = await db
-    .select({ count: sql<number>`count(*)` })
-    .from(messages)
-    .where(eq(messages.threadId, parentId));
+  const stats = (await fetchThreadReplyStats(db, workspaceId, parent.channelId, [parentId])).get(parentId);
 
-  // Get replies with pagination
+  // Replies live in the parent's workspace and channel.
   const conditions = [
     eq(messages.threadId, parentId),
     eq(messages.workspaceId, workspaceId),
+    eq(messages.channelId, parent.channelId),
   ];
-
-  if (opts.before) {
-    conditions.push(lt(messages.id, opts.before));
-  }
-  if (opts.after) {
-    conditions.push(gt(messages.id, opts.after));
+  let orderBy: SQL;
+  if (parent.conversationId) {
+    // DM threads page oldest-first in numeric snowflake order (length(id), id):
+    // ids widened from 17 to 18 digits in 2025-10, so text order misorders a
+    // thread spanning that change. idx_messages_thread still seeks only this
+    // thread; the numeric order is a sort of that one thread's replies.
+    if (opts.before) conditions.push(beforeSnowflake(messages.id, opts.before, db));
+    if (opts.after) conditions.push(afterSnowflake(messages.id, opts.after, db));
+    orderBy = snowflakeAsc(messages.id, db);
+  } else {
+    if (opts.before) conditions.push(lt(messages.id, opts.before));
+    if (opts.after) conditions.push(gt(messages.id, opts.after));
+    orderBy = sql`${messages.id} ASC`;
   }
 
   const replies = await db
@@ -268,13 +315,14 @@ export async function getThread(
     .from(sql`${messages} ${sqlx.indexedBy(db, 'idx_messages_thread')}`)
     .leftJoin(agents, eq(messages.agentId, agents.id))
     .where(and(...conditions))
-    .orderBy(sql`${messages.id} ASC`)
+    .orderBy(orderBy)
     .limit(limit);
 
   return {
     parent: {
       id: parent.id,
       channel_id: parent.channelId,
+      ...conversationField,
       agent_id: parent.agentId,
       agent_name: displayAgentName(parent.metadata, parent.agentName),
       ...senderFields(parent.metadata),
@@ -285,11 +333,13 @@ export async function getThread(
       thread_id: parent.threadId,
       reply_to_message_id: parent.replyToMessageId,
       created_at: parent.createdAt.toISOString(),
-      reply_count: replyCount?.count ?? 0,
+      reply_count: stats?.replyCount ?? 0,
+      last_reply_at: stats?.lastReplyAt ?? null,
     },
     replies: replies.map((r) => ({
       id: r.id,
       channel_id: r.channelId,
+      ...conversationField,
       agent_id: r.agentId,
       agent_name: displayAgentName(r.metadata, r.agentName),
       ...senderFields(r.metadata),
