@@ -198,6 +198,21 @@ describe('owner_approval on messages', () => {
     ['reviews_approved on config_change', { ...approval(), actions: [{ class: 'config_change', target: 'agent_1:model=opus', conditions: [{ type: 'reviews_approved', min: 1 }] }] }],
     // A config_change target that also parses as owner/repo#N still takes only not_before.
     ['ci_green on a repo-shaped config_change target', { ...approval(), actions: [{ class: 'config_change', target: 'agent_1:a/b=c#1', conditions: [{ type: 'ci_green' }] }] }],
+    ...([
+      ['without a sha', 'o/r:feat/x'],
+      ['with a short sha', 'o/r:feat/x@abc123'],
+      ['with an uppercase sha', `o/r:feat/x@${'A'.repeat(40)}`],
+      ['without a branch', `o/r:@${'a'.repeat(40)}`],
+      ['with a forced refspec', `o/r:+feat/x:main@${'a'.repeat(40)}`],
+      ['with * as the branch', `o/r:*@${'a'.repeat(40)}`],
+      ['without a repository', `feat/x@${'a'.repeat(40)}`],
+      ['without a pr-open head', 'o/r:pr-open:'],
+      ['naming a pull request', 'o/r#12'],
+    ] as const).map(([label, target]): [string, unknown] => [
+      `a push target ${label}`,
+      { ...approval(), actions: [{ class: 'push', target }] },
+    ]),
+    ['ci_green on push', { ...approval(), actions: [{ class: 'push', target: `o/r:feat/x@${'a'.repeat(40)}`, conditions: [{ type: 'ci_green' }] }] }],
     // Postgres jsonb cannot store U+0000; both databases refuse it alike.
     ...(['owner_id', 'quote', 'quote_source'] as const).map((field): [string, unknown] => [
       `U+0000 in ${field}`, { ...approval(), [field]: 'a\u0000b' },
@@ -294,6 +309,23 @@ describe('owner_approval on messages', () => {
     const text = JSON.stringify(await deliveries(bob.token));
     expect(text).not.toContain('0123456789abcdef0123456789abcdef01234567');
     expect(text).not.toContain('reviews_approved');
+  });
+
+  it('accepts push targets and round-trips them through by-message', async () => {
+    const { alice, bob } = await seed();
+    const push = {
+      ...approval(),
+      actions: [
+        { class: 'push', target: `o/r:feat/#12@${'a'.repeat(40)}`, conditions: [{ type: 'not_before', at: '2026-11-23T09:00:00Z' }] },
+        { class: 'push', target: 'o/r:pr-open:feat/x' },
+        { class: 'push', target: 'o/r:pr-open:feat/x->main' },
+      ],
+    };
+    const sent = await dm(alice.token, { to: 'bob', text: 'push it', owner_approval: push });
+    expect(sent.status).toBe(201);
+    const messageId = ((await sent.json()) as { data: { id: string } }).data.id;
+    const proof = await byMessage(bob.token, messageId);
+    expect(((await proof.json()) as { data: Record<string, unknown> }).data.owner_approval).toEqual(push);
   });
 
   it('accepts config_change targets and round-trips them through by-message', async () => {

@@ -83,6 +83,7 @@ export const OWNER_APPROVAL_ACTION_CLASSES = [
   'external_comms',
   'prompt_approval',
   'config_change',
+  'push',
 ] as const;
 export const OwnerApprovalActionClassSchema = z.enum(OWNER_APPROVAL_ACTION_CLASSES);
 export type OwnerApprovalActionClass = z.infer<typeof OwnerApprovalActionClassSchema>;
@@ -92,7 +93,7 @@ export type OwnerApprovalActionClass = z.infer<typeof OwnerApprovalActionClassSc
  * `reviews_approved` and `mergeable` apply only to pull request targets
  * (`owner/repo#N`, or a `pr_ops` target `owner/repo#N:<op>`); `not_before`
  * applies to any target except `prompt_approval`, which takes no conditions,
- * and is the only one on `config_change`.
+ * and is the only one on `config_change` and `push`.
  */
 export const OwnerApprovalConditionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('ci_green') }).strict(),
@@ -129,8 +130,14 @@ const PROMPT_APPROVAL_TARGET = /^[^\s:*]+:[^\s*]+:(?:approve|deny)$/;
  * non-empty value, and no `*` anywhere.
  */
 const CONFIG_CHANGE_TARGET = /^[^\s:*]+:[^\s=*]+=[^*]+$/;
+/**
+ * A `push` target: `owner/repo:<branch>@<sha40>` pushes that commit to that
+ * branch, and `owner/repo:pr-open:<head>` or `...:<head>-><base>` opens a pull
+ * request. Shape only: Cloud decides which branches may be pushed.
+ */
+const PUSH_TARGET = /^[^\s/#:*]+\/[^\s/#:*]+:(?:pr-open:[^\s:*]+|[^\s:*]+@[0-9a-f]{40})$/;
 /** Classes whose targets are not pull requests: only `not_before` applies. */
-const NOT_BEFORE_ONLY_CLASSES: ReadonlySet<string> = new Set(['config_change']);
+const NOT_BEFORE_ONLY_CLASSES: ReadonlySet<string> = new Set(['config_change', 'push']);
 const PULL_REQUEST_CONDITIONS: ReadonlySet<string> = new Set(['ci_green', 'head_sha', 'reviews_approved', 'mergeable']);
 
 export const OwnerApprovalActionSchema = z.object({
@@ -153,6 +160,9 @@ export const OwnerApprovalActionSchema = z.object({
   }
   if (action.class === 'config_change' && !CONFIG_CHANGE_TARGET.test(action.target)) {
     ctx.addIssue({ code: 'custom', path: ['target'], message: 'config_change target must be <agent id>:<setting>=<value> with no *' });
+  }
+  if (action.class === 'push' && !PUSH_TARGET.test(action.target)) {
+    ctx.addIssue({ code: 'custom', path: ['target'], message: 'push target must be owner/repo:<branch>@<40-hex sha> or owner/repo:pr-open:<head>[-><base>]' });
   }
   const notBeforeOnly = NOT_BEFORE_ONLY_CLASSES.has(action.class);
   const pullRequest = !notBeforeOnly

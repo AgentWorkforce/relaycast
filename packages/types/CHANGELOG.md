@@ -11,6 +11,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `owner_approval` accepts the `push` action class: `owner/repo:<branch>@<40-hex sha>` pushes a commit, and `owner/repo:pr-open:<head>[-><base>]` opens a pull request. It takes only `not_before`.
 - Thread replies can carry an optional `conversation_id` when the thread belongs to a DM.
 
 ## [13.0.0] - 2026-12-07

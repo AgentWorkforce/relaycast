@@ -972,7 +972,7 @@ components:
             properties:
               class:
                 type: string
-                enum: [merge, pr_ops, deploy, release, secret_change, destructive, spend, external_comms, prompt_approval, config_change]
+                enum: [merge, pr_ops, deploy, release, secret_change, destructive, spend, external_comms, prompt_approval, config_change, push]
               target:
                 type: string
                 maxLength: 256
@@ -981,7 +981,9 @@ components:
                   `:deny` (no wildcard). For `pr_ops`, `owner/repo#N:<op>` with
                   a non-empty op without spaces. For `config_change`, exactly
                   `<agent id>:<setting>=<value>` with a non-empty setting and
-                  value and no `*` anywhere. Otherwise a target such as
+                  value and no `*` anywhere. For `push`,
+                  `owner/repo:<branch>@<40-hex sha>` or
+                  `owner/repo:pr-open:<head>[-><base>]`. Otherwise a target such as
                   `owner/repo#N` or `service:env`.
               conditions:
                 type: array
@@ -990,7 +992,7 @@ components:
                   Checked by Cloud at redeem. `ci_green`, `head_sha`,
                   `reviews_approved` and `mergeable` are valid only on pull
                   request targets (`owner/repo#N`, or a `pr_ops` target);
-                  `config_change` accepts only `not_before`, and
+                  `config_change` and `push` accept only `not_before`, and
                   `prompt_approval` takes no conditions. Unknown types or extra
                   fields are refused with `400 invalid_owner_approval`.
                 items:

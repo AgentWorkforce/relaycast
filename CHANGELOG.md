@@ -25,6 +25,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Added
 
+- `owner_approval` accepts the `push` action class: `owner/repo:<branch>@<40-hex sha>` pushes a commit, and `owner/repo:pr-open:<head>[-><base>]` opens a pull request. It takes only `not_before`.
 - Workspace administrators can restore the verified historical owner of an existing Codex Desktop registration with an atomic, audited update that preserves its agent token and message history. Later metadata edits preserve the recovered session binding.
 
 ## [13.0.0] - 2026-12-07
