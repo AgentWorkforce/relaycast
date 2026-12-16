@@ -124,9 +124,12 @@ class SyntheticQueue {
   }
 
   lowerFloor(target: number): void {
-    if (target >= DISPOSITION_READER_VERSION) return void (this.state.floor.readerVersion = target);
-    const hasDispositions = [...this.state.rows.values()].some((r) => r.status === 'disposed' || r.disposition);
-    if (hasDispositions || this.state.tombstones.size > 0) throw new Error('dispositions retained: floor is monotonic');
+    // Never raises: only raiseFloor, with its heartbeat check, may move the floor up.
+    if (target >= this.state.floor.readerVersion) return;
+    if (target < DISPOSITION_READER_VERSION) {
+      const hasDispositions = [...this.state.rows.values()].some((r) => r.status === 'disposed' || r.disposition);
+      if (hasDispositions || this.state.tombstones.size > 0) throw new Error('dispositions retained: floor is monotonic');
+    }
     this.state.floor.readerVersion = target;
   }
 
@@ -138,6 +141,8 @@ class SyntheticQueue {
   // ---- Dedicated key ring with replica-acknowledged rotation ----------------------------
 
   addVerifyKey(kid: string, secret = randomBytes(32)): void {
+    // A kid names one secret for life; replacing it would void outstanding handles unacknowledged.
+    if (this.keys.has(kid)) throw new Error('kid already in the key ring');
     this.keys.set(kid, { kid, secret, retiredAt: null });
     this.keyAcks.set(kid, new Set());
   }
@@ -708,7 +713,7 @@ describe('person queue disposition contract (synthetic)', () => {
     // Non-canonical base64url spellings of the same bytes fail; kid length varies the
     // byte length so at least one handle has spare trailing bits to flip.
     let variants = 0;
-    for (const kid of ['k1', 'k12', 'k123']) {
+    for (const kid of ['k2', 'k12', 'k123']) {
       q.addVerifyKey(kid);
       const sealed = q.seal({ w: W, p: P, c: DM, m: ORDINARY, d: 'd-ord', s: null, iat: q.now, exp: q.now + 1000 }, q.keys.get(kid)!);
       expect(q.open(sealed)).not.toBeNull();
@@ -914,6 +919,9 @@ describe('person queue disposition contract (synthetic)', () => {
     q.heartbeat('replica-a', DISPOSITION_READER_VERSION);
     q.heartbeat('replica-old', 1);
     expect(() => q.raiseFloor(DISPOSITION_READER_VERSION)).toThrow('mixed-version');
+    // The lowering path cannot be used to raise past the heartbeat check.
+    q.lowerFloor(DISPOSITION_READER_VERSION);
+    expect(q.state.floor.readerVersion).toBe(1);
     expect(() => q.setDispositionWrites('enabled')).toThrow('floor too low');
     q.now += HEARTBEAT_LIVENESS_MS + 1;
     q.heartbeat('replica-a', DISPOSITION_READER_VERSION);

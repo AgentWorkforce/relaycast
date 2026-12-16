@@ -92,7 +92,7 @@ Settled delivery retention is keyed on `(created_at, id)` for every settled stat
 - `engine/rowidRetention.ts:53` `SETTLED_DELIVERIES` (raw settled).
 - `engine/rowidRetention.ts:82` `recoverExpiredActiveDeliveries` (raw DELETE of active rows, :94–105).
 - `engine/rowidRetention.ts:137` `pruneRowidPages` re-checks status at :227.
-- `engine/boundedRetention.ts:43` `predicate` (raw settled) and `:92` `pruneBounded`. The high-water read (:147) and the candidate page (:175) both use `sqlx.indexedBy`, which emits `INDEXED BY idx_deliveries_settled_retention` on SQLite. SQLite fails a query whose WHERE does not imply the partial index predicate. The DELETE (:196) names no index and repeats the predicate (:195).
+- `engine/boundedRetention.ts:43` `predicate` (raw settled) and `:92` `pruneBounded`. The high-water read (:147) and the candidate page (:175) both use `sqlx.indexedBy`, which emits `INDEXED BY idx_deliveries_settled_retention` on SQLite. SQLite fails a query unless it can prove the WHERE implies the partial index predicate, and for an `IN` list it accepts only the same list. The DELETE (:196) names no index and repeats the predicate (:195).
 - Partial index `idx_deliveries_settled_retention` on `(created_at, id) WHERE status IN ('acked','failed','dead_lettered')`: `db/schema.ts:1406`, `db/migrations/0050_compact_maintenance_indexes.sql:22`, `db/schema.pg.ts:1618` and `db/migrations-pg/0000_init.sql:861`.
 - `engine/workspaceDrain.ts:54`.
 - FK cascades from `messages`, `agents` and `workspaces` delete delivery rows outside retention.
@@ -100,10 +100,15 @@ Settled delivery retention is keyed on `(created_at, id)` for every settled stat
 ### Legacy ACK and read cursors
 
 - `engine/delivery.ts:362` `ackDelivery`, behind `routes/delivery.ts:143`.
-- `engine/delivery.ts:501` `readCursorWrites`. It writes `read_receipts`, `channel_members.last_read_id` and the DM participant cursor.
+- `engine/delivery.ts:501` `readCursorWrites`. It writes `read_receipts`, `channel_members.last_read_id` and the DM participant cursor. Each write is gated on the pre-ack status: **NOT IN** `('acked','dead_lettered')` at :522, and the same raw guard in `deliveryStillAckable` (:496).
 - `engine/delivery.ts:540` `ackRows`. The status UPDATE starts at :567, after the cursor writes at :566. It guards **NOT IN** `('acked','dead_lettered')` at :550.
 - `engine/delivery.ts:600` `ackNodeDelivery` and `:770` `ackDeliveriesUpToSeq`, through the `delivery.ack` frame at `engine/node.ts:4569`.
-- Cumulative barrier: raw **NOT IN** at `engine/delivery.ts:686`, plus `cumulativeAckCursor` :647.
+- Cumulative ACK, all in `engine/delivery.ts`:
+  - the barrier, raw **NOT IN** at :686;
+  - `cumulativeAckPlan` (:699), which stops the cursor and the eligible range at any status other than `delivered`, `acked`, `dead_lettered` or `failed` (:716);
+  - `advanceCumulativeCursor` (:725), whose gap check is a raw **NOT IN** `('acked','dead_lettered')` at :740;
+  - `cumulativePrefixScope` (:669), the lock scope, **NOT IN** `('acked','dead_lettered')` at :672;
+  - `cumulativeAckCursor` (:640, check at :647), the model helper that only its unit test calls.
 - `engine/receipt.ts:58` `markReadAndApplyReplies` (active, :99), behind `routes/receipt.ts:22`.
 - `engine/delivery.ts:981` `acceptDeliveries`.
 - `engine/delivery.ts:1061` `recordDeliveryEvidence` (active only, :1094).
@@ -165,8 +170,8 @@ Every NOT IN guard above passes `disposed` through. If only the status were adde
 Release A therefore must:
 
 1. Exclude `disposed` from expiry, dead-letter, fail, defer and actor alarms.
-2. Treat `disposed` as crossable in the cumulative barrier and in `cumulativeAckCursor`.
-3. Add `disposed` to the settled retention statuses, keyed on `(created_at, id)` as today. The `boundedRetention.ts:43` predicate, `rowidRetention.ts:53` `SETTLED_DELIVERIES` and the `idx_deliveries_settled_retention` partial predicate must list the same four statuses. The index change needs a SQLite and pg migration, plus the regenerated actor migrations. It must land in release A with or before the predicate change, because SQLite `INDEXED BY` fails a query predicate wider than the index.
+2. Treat `disposed` as crossable everywhere a cumulative ACK decides progress: the barrier (:686), `cumulativeAckPlan` (:716), the cursor advance's gap check (:740) and `cumulativeAckCursor` (:647). Missing either runtime check leaves a disposed row pinning the cursor.
+3. Add `disposed` to the settled retention statuses, keyed on `(created_at, id)` as today. The `boundedRetention.ts:43` predicate, `rowidRetention.ts:53` `SETTLED_DELIVERIES` and the partial index that bounded retention names must list the same four statuses. A query and the index it names can never differ, in either direction. SQLite accepts an `IN` list against a partial index predicate only when the two lists are the same, so `INDEXED BY` fails with `no query solution` whether the query's list is wider or narrower than the index's. A pre-A binary keeps sending the three-status query, and under D1 gradual deployment it shares the database with release A. Release A therefore creates the four-status predicate as a new index, under a new name, and names that index in `boundedRetention.ts`. `idx_deliveries_settled_retention` keeps its three statuses until no pre-A binary can run, and a later migration drops it. Widening it in place would fail bounded delivery retention on every pre-A reader that shares the database. The new index needs a SQLite and pg migration, plus the regenerated actor migrations.
 4. In `projectedDeliveryStatus`, map only a current `disposed` status to `prior_status`. Apply that projection in `getMessageDeliveries` and `readDeliveryStates`. Preserve later genuine evidence and leave the insertion receipt unchanged.
 5. Keep later genuine evidence: a legacy ACK, `markRead`, settlement or a reply on a disposed row behaves as it would on the prior status, with its normal effects. A pending reply link stays inert until such genuine evidence arrives.
 6. Update the regression scripts.
@@ -295,7 +300,7 @@ Before Control #502 is enabled, a separate Relaycast capability outside #766 mus
 - participant-scoped lookup, scoped by conversation and root;
 - authority and expiry re-checked inside the serialized transition, including revocation while queued;
 - an authorized replay after later genuine evidence returning `unchanged` without overwriting it;
-- disposition never setting `accepted_at`, `acked_at`, `dead_lettered_at`, `replied_at`, `settlement`, `explicit_consume` or `created_at`, with `disposed` rows aged by `(created_at, id)` through the widened partial index under SQLite `INDEXED BY`;
+- disposition never setting `accepted_at`, `acked_at`, `dead_lettered_at`, `replied_at`, `settlement`, `explicit_consume` or `created_at`, with `disposed` rows aged by `(created_at, id)` through the four-status partial index under SQLite `INDEXED BY`;
 - the conditional single-row transition under concurrent devices, with two valid handles producing one change;
 - complete rollback when a failure is injected before commit;
 - an authorized replay after a lost committed response, returning `unchanged` even after queue pruning;
