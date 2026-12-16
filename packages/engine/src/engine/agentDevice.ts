@@ -1,4 +1,4 @@
-import { and, eq, exists, gt, inArray, isNotNull, isNull, ne, or } from 'drizzle-orm';
+import { and, eq, exists, gt, inArray, isNotNull, isNull, ne, notExists, or } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { agentDeviceTokens, agents, nodes } from '../db/tables.js';
 import { issueAgentDeviceCredential } from '../auth/credentials.js';
@@ -112,33 +112,56 @@ export async function issueAgentDeviceToken(
   const expiresAt = input.ttlSeconds === undefined ? null : new Date(now.getTime() + input.ttlSeconds * 1000);
   // Capture the exact replaced token hash in the same atomic unit as the
   // replacement so two concurrent re-mints never both return the older hash
-  // and miss disconnecting the first re-mint's newly opened socket.
+  // and miss disconnecting the first re-mint's newly opened socket. Guard the
+  // atomic unit against a concurrent release tombstoning the person agent.
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      const results = await runAtomicWrites(db, (writeDb) => [
-        writeDb
-          .delete(agentDeviceTokens)
-          .where(and(
-            eq(agentDeviceTokens.workspaceId, workspaceId),
-            eq(agentDeviceTokens.agentId, agent.id),
-            eq(agentDeviceTokens.deviceId, device.id),
-          ))
-          .returning({ tokenHash: agentDeviceTokens.tokenHash }),
-        writeDb
-          .insert(agentDeviceTokens)
-          .values({
-            id: `adt_${generateId()}`,
-            workspaceId,
-            agentId: agent.id,
-            deviceId: device.id,
-            deviceName: device.name,
-            deviceKind: device.kind,
-            tokenHash,
-            expiresAt,
-            createdAt: now,
-            updatedAt: now,
-          }),
-      ], { requireAtomic: true });
+      const rowId = `adt_${generateId()}`;
+      const results = await runAtomicWrites(db, (writeDb) => {
+        const livePersonPredicate = and(
+          eq(agents.workspaceId, workspaceId),
+          eq(agents.id, agent.id),
+          eq(agents.type, 'human'),
+          ne(agents.status, 'released'),
+        );
+        return [
+          writeDb
+            .delete(agentDeviceTokens)
+            .where(and(
+              eq(agentDeviceTokens.workspaceId, workspaceId),
+              eq(agentDeviceTokens.agentId, agent.id),
+              eq(agentDeviceTokens.deviceId, device.id),
+              exists(writeDb.select({ id: agents.id }).from(agents).where(livePersonPredicate)),
+            ))
+            .returning({ tokenHash: agentDeviceTokens.tokenHash }),
+          writeDb
+            .insert(agentDeviceTokens)
+            .values({
+              id: rowId,
+              workspaceId,
+              agentId: agent.id,
+              deviceId: device.id,
+              deviceName: device.name,
+              deviceKind: device.kind,
+              tokenHash,
+              expiresAt,
+              createdAt: now,
+              updatedAt: now,
+            }),
+          writeDb
+            .delete(agentDeviceTokens)
+            .where(and(
+              eq(agentDeviceTokens.workspaceId, workspaceId),
+              eq(agentDeviceTokens.id, rowId),
+              notExists(writeDb.select({ id: agents.id }).from(agents).where(livePersonPredicate)),
+            ))
+            .returning({ id: agentDeviceTokens.id }),
+        ];
+      }, { requireAtomic: true });
+      const rolledBackForRelease = (results[2] as Array<{ id: string }> | undefined)?.length ?? 0;
+      if (rolledBackForRelease > 0) {
+        throw codedError(`Agent "${agentName}" not found`, 'agent_not_found', 404);
+      }
       const replaced = (results[0] as Array<{ tokenHash: string }> | undefined)?.[0]?.tokenHash ?? null;
       return {
         agent_id: agent.id, device, token, expires_at: expiresAt?.toISOString() ?? null,

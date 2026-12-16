@@ -3647,12 +3647,16 @@ paths:
         adapters must pass the HTTP PresenceTracker to node control to enable
         these acknowledgements.
         When called with a per-device person token (`POST /agents/{name}/device-tokens`),
-        the issued node token is bound to that exact device credential: revoking,
-        re-minting, or expiring that device token (or recovering, taking over,
-        revoking, or deleting the person agent) immediately invalidates the
-        bound node token and closes sockets opened with it. A bound node token
-        cannot recover credentials or register new agents. Node tokens minted
-        with the shared agent token remain unbound.
+        the issued node token is bound to that exact device credential.
+        Explicitly revoking or re-minting that device token—or recovering,
+        taking over, revoking, deleting, or releasing (with `delete_agent`) the
+        person agent—immediately invalidates the bound node token and closes
+        open sockets authenticated with it. Device token expiry immediately
+        blocks future token use (REST requests, WebSocket handshakes, and
+        `node.register`), while already-open sockets close when their next
+        heartbeat observes expiry. A bound node token cannot recover credentials
+        or register new agents. Node tokens minted with the shared agent token
+        remain unbound.
       tags:
         - Agents
         - Nodes

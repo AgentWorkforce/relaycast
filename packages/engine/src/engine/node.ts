@@ -4136,12 +4136,15 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
     ? cumulativeFrameSubject(args, frameProviderName, message.agent)
     : undefined;
 
-  // Deferred socket teardowns scheduled during `agent.recover`. Running them
-  // AFTER `serializeNodeOp` releases avoids a self-deadlock when an unbound
-  // socket on an agent's direct node recovers that agent while a registered
-  // device-bound socket is still open on the same node (its close handler
-  // also takes `serializeNodeOp` for the same nodeId).
+  // Deferred socket teardowns and pending delivery replays scheduled during
+  // `agent.recover`. Running teardown AFTER `serializeNodeOp` releases avoids a
+  // self-deadlock when an unbound socket on an agent's direct node recovers
+  // that agent while a registered device-bound socket is still open on the same
+  // node (its close handler also takes `serializeNodeOp` for the same nodeId).
+  // Replaying pending deliveries AFTER teardown ensures revoked device sockets
+  // never receive private messages before closing.
   let postLockDeviceDisconnect: { nodeId: string; revokedDevices: string[] } | null = null;
+  let postLockPendingDelivery: { providerName: string; agentIds: string[] } | null = null;
   // Serialize all control operations for a node so a concurrent register and
   // teardown (or two providers attaching at once) can't race the duplicate
   // check, the provider-row upsert, or the aggregate recompute.
@@ -4507,14 +4510,10 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
           args.connectionId,
           [recovered.agent_id],
         );
-        await deliverPendingToNode(
-          args.db,
-          args.registry,
-          args.workspaceId,
-          args.nodeId,
-          { providerName: frameProviderName, agentIds: [recovered.agent_id] },
-          args.completionDeps,
-        );
+        postLockPendingDelivery = {
+          providerName: frameProviderName,
+          agentIds: [recovered.agent_id],
+        };
         return;
       }
       case 'agent.deregister':
@@ -4770,6 +4769,16 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
       args.workspaceId,
       nodeId,
       revokedDevices,
+    );
+  }
+  if (postLockPendingDelivery !== null) {
+    await deliverPendingToNode(
+      args.db,
+      args.registry,
+      args.workspaceId,
+      args.nodeId,
+      postLockPendingDelivery,
+      args.completionDeps,
     );
   }
 }

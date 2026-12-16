@@ -882,8 +882,8 @@ describe('agent device tokens', () => {
     expect((await request('GET', '/v1/agent', laptopToken)).status).toBe(401);
   });
 
-  it('closes a registered bound socket without deadlocking when an unbound socket on the same direct node recovers the agent', async () => {
-    const { ws, ada } = await seed();
+  it('closes a registered bound socket without deadlocking or replaying pending deliveries when an unbound socket on the same direct node recovers the agent', async () => {
+    const { ws, ada, bob } = await seed();
     const laptopToken = await mintToken(ws, ada.agentId, laptop);
     const bound = await data(await post('/v1/agent/node-token', laptopToken, {}));
     const boundAuth = await authenticateNodeWs({ auth: stack.runtime.deps.auth, db: stack.runtime.deps.db }, bound.token);
@@ -896,6 +896,16 @@ describe('agent device tokens', () => {
       capabilities: [], max_agents: 1, tags: [], version: 't', resume_cursor: null,
     }));
     expect(boundSock.closed).toBe(false);
+
+    // Queue an unexpired pending delivery for Ada while socket A is the active
+    // provider on her direct node; recovery must tear down A before replaying.
+    await dmFrom(bob.token, 'ada', { text: 'private-secret-before-recover' });
+    const { deliveries } = await import('../../db/tables.js');
+    await stack.runtime.deps.db
+      .update(deliveries)
+      .set({ status: 'pending', deliveredAt: null, leaseExpiresAt: null })
+      .where(eq(deliveries.agentId, ada.agentId));
+    const framesBeforeRecover = boundSock.received.length;
 
     const unbound = await data(await post('/v1/agent/node-token', ada.token, {}));
     const unboundAuth = await authenticateNodeWs({ auth: stack.runtime.deps.auth, db: stack.runtime.deps.db }, unbound.token);
@@ -910,6 +920,9 @@ describe('agent device tokens', () => {
     const reply = unboundSock.ofType('reply').find((frame) => frame.id === 'rec-same-node');
     expect(reply?.ok).toBe(true);
     expect(boundSock.closed).toBe(true);
+    expect(unboundSock.closed).toBe(false);
+    // Socket A must receive no replay frames after recovery revokes its device.
+    expect(boundSock.received.slice(framesBeforeRecover)).toEqual([]);
     expect((await request('GET', '/v1/agent', laptopToken)).status).toBe(401);
   });
 
