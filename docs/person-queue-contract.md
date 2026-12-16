@@ -265,10 +265,12 @@ The model's tests cover a mixed heartbeat refusing the raise, a below-floor boot
   - Strict layout: every truncated prefix, an appended byte, a 12-byte tag, kid length 0 or overflow, a non-alphabet kid, version 2 and non-canonical base64url spellings rejected.
   - Expiry and re-fetch, with the delivery unchanged by handle expiry.
   - Key rotation with replica acknowledgement, overlap and refusal of early removal.
+  - Signing gated on live replicas only: one outside the heartbeat liveness window does not block promotion, and a live one without the key does.
 - **Authority.**
   - Revoked membership, an ended DM, failed browser checks and missing authentication.
   - Revocation while queued: floor fence, membership, DM active, participant, DM workspace, handle expiry and delivery expiry re-checked inside the serialized transition, with zero writes.
 - **Failure and evidence.**
+  - No lost write: a legacy ACK or writer shutdown landing before or after the transition starts keeps its evidence. The disposition then answers 409 or 503 with nothing written, or it commits first and the other write lands on top.
   - Complete rollback when a failure is injected before commit.
   - 409 for a dead-lettered row that keeps its evidence (`deadLetteredAt`); disposed rows excluded from expiry; a later genuine legacy ACK still lands.
   - A matching replay after that later ACK returns `unchanged` through disposition proof, with no write and the ACK evidence intact.

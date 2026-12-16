@@ -146,7 +146,9 @@ class SyntheticQueue {
 
   promoteSigning(kid: string): void {
     const acks = this.keyAcks.get(kid) ?? new Set();
-    if ([...this.state.replicas.keys()].some((replica) => !acks.has(replica))) throw new Error('key not on every replica');
+    // Live means inside the heartbeat liveness window, the same test the floor raise uses.
+    const live = [...this.state.replicas].filter(([, r]) => this.now - r.heartbeatAt <= HEARTBEAT_LIVENESS_MS);
+    if (live.some(([replica]) => !acks.has(replica))) throw new Error('key not on every replica');
     if (this.signingKid) this.keys.get(this.signingKid)!.retiredAt = this.now;
     this.signingKid = kid;
   }
@@ -287,12 +289,16 @@ class SyntheticQueue {
     });
   }
 
-  /** Serialized, all-or-nothing unit with conditional transition on a private copy. */
+  /**
+   * Serialized, all-or-nothing unit with conditional transition on a private copy.
+   * Snapshot, checks and commit are one step with no yield between them, so a write from
+   * another path (legacy ACK, expiry sweep, writer shutdown) lands wholly before or wholly
+   * after and is never overwritten by the commit.
+   */
   private chain: Promise<unknown> = Promise.resolve();
   private transaction(fn: (tx: State) => Reply): Promise<Reply> {
-    const run = this.chain.then(async () => {
+    const run = this.chain.then(() => {
       const tx = cloneState(this.state);
-      await Promise.resolve();
       const reply = fn(tx);
       const changed = reply.status === 200 && reply.body.changed === 1;
       if (changed && this.failBeforeCommit) throw new Error('injected failure before commit');
@@ -765,6 +771,39 @@ describe('person queue disposition contract (synthetic)', () => {
     expect((await q.dispose(ctx, body([h]))).body).toEqual({ changed: 1, unchanged: 0 });
   });
 
+  it('loses no concurrent write: an ACK or writer shutdown landing at any point around the transition survives it', async () => {
+    // The other write lands `ticks` microtasks after submission: before the transition
+    // starts (0) or at successive points after it has started.
+    const racing = async (ticks: number, write: (q: SyntheticQueue) => void) => {
+      const { q, ctx } = fixture();
+      const pending = q.dispose(ctx, body([handleFor(q.getPage(ctx, null), ORDINARY)!]));
+      for (let i = 0; i < ticks; i += 1) await Promise.resolve();
+      write(q);
+      return { q, reply: await pending };
+    };
+    const ackRace: number[] = [];
+    const fenceRace: number[] = [];
+    for (const ticks of [0, 1, 2, 3]) {
+      const ack = await racing(ticks, (q) => q.legacyAck(P, 'd-ord'));
+      ackRace.push(ack.reply.status);
+      // The genuine ACK and its read receipt are never erased by the disposition commit.
+      expect(ack.q.state.rows.get('d-ord')).toMatchObject({ status: 'acked', ackedAt: ack.q.now });
+      expect(ack.q.state.readReceipts.has(`${ORDINARY}:${P}`)).toBe(true);
+      expect(ack.q.state.rows.get('d-ord')!.disposition !== null).toBe(ack.reply.status === 200);
+      expect(ack.q.writes).toBe(ack.reply.status === 200 ? 2 : 1);
+
+      const fence = await racing(ticks, (q) => q.setDispositionWrites('disabled'));
+      fenceRace.push(fence.reply.status);
+      // The shutdown is never reverted, and a 503 means nothing was written.
+      expect(fence.q.state.floor.dispositionWrites).toBe('disabled');
+      expect(fence.q.state.rows.get('d-ord')!.status).toBe(fence.reply.status === 200 ? 'disposed' : 'delivered');
+      expect(fence.q.writes).toBe(fence.reply.status === 200 ? 1 : 0);
+    }
+    // Both orders occurred: the other write first (409 or 503), and the disposition first (200).
+    expect(new Set(ackRace)).toEqual(new Set([409, 200]));
+    expect(new Set(fenceRace)).toEqual(new Set([503, 200]));
+  });
+
   it('rolls back completely on failure before commit and a retry then applies once', async () => {
     const { q, ctx } = fixture();
     const h = handleFor(q.getPage(ctx, null), ORDINARY)!;
@@ -926,6 +965,22 @@ describe('person queue disposition contract (synthetic)', () => {
     q.now += MAX_HANDLE_TTL_MS + CLOCK_SKEW_MS;
     q.removeKey('k1');
     expect((await q.dispose(ctx, body([old]))).status).toBe(404);
+  });
+
+  it('gates signing on live replicas only: one outside the heartbeat liveness window does not block rotation', () => {
+    const { q } = fixture();
+    q.addVerifyKey('k2');
+    q.ackKey('replica-a', 'k2');
+    expect(() => q.promoteSigning('k2')).toThrow('every replica');
+    // replica-b stops heartbeating and ages out of the liveness window; replica-a stays live.
+    q.now += HEARTBEAT_LIVENESS_MS + 1;
+    q.heartbeat('replica-a', DISPOSITION_READER_VERSION);
+    q.heartbeat('replica-c', DISPOSITION_READER_VERSION);
+    // A live replica that has not acknowledged the key still blocks.
+    expect(() => q.promoteSigning('k2')).toThrow('every replica');
+    q.ackKey('replica-c', 'k2');
+    q.promoteSigning('k2');
+    expect(q.keys.get('k1')!.retiredAt).toBe(q.now);
   });
 
   it('closes unsupported servers: no handles and a 503 the client takes no action on', async () => {
