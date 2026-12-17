@@ -96,6 +96,8 @@ export async function getInbox(db: Db, workspaceId: string, agentId: string) {
 }
 
 async function getInboxUnlabeled(db: Db, workspaceId: string, agentId: string) {
+  // Every list below has an explicit, collation-independent order so SQLite
+  // and PostgreSQL return the same data in the same order (#654).
   const unreadChannels = await sqlx.all<{ channel_name: string; unread_count: number }>(db, sql`
     SELECT ch.name AS channel_name, count(*) AS unread_count
     FROM channel_members cm
@@ -110,6 +112,7 @@ async function getInboxUnlabeled(db: Db, workspaceId: string, agentId: string) {
       AND ${messageAfterCursor('m.id', 'cm.last_read_id')}
     GROUP BY cm.channel_id, ch.name
     HAVING count(*) > 0
+    ORDER BY ${sqlx.binaryText(db, sql.raw('ch.name'))}
   `);
 
   // 2. Mentions: @agentName in message body
@@ -232,7 +235,9 @@ async function getInboxUnlabeled(db: Db, workspaceId: string, agentId: string) {
     }
   }
 
-  // 3. Unread DMs (1:1 + group)
+  // 3. Unread DMs (1:1 + group), newest unread message first. Message ids are
+  // snowflakes of varying width, so the newest is the numeric maximum, not
+  // max() over the text.
   const unreadDmRows = await sqlx.all<{
     conversation_id: string;
     channel_id: string;
@@ -251,6 +256,7 @@ async function getInboxUnlabeled(db: Db, workspaceId: string, agentId: string) {
     WHERE dc.workspace_id = ${workspaceId}
     GROUP BY dc.id, dc.channel_id
     HAVING count(m.id) > 0
+    ORDER BY max(${sqlx.castNumeric(db, sql.raw('m.id'))}) DESC
   `);
 
   const unreadDms = [];
@@ -271,7 +277,10 @@ async function getInboxUnlabeled(db: Db, workspaceId: string, agentId: string) {
           ne(dmParticipants.agentId, agentId),
           isNull(dmParticipants.leftAt),
         ),
-      ));
+      )
+      // `from` is the first other participant: the lowest agent id, so a
+      // group DM names the same agent on every backend.
+      .orderBy(sql`length(${dmParticipants.agentId})`, sqlx.binaryText(db, dmParticipants.agentId)));
 
     const latestMessageIds = await queryInChunks(channelIds, (ids) => db
       .select({ channelId: messages.channelId, lastId: sql<string>`max(${messages.id})` })
@@ -318,7 +327,9 @@ async function getInboxUnlabeled(db: Db, workspaceId: string, agentId: string) {
     }
   }
 
-  // 4. Recent reactions on the agent's own messages (from other agents)
+  // 4. Recent reactions on the agent's own messages (from other agents).
+  // created_at has one-second resolution; the snowflake id, compared
+  // numerically as (length, text), orders reactions within the same second.
   const reactionRows = await sqlx.all<{
     message_id: string;
     channel_name: string;
@@ -335,7 +346,7 @@ async function getInboxUnlabeled(db: Db, workspaceId: string, agentId: string) {
     WHERE m.agent_id = ${agentId}
       AND m.workspace_id = ${workspaceId}
       AND r.agent_id != ${agentId}
-    ORDER BY r.created_at DESC
+    ORDER BY r.created_at DESC, length(r.id) DESC, ${sqlx.binaryText(db, sql.raw('r.id'))} DESC
     LIMIT 20
   `);
 
