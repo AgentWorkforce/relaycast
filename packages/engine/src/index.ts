@@ -258,4 +258,7 @@ export {
   A2A_EGRESS_RETRY_WINDOW_MS,
 } from './engine/a2aEgress.js';
 
-export { createWorkloadIntrospector, hasWorkloadTokenPrefix, WORKLOAD_MESSAGE_SCOPE, type WorkloadIntrospector } from './auth/workload.js';
+export {
+  createWorkloadIntrospector, hasWorkloadTokenPrefix, WORKLOAD_MESSAGE_SCOPE, WORKLOAD_WRITE_ADMISSION_SUPPORTED,
+  type WorkloadIntrospector, type WorkloadWriteAdmission,
+} from './auth/workload.js';

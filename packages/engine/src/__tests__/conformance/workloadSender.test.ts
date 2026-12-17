@@ -10,7 +10,8 @@ const token = 'relay_wat_' + 'a'.repeat(43);
 it('attributes workload DMs to the bound agent and checks the authority on each send', async () => {
   let result: Record<string, unknown> = { active: false };
   const fetchAuthority = vi.fn<typeof fetch>().mockImplementation(async () => Response.json(result));
-  const app = makeNodeStack({ workloadIntrospector: createWorkloadIntrospector({
+  const admit = vi.fn(async () => null as { status: 429; code: string; message: string } | null);
+  const app = makeNodeStack({ workloadWriteAdmission: admit, workloadIntrospector: createWorkloadIntrospector({
     controlOrigin: 'https://control.example.test', resource,
     introspectSecret: 'fixture-introspection-secret-0000', fetch: fetchAuthority,
   }) });
@@ -39,6 +40,19 @@ it('attributes workload DMs to the bound agent and checks the authority on each 
   result = { ...active, aud: 'https://other.example.test/v1' };
   expect((await send()).status).toBe(503);
   result = active;
+  expect(admit).not.toHaveBeenCalled();
+  admit.mockResolvedValueOnce({ status: 429, code: 'workspace_busy', message: 'Workspace write capacity is busy' });
+  const denied = await send();
+  expect(denied.status).toBe(429);
+  expect(await denied.json()).toMatchObject({ error: { code: 'workspace_busy' } });
+  expect(admit).toHaveBeenCalledWith(expect.objectContaining({ id: ws.workspaceId }), expect.objectContaining({ id: sender.agentId }));
+  expect(await app.runtime.deps.db.select().from(messages)).toHaveLength(0);
+
+  admit.mockRejectedValueOnce(new Error('admission provider unavailable'));
+  const unavailable = await send();
+  expect(unavailable.status).toBe(503);
+  expect(await unavailable.json()).toMatchObject({ error: { code: 'auth_unavailable' } });
+  expect(await app.runtime.deps.db.select().from(messages)).toHaveLength(0);
 
   const accepted = await send();
   expect(accepted.status).toBe(201);

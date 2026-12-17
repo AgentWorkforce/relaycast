@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import type { WorkloadSenderRef } from '@relaycast/types';
+import type { Agent, Workspace } from '../ports/auth.js';
 
 export const WORKLOAD_MESSAGE_SCOPE = 'relay:message:send';
+export const WORKLOAD_WRITE_ADMISSION_SUPPORTED = true;
 
 export type WorkloadSender = {
   issuer: string;
@@ -27,6 +29,8 @@ export type WorkloadPrincipal = {
 
 /** Resolves a token for this deployment's configured resource URI. An outage rejects the promise. */
 export type WorkloadIntrospector = (token: string) => Promise<WorkloadPrincipal | null>;
+export type WorkloadWriteAdmission = (workspace: Workspace, agent: Agent) =>
+  Promise<{ status: 403 | 429 | 503; code: string; message: string } | null>;
 
 export function hasWorkloadTokenPrefix(token: string | null | undefined): token is string {
   return token?.startsWith('relay_wat_') === true;
