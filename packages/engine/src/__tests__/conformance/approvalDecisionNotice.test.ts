@@ -437,6 +437,34 @@ describe('owner approval decision notices', () => {
     expect((await authed(newer.token)).status).toBe(401);
   });
 
+  it('keeps the sender in earlier notice conversations across later notices and retries', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-sender-stays');
+    const db = stack.runtime.deps.db;
+    const first = await registerAgent(stack.app, workspaceKey, 'stays-first');
+    const second = await registerAgent(stack.app, workspaceKey, 'stays-second');
+    const firstBody = { request_id: 'apq_staysfirst1', recipient_agent_id: first.agentId, decision: 'denied' };
+    const original = await post(workspaceId, firstBody, 'owner-approval-decision:apq_staysfirst1');
+    expect(original.status).toBe(201);
+    expect((await post(workspaceId, {
+      request_id: 'apq_stayssecond', recipient_agent_id: second.agentId, decision: 'denied',
+    }, 'owner-approval-decision:apq_stayssecond')).status).toBe(201);
+    const replay = await post(workspaceId, firstBody, 'owner-approval-decision:apq_staysfirst1');
+    expect(replay.headers.get('Idempotency-Replayed')).toBe('true');
+    await stack.settle();
+
+    const [sender] = await db.select().from(agents).where(eq(agents.name, APPROVAL_NOTICE_AGENT_NAME));
+    const [message] = await db.select().from(messages).where(eq(messages.id, (await original.json()).data.message_id));
+    const [conversation] = await db.select().from(dmConversations).where(eq(dmConversations.channelId, message!.channelId));
+    const participants = await db.select().from(dmParticipants)
+      .where(and(eq(dmParticipants.conversationId, conversation!.id), isNull(dmParticipants.leftAt)));
+    expect(participants.map(row => row.agentId).sort()).toEqual([first.agentId, sender!.id].sort());
+    const inbox = await stack.app.request('/v1/inbox', { headers: { authorization: `Bearer ${first.token}` } });
+    expect(inbox.status).toBe(200);
+    expect((await inbox.json()).data.unread_dms).toEqual([
+      expect.objectContaining({ conversation_id: conversation!.id, from: APPROVAL_NOTICE_AGENT_NAME }),
+    ]);
+  });
+
   it('detaches a reclaimed holder from its node, socket, channels and DMs', async () => {
     const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-detach');
     const db = stack.runtime.deps.db;

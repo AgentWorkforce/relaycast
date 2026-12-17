@@ -78,7 +78,7 @@ async function retireNoticeIncarnations(db: AppEnv['Variables']['db'], workspace
 async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) {
   // Match every active spelling, including a pre-0089 duplicate whose
   // canonical_name stayed null. Prefer the row that already has the exact name.
-  const read = () => db.select({ id: agents.id, name: agents.name }).from(agents)
+  const read = () => db.select({ id: agents.id, name: agents.name, type: agents.type, metadata: agents.metadata }).from(agents)
     .where(activeAgentNameConflictFilter(db, workspaceId, APPROVAL_NOTICE_AGENT_NAME));
   let rows = await read();
   if (!rows.length) {
@@ -102,6 +102,12 @@ async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) 
     await deleteAgent(db, workspaceId, row.name);
     await retireNoticeIncarnations(db, workspaceId, row.id);
   }
+  // DM memberships are cleared only when a pre-reservation row is reclaimed.
+  // An engine-owned sender is a participant in every notice conversation it
+  // has sent. Clearing them on each notice, or on a replayed retry that never
+  // rejoins, would drop the sender from earlier conversations, and recipients
+  // would see the notices as from 'unknown'.
+  const engineOwned = sender.type === 'system' && sender.metadata?.purpose === ENGINE_NOTICE_PURPOSE;
   const reclaimedTokenHash = await sha256Hex(crypto.randomUUID());
   await runAtomicWrites(db, (writeDb) => [
     writeDb.update(agents).set({
@@ -117,7 +123,7 @@ async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) 
       metadata: { system: true, purpose: ENGINE_NOTICE_PURPOSE },
     }).where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, sender.id))),
     writeDb.delete(channelMembers).where(eq(channelMembers.agentId, sender.id)),
-    writeDb.delete(dmParticipants).where(eq(dmParticipants.agentId, sender.id)),
+    ...(engineOwned ? [] : [writeDb.delete(dmParticipants).where(eq(dmParticipants.agentId, sender.id))]),
     writeDb.delete(agentNodeBindings).where(eq(agentNodeBindings.agentId, sender.id)),
     writeDb.delete(nodes).where(eq(nodes.id, directNodeIdForAgent(sender.id))),
   ], { requireAtomic: true });
