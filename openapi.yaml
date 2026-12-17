@@ -1827,19 +1827,48 @@ components:
       properties:
         id:
           type: string
-        participant_ids:
-          type: array
-          items:
-            type: string
-        participant_names:
-          type: array
-          items:
-            type: string
-        last_message_at:
+        type:
           type: string
-          format: date-time
+          enum: ['1:1', group]
+        name:
+          type: string
+          nullable: true
+        participants:
+          type: array
+          items:
+            type: object
+            properties:
+              agent_id:
+                type: string
+              agent_name:
+                type: string
+        last_message:
+          type: object
+          nullable: true
+          description: The newest message, thread replies included.
+          properties:
+            id:
+              type: string
+            text:
+              type: string
+            agent_id:
+              type: string
+            thread_id:
+              type: string
+              nullable: true
+              description: Thread root id when the newest message is a thread reply; null when it is top-level.
+            reply_to_message_id:
+              type: string
+              nullable: true
+              description: The message it explicitly answers.
+            created_at:
+              type: string
+              format: date-time
         unread_count:
           type: integer
+        created_at:
+          type: string
+          format: date-time
 
     Reaction:
       type: object

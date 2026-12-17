@@ -52,8 +52,8 @@ export function threadUnreadFields(stats: ThreadReplyStats | undefined) {
  * ids bind as one JSON array (`sqlx.inJsonArray`), so a full 100-message
  * history page stays within D1's 100-parameter limit. SQLite cannot estimate a
  * json_each list and would otherwise scan the workspace's messages, hence
- * INDEXED BY. Ids with no replies are absent. With `readerId`, the same scan
- * also counts that agent's unread replies.
+ * INDEXED BY. Ids with no replies and no cursor are absent. With `readerId`, the
+ * same scan also counts that agent's unread replies.
  */
 export async function fetchThreadReplyStats(
   db: Db,
@@ -70,8 +70,6 @@ export async function fetchThreadReplyStats(
       replyCount: count(),
       lastReplyAt: max(messages.createdAt),
       ...(readerId ? {
-        // One cursor row per (thread, reader), so max() only unwraps the group.
-        lastReadReplyId: sql<string | null>`max(${dmThreadReads.lastReadId})`,
         unreadReplyCount: sql<number>`count(CASE WHEN ${messages.agentId} <> ${readerId}
           AND (${dmThreadReads.lastReadId} IS NULL
             OR ${sqlx.castNumeric(db, sql`${messages.id}`)} > ${sqlx.castNumeric(db, sql`${dmThreadReads.lastReadId}`)})
@@ -88,7 +86,6 @@ export async function fetchThreadReplyStats(
     threadId: string | null;
     replyCount: number;
     lastReplyAt: Date | null;
-    lastReadReplyId?: string | null;
     unreadReplyCount?: number;
   }[] = readerId
     ? await query
@@ -101,9 +98,25 @@ export async function fetchThreadReplyStats(
     stats.set(row.threadId, {
       replyCount: Number(row.replyCount),
       lastReplyAt: toIso(row.lastReplyAt),
-      lastReadReplyId: row.lastReadReplyId ?? null,
+      lastReadReplyId: null,
       unreadReplyCount: Number(row.unreadReplyCount ?? 0),
     });
+  }
+  if (readerId) {
+    // Read apart from the reply groups: a cursor outlives its pruned replies.
+    const cursors = await db
+      .select({ threadId: dmThreadReads.threadId, lastReadId: dmThreadReads.lastReadId })
+      .from(dmThreadReads)
+      .where(and(
+        sqlx.inJsonArray(db, dmThreadReads.threadId, [...new Set(rootIds)]),
+        eq(dmThreadReads.agentId, readerId),
+      ));
+    for (const cursor of cursors) {
+      stats.set(cursor.threadId, {
+        ...(stats.get(cursor.threadId) ?? { replyCount: 0, lastReplyAt: null, unreadReplyCount: 0 }),
+        lastReadReplyId: cursor.lastReadId,
+      });
+    }
   }
   return stats;
 }

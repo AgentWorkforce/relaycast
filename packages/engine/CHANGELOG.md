@@ -16,6 +16,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `GET /v1/dm/conversations` returns `thread_id` and `reply_to_message_id` on `last_message`.
 - New table `dm_thread_reads` (SQLite `0094_dm_thread_reads.sql`, PostgreSQL `0021_dm_thread_reads.sql`). Apply it before serving this version; existing tables are unchanged.
 
+### Fixed
+
+- `GET /v1/dm/conversations` previews the numerically newest message. Text order could pick an older 17-digit id over a newer 18-digit one.
+
 ## [14.0.0] - 2026-12-16
 
 ### Added

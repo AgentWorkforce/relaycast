@@ -1107,13 +1107,19 @@ export async function listConversations(
     .where(inArray(messages.channelId, ids))
     .groupBy(messages.channelId));
 
-  const latestMessageIds = await queryInChunks(channelIds, (ids) => db
-    .select({ channelId: messages.channelId, lastId: sql<string>`max(${messages.id})` })
-    .from(messages)
-    .where(inArray(messages.channelId, ids))
-    .groupBy(messages.channelId));
+  // Newest by numeric snowflake order (length, then text): one
+  // idx_messages_channel_length_id seek per conversation.
+  const latestMessageIds = await queryInChunks(conversationIds, (ids) => db
+    .select({
+      lastId: sql<string | null>`(
+        SELECT m.id FROM messages m WHERE m.channel_id = dm_conversations.channel_id
+        ORDER BY length(m.id) DESC, ${sqlx.binaryText(db, sql`m.id`)} DESC LIMIT 1
+      )`,
+    })
+    .from(dmConversations)
+    .where(inArray(dmConversations.id, ids)));
 
-  const lastIds = latestMessageIds.map((row) => row.lastId).filter(Boolean);
+  const lastIds = latestMessageIds.flatMap((row) => row.lastId ?? []);
   const lastMessages = await queryInChunks(lastIds, (ids) => db
     .select({
       id: messages.id,

@@ -101,6 +101,19 @@ describe('DM thread read cursor', () => {
     expect(await historyRow(alice.token, root.id)).toMatchObject({ unread_reply_count: 1, last_read_reply_id: answer.id });
   });
 
+  it('keeps the cursor after the replies it covers are pruned', async () => {
+    const { alice, bob, root, reply, mark, historyRow, parentRow } = await setup('thread-read-pruned');
+    const answer = await reply(bob.token, root.id, 'answer');
+    await json(await mark(alice.token, root.id, answer.id), 200);
+    await stack.runtime.deps.db.delete(messages).where(eq(messages.id, answer.id));
+    for (const row of [await historyRow(alice.token, root.id), await parentRow(alice.token, root.id)]) {
+      expect(row).toMatchObject({ reply_count: 0, unread_reply_count: 0, last_read_reply_id: answer.id });
+    }
+    const later = await reply(bob.token, root.id, 'later');
+    expect(await historyRow(alice.token, root.id)).toMatchObject({ reply_count: 1, unread_reply_count: 1, last_read_reply_id: answer.id });
+    expect(later.thread_id).toBe(root.id);
+  });
+
   it('rejects ids outside the thread and callers outside the conversation', async () => {
     const { ws, alice, bob, root, reply, mark } = await setup('thread-read-guards');
     const answer = await reply(bob.token, root.id, 'answer');
@@ -138,6 +151,17 @@ describe('DM thread read cursor', () => {
     expect(await json(await mark(alice.token, root.id, NARROW), 200)).toMatchObject({ unread_reply_count: 1 });
     expect(await json(await mark(alice.token, root.id, WIDE), 200)).toMatchObject({ unread_reply_count: 0, last_read_reply_id: WIDE });
     expect(await json(await mark(alice.token, root.id, NARROW), 200)).toMatchObject({ unread_reply_count: 0, last_read_reply_id: WIDE });
+    // The conversation preview picks the numerically newest message too.
+    await stack.runtime.deps.db.delete(messages).where(eq(messages.id, NARROW));
+    const OLD_ROOT = '98000000000000000';
+    await stack.runtime.deps.db.insert(messages).values({
+      id: OLD_ROOT, workspaceId: ws.workspaceId, channelId: conv.channelId, agentId: bob.agentId, body: 'old root',
+    });
+    const [conversation] = await json(await request(alice.token, '/v1/dm/conversations'), 200);
+    expect(conversation.last_message).toMatchObject({ id: root.id, thread_id: null });
+    const answer = await json(await request(bob.token, `/v1/messages/${OLD_ROOT}/replies`, { text: 'newest' }), 201);
+    const [after] = await json(await request(alice.token, '/v1/dm/conversations'), 200);
+    expect(after.last_message).toMatchObject({ id: answer.id, thread_id: OLD_ROOT });
   });
 
   it('names the thread of a conversation preview and keeps reader state off other reads', async () => {
