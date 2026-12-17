@@ -90,9 +90,12 @@ describe('DM thread read cursor', () => {
       unread: (await json(await request(alice.token, '/v1/inbox'), 200)).unread_dms,
       readers: await json(await request(alice.token, `/v1/messages/${answer.id}/readers`), 200),
     });
+    // Let the reply's own background dispatch finish touching its delivery row.
+    await stack.settle();
     const before = await observe();
     expect(before.unread).toHaveLength(1);
     await json(await mark(alice.token, root.id, answer.id), 200);
+    await stack.settle();
     expect(await observe()).toEqual(before);
 
     // Nor does reading the conversation mark the thread read.
