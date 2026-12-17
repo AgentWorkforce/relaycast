@@ -20,17 +20,32 @@ const pub = (key: KeyObject) => createPublicKey(key).export({ format: 'der', typ
 describe('qualified OP sender admission', () => {
   let stack: TestStack, workspace: Awaited<ReturnType<typeof createWorkspace>>, alice: Awaited<ReturnType<typeof registerAgent>>, bob: Awaited<ReturnType<typeof registerAgent>>;
   let controlDown = false, translator: string | null = null;
+  const workloadToken = 'relay_wat_' + 'a'.repeat(43);
+  const workloadSender = {
+    issuer: 'https://control.example/workload-issuers/fixture', subject: 'fixture-workload',
+    ownerId: 'fixture-owner', controlWorkspaceId: 'fixture-workspace', spawnId: 'fixture-spawn',
+  };
+  let workloadActive = false;
+  let workloadSubject = workloadSender.subject;
   let enrolledKeys: Set<string>;
   let intercept: ((q: SenderEnrollmentQuery) => Promise<void>) | undefined;
   beforeEach(async () => {
     controlDown = false; translator = null; intercept = undefined; enrolledKeys = new Set([vector.public_key]);
+    workloadActive = false;
+    workloadSubject = workloadSender.subject;
     const config: SenderIncarnationConfig = { audience: 'https://engine.example', translators: [{ id: 'gate-test', keyId: 'key-test', keyBase64url: vector.translation_key, workspaceIds: [] }], resolveEnrollment: async (q) => {
       if (controlDown || q.workspace_id !== workspace.workspaceId || q.agent_id !== alice.agentId || q.approved_enrollment_ref !== 'approved-test' || !enrolledKeys.has(q.runtime_public_key)) throw new Error('PRIVATE-CONTROL-FAILURE');
       if (intercept) await intercept(q);
       const now = Date.now();
       return { active: true, enrollment_ref: 'approved-test', revision: 'revision-1', workspace_id: workspace.workspaceId, agent_id: alice.agentId, logical_runtime_id: 'operator-enrolled-logical-runtime', runtime_public_key: q.runtime_public_key, allowed_translator_id: translator, observed_at: new Date(now).toISOString(), valid_until: new Date(now + 45000).toISOString() };
     } };
-    stack = makeNodeStack({ senderIncarnations: config });
+    stack = makeNodeStack({
+      senderIncarnations: config,
+      workloadIntrospector: async (token) => workloadActive && token === workloadToken ? {
+        workspaceId: workspace.workspaceId, agentId: alice.agentId, scopes: ['relay:message:send'],
+        expiresAt: Math.floor(Date.now() / 1000) + 60, sender: { ...workloadSender, subject: workloadSubject },
+      } : null,
+    });
     workspace = await createWorkspace(stack.app, 'op-source-test');
     config.translators![0]!.workspaceIds = [workspace.workspaceId];
     alice = await registerAgent(stack.app, workspace.workspaceKey, 'alice');
@@ -61,6 +76,38 @@ describe('qualified OP sender admission', () => {
     expect(result.response.status).toBe(201);
     return result.json.data.token as string;
   }
+  it('preserves workload attribution on a sender-incarnation-qualified DM', async () => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const body = JSON.stringify({ to: 'bob', text: 'qualified workload message' });
+    const { headers } = proofHeaders(epoch, body);
+    workloadActive = true;
+    const sent = await request('/v1/dm', workloadToken, body, headers);
+    expect(sent.response.status).toBe(201);
+    expect(sent.json.data).not.toHaveProperty('workload_sender');
+    const id = sent.json.data.id;
+    workloadSubject = 'replacement-workload';
+    const replay = await request('/v1/dm', workloadToken, body, headers);
+    expect(replay.response.status).toBe(201);
+    expect(replay.json.data.id).toBe(id);
+    const recorded = await stack.runtime.deps.db.select().from(messages).where(eq(messages.id, id));
+    expect(recorded[0]?.workloadSender).toEqual(workloadSender);
+    const proof = await request(`/v1/messages/${id}/sender-incarnation`, await observer());
+    expect(proof.json.data).toMatchObject({ status: 'bound', registration_epoch: epoch });
+    expect(proof.json.data).not.toHaveProperty('workload_sender');
+    const delivery = await request(`/v1/deliveries/by-message/${id}?include_workload_sender=true`, bob.token);
+    const reference = { issuer: workloadSender.issuer, subject: workloadSender.subject };
+    expect(delivery.json.data.workload_sender).toEqual(reference);
+    const history = await request(`/v1/dm/${sent.json.data.conversation_id}/messages?include_workload_sender=true`, bob.token);
+    expect(history.json.data).toHaveLength(1);
+    expect(history.json.data[0].workload_sender).toEqual(reference);
+    const events = await stack.runtime.deps.db.select().from(workspaceEvents).where(eq(workspaceEvents.type, 'dm.received'));
+    expect(events).toHaveLength(1);
+    expect(JSON.stringify(events)).not.toContain(workloadSender.ownerId);
+    expect(JSON.stringify(events)).not.toContain(workloadSender.spawnId);
+    workloadActive = false;
+    expect((await request('/v1/dm', workloadToken, body, headers)).response.status).toBe(401);
+    expect(await stack.runtime.deps.db.select().from(messages)).toHaveLength(1);
+  });
   it('requires explicit current authority and possession, then binds original DM without leaking text', async () => {
     const e = await enroll(); expect(e.response.status).toBe(200);
     const epoch = e.json.data.sender_incarnation.id;
