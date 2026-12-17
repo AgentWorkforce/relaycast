@@ -70,6 +70,9 @@ export async function fetchThreadReplyStats(
       replyCount: count(),
       lastReplyAt: max(messages.createdAt),
       ...(readerId ? {
+        // One cursor row per (thread, reader), so max() only unwraps the group.
+        // Same statement as the count, so a concurrent mark-read moves both.
+        lastReadReplyId: sql<string | null>`max(${dmThreadReads.lastReadId})`,
         unreadReplyCount: sql<number>`count(CASE WHEN ${messages.agentId} <> ${readerId}
           AND (${dmThreadReads.lastReadId} IS NULL
             OR ${sqlx.castNumeric(db, sql`${messages.id}`)} > ${sqlx.castNumeric(db, sql`${dmThreadReads.lastReadId}`)})
@@ -86,6 +89,7 @@ export async function fetchThreadReplyStats(
     threadId: string | null;
     replyCount: number;
     lastReplyAt: Date | null;
+    lastReadReplyId?: string | null;
     unreadReplyCount?: number;
   }[] = readerId
     ? await query
@@ -98,24 +102,22 @@ export async function fetchThreadReplyStats(
     stats.set(row.threadId, {
       replyCount: Number(row.replyCount),
       lastReplyAt: toIso(row.lastReplyAt),
-      lastReadReplyId: null,
+      lastReadReplyId: row.lastReadReplyId ?? null,
       unreadReplyCount: Number(row.unreadReplyCount ?? 0),
     });
   }
-  if (readerId) {
-    // Read apart from the reply groups: a cursor outlives its pruned replies.
+  const withoutReplies = readerId ? [...new Set(rootIds)].filter((id) => !stats.has(id)) : [];
+  if (readerId && withoutReplies.length > 0) {
+    // A cursor outlives its pruned replies.
     const cursors = await db
       .select({ threadId: dmThreadReads.threadId, lastReadId: dmThreadReads.lastReadId })
       .from(dmThreadReads)
       .where(and(
-        sqlx.inJsonArray(db, dmThreadReads.threadId, [...new Set(rootIds)]),
+        sqlx.inJsonArray(db, dmThreadReads.threadId, withoutReplies),
         eq(dmThreadReads.agentId, readerId),
       ));
     for (const cursor of cursors) {
-      stats.set(cursor.threadId, {
-        ...(stats.get(cursor.threadId) ?? { replyCount: 0, lastReplyAt: null, unreadReplyCount: 0 }),
-        lastReadReplyId: cursor.lastReadId,
-      });
+      stats.set(cursor.threadId, { replyCount: 0, lastReplyAt: null, lastReadReplyId: cursor.lastReadId, unreadReplyCount: 0 });
     }
   }
   return stats;
