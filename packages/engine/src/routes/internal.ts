@@ -26,6 +26,7 @@ import {
 } from '../engine/internalAdmin.js';
 import { WORKSPACE_KEY_MAX_GRACE_MS } from '../engine/tokenRotate.js';
 import { redactOwnerApprovalQuote } from '../engine/ownerApproval.js';
+import { sendApprovalDecisionNotice } from './approvalDecisionNotice.js';
 
 /**
  * Internal admin API for a trusted control plane (self-host).
@@ -72,6 +73,13 @@ function foreignWorkspace(c: Context<AppEnv>, workspaceId: string): boolean {
   const own = singleWorkspaceId(c);
   return own !== undefined && own !== workspaceId;
 }
+
+internalRoutes.post('/workspaces/:id/owner-approval-decisions', async c => {
+  const workspaceId = c.req.param('id');
+  if (!WORKSPACE_ID_PATTERN.test(workspaceId)) return jsonError(c, 'invalid_request', 'Invalid workspace id', 400);
+  if (foreignWorkspace(c, workspaceId)) return jsonNotFound(c, 'not_found', 'Workspace not found');
+  return sendApprovalDecisionNotice(c, workspaceId);
+});
 
 // GET /internal/capabilities — non-mutating capability advertisement. A
 // single-workspace host creates no workspaces (its gateway does), so it does

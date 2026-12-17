@@ -17,7 +17,7 @@ import {
   canonicalizeAgentName,
   validateAgentName,
 } from '@relaycast/types';
-import { WEBHOOK_AGENT_NAME } from './messageMetadata.js';
+import { APPROVAL_NOTICE_AGENT_NAME, WEBHOOK_AGENT_NAME } from './messageMetadata.js';
 import { issueCredential } from '../auth/credentials.js';
 import * as sqlx from '../db/sqlx.js';
 
@@ -173,6 +173,9 @@ export function assertUnreservedAgentName(name: string): void {
       'invalid_agent_name',
       400,
     );
+  }
+  if (canonical === APPROVAL_NOTICE_AGENT_NAME) {
+    throw codedError(`Agent name "${name}" is reserved for approval notices`, 'invalid_agent_name', 400);
   }
   if (canonical.includes(RELEASED_NAME_MARKER)) {
     throw codedError(
