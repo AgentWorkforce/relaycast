@@ -142,24 +142,38 @@ jobs:
       - uses: ./.github/actions/setup
       - name: Publish to Smithery (with retry)
         run: |
+          published=false
           for attempt in 1 2 3 4 5; do
             echo "=== Attempt $attempt of 5 ==="
+            status=0
             OUTPUT=$(npx @smithery/cli@3 publish \
               -u https://cast.agentrelay.com/mcp \
               -n "relaycast/relay" \
               -k "$SMITHERY_API_KEY" \
-              --config-schema packages/mcp/smithery-config-schema.json 2>&1) || true
+              --config-schema packages/mcp/smithery-config-schema.json 2>&1) || status=$?
             echo "$OUTPUT"
-            if echo "$OUTPUT" | grep -q "39 tools" && echo "$OUTPUT" | grep -q "1 prompt"; then
-              echo "Full capabilities detected (39 tools + 1 prompt)!"
-              break
-            fi
-            if [ "$attempt" -lt 5 ]; then
-              echo "Attempt $attempt: Incomplete scan, retrying in 30 seconds..."
-              sleep 30
+            # The CLI marks a failure with a line that starts with "✗".
+            if [ "$status" -ne 0 ] || grep -q '^✗' <<<"$OUTPUT"; then
+              reason="publish failed (exit $status)"
             else
-              echo "All 5 attempts completed without full detection."
+              published=true
+              if grep -q "39 tools" <<<"$OUTPUT" && grep -q "1 prompt" <<<"$OUTPUT"; then
+                echo "Full capabilities detected (39 tools + 1 prompt)!"
+                exit 0
+              fi
+              reason="published, but the capability scan was incomplete"
+            fi
+            echo "Attempt $attempt: $reason."
+            if [ "$attempt" -lt 5 ]; then
+              echo "Retrying in 30 seconds..."
+              sleep 30
             fi
           done
+          if [ "$published" = true ]; then
+            echo "::warning::Published to Smithery, but no attempt detected the full capabilities."
+          else
+            echo "::error::Smithery publish failed on all 5 attempts. The CLI output is above."
+            exit 1
+          fi
         env:
           SMITHERY_API_KEY: ${{ secrets.SMITHERY_API_KEY }}
