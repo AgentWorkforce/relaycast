@@ -1,7 +1,7 @@
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { issueCredential } from '../../auth/credentials.js';
-import { agents, directDmIdempotency, messageLogs, messages, pendingEvents, senderIncarnations, workspaceEvents } from '../../db/tables.js';
+import { agents, channelMembers, channels, directDmIdempotency, messageLogs, messages, pendingEvents, senderIncarnations, workspaceEvents } from '../../db/tables.js';
 import { sendDm } from '../../engine/dm.js';
 import { APPROVAL_NOTICE_AGENT_NAME, isApprovalDecisionNotice, WEBHOOK_AGENT_NAME } from '../../engine/messageMetadata.js';
 import { sha256Hex } from '../../lib/crypto.js';
@@ -401,6 +401,15 @@ describe('owner approval decision notices', () => {
       enrollmentRef: 'enr_newer', enrollmentRevision: '1', logicalRuntimeId: 'runtime_newer',
       issuedAt: new Date(), observedAt: new Date(), validUntil: new Date(Date.now() + 60_000),
     });
+    // The duplicate was a real agent, so it may still be a channel member.
+    const created = await stack.app.request('/v1/channels', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${workspaceKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'case-dup-room' }),
+    });
+    expect(created.status).toBe(201);
+    const [room] = await db.select().from(channels).where(and(eq(channels.workspaceId, workspaceId), eq(channels.name, 'case-dup-room')));
+    await db.insert(channelMembers).values({ channelId: room!.id, agentId: older.agentId });
     const notice = await post(workspaceId, {
       request_id: 'apq_casedup001', recipient_agent_id: recipient.agentId, decision: 'denied',
     }, 'owner-approval-decision:apq_casedup001');
@@ -418,6 +427,7 @@ describe('owner approval decision notices', () => {
     expect(duplicate?.canonicalName).toBeNull();
     expect(duplicate?.name).toContain('#released-');
     expect(duplicate?.previousTokenHash).toBeNull();
+    expect(await db.select().from(channelMembers).where(eq(channelMembers.agentId, older.agentId))).toHaveLength(0);
     const epochs = await db.select().from(senderIncarnations).where(eq(senderIncarnations.workspaceId, workspaceId));
     expect(epochs).toHaveLength(2);
     expect(epochs.every((epoch) => epoch.retiredAt instanceof Date)).toBe(true);

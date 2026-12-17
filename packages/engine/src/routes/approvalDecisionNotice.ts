@@ -7,7 +7,7 @@ import { agents, senderIncarnations } from '../db/tables.js';
 import { sendDm } from '../engine/dm.js';
 import { buildDmReceivedEventData } from '../engine/deliveryWire.js';
 import { resolveMailboxConfig } from '../engine/mailboxConfig.js';
-import { activeAgentNameConflictFilter, RELEASED_AGENT_STATUS, releasedAgentName } from '../engine/agent.js';
+import { activeAgentNameConflictFilter, deleteAgent } from '../engine/agent.js';
 import { APPROVAL_NOTICE_AGENT_NAME } from '../engine/messageMetadata.js';
 import { generateId } from '../engine/snowflake.js';
 import { getWorkspaceExpiry } from '../engine/workspace.js';
@@ -90,19 +90,11 @@ async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) 
   }
   const sender = rows.find((row) => row.name === APPROVAL_NOTICE_AGENT_NAME) ?? rows[0];
   if (!sender) throw codedError('Approval notice sender is unavailable', 'approval_notice_unavailable', 503);
-  // Free the exact name before renaming the chosen row onto it. Each extra
-  // spelling is tombstoned the way a release is: no live token, no canonical name.
+  // Free the exact name before renaming the chosen row onto it. Release each
+  // extra spelling through the agent-removal path, so it also leaves its
+  // channels, DMs and node binding, and its pending deliveries are dead-lettered.
   for (const row of rows) {
-    if (row.id === sender.id) continue;
-    await db.update(agents).set({
-      name: releasedAgentName(row.name, row.id),
-      canonicalName: null,
-      status: RELEASED_AGENT_STATUS,
-      tokenHash: await sha256Hex(`released:${row.id}:${crypto.randomUUID()}`),
-      previousTokenHash: null,
-      previousTokenExpiresAt: null,
-    }).where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, row.id)));
-    await retireNoticeIncarnations(db, workspaceId, row.id);
+    if (row.id !== sender.id) await deleteAgent(db, workspaceId, row.name);
   }
   await db.update(agents).set({
     name: APPROVAL_NOTICE_AGENT_NAME,
