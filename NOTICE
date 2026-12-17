@@ -2,17 +2,24 @@ Relaycast
 Copyright 2025-2026 Agent Workforce, Inc.
 
 Licensing: from the first release published after this change, the
-first-party code in the Relaycast server packages (packages/engine, docker, packages/actors-gateway, packages/actors-workspace, packages/observer-dashboard, packages/observer-router) is licensed under the Functional Source License,
-Version 1.1, ALv2 Future License (FSL-1.1-ALv2; see the LICENSE file in each of those directories). Each version
-converts to the Apache License, Version 2.0 two years after it is made
-available. Earlier releases and commits remain available under the Apache
-License, Version 2.0. Contributions made under the Apache License, Version 2.0
-before this change keep that license and their authors' notices, and are
-included in this work as Apache-2.0 licensed material.
+first-party code in the Relaycast server packages (packages/engine, docker,
+packages/actors-gateway, packages/actors-workspace,
+packages/observer-dashboard, packages/observer-router) is licensed under the
+Business Source License 1.1 (BUSL-1.1; see the LICENSE file in each of those
+directories). Non-production use is permitted; internal production use is
+permitted for up to ten (10) active agents across an organization without a
+commercial license, excluding competing commercial or hosted services. Each
+version converts to the Apache License, Version 2.0 four years after it is
+first made available. Earlier releases and commits remain available under the
+license in effect when they were published (Apache-2.0 or FSL-1.1-ALv2).
+Contributions made under the Apache License, Version 2.0 or FSL-1.1-ALv2 before
+this change keep their respective licenses and authors' notices, and are
+included in this work under those terms.
 
-Enterprise features (single sign-on, SCIM provisioning, audit logs, hard delete
-and retention controls) require an Agent Relay Enterprise agreement for
-production use. Contact founders@agentrelay.com.
+Production use exceeding ten (10) active agents, competing commercial/hosted
+offerings, and enterprise features (single sign-on, SCIM provisioning, audit
+logs, hard delete and retention controls) require an Agent Relay commercial or
+Enterprise agreement. Contact founders@agentrelay.com.
 
 Everything else in this repository, including the SDKs, CLI, MCP server, types,
 React, A2A and OpenClaw packages, stays under the Apache License, Version 2.0

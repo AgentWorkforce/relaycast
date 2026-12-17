@@ -945,6 +945,13 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
       "CREATE TRIGGER agents_delete_retire_sender_epoch AFTER DELETE ON agents\nBEGIN UPDATE sender_incarnations SET retired_at = MAX(unixepoch(), issued_at), fence = fence + 1\n WHERE workspace_id = OLD.workspace_id AND agent_id = OLD.id AND retired_at IS NULL; END",
       "CREATE TRIGGER messages_scrub_sender_receipt AFTER DELETE ON messages\nBEGIN UPDATE direct_dm_idempotency SET response = '{}'\n WHERE workspace_id = OLD.workspace_id AND message_id = OLD.id AND sender_binding IS NOT NULL; END"
     ]
+  ],
+  [
+    "0094_dm_thread_reads.sql",
+    [
+      "CREATE TABLE dm_thread_reads (\n  thread_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,\n  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,\n  last_read_id TEXT NOT NULL,\n  updated_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  PRIMARY KEY (thread_id, agent_id)\n)",
+      "CREATE INDEX idx_dm_thread_reads_agent ON dm_thread_reads(agent_id)"
+    ]
   ]
 ];
 

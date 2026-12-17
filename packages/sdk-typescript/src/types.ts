@@ -695,6 +695,7 @@ export type CreateWorkspaceResponse = Camelize<Raw.CreateWorkspaceResponse>;
 export type WorkspaceLookup = Camelize<Raw.WorkspaceLookup>;
 export type SendDmResponse = Camelize<Raw.SendDmResponse>;
 export type DmMessage = Camelize<Raw.DmMessage>;
+export type DmThreadReadState = Camelize<Raw.DmThreadReadState>;
 export interface DmMessagePage {
   messages: DmMessage[];
   nextBefore: string | null;

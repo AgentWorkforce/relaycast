@@ -45,6 +45,17 @@ pub enum RelayError {
     #[error("WebSocket error: {0}")]
     WebSocket(Box<tokio_tungstenite::tungstenite::Error>),
 
+    /// The node registration failed before the socket was ready.
+    #[error("node.register rejected ({code}): {message}")]
+    RegistrationRejected {
+        /// The engine error code or a missing capability.
+        code: String,
+        /// A diagnostic safe to report without the connection URL.
+        message: String,
+        /// Whether the reconnect loop should try again.
+        retryable: bool,
+    },
+
     /// The response was invalid or malformed.
     #[error("Invalid response: {0}")]
     InvalidResponse(String),
@@ -73,6 +84,7 @@ impl RelayError {
         match self {
             Self::Api { status, .. } => *status >= 500 && *status <= 599,
             Self::Http(e) => e.is_connect() || e.is_timeout(),
+            Self::RegistrationRejected { retryable, .. } => *retryable,
             _ => false,
         }
     }
@@ -98,6 +110,12 @@ impl RelayError {
         )
     }
 
+    pub(crate) fn is_socket_unauthorized(&self) -> bool {
+        matches!(self, Self::WebSocket(err)
+            if matches!(err.as_ref(), tokio_tungstenite::tungstenite::Error::Http(response)
+                if response.status().as_u16() == 401))
+    }
+
     /// Check if this is a conflict error (HTTP 409).
     pub fn is_conflict(&self) -> bool {
         matches!(self, Self::Api { status: 409, .. })
@@ -114,7 +132,7 @@ impl RelayError {
     /// Get the API error code, if this is an API error.
     pub fn code(&self) -> Option<&str> {
         match self {
-            Self::Api { code, .. } => Some(code),
+            Self::Api { code, .. } | Self::RegistrationRejected { code, .. } => Some(code),
             _ => None,
         }
     }

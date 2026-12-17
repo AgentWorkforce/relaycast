@@ -3,7 +3,7 @@ import { startPostgresServer, startServer } from '../entrypoints/node.js';
 import { credentialConfigFromEnv } from '../config/credentialEnv.js';
 import { ConfigError, secretFromEnv } from './secretEnv.js';
 import { postgresServeRequested } from './postgresServeGuard.js';
-import { engineVersion } from './version.js';
+import { engineLicense, engineVersion } from './version.js';
 import { MIN_INTERNAL_SECRET_LENGTH } from '../engine/internalAdmin.js';
 
 const HELP = `relaycast-engine — run a self-hosted Relaycast server (Node + SQLite)
@@ -23,6 +23,7 @@ Options:
   --port <n>         HTTP port (default: $PORT or 8787)
   --base-url <url>   Public origin for signed file URLs (default: http://localhost:<port>)
   --env <name>       Environment label (default: production)
+      --license      Print the engine license
   -v, --version      Print the engine version
   -h, --help         Show this help
 
@@ -70,6 +71,7 @@ interface ServeArgs {
   baseUrl?: string;
   environment: string;
   help: boolean;
+  license: boolean;
   version: boolean;
 }
 
@@ -80,11 +82,13 @@ function parseArgs(argv: string[], env: NodeJS.ProcessEnv): ServeArgs {
     baseUrl: undefined,
     environment: env.RELAYCAST_ENV ?? 'production',
     help: false,
+    license: false,
     version: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') out.help = true;
+    else if (arg === '--license') out.license = true;
     else if (arg === '--version' || arg === '-v') out.version = true;
     else if (arg === '--db') out.db = argv[++i] ?? out.db;
     else if (arg === '--port') out.port = Number(argv[++i] ?? out.port);
@@ -123,6 +127,10 @@ async function main(): Promise<void> {
   const opts = parseArgs(process.argv.slice(2), process.env);
   if (opts.help) {
     process.stdout.write(HELP);
+    return;
+  }
+  if (opts.license) {
+    process.stdout.write(engineLicense());
     return;
   }
   if (opts.version) {

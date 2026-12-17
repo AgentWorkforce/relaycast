@@ -2,33 +2,8 @@
 //!
 //! Official Rust SDK for [RelayCast](https://relaycast.dev), a multi-agent coordination platform.
 //!
-//! ## Quick Start
-//!
-//! ```rust,no_run
-//! use relaycast::{RelayCast, RelayCastOptions, CreateAgentRequest};
-//!
-//! #[tokio::main]
-//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     // Create a workspace client
-//!     let relay = RelayCast::new(RelayCastOptions::new("rk_live_your_api_key"))?;
-//!
-//!     // Register an agent
-//!     let agent = relay.register_agent(CreateAgentRequest {
-//!         name: "my-agent".to_string(),
-//!         persona: Some("My first agent".to_string()),
-//!         agent_type: Some("agent".to_string()),
-//!         metadata: None,
-//!     }).await?;
-//!
-//!     // Create an agent client
-//!     let mut agent_client = relay.as_agent(&agent.token)?;
-//!
-//!     // Send a message
-//!     agent_client.send("#general", "Hello from Rust!", None, None, None).await?;
-//!
-//!     Ok(())
-//! }
-//! ```
+//! Run the [two-agent example](https://github.com/AgentWorkforce/relaycast/blob/main/packages/sdk-rust/examples/basic.rs)
+//! with a fresh workspace key. Agent WebSockets require engine 12.10.0 or later.
 //!
 //! ## WebSocket Events
 //!
@@ -39,14 +14,7 @@
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut agent = AgentClient::new("at_live_agent_token", None)?;
 //!
-//!     // Connect to WebSocket
-//!     agent.connect().await?;
-//!
-//!     // Subscribe to events
-//!     let mut events = agent.subscribe_events()?;
-//!
-//!     // Subscribe to channels
-//!     agent.subscribe_channels(vec!["general".to_string()]).await?;
+//!     let mut events = agent.connect_and_subscribe().await?;
 //!
 //!     // Handle events
 //!     while let Ok(event) = events.recv().await {
@@ -124,7 +92,7 @@ pub mod registration;
 pub mod relay;
 pub mod types;
 pub mod ws;
-mod ws_tls;
+mod tls;
 
 // Re-export main types
 pub use agent::{AgentClient, DmOptions, EnsureChannelOutcome};

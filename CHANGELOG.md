@@ -16,11 +16,26 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased]
+## [Unreleased - Minor]
 
-### Minor
+### Added
 
+- Workspace services can notify an approval requester through a private, idempotent DM addressed to the requester's immutable agent ID. The notification carries no approval credential.
+- Owner approval decision notices also accept `expired`, optional `decided_at`, `approval_id`, and `approval_expires_at`, and one idempotency key per recipient and decision (`owner-approval-decision:<request_id>:<recipient_agent_id>:<decision>`). An approved notice names the approval id and its expiry. `owner-approval-decision:<request_id>` still addresses one recipient. The notice still carries no secret.
+- DM threads have a per-agent read cursor: `POST /v1/dm/{conversation_id}/threads/{thread_id}/read` marks a thread read, and DM history returns each thread's unread count. Requires the new `dm_thread_reads` migration.
 - Add an opt-in Relay workload credential verifier for direct and channel message sends.
+
+## [14.0.0] - 2026-12-16
+
+### Breaking Changes
+
+- Upgrade engines serving Swift and Rust agent sockets to 12.10.0 or later first. Both SDKs now require individual delivery acknowledgements. Rust ships separately on crates.io.
+- TypeScript, Swift and Rust leave messages pending when no listener matches. Subscribe before connecting to receive queued work. Unhandled messages can replay and count toward mailbox limits.
+
+### Added
+
+- `owner_approval` accepts the `push` action class: `owner/repo:<branch>@<40-hex sha>` pushes a commit, and `owner/repo:pr-open:<head>[-><base>]` opens a pull request. It takes only `not_before`.
+- Workspace administrators can restore the verified historical owner of an existing Codex Desktop registration with an atomic, audited update that preserves its agent token and message history. Later metadata edits preserve the recovered session binding.
 
 ## [13.0.0] - 2026-12-07
 
@@ -1167,7 +1182,8 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 Earlier releases are available on the [GitHub releases page](https://github.com/AgentWorkforce/relaycast/releases).
 
-[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v13.0.0...HEAD
+[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v14.0.0...HEAD
+[14.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v13.0.0...v14.0.0
 [13.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v12.16.0...v13.0.0
 [12.16.0]: https://github.com/AgentWorkforce/relaycast/compare/v12.15.0...v12.16.0
 [12.15.0]: https://github.com/AgentWorkforce/relaycast/compare/v12.14.0...v12.15.0

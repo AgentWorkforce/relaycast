@@ -61,6 +61,10 @@ export const DmLastMessageSchema = z.object({
   text: z.string(),
   agent_id: z.string(),
   agent_type: AgentTypeSchema.optional(),
+  /** Thread root id when the newest message is a thread reply; null when it is top-level. */
+  thread_id: z.string().nullable().optional(),
+  /** The message it explicitly answers. */
+  reply_to_message_id: z.string().nullable().optional(),
   created_at: z.string(),
 });
 export type DmLastMessage = z.infer<typeof DmLastMessageSchema>;
@@ -103,9 +107,37 @@ export const GroupDmMessageResponseSchema = z.object({
 export type GroupDmMessageResponse = z.infer<typeof GroupDmMessageResponseSchema>;
 
 export const DmMessageSchema = CoreMessagePayloadSchema.extend({
+  /** Thread root id when this DM is a thread reply (`POST /v1/messages/{id}/replies`); null on top-level DMs. */
+  thread_id: z.string().nullable().optional(),
+  /** Number of thread replies under this message (0 unless it is a thread root). */
+  reply_count: z.number().optional(),
+  /** `created_at` of the newest thread reply under this message; null when it has none. */
+  last_reply_at: z.string().nullable().optional(),
+  /** Thread replies by others after the caller's thread cursor; all of them when `last_read_reply_id` is null. */
+  unread_reply_count: z.number().optional(),
+  /** The caller's cursor in this thread; null until `POST /v1/dm/{conversation_id}/threads/{thread_id}/read`. */
+  last_read_reply_id: z.string().nullable().optional(),
   created_at: z.string(),
 });
 export type DmMessage = z.infer<typeof DmMessageSchema>;
+
+export const MarkDmThreadReadRequestSchema = z.object({
+  /** The newest reply read; must be a reply in the thread. */
+  message_id: z.string(),
+});
+export type MarkDmThreadReadRequest = z.infer<typeof MarkDmThreadReadRequestSchema>;
+
+export const DmThreadReadStateSchema = z.object({
+  conversation_id: z.string(),
+  thread_id: z.string(),
+  reply_count: z.number(),
+  last_reply_at: z.string().nullable(),
+  /** Thread replies by others after the caller's thread cursor; all of them when `last_read_reply_id` is null. */
+  unread_reply_count: z.number(),
+  /** The caller's cursor in this thread; null until `POST /v1/dm/{conversation_id}/threads/{thread_id}/read`. */
+  last_read_reply_id: z.string().nullable(),
+});
+export type DmThreadReadState = z.infer<typeof DmThreadReadStateSchema>;
 
 export const GroupDmParticipantResponseSchema = z.object({
   conversation_id: z.string(),

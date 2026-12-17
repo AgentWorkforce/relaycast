@@ -90,6 +90,12 @@ async function buildTarget(target: TargetName, version: string, outdir: string):
   const result = await Bun.build({
     entrypoints: [join(srcRoot, 'bin/serve.ts')],
     compile: { target: TARGETS[target], outfile },
+    define: {
+      EMBEDDED_ENGINE_LICENSE: JSON.stringify(
+        readFileSync(join(engineRoot, 'LICENSE'), 'utf8') + '\n' +
+        readFileSync(join(engineRoot, '../../NOTICE'), 'utf8'),
+      ),
+    },
     minify: true,
     sourcemap: 'none',
     plugins: [standalonePlugin(swapped)],
