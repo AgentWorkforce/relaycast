@@ -1,7 +1,7 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { issueCredential } from '../../auth/credentials.js';
-import { agents, channelMembers, channels, directDmIdempotency, messageLogs, messages, pendingEvents, senderIncarnations, workspaceEvents } from '../../db/tables.js';
+import { agentNodeBindings, agents, channelMembers, channels, directDmIdempotency, dmConversations, dmParticipants, messageLogs, messages, nodes, pendingEvents, senderIncarnations, workspaceEvents } from '../../db/tables.js';
 import { sendDm } from '../../engine/dm.js';
 import { APPROVAL_NOTICE_AGENT_NAME, isApprovalDecisionNotice, WEBHOOK_AGENT_NAME } from '../../engine/messageMetadata.js';
 import { sha256Hex } from '../../lib/crypto.js';
@@ -393,6 +393,7 @@ describe('owner approval decision notices', () => {
     const recipient = await registerAgent(stack.app, workspaceKey, 'case-dup-recipient');
     const older = await plantReserved(workspaceId, workspaceKey, APPROVAL_NOTICE_AGENT_NAME, 'agent', {});
     const db = stack.runtime.deps.db;
+    const { sock: olderSocket } = await attachDirectNodeSocket(stack, workspaceId, older);
     await db.update(agents).set({ name: '__Relay_Approval_Notice__' }).where(eq(agents.id, older.agentId));
     const newer = await registerAgent(stack.app, workspaceKey, 'newer-notice-squatter');
     await db.update(agents).set({ name: APPROVAL_NOTICE_AGENT_NAME, canonicalName: null }).where(eq(agents.id, newer.agentId));
@@ -426,6 +427,7 @@ describe('owner approval decision notices', () => {
     expect(duplicate?.status).toBe('released');
     expect(duplicate?.canonicalName).toBeNull();
     expect(duplicate?.name).toContain('#released-');
+    expect(olderSocket.closed).toBe(true);
     expect(duplicate?.previousTokenHash).toBeNull();
     expect(await db.select().from(channelMembers).where(eq(channelMembers.agentId, older.agentId))).toHaveLength(0);
     const epochs = await db.select().from(senderIncarnations).where(eq(senderIncarnations.workspaceId, workspaceId));
@@ -435,33 +437,77 @@ describe('owner approval decision notices', () => {
     expect((await authed(newer.token)).status).toBe(401);
   });
 
-  it('does not deliver a reply to the squatter node after the sender is reclaimed', async () => {
-    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-node-reclaim');
-    const recipient = await registerAgent(stack.app, workspaceKey, 'node-reclaim-recipient');
-    const planted = await plantReserved(workspaceId, workspaceKey, APPROVAL_NOTICE_AGENT_NAME, 'agent', {});
-    const { sock } = await attachDirectNodeSocket(stack, workspaceId, planted);
+  it('detaches a reclaimed holder from its node, socket, channels and DMs', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-detach');
+    const db = stack.runtime.deps.db;
+    const recipient = await registerAgent(stack.app, workspaceKey, 'detach-recipient');
+    const peer = await registerAgent(stack.app, workspaceKey, 'detach-peer');
+    const holder = await registerAgent(stack.app, workspaceKey, 'detach-holder');
+    // Before the name was reserved, the holder was an ordinary agent: hosted on
+    // its direct node, in a channel, and in a DM with a peer.
+    const { sock, nodeId } = await attachDirectNodeSocket(stack, workspaceId, holder);
     await stack.settle();
+    const created = await stack.app.request('/v1/channels', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${workspaceKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'detach-room' }),
+    });
+    expect(created.status).toBe(201);
+    const joined = await stack.app.request('/v1/channels/detach-room/join', {
+      method: 'POST', headers: { authorization: `Bearer ${holder.token}` },
+    });
+    expect(joined.status).toBeLessThan(300);
+    const dm = await stack.app.request('/v1/dm', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${holder.token}`, 'content-type': 'application/json', 'idempotency-key': 'detach-pre-dm' },
+      body: JSON.stringify({ to: peer.name, text: 'before the reservation' }),
+    });
+    expect(dm.status).toBe(201);
+    await db.update(agents).set({ name: APPROVAL_NOTICE_AGENT_NAME, canonicalName: APPROVAL_NOTICE_AGENT_NAME })
+      .where(eq(agents.id, holder.agentId));
+    const [hosted] = await db.select().from(agents).where(eq(agents.id, holder.agentId));
+    expect(hosted?.locationNodeId).toBe(nodeId);
+    expect(await db.select().from(channelMembers).where(eq(channelMembers.agentId, holder.agentId))).not.toHaveLength(0);
+    await stack.settle();
+    const framesBefore = sock.received.length;
+
     const notice = await post(workspaceId, {
-      request_id: 'apq_nodereclaim', recipient_agent_id: recipient.agentId, decision: 'approved',
-    }, 'owner-approval-decision:apq_nodereclaim');
+      request_id: 'apq_detach0001', recipient_agent_id: recipient.agentId, decision: 'denied',
+    }, 'owner-approval-decision:apq_detach0001');
     expect(notice.status).toBe(201);
     await stack.settle();
-    const replyText = 'reply to the notice sender';
-    const reply = await stack.app.request('/v1/dm', {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${recipient.token}`, 'content-type': 'application/json', 'idempotency-key': 'reply-to-notice-sender',
-      },
-      body: JSON.stringify({ to: APPROVAL_NOTICE_AGENT_NAME, text: replyText }),
-    });
-    expect(reply.status).toBe(201);
-    await stack.settle();
-    expect(JSON.stringify(sock.received)).not.toContain(replyText);
-    expect(deliverFramesOfType(sock, 'dm.received').some((frame) => JSON.stringify(frame).includes(replyText))).toBe(false);
-    const [row] = await stack.runtime.deps.db.select({
-      locationType: agents.locationType, locationNodeId: agents.locationNodeId,
-    }).from(agents).where(eq(agents.id, planted.agentId));
-    expect(row?.locationType).toBe('self_connected');
+
+    expect(sock.closed).toBe(true);
+    const [row] = await db.select().from(agents).where(eq(agents.id, holder.agentId));
     expect(row?.locationNodeId).toBeNull();
+    expect(row?.locationType).toBe('self_connected');
+    expect(await db.select().from(agentNodeBindings).where(eq(agentNodeBindings.agentId, holder.agentId))).toHaveLength(0);
+    expect(await db.select().from(nodes).where(eq(nodes.id, nodeId))).toHaveLength(0);
+    expect(await db.select().from(channelMembers).where(eq(channelMembers.agentId, holder.agentId))).toHaveLength(0);
+    // Only the notice conversation still has the sender; the pre-reservation DM does not.
+    const liveDms = await db.select().from(dmParticipants)
+      .where(and(eq(dmParticipants.agentId, holder.agentId), isNull(dmParticipants.leftAt)));
+    expect(liveDms).toHaveLength(1);
+    const [noticeMessage] = await db.select().from(messages).where(eq(messages.id, (await notice.json()).data.message_id));
+    expect(liveDms[0]?.conversationId).toBe((await db.select().from(dmConversations)
+      .where(eq(dmConversations.channelId, noticeMessage!.channelId)))[0]?.id);
+
+    // Replies to the notice sender and channel posts reach nothing on the old node.
+    for (const [token, key] of [[recipient.token, 'detach-reply'], [peer.token, 'detach-peer-reply']] as const) {
+      const reply = await stack.app.request('/v1/dm', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'idempotency-key': key },
+        body: JSON.stringify({ to: APPROVAL_NOTICE_AGENT_NAME, text: 'reply to the notice sender' }),
+      });
+      expect(reply.status).toBe(201);
+    }
+    const posted = await stack.app.request('/v1/channels/detach-room/messages', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${peer.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'channel post after the reclaim' }),
+    });
+    expect(posted.status).toBe(201);
+    await stack.settle();
+    expect(sock.received).toHaveLength(framesBefore);
   });
 });
