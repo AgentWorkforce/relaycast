@@ -367,11 +367,18 @@ describe('owner approval decision notices', () => {
     const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-reclaim');
     const recipient = await registerAgent(stack.app, workspaceKey, 'reclaim-recipient');
     const planted = await plantReserved(workspaceId, workspaceKey, APPROVAL_NOTICE_AGENT_NAME, 'agent', {});
+    await stack.runtime.deps.db.update(agents).set({ name: '__Relay_Approval_Notice__' }).where(eq(agents.id, planted.agentId));
     const notice = await post(workspaceId, {
       request_id: 'apq_reclaim001', recipient_agent_id: recipient.agentId, decision: 'denied',
     }, 'owner-approval-decision:apq_reclaim001');
     expect(notice.status).toBe(201);
+    const again = await post(workspaceId, {
+      request_id: 'apq_reclaim002', recipient_agent_id: recipient.agentId, decision: 'expired', decided_at: null,
+    }, 'owner-approval-decision:apq_reclaim002');
+    expect(again.status).toBe(201);
     const [row] = await stack.runtime.deps.db.select().from(agents).where(eq(agents.id, planted.agentId));
+    expect(row?.name).toBe(APPROVAL_NOTICE_AGENT_NAME);
+    expect(row?.canonicalName).toBe(APPROVAL_NOTICE_AGENT_NAME);
     expect(row?.type).toBe('system');
     expect(row?.tokenHash).not.toBe(planted.tokenHash);
     expect(row?.previousTokenHash).toBeNull();

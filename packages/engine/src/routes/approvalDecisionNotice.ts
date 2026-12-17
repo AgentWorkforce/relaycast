@@ -1,4 +1,4 @@
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull, ne, sql } from 'drizzle-orm';
 import type { Context } from 'hono';
 import { z } from 'zod';
 import type { AppEnv } from '../env.js';
@@ -61,7 +61,14 @@ function noticeText(input: {
 }
 
 async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) {
-  const where = and(eq(agents.workspaceId, workspaceId), eq(agents.name, APPROVAL_NOTICE_AGENT_NAME));
+  // Match the canonical name, not the stored spelling. A pre-reservation row
+  // can be `__Relay_Approval_Notice__` with canonical_name already lowercase,
+  // and an exact-name insert then collides forever.
+  const where = and(
+    eq(agents.workspaceId, workspaceId),
+    eq(agents.canonicalName, APPROVAL_NOTICE_AGENT_NAME),
+    ne(agents.status, 'released'),
+  );
   const read = async () => (await db.select({ id: agents.id }).from(agents).where(where).limit(1))[0];
   let sender = await read();
   if (!sender) {
@@ -79,6 +86,8 @@ async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) 
   // still hold an issued token, a grace slot, or a live sender incarnation.
   // Reclaim it on every notice. External auth also refuses the name.
   await db.update(agents).set({
+    name: APPROVAL_NOTICE_AGENT_NAME,
+    canonicalName: APPROVAL_NOTICE_AGENT_NAME,
     type: 'system',
     tokenHash: await sha256Hex(crypto.randomUUID()),
     previousTokenHash: null,
