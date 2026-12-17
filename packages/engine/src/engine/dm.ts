@@ -56,7 +56,7 @@ import {
 } from './address.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
-import { canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
+import { APPROVAL_NOTICE_AGENT_NAME, APPROVAL_NOTICE_ORIGIN, canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
 import { newestSnowflakePage } from './snowflakePage.js';
 import { queryInChunks } from '../lib/queryChunks.js';
@@ -93,6 +93,16 @@ interface SendDmOptions {
    * agent moves, and re-checked inside the admission write.
    */
   address?: string;
+  /** A server-selected recipient for a system notice, never a name or address alias. */
+  recipientAgentId?: string;
+  /** Set only by the owner-approval notice route. A matching sender name is not enough. */
+  systemNotice?: boolean;
+  /**
+   * Server-derived material included in the direct-DM idempotency claim and
+   * not stored on the message. A retry whose rendered text matches still
+   * conflicts when this body differs.
+   */
+  idempotencyBody?: Record<string, unknown>;
 }
 
 /**
@@ -339,13 +349,12 @@ function buildDmMessageWrites(
   },
   attachments: AttachmentRow[],
   messageId: string,
+  metadata: Record<string, unknown>,
   createdAt = new Date(),
   inboundRegistration?: { id: string; tokenHash?: string },
-  senderAddress?: string | null,
   addressedRecipient?: { agentId: string; nodeId: string; machine: string },
 ): AtomicWrite[] {
   const hasAttachments = attachments.length > 0;
-  const metadata = dmMessageMetadata(data, senderAddress);
   const sessionRef = requireSessionRefFromMetadata(metadata);
   const writes: AtomicWrite[] = [
     db
@@ -547,7 +556,8 @@ async function replayAcceptedA2aEgress(db: Db, id: string): Promise<void> {
 }
 
 /** Shared exact recipient resolution for admission lock planning and the write. */
-export async function resolveDirectRecipient(db: Db, workspaceId: string, fromAgentId: string, to: string, address?: string) {
+export async function resolveDirectRecipient(db: Db, workspaceId: string, fromAgentId: string, to: string, address?: string,
+  recipientAgentId?: string) {
   const recipientQuery = db
     .select({ agent: agents, node: addressNodeSelection() })
     .from(agents)
@@ -559,7 +569,7 @@ export async function resolveDirectRecipient(db: Db, workspaceId: string, fromAg
     )))]
     : await recipientQuery.where(and(
       eq(agents.workspaceId, workspaceId),
-      to === '@self' ? eq(agents.id, fromAgentId) : eq(agents.name, to),
+      recipientAgentId ? eq(agents.id, recipientAgentId) : to === '@self' ? eq(agents.id, fromAgentId) : eq(agents.name, to),
     ));
   return recipient;
 }
@@ -586,7 +596,9 @@ export async function sendDm(
     ? `dmid_${await sha256Hex(JSON.stringify([workspaceId, fromAgentId, options.idempotencyKey]))}`
     : null;
   const directFingerprint = directRequestId
-    ? await sha256Hex(canonicalJson({ data, address: options.address ?? null }))
+    ? await sha256Hex(canonicalJson({ data, address: options.address ?? null,
+      ...(options.recipientAgentId ? { recipient_agent_id: options.recipientAgentId } : {}),
+      ...(options.idempotencyBody !== undefined ? { idempotency_body: options.idempotencyBody } : {}) }))
     : '';
   // The request claim is transport-independent. If the recipient changes
   // between direct and A2A routing, both attempts still contend on one ID.
@@ -703,7 +715,7 @@ export async function sendDm(
   const workspacePolicy = options.resolveWorkspaceDeliveryPolicy
     ? await options.resolveWorkspaceDeliveryPolicy() : options.workspaceDeliveryPolicy;
 
-  const recipient = await resolveDirectRecipient(db, workspaceId, fromAgentId, data.to, options.address);
+  const recipient = await resolveDirectRecipient(db, workspaceId, fromAgentId, data.to, options.address, options.recipientAgentId);
   const addressedRecipient = options.address !== undefined && recipient?.agent.locationNodeId
     ? {
       agentId: recipient.agent.id,
@@ -712,12 +724,12 @@ export async function sendDm(
     }
     : undefined;
   const toAgent = recipient?.agent;
-  if (!toAgent) {
+  if (!toAgent || (options.recipientAgentId && toAgent.status === 'released')) {
     throw codedError(`Agent "${data.to}" not found`, 'agent_not_found', 404);
   }
 
   const [fromAgent] = await db
-    .select({ name: agents.name, node: addressNodeSelection() })
+    .select({ name: agents.name, type: agents.type, node: addressNodeSelection() })
     .from(agents)
     .leftJoin(nodes, eq(nodes.id, agents.locationNodeId))
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, fromAgentId)));
@@ -726,6 +738,15 @@ export async function sendDm(
     throw codedError('Sender agent not found', 'internal_error', 500);
   }
   const senderAddress = formatAgentAddress(fromAgent.name, fromAgent.node);
+  const approvalNotice = options.systemNotice === true
+    && fromAgent.name === APPROVAL_NOTICE_AGENT_NAME
+    && fromAgent.type === 'system';
+  // A notice is private to its recipient. If the sender row changed after the
+  // route resolved it, fail closed: an ordinary DM would publish the decision
+  // to the workspace stream and the message log. Nothing has been written yet.
+  if (options.systemNotice === true && !approvalNotice) {
+    throw codedError('Approval notice sender is unavailable', 'approval_notice_unavailable', 503);
+  }
 
   // Resolved once: the owner-approval guard below and the dispatch decision
   // must agree on whether this recipient is an external A2A agent.
@@ -806,10 +827,12 @@ export async function sendDm(
   }
 
   const deliveryId = toAgent.id !== fromAgentId ? `del_${generateId()}` : null;
+  const metadata = dmMessageMetadata(data, senderAddress);
+  if (approvalNotice) metadata.__relaycast_origin = APPROVAL_NOTICE_ORIGIN;
 
   const publicResult = buildDmResult({
     id: messageId, agentId: fromAgentId, body: data.text, createdAt,
-    metadata: dmMessageMetadata(data, senderAddress),
+    metadata,
     ownerApproval: data.owner_approval ?? null,
   }, conv, fromAgent, options.address !== undefined ? { ...data, to: toAgent.name } : data, attachments);
   const eventData = buildDmReceivedEventData(publicResult, { fromName: fromAgent.name });
@@ -818,6 +841,7 @@ export async function sendDm(
   });
   const directClaimId = directRequestId;
   const notificationsDurable = Boolean(options.senderQualified || egressId || options.receivedA2aAgentId || inboundId || directClaimId);
+  const publishWorkspaceEvent = notificationsDurable && !approvalNotice;
   // Webhook payload only. The subscription pre-filter sees the intended
   // recipient; the stored and delivered copies carry what the committed
   // delivery row says (none for a self-DM or a mailbox rejection).
@@ -825,7 +849,7 @@ export async function sendDm(
     ...eventData,
     recipients: deliveryId ? [{ agent_id: toAgent.id, agent_name: toAgent.name, delivery_id: deliveryId }] : [],
   };
-  const persistWebhookOutbox = notificationsDurable && (typeof options.hasWebhookSubscriptions === 'function'
+  const persistWebhookOutbox = publishWorkspaceEvent && (typeof options.hasWebhookSubscriptions === 'function'
     ? options.hasWebhookSubscriptions(intendedWebhookData)
     : options.hasWebhookSubscriptions !== false);
   // The optional webhook outbox, observer cursor log, response context,
@@ -833,9 +857,9 @@ export async function sendDm(
   // rollback, or depend on external transport success.
   let replyLinkIndex = -1;
   const persist = () => runAtomicWrites(db, (writeDb) => {
-    const writes = buildDmMessageWrites(writeDb, workspaceId, fromAgentId, conv.channelId, data, attachments, messageId, createdAt,
+    const writes = buildDmMessageWrites(writeDb, workspaceId, fromAgentId, conv.channelId, data, attachments, messageId, metadata, createdAt,
       options.receivedA2aAgentId ? { id: options.receivedA2aAgentId, tokenHash: options.receivedA2aTokenHash } : undefined,
-      senderAddress, addressedRecipient);
+      addressedRecipient);
 
     if (directClaimId) {
       // The unique claim is the first statement in the atomic admission. A
@@ -878,7 +902,7 @@ export async function sendDm(
       );
     }
 
-    writes.push(
+    if (!approvalNotice) writes.push(
       buildMessageLogWrite(writeDb, {
         workspaceId,
         messageId,
@@ -960,7 +984,7 @@ export async function sendDm(
         maxAttempts: 32,
       }));
     }
-    if (notificationsDurable) {
+    if (publishWorkspaceEvent) {
       writes.push(seqLockedWrite(
         writeDb,
         { kind: 'workspace_event', workspaceId },
@@ -973,7 +997,7 @@ export async function sendDm(
   let repliedDeliveryIds: string[] | undefined;
   try {
     const results = await persist();
-    if (notificationsDurable) admittedEventSeq = (results[results.length - 1] as { seq: number }[])[0].seq;
+    if (publishWorkspaceEvent) admittedEventSeq = (results[results.length - 1] as { seq: number }[])[0].seq;
     if (replyLinkIndex >= 0) {
       repliedDeliveryIds = repliedByReplyLinkWrite(results[replyLinkIndex] as { id: string; repliedAt: Date | null }[]);
     }
@@ -1030,7 +1054,7 @@ export async function sendDm(
     ...(repliedDeliveryIds ? { _replied_delivery_ids: repliedDeliveryIds } : {}),
     ...(notificationsDurable ? { _notifications_durable: true } : {}),
   };
-  if (notificationsDurable) {
+  if (publishWorkspaceEvent) {
     // Local fast paths run independently of transport. A crash here still leaves
     // any needed webhook outbox, workspace cursor log and queued delivery recoverable.
     options.afterAdmission?.(result, {

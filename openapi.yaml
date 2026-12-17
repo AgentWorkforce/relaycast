@@ -4083,6 +4083,11 @@ paths:
       responses:
         '204':
           description: Agent deleted
+        '400':
+          description: >-
+            The name is reserved for an engine-owned sender
+            (`invalid_agent_name`), including a different spelling of
+            `__relay_approval_notice__` or `__relay_webhook__`.
 
   /agents/{name}/card:
     get:
@@ -4385,6 +4390,11 @@ paths:
                     type: boolean
                   data:
                     $ref: '#/components/schemas/AgentIdentityRecovery'
+        '400':
+          description: >-
+            The name is reserved for an engine-owned sender
+            (`invalid_agent_name`), including a different spelling of
+            `__relay_approval_notice__` or `__relay_webhook__`.
         '409':
           description: expected_agent_id does not match the current identity
 
@@ -6011,6 +6021,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '400':
+          description: >-
+            The authenticated agent is an engine-owned sender
+            (`invalid_agent_name`): `__relay_approval_notice__` or
+            `__relay_webhook__`, including a different spelling of those names.
 
   /workspace/rotate-key:
     post:
@@ -9284,6 +9299,104 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
 
   # ── Internal admin (self-host control plane) ─────────────────────────
+  /internal/workspaces/{id}/owner-approval-decisions:
+    servers:
+      - url: http://localhost:8787
+        description: Self-hosted engine (root, no /v1 prefix)
+    post:
+      tags: [Internal Admin]
+      summary: Enqueue a private owner approval decision notice
+      description: |
+        Address the notification to one agent ID in this workspace: the
+        requester, or another workspace participant Cloud names. The system
+        message reports the decision and, when Cloud sends them, the decision
+        time and the approval id with its expiry. It carries no secret and
+        grants no authority. The recipient reads the exact scope through its
+        authenticated Cloud request lookup. Delivery uses the recipient
+        mailbox and skips workspace event and webhook fanout. Repeating the
+        same idempotency key and body replays the committed receipt,
+        including a null delivery ID when mailbox admission declined to
+        create a delivery.
+      security:
+        - internalSecret: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The Relaycast workspace containing the requester's agent ID.
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: |
+            `owner-approval-decision:<request_id>` for one recipient of that request, or
+            `owner-approval-decision:<request_id>:<recipient_agent_id>:<decision>` for one
+            recipient and one decision. The recipient and decision in the longer key match the body.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [recipient_agent_id, request_id, decision]
+              properties:
+                recipient_agent_id:
+                  type: string
+                  pattern: '^[A-Za-z0-9_-]{1,128}$'
+                request_id:
+                  type: string
+                  pattern: '^apq_[A-Za-z0-9]{8,64}$'
+                decision:
+                  type: string
+                  enum: [approved, denied, expired]
+                decided_at:
+                  type: string
+                  format: date-time
+                  nullable: true
+                  description: When the request reached this decision. Null when Cloud has no decision time.
+                approval_id:
+                  type: string
+                  pattern: '^apv_[A-Za-z0-9]{8,64}$'
+                  description: The minted approval id. Present on an approved notice. An id alone grants nothing.
+                approval_expires_at:
+                  type: string
+                  format: date-time
+                  nullable: true
+                  description: When that approval stops being redeemable. One hour after the decision when Cloud sends it.
+      responses:
+        '201':
+          description: The original message and its delivery row ID, or null when no delivery row was admitted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                    enum: [true]
+                  data:
+                    type: object
+                    required: [message_id, delivery_id]
+                    properties:
+                      message_id:
+                        type: string
+                      delivery_id:
+                        type: string
+                        nullable: true
+        '400':
+          description: Invalid request or idempotency key.
+        '401':
+          description: Control-plane authentication is required.
+        '404':
+          description: The recipient is unavailable in the workspace.
+        '409':
+          description: This idempotency key was already used for a different recipient, decision, or notice body.
+
   /internal/capabilities:
     servers:
       - url: http://localhost:8787
