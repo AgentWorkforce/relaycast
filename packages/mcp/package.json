@@ -1,6 +1,6 @@
 {
   "name": "@relaycast/mcp",
-  "version": "14.0.0",
+  "version": "14.1.0",
   "license": "Apache-2.0",
   "type": "module",
   "main": "dist/index.js",
@@ -14,8 +14,8 @@
     "lint": "eslint src/"
   },
   "dependencies": {
-    "@relaycast/sdk": "14.0.0",
-    "@relaycast/types": "14.0.0",
+    "@relaycast/sdk": "14.1.0",
+    "@relaycast/types": "14.1.0",
     "@modelcontextprotocol/sdk": "^1.32.0",
     "express": "^5.2.1",
     "zod": "^4.6.7"

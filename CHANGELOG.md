@@ -16,7 +16,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased - Minor]
+## [Unreleased]
+
+## [14.1.0] - 2026-12-17
 
 ### Added
 
@@ -1181,7 +1183,8 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 Earlier releases are available on the [GitHub releases page](https://github.com/AgentWorkforce/relaycast/releases).
 
-[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v14.0.0...HEAD
+[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v14.1.0...HEAD
+[14.1.0]: https://github.com/AgentWorkforce/relaycast/compare/v14.0.0...v14.1.0
 [14.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v13.0.0...v14.0.0
 [13.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v12.16.0...v13.0.0
 [12.16.0]: https://github.com/AgentWorkforce/relaycast/compare/v12.15.0...v12.16.0
