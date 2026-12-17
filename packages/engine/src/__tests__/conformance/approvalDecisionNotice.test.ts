@@ -434,4 +434,34 @@ describe('owner approval decision notices', () => {
     expect((await authed(older.token)).status).toBe(401);
     expect((await authed(newer.token)).status).toBe(401);
   });
+
+  it('does not deliver a reply to the squatter node after the sender is reclaimed', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-node-reclaim');
+    const recipient = await registerAgent(stack.app, workspaceKey, 'node-reclaim-recipient');
+    const planted = await plantReserved(workspaceId, workspaceKey, APPROVAL_NOTICE_AGENT_NAME, 'agent', {});
+    const { sock } = await attachDirectNodeSocket(stack, workspaceId, planted);
+    await stack.settle();
+    const notice = await post(workspaceId, {
+      request_id: 'apq_nodereclaim', recipient_agent_id: recipient.agentId, decision: 'approved',
+    }, 'owner-approval-decision:apq_nodereclaim');
+    expect(notice.status).toBe(201);
+    await stack.settle();
+    const replyText = 'reply to the notice sender';
+    const reply = await stack.app.request('/v1/dm', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${recipient.token}`, 'content-type': 'application/json', 'idempotency-key': 'reply-to-notice-sender',
+      },
+      body: JSON.stringify({ to: APPROVAL_NOTICE_AGENT_NAME, text: replyText }),
+    });
+    expect(reply.status).toBe(201);
+    await stack.settle();
+    expect(JSON.stringify(sock.received)).not.toContain(replyText);
+    expect(deliverFramesOfType(sock, 'dm.received').some((frame) => JSON.stringify(frame).includes(replyText))).toBe(false);
+    const [row] = await stack.runtime.deps.db.select({
+      locationType: agents.locationType, locationNodeId: agents.locationNodeId,
+    }).from(agents).where(eq(agents.id, planted.agentId));
+    expect(row?.locationType).toBe('self_connected');
+    expect(row?.locationNodeId).toBeNull();
+  });
 });

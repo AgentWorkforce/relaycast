@@ -3,12 +3,15 @@ import type { Context } from 'hono';
 import { z } from 'zod';
 import type { AppEnv } from '../env.js';
 import { isWorkspaceExpired } from '../auth/workspaceExpiry.js';
-import { agents, senderIncarnations } from '../db/tables.js';
+import { agentNodeBindings, agents, channelMembers, dmParticipants, nodes, senderIncarnations } from '../db/tables.js';
 import { sendDm } from '../engine/dm.js';
+import { activeAgentNameConflictFilter, deleteAgent } from '../engine/agent.js';
 import { buildDmReceivedEventData } from '../engine/deliveryWire.js';
 import { resolveMailboxConfig } from '../engine/mailboxConfig.js';
-import { activeAgentNameConflictFilter, deleteAgent } from '../engine/agent.js';
 import { APPROVAL_NOTICE_AGENT_NAME } from '../engine/messageMetadata.js';
+import { directNodeIdForAgent } from '../engine/node.js';
+import { invalidateDirectPresence } from '../engine/nodeLiveness.js';
+import { runAtomicWrites } from '../ports/database.js';
 import { generateId } from '../engine/snowflake.js';
 import { getWorkspaceExpiry } from '../engine/workspace.js';
 import { resolveWorkspaceDeliveryPolicyFor } from '../engine/workspaceDeliveryPolicy.js';
@@ -93,20 +96,34 @@ async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) 
   // Free the exact name before renaming the chosen row onto it. Release each
   // extra spelling through the agent-removal path, so it also leaves its
   // channels, DMs and node binding, and its pending deliveries are dead-lettered.
+  const detachedAgentIds = rows.map((row) => row.id);
   for (const row of rows) {
-    if (row.id !== sender.id) await deleteAgent(db, workspaceId, row.name);
+    if (row.id === sender.id) continue;
+    await deleteAgent(db, workspaceId, row.name);
+    await retireNoticeIncarnations(db, workspaceId, row.id);
   }
-  await db.update(agents).set({
-    name: APPROVAL_NOTICE_AGENT_NAME,
-    canonicalName: APPROVAL_NOTICE_AGENT_NAME,
-    type: 'system',
-    tokenHash: await sha256Hex(crypto.randomUUID()),
-    previousTokenHash: null,
-    previousTokenExpiresAt: null,
-    metadata: { system: true, purpose: ENGINE_NOTICE_PURPOSE },
-  }).where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, sender.id)));
+  const reclaimedTokenHash = await sha256Hex(crypto.randomUUID());
+  await runAtomicWrites(db, (writeDb) => [
+    writeDb.update(agents).set({
+      name: APPROVAL_NOTICE_AGENT_NAME,
+      canonicalName: APPROVAL_NOTICE_AGENT_NAME,
+      handle: `@${APPROVAL_NOTICE_AGENT_NAME}`,
+      type: 'system',
+      tokenHash: reclaimedTokenHash,
+      previousTokenHash: null,
+      previousTokenExpiresAt: null,
+      locationType: 'self_connected',
+      locationNodeId: null,
+      metadata: { system: true, purpose: ENGINE_NOTICE_PURPOSE },
+    }).where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, sender.id))),
+    writeDb.delete(channelMembers).where(eq(channelMembers.agentId, sender.id)),
+    writeDb.delete(dmParticipants).where(eq(dmParticipants.agentId, sender.id)),
+    writeDb.delete(agentNodeBindings).where(eq(agentNodeBindings.agentId, sender.id)),
+    writeDb.delete(nodes).where(eq(nodes.id, directNodeIdForAgent(sender.id))),
+  ], { requireAtomic: true });
   await retireNoticeIncarnations(db, workspaceId, sender.id);
-  return sender.id;
+  await invalidateDirectPresence(db, workspaceId, detachedAgentIds);
+  return { senderId: sender.id, detachedAgentIds };
 }
 
 function noticeClaimBody(input: {
@@ -138,7 +155,10 @@ export async function sendApprovalDecisionNotice(c: Context<AppEnv>, workspaceId
     const db = c.get('db');
     const workspace = await getWorkspaceExpiry(db, workspaceId);
     if (!workspace || isWorkspaceExpired(workspace)) return jsonError(c, 'not_found', 'Workspace not found', 404);
-    const senderId = await noticeSender(db, workspaceId);
+    const { senderId, detachedAgentIds } = await noticeSender(db, workspaceId);
+    for (const agentId of detachedAgentIds) {
+      await engine.nodeConnections.disconnectNode(workspaceId, directNodeIdForAgent(agentId));
+    }
     const result = await sendDm(db, workspaceId, senderId, {
       to: recipientId,
       text: noticeText({
