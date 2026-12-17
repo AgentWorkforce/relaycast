@@ -17,11 +17,47 @@ import { jsonCreated, jsonError, parseJsonBody } from '../lib/httpResponse.js';
 import { runInBackground } from './background.js';
 import { routeDeliveryOutcomes } from './deliveryRouting.js';
 
+const APPROVAL_ID = /^apv_[A-Za-z0-9]{8,64}$/;
+const noticeTimestamp = z.string().datetime({ offset: true });
+const noticeDecisions = ['approved', 'denied', 'expired'] as const;
+type NoticeDecision = (typeof noticeDecisions)[number];
+
 const noticeSchema = z.object({
   recipient_agent_id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
   request_id: z.string().regex(/^apq_[A-Za-z0-9]{8,64}$/),
-  decision: z.enum(['approved', 'denied']),
+  decision: z.enum(noticeDecisions),
+  decided_at: noticeTimestamp.nullable().optional(),
+  approval_id: z.string().regex(APPROVAL_ID).optional(),
+  approval_expires_at: noticeTimestamp.nullable().optional(),
 }).strict();
+
+/** The legacy key is one claim per request. The longer key is one claim per recipient and decision. */
+function noticeIdempotencyKey(header: string | undefined, requestId: string, recipientId: string, decision: NoticeDecision): string | null {
+  const legacy = `owner-approval-decision:${requestId}`;
+  const perRecipient = `owner-approval-decision:${requestId}:${recipientId}:${decision}`;
+  return header === legacy || header === perRecipient ? header : null;
+}
+
+function noticeText(input: {
+  requestId: string;
+  decision: NoticeDecision;
+  decidedAt?: string | null;
+  approvalId?: string;
+  approvalExpiresAt?: string | null;
+}): string {
+  const lookup = `Use get_owner_approval_request with request_id "${input.requestId}" to read the exact decision. This notice grants no authority.`;
+  const lead = input.decision === 'expired'
+    ? `Agent Relay notification: owner approval request ${input.requestId} expired${input.decidedAt ? ` at ${input.decidedAt}` : ''}.`
+    : `Agent Relay notification: owner approval request ${input.requestId} was ${input.decision}.`;
+  const details: string[] = [];
+  if (input.decidedAt && input.decision !== 'expired') details.push(`Decided at ${input.decidedAt}.`);
+  if (input.approvalId && input.decision === 'approved') {
+    details.push(input.approvalExpiresAt
+      ? `Approval ${input.approvalId} expires at ${input.approvalExpiresAt}.`
+      : `Approval ${input.approvalId}.`);
+  }
+  return [lead, ...details, lookup].join(' ');
+}
 
 async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) {
   const where = and(eq(agents.workspaceId, workspaceId), eq(agents.name, APPROVAL_NOTICE_AGENT_NAME));
@@ -46,8 +82,8 @@ export async function sendApprovalDecisionNotice(c: Context<AppEnv>, workspaceId
     const parsed = await parseJsonBody(c, noticeSchema, 'Invalid approval decision notice');
     if (!parsed.ok) return parsed.response;
     const { request_id: requestId, recipient_agent_id: recipientId, decision } = parsed.data;
-    const key = `owner-approval-decision:${requestId}`;
-    if (c.req.header('Idempotency-Key') !== key) {
+    const key = noticeIdempotencyKey(c.req.header('Idempotency-Key'), requestId, recipientId, decision);
+    if (!key) {
       return jsonError(c, 'invalid_idempotency_key', 'The approval request supplies the notice idempotency key', 400);
     }
     const engine = c.get('engine');
@@ -57,7 +93,10 @@ export async function sendApprovalDecisionNotice(c: Context<AppEnv>, workspaceId
     const senderId = await noticeSender(db, workspaceId);
     const result = await sendDm(db, workspaceId, senderId, {
       to: recipientId,
-      text: `Agent Relay notification: owner approval request ${requestId} was ${decision}. Use get_owner_approval_request with request_id "${requestId}" to read the exact decision. This notice grants no authority.`,
+      text: noticeText({
+        requestId, decision, decidedAt: parsed.data.decided_at,
+        approvalId: parsed.data.approval_id, approvalExpiresAt: parsed.data.approval_expires_at,
+      }),
       reply_required: false,
     }, {
       recipientAgentId: recipientId, idempotencyKey: key, skipA2aIntercept: true,

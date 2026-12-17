@@ -21,6 +21,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 ### Added
 
 - Workspace services can notify an approval requester through a private, idempotent DM addressed to the requester's immutable agent ID. The notification carries no approval credential.
+- Owner approval decision notices also accept `expired`, optional `decided_at`, `approval_id`, and `approval_expires_at`, and one idempotency key per recipient and decision (`owner-approval-decision:<request_id>:<recipient_agent_id>:<decision>`). An approved notice names the approval id and its expiry. `owner-approval-decision:<request_id>` still addresses one recipient. The notice still carries no secret.
 
 ## [14.0.0] - 2026-12-16
 

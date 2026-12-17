@@ -7,7 +7,11 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Added
+
+- `POST /internal/workspaces/:id/owner-approval-decisions` wakes one agent with a private DM for an `approved`, `denied`, or `expired` owner-approval request. Optional `decided_at`, `approval_id`, and `approval_expires_at` are included when sent; an approved notice names the approval id and its expiry. The DM carries no secret. The idempotency key is `owner-approval-decision:<request_id>` or `owner-approval-decision:<request_id>:<recipient_agent_id>:<decision>`.
 
 ## [14.0.0] - 2026-12-16
 

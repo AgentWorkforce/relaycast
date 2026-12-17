@@ -153,4 +153,105 @@ describe('owner approval decision notices', () => {
     });
     expect(spoof.status).toBe(400);
   });
+
+  function post(workspaceId: string, body: Record<string, unknown>, key: string, token = internalSecret) {
+    return stack.app.request(`/internal/workspaces/${workspaceId}/owner-approval-decisions`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`, 'content-type': 'application/json',
+        'idempotency-key': key,
+      },
+      body: JSON.stringify(body),
+    });
+  }
+
+  it('says an expired request expired, including when the legacy key is reused for one recipient', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-expired');
+    const requester = await registerAgent(stack.app, workspaceKey, 'expired-requester');
+    const decidedAt = '2026-12-17T06:00:00.000Z';
+    const response = await post(workspaceId, {
+      request_id: requestId, recipient_agent_id: requester.agentId, decision: 'expired', decided_at: decidedAt,
+    }, `owner-approval-decision:${requestId}:${requester.agentId}:expired`);
+    expect(response.status).toBe(201);
+    await stack.settle();
+    const [queued] = await deliveries(requester.token);
+    const text = JSON.stringify(queued);
+    expect(text).toContain(`owner approval request ${requestId} expired at ${decidedAt}.`);
+    expect(text).not.toContain('was expired');
+    expect(text).toContain('This notice grants no authority.');
+    expect(text).not.toContain('apv_');
+    await ack(requester.token, queued.id);
+
+    const legacy = await send(workspaceId, requester.agentId, 'expired', internalSecret, 'apq_expiredlegacy');
+    expect(legacy.status).toBe(201);
+    await stack.settle();
+    const [legacyQueued] = await deliveries(requester.token);
+    expect(JSON.stringify(legacyQueued)).toContain('owner approval request apq_expiredlegacy expired.');
+    expect(JSON.stringify(legacyQueued)).not.toContain('was expired');
+  });
+
+  it('delivers a separate notice to each recipient of one approved request', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-subscribers');
+    const requester = await registerAgent(stack.app, workspaceKey, 'requester');
+    const subscriber = await registerAgent(stack.app, workspaceKey, 'subscriber');
+    const decidedAt = '2026-12-17T06:00:00.000Z';
+    const expiresAt = '2026-12-17T07:00:00.000Z';
+    const approvalId = 'apv_fixture0001';
+    const requesterResponse = await send(workspaceId, requester.agentId);
+    const subscriberKey = `owner-approval-decision:${requestId}:${subscriber.agentId}:approved`;
+    const subscriberBody = {
+      request_id: requestId, recipient_agent_id: subscriber.agentId, decision: 'approved',
+      decided_at: decidedAt, approval_id: approvalId, approval_expires_at: expiresAt,
+    };
+    const subscriberResponse = await post(workspaceId, subscriberBody, subscriberKey);
+    expect(requesterResponse.status).toBe(201);
+    expect(subscriberResponse.status).toBe(201);
+    const requesterReceipt = await requesterResponse.json();
+    const subscriberReceipt = await subscriberResponse.json();
+    expect(subscriberReceipt.data.message_id).not.toBe(requesterReceipt.data.message_id);
+    expect(subscriberReceipt.data.delivery_id).toEqual(expect.any(String));
+    await stack.settle();
+    const [requesterQueued] = await deliveries(requester.token);
+    const [subscriberQueued] = await deliveries(subscriber.token);
+    const requesterText = JSON.stringify(requesterQueued);
+    expect(requesterText).toContain(`owner approval request ${requestId} was approved.`);
+    expect(requesterText).not.toContain(approvalId);
+    const subscriberText = JSON.stringify(subscriberQueued);
+    expect(subscriberText).toContain(`Decided at ${decidedAt}.`);
+    expect(subscriberText).toContain(`Approval ${approvalId} expires at ${expiresAt}.`);
+    expect(subscriberText).toContain('This notice grants no authority.');
+    expect(subscriberText).not.toContain('approval_secret');
+    const replay = await post(workspaceId, subscriberBody, subscriberKey);
+    expect(replay.headers.get('Idempotency-Replayed')).toBe('true');
+    expect((await replay.json()).data).toEqual(subscriberReceipt.data);
+    expect(await deliveries(subscriber.token)).toHaveLength(1);
+    expect((await post(workspaceId, { ...subscriberBody, approval_expires_at: null }, subscriberKey)).status).toBe(409);
+  });
+
+  it('rejects a notice body or idempotency key that is not the decision contract', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-contract');
+    const requester = await registerAgent(stack.app, workspaceKey, 'contract-requester');
+    const unknown = await post(workspaceId, {
+      request_id: requestId, recipient_agent_id: requester.agentId, decision: 'approved', approval_secret: 'nope',
+    }, `owner-approval-decision:${requestId}`);
+    expect(unknown.status).toBe(400);
+    const mismatched = await post(workspaceId, {
+      request_id: requestId, recipient_agent_id: requester.agentId, decision: 'approved',
+    }, `owner-approval-decision:${requestId}:${requester.agentId}:denied`);
+    expect(mismatched.status).toBe(400);
+    const missingStatus = await post(workspaceId, {
+      request_id: requestId, recipient_agent_id: requester.agentId, decision: 'expired',
+    }, `owner-approval-decision:${requestId}:${requester.agentId}`);
+    expect(missingStatus.status).toBe(400);
+    const expired = await post(workspaceId, {
+      request_id: requestId, recipient_agent_id: requester.agentId, decision: 'expired', decided_at: null,
+    }, `owner-approval-decision:${requestId}:${requester.agentId}:expired`);
+    expect(expired.status).toBe(201);
+    await stack.settle();
+    const [queued] = await deliveries(requester.token);
+    const text = JSON.stringify(queued);
+    expect(text).toContain(`owner approval request ${requestId} expired.`);
+    expect(text).not.toContain('expired at');
+    expect(await deliveries(requester.token)).toHaveLength(1);
+  });
 });
