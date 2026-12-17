@@ -251,7 +251,8 @@ describe('workspace actor import', () => {
       // A new activation installs 0093 while the older import still owns state.
       expect(applyActorMigrations(sql, { trackingTableExists: true }).applied).toEqual([
         '0093_op_sender_incarnation.sql',
-        '0094_message_workload_sender.sql',
+        '0094_dm_thread_reads.sql',
+        '0095_message_workload_sender.sql',
       ]);
       sql.exec(`CREATE TRIGGER import_version_guard BEFORE UPDATE ON workspaces BEGIN SELECT RAISE(ABORT, 'new definition'); END`);
       const empty = new FakeWorkspaceActor(WORKSPACE_ID);

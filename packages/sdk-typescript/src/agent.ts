@@ -10,6 +10,7 @@ import type {
   SendDmRequest,
   SendDmResponse,
   DmMessage,
+  DmThreadReadState,
   CreateGroupDmRequest,
   CreateGroupDmResponse,
   GroupDmMessageResponse,
@@ -87,7 +88,7 @@ import type {
   WsResyncedEvent,
 } from './types.js';
 import { HttpClient, type RequestOptions } from './client.js';
-import { WsClient, type WsClientOptions, withInternalWsOrigin } from './ws.js';
+import { SKIP_DELIVERY, WsClient, type WsClientOptions, withInternalWsOrigin } from './ws.js';
 import type { Subscription } from './subscription.js';
 import { stableRelaycastEventId } from './event-id.js';
 import { SDK_VERSION } from './version.js';
@@ -502,9 +503,9 @@ export class AgentClient {
     // leaves the delivery unacked for re-delivery; on the workspace stream
     // the transport logs it. Swallowing it here would ack while the
     // application is still working, or after it failed.
-    const invoke = (event: RelaycastMessageEvent): Promise<void> | undefined => {
+    const invoke = (event: RelaycastMessageEvent): Promise<void> | typeof SKIP_DELIVERY => {
       if (!this.matchesSubscription(channelSet, event)) {
-        return undefined;
+        return SKIP_DELIVERY;
       }
       return Promise.resolve().then(() => onMessage(ensureRelaycastMessageEventId(event)));
     };
@@ -784,6 +785,20 @@ export class AgentClient {
       );
     },
 
+    /**
+     * Move this agent's cursor in one DM thread forward to `messageId`, the
+     * newest reply it has read. Acknowledges nothing and sends no receipt.
+     */
+    markThreadRead: (
+      conversationId: string,
+      threadId: string,
+      messageId: string,
+    ): Promise<DmThreadReadState> =>
+      this.client.post(
+        `/v1/dm/${encodeURIComponent(conversationId)}/threads/${encodeURIComponent(threadId)}/read`,
+        { messageId },
+      ),
+
     createGroup: (
       opts: CreateGroupDmRequest,
       idempotency?: IdempotencyOption,
@@ -833,8 +848,10 @@ export class AgentClient {
       case 'dm.received':
       case 'group_dm.received':
         return channels.has('@self');
-      case 'message.created':
       case 'thread.reply':
+        if (event.conversationId) return channels.has('@self');
+        return channels.has(stripHash(event.channel));
+      case 'message.created':
         return channels.has(stripHash(event.channel));
       default:
         return false;

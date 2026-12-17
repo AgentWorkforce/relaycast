@@ -1237,6 +1237,30 @@ export const readReceipts = pgTable(
 );
 
 // ============================================
+// DM Thread Reads
+// ============================================
+// See schema.ts.
+export const dmThreadReads = pgTable(
+  'dm_thread_reads',
+  {
+    rowid: rowid(),
+    threadId: text('thread_id')
+      .notNull()
+      .references(() => messages.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id')
+      .notNull()
+      .references(() => agents.id, { onDelete: 'cascade' }),
+    lastReadId: text('last_read_id').notNull(),
+    updatedAt: epochSeconds('updated_at').notNull().default(epochNow),
+  },
+  (table) => [
+    uniqueIndex('dm_thread_reads_rowid_unique').on(table.rowid),
+    primaryKey({ columns: [table.threadId, table.agentId] }),
+    index('idx_dm_thread_reads_agent').on(table.agentId),
+  ],
+);
+
+// ============================================
 // Usage Records
 // ============================================
 export const usageRecords = pgTable(

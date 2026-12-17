@@ -209,7 +209,7 @@ threadRoutes.get(
         db,
         workspace.id,
         parentId,
-        { limit, before, after },
+        { limit, before, after, readerId: c.get('agent')?.id },
       );
       if (!observer) return jsonOk(c, result);
       const replies = result.replies.filter((reply) => observerAllowsMessage(observer, reply));

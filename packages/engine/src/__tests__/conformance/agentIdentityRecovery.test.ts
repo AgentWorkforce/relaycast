@@ -1,12 +1,16 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { agentIdentityAudit, agentRecoveryCredentials, agents } from '../../db/tables.js';
+import * as sqlx from '../../db/sqlx.js';
 import { sha256Hex } from '../../lib/crypto.js';
-import { RELEASED_AGENT_STATUS } from '../../engine/agent.js';
+import { DESKTOP_OWNER_RECOVERY_AUDIT_KEY, RELEASED_AGENT_STATUS, updateAgentById } from '../../engine/agent.js';
+import { conformancePgDb } from './pgMode.js';
 import {
   attachDirectNodeSocket,
+  attachFakeBatch,
   contextUpdatesOfType,
   createWorkspace,
+  failOnExecute,
   FakeSocket,
   makeNodeStack,
   registerAgent,
@@ -45,6 +49,169 @@ describe('explicit agent identity recovery', () => {
     const body = await response.json() as { data?: { token?: string } };
     return body.data?.token ?? '';
   }
+
+  const desktopBinding = { source: 'relay-desktop', session_kind: 'codex', session_id: 'session' };
+
+  async function ownerlessDesktop(workspaceName: string, sessionId = desktopBinding.session_id) {
+    const workspace = await createWorkspace(stack.app, workspaceName);
+    const registration = await post('/v1/agents', workspace.workspaceKey, {
+      name: 'codex-incumbent',
+      direct_machine_prefix: 'original-machine',
+      metadata: { ...desktopBinding, session_id: sessionId, objective: 'keep this' },
+    });
+    expect(registration.status).toBe(201);
+    const { data: { id, token } } = await registration.json() as { data: { id: string; token: string } };
+    const path = '/v1/agents/codex-incumbent/desktop-owner-recovery';
+    const body = {
+      expected_agent_id: id,
+      expected_address: `codex-incumbent@original-machine-${id}`,
+      expected_session_id: desktopBinding.session_id,
+      expected_workspace_id: workspace.workspaceId,
+      cloud_user_id: 'original-owner',
+      cloud_workspace_id: 'cloud-workspace',
+    };
+    return { workspace, id, token, path, body };
+  }
+
+  it('restores the owner of the exact Codex registration once and retains its DM history', async () => {
+    const { workspace, id, token, path, body } = await ownerlessDesktop('codex-owner-recovery');
+    const peer = await registerAgent(stack.app, workspace.workspaceKey, 'desktop-peer');
+    const message = await post('/v1/dm', peer.token, { to: 'codex-incumbent', text: 'Earlier desktop message' });
+    expect(message.status).toBe(201);
+    const { data: prior } = await message.json() as { data: { id: string; conversation_id: string } };
+    expect((await post(path, token, body)).status).toBeGreaterThanOrEqual(400);
+    for (const mismatch of [
+      { expected_agent_id: 'different-agent' },
+      { expected_address: 'codex-incumbent@other-machine' },
+      { expected_session_id: 'different-session' },
+      { expected_workspace_id: 'different-workspace' },
+    ]) {
+      expect((await post(path, workspace.workspaceKey, { ...body, ...mismatch })).status).toBe(409);
+    }
+    const db = stack.runtime.deps.db;
+    const [{ metadata: before }] = await db.select().from(agents).where(eq(agents.id, id));
+    await db.update(agents).set({ metadata: { ...before, cloud_user_id: 'different-owner' } }).where(eq(agents.id, id));
+    expect((await post(path, workspace.workspaceKey, body)).status).toBe(409);
+    await db.update(agents).set({ metadata: before }).where(eq(agents.id, id));
+    expect(await db.select().from(agentIdentityAudit).where(eq(agentIdentityAudit.agentId, id))).toEqual([]);
+
+    const attempts = await Promise.all([
+      post(path, workspace.workspaceKey, body),
+      post(path, workspace.workspaceKey, body),
+    ]);
+    expect(attempts.map(response => response.status)).toEqual([200, 200]);
+    const receipts = await Promise.all(attempts.map(response => response.json() as Promise<{
+      data: { agent_id: string; recovered: boolean; audit_id?: string };
+    }>));
+    expect(receipts.map(({ data }) => data.recovered).sort()).toEqual([false, true]);
+    const auditId = receipts.find(({ data }) => data.recovered)?.data.audit_id;
+    expect(auditId).toBeTruthy();
+    expect((await post(path, workspace.workspaceKey, { ...body, cloud_user_id: 'different-owner' })).status).toBe(409);
+
+    const auth = await authenticate(token);
+    expect(auth.status).toBe(200);
+    await expect(auth.json()).resolves.toMatchObject({ data: {
+      id, address: body.expected_address, metadata: {
+        ...desktopBinding, objective: 'keep this', owner_hash: await sha256Hex('original-owner'),
+        cloud_user_id: 'original-owner', cloud_workspace_id: 'cloud-workspace',
+      },
+    } });
+    const history = await stack.app.request(`/v1/dm/${prior.conversation_id}/messages`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(history.status).toBe(200);
+    await expect(history.json()).resolves.toMatchObject({ data: [
+      { id: prior.id, text: 'Earlier desktop message' },
+    ] });
+    expect(await db.select().from(agentIdentityAudit).where(eq(agentIdentityAudit.agentId, id)))
+      .toEqual([expect.objectContaining({ id: auditId, action: 'desktop_owner_recovered', authority: 'workspace_admin' })]);
+  });
+
+  it('rejects a stale conflicting binding atomically and permits unrelated metadata edits', async () => {
+    const { workspace, id, token, path, body } = await ownerlessDesktop('codex-owner-stale-edit', 'previous-session');
+    const db = stack.runtime.deps.db;
+    const [{ metadata: stale }] = await db.select().from(agents).where(eq(agents.id, id));
+    await updateAgentById(db, workspace.workspaceId, id, { metadata: { ...stale, ...desktopBinding } });
+    const recovery = await post(path, workspace.workspaceKey, body);
+    expect(recovery.status).toBe(200);
+    const { data: { audit_id: auditId } } = await recovery.json() as { data: { audit_id: string } };
+
+    await expect(updateAgentById(db, workspace.workspaceId, id, {
+      persona: 'reject the entire write', metadata: { ...stale, objective: 'stale objective' },
+    })).rejects.toMatchObject({ code: 'desktop_owner_conflict', status: 409 });
+
+    const patchMetadata = (metadata: Record<string, unknown>) =>
+      stack.app.request('/v1/agents/codex-incumbent', {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${workspace.workspaceKey}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ metadata }),
+      });
+    for (const metadata of [{ source: 'other-source' }, { session_kind: null }, { session_id: 'other-session' }]) {
+      const response = await patchMetadata(metadata);
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toMatchObject({ error: { code: 'desktop_owner_conflict' } });
+    }
+    expect((await patchMetadata({ ...desktopBinding, objective: 'matching binding' })).status).toBe(200);
+
+    // An in-flight PATCH can carry an older snapshot without requesting a binding change.
+    await expect(updateAgentById(db, workspace.workspaceId, id, {
+      metadata: { ...stale, objective: 'fresh objective' },
+      metadataPatch: { objective: 'fresh objective' },
+    })).resolves.toMatchObject({ metadata: { ...desktopBinding, objective: 'fresh objective' } });
+    // A metadata replacement that omits the binding still preserves it.
+    await updateAgentById(db, workspace.workspaceId, id, { metadata: { objective: 'replacement objective' } });
+    const auth = await authenticate(token);
+    await expect(auth.json()).resolves.toMatchObject({ data: {
+      id, address: body.expected_address, persona: null, metadata: {
+        ...desktopBinding, objective: 'replacement objective', cloud_user_id: 'original-owner',
+        [DESKTOP_OWNER_RECOVERY_AUDIT_KEY]: auditId,
+      },
+    } });
+    expect(await db.select().from(agentIdentityAudit).where(eq(agentIdentityAudit.agentId, id)))
+      .toEqual([expect.objectContaining({ id: auditId, sessionRef: desktopBinding.session_id })]);
+  });
+
+  it('commits one owner and one audit when distinct owners recover concurrently', async () => {
+    const { workspace, id, token, path, body } = await ownerlessDesktop('codex-owner-race');
+    const owners = ['owner-first', 'owner-second'];
+    const responses = await Promise.all(owners.map(cloud_user_id => post(path, workspace.workspaceKey, { ...body, cloud_user_id })));
+    expect(responses.map(response => response.status).sort()).toEqual([200, 409]);
+    const winningIndex = responses.findIndex(response => response.status === 200);
+    const { data: receipt } = await responses[winningIndex].json() as { data: { recovered: boolean; audit_id: string } };
+    expect(receipt.recovered).toBe(true);
+    const ownerHash = await sha256Hex(owners[winningIndex]);
+    const auth = await authenticate(token);
+    await expect(auth.json()).resolves.toMatchObject({ data: { id, metadata: {
+      ...desktopBinding, cloud_user_id: owners[winningIndex], owner_hash: ownerHash,
+      [DESKTOP_OWNER_RECOVERY_AUDIT_KEY]: receipt.audit_id,
+    } } });
+    expect(await stack.runtime.deps.db.select().from(agentIdentityAudit).where(eq(agentIdentityAudit.agentId, id)))
+      .toEqual([expect.objectContaining({ id: receipt.audit_id, actor: `desktop-owner:${ownerHash}` })]);
+  });
+
+  const auditModes = conformancePgDb() ? ['transaction'] : ['transaction', 'D1-style batch'];
+  it.each(auditModes)('rolls the owner update back when its audit fails in a %s', async mode => {
+    const { workspace, id, path, body } = await ownerlessDesktop('codex-owner-audit-rollback');
+    const db = stack.runtime.deps.db;
+    const auditRows = () => db.select().from(agentIdentityAudit).where(eq(agentIdentityAudit.agentId, id));
+    const agentRow = async () => (await db.select({ metadata: agents.metadata }).from(agents).where(eq(agents.id, id)))[0];
+    const before = await agentRow();
+    if (mode === 'D1-style batch') attachFakeBatch(stack, db);
+    const insertSelect = sqlx.insertSelect;
+    const failAudit = vi.spyOn(sqlx, 'insertSelect').mockImplementation((handle, table, select, options) => {
+      const statement = insertSelect(handle, table, select, options);
+      return table === agentIdentityAudit ? failOnExecute(statement, 'audit unavailable') : statement;
+    });
+    try {
+      expect((await post(path, workspace.workspaceKey, body)).status).toBe(500);
+    } finally {
+      failAudit.mockRestore();
+    }
+    expect(await agentRow()).toEqual(before);
+    expect(await auditRows()).toEqual([]);
+    expect((await post(path, workspace.workspaceKey, body)).status).toBe(200);
+    expect(await auditRows()).toHaveLength(1);
+  });
 
   async function registerViaNode(
     workspace: { workspaceKey: string; workspaceId: string },

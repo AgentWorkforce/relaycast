@@ -1,5 +1,5 @@
 {
-  "id": "9aa91e75-2cfa-49ab-9d10-7c8a0338f576",
+  "id": "1c521b46-f81d-41a5-8ca5-dcb2fe7bba12",
   "prevId": "14a4324e-a271-425b-9d9f-c70d67d62f08",
   "version": "7",
   "dialect": "postgresql",
@@ -5360,6 +5360,127 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.dm_thread_reads": {
+      "name": "dm_thread_reads",
+      "schema": "",
+      "columns": {
+        "rowid": {
+          "name": "rowid",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "identity": {
+            "type": "always",
+            "name": "dm_thread_reads_rowid_seq",
+            "schema": "public",
+            "increment": "1",
+            "startWith": "1",
+            "minValue": "1",
+            "maxValue": "9223372036854775807",
+            "cache": "1",
+            "cycle": false
+          }
+        },
+        "thread_id": {
+          "name": "thread_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "agent_id": {
+          "name": "agent_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "last_read_id": {
+          "name": "last_read_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "floor(extract(epoch from statement_timestamp()))::bigint"
+        }
+      },
+      "indexes": {
+        "dm_thread_reads_rowid_unique": {
+          "name": "dm_thread_reads_rowid_unique",
+          "columns": [
+            {
+              "expression": "rowid",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "idx_dm_thread_reads_agent": {
+          "name": "idx_dm_thread_reads_agent",
+          "columns": [
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "dm_thread_reads_thread_id_messages_id_fk": {
+          "name": "dm_thread_reads_thread_id_messages_id_fk",
+          "tableFrom": "dm_thread_reads",
+          "tableTo": "messages",
+          "columnsFrom": [
+            "thread_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "dm_thread_reads_agent_id_agents_id_fk": {
+          "name": "dm_thread_reads_agent_id_agents_id_fk",
+          "tableFrom": "dm_thread_reads",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "dm_thread_reads_thread_id_agent_id_pk": {
+          "name": "dm_thread_reads_thread_id_agent_id_pk",
+          "columns": [
+            "thread_id",
+            "agent_id"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.event_subscriptions": {
       "name": "event_subscriptions",
       "schema": "",
@@ -6473,12 +6594,6 @@
         },
         "owner_approval": {
           "name": "owner_approval",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "workload_sender": {
-          "name": "workload_sender",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
