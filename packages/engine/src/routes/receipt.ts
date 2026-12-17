@@ -60,6 +60,8 @@ receiptRoutes.post(
         );
       }
 
+      if (marked.approvalNotice) return jsonOk(c, result);
+
       const eventData = { ...result, agent_name: agent!.name };
       try {
         const [row] = await db

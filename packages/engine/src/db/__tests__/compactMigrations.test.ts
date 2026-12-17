@@ -155,6 +155,7 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
       'sender_challenges',
       'sender_enrollment_operations',
       'sender_incarnations',
+      'dm_thread_reads',
     ].includes(table.name) && !table.name.startsWith('messages_mention_fts')
   ) || before.some(original => original.name === table.name))
     .map(table => {
@@ -326,6 +327,7 @@ describe('compact maintenance migration path', () => {
       'sender_challenges',
       'sender_enrollment_operations',
       'sender_incarnations',
+      'dm_thread_reads',
     ].includes(String(name)) && !String(name).startsWith('messages_mention_fts'))).toEqual(before);
     // An edit of a not-yet-indexed historical row must not corrupt the FTS
     // index, and replaying the same cursor page must not throw or duplicate.
