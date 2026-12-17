@@ -387,4 +387,41 @@ describe('owner approval decision notices', () => {
     expect((await authed(planted.token)).status).toBe(401);
     expect((await authed(planted.graceToken)).status).toBe(401);
   });
+
+  it('tombstones a legacy case duplicate and reclaims the exact-name row', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-case-dup');
+    const recipient = await registerAgent(stack.app, workspaceKey, 'case-dup-recipient');
+    const older = await plantReserved(workspaceId, workspaceKey, APPROVAL_NOTICE_AGENT_NAME, 'agent', {});
+    const db = stack.runtime.deps.db;
+    await db.update(agents).set({ name: '__Relay_Approval_Notice__' }).where(eq(agents.id, older.agentId));
+    const newer = await registerAgent(stack.app, workspaceKey, 'newer-notice-squatter');
+    await db.update(agents).set({ name: APPROVAL_NOTICE_AGENT_NAME, canonicalName: null }).where(eq(agents.id, newer.agentId));
+    await db.insert(senderIncarnations).values({
+      id: `si_${newer.agentId}`, workspaceId, agentId: newer.agentId, publicKey: `pk_${newer.agentId}`,
+      enrollmentRef: 'enr_newer', enrollmentRevision: '1', logicalRuntimeId: 'runtime_newer',
+      issuedAt: new Date(), observedAt: new Date(), validUntil: new Date(Date.now() + 60_000),
+    });
+    const notice = await post(workspaceId, {
+      request_id: 'apq_casedup001', recipient_agent_id: recipient.agentId, decision: 'denied',
+    }, 'owner-approval-decision:apq_casedup001');
+    expect(notice.status).toBe(201);
+    const again = await post(workspaceId, {
+      request_id: 'apq_casedup002', recipient_agent_id: recipient.agentId, decision: 'expired', decided_at: null,
+    }, 'owner-approval-decision:apq_casedup002');
+    expect(again.status).toBe(201);
+    const [exact] = await db.select().from(agents).where(eq(agents.id, newer.agentId));
+    expect(exact?.name).toBe(APPROVAL_NOTICE_AGENT_NAME);
+    expect(exact?.canonicalName).toBe(APPROVAL_NOTICE_AGENT_NAME);
+    expect(exact?.type).toBe('system');
+    const [duplicate] = await db.select().from(agents).where(eq(agents.id, older.agentId));
+    expect(duplicate?.status).toBe('released');
+    expect(duplicate?.canonicalName).toBeNull();
+    expect(duplicate?.name).toContain('#released-');
+    expect(duplicate?.previousTokenHash).toBeNull();
+    const epochs = await db.select().from(senderIncarnations).where(eq(senderIncarnations.workspaceId, workspaceId));
+    expect(epochs).toHaveLength(2);
+    expect(epochs.every((epoch) => epoch.retiredAt instanceof Date)).toBe(true);
+    expect((await authed(older.token)).status).toBe(401);
+    expect((await authed(newer.token)).status).toBe(401);
+  });
 });

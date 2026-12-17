@@ -1,4 +1,4 @@
-import { and, eq, isNull, ne, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { Context } from 'hono';
 import { z } from 'zod';
 import type { AppEnv } from '../env.js';
@@ -7,6 +7,7 @@ import { agents, senderIncarnations } from '../db/tables.js';
 import { sendDm } from '../engine/dm.js';
 import { buildDmReceivedEventData } from '../engine/deliveryWire.js';
 import { resolveMailboxConfig } from '../engine/mailboxConfig.js';
+import { activeAgentNameConflictFilter, RELEASED_AGENT_STATUS, releasedAgentName } from '../engine/agent.js';
 import { APPROVAL_NOTICE_AGENT_NAME } from '../engine/messageMetadata.js';
 import { generateId } from '../engine/snowflake.js';
 import { getWorkspaceExpiry } from '../engine/workspace.js';
@@ -60,18 +61,24 @@ function noticeText(input: {
   return [lead, ...details, lookup].join(' ');
 }
 
+async function retireNoticeIncarnations(db: AppEnv['Variables']['db'], workspaceId: string, agentId: string) {
+  await db.update(senderIncarnations).set({
+    retiredAt: new Date(),
+    fence: sql`${senderIncarnations.fence} + 1`,
+  }).where(and(
+    eq(senderIncarnations.workspaceId, workspaceId),
+    eq(senderIncarnations.agentId, agentId),
+    isNull(senderIncarnations.retiredAt),
+  ));
+}
+
 async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) {
-  // Match the canonical name, not the stored spelling. A pre-reservation row
-  // can be `__Relay_Approval_Notice__` with canonical_name already lowercase,
-  // and an exact-name insert then collides forever.
-  const where = and(
-    eq(agents.workspaceId, workspaceId),
-    eq(agents.canonicalName, APPROVAL_NOTICE_AGENT_NAME),
-    ne(agents.status, 'released'),
-  );
-  const read = async () => (await db.select({ id: agents.id }).from(agents).where(where).limit(1))[0];
-  let sender = await read();
-  if (!sender) {
+  // Match every active spelling, including a pre-0089 duplicate whose
+  // canonical_name stayed null. Prefer the row that already has the exact name.
+  const read = () => db.select({ id: agents.id, name: agents.name }).from(agents)
+    .where(activeAgentNameConflictFilter(db, workspaceId, APPROVAL_NOTICE_AGENT_NAME));
+  let rows = await read();
+  if (!rows.length) {
     // No credential with this hash is issued. Only the engine uses this identity.
     await db.insert(agents).values({
       id: generateId(), workspaceId, name: APPROVAL_NOTICE_AGENT_NAME, canonicalName: APPROVAL_NOTICE_AGENT_NAME,
@@ -79,12 +86,24 @@ async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) 
       persona: 'Agent Relay approval notices',
       metadata: { system: true, purpose: ENGINE_NOTICE_PURPOSE },
     }).onConflictDoNothing();
-    sender = await read();
+    rows = await read();
   }
+  const sender = rows.find((row) => row.name === APPROVAL_NOTICE_AGENT_NAME) ?? rows[0];
   if (!sender) throw codedError('Approval notice sender is unavailable', 'approval_notice_unavailable', 503);
-  // A row that existed before this name was reserved may be any type and may
-  // still hold an issued token, a grace slot, or a live sender incarnation.
-  // Reclaim it on every notice. External auth also refuses the name.
+  // Free the exact name before renaming the chosen row onto it. Each extra
+  // spelling is tombstoned the way a release is: no live token, no canonical name.
+  for (const row of rows) {
+    if (row.id === sender.id) continue;
+    await db.update(agents).set({
+      name: releasedAgentName(row.name, row.id),
+      canonicalName: null,
+      status: RELEASED_AGENT_STATUS,
+      tokenHash: await sha256Hex(`released:${row.id}:${crypto.randomUUID()}`),
+      previousTokenHash: null,
+      previousTokenExpiresAt: null,
+    }).where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, row.id)));
+    await retireNoticeIncarnations(db, workspaceId, row.id);
+  }
   await db.update(agents).set({
     name: APPROVAL_NOTICE_AGENT_NAME,
     canonicalName: APPROVAL_NOTICE_AGENT_NAME,
@@ -94,14 +113,7 @@ async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) 
     previousTokenExpiresAt: null,
     metadata: { system: true, purpose: ENGINE_NOTICE_PURPOSE },
   }).where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, sender.id)));
-  await db.update(senderIncarnations).set({
-    retiredAt: new Date(),
-    fence: sql`${senderIncarnations.fence} + 1`,
-  }).where(and(
-    eq(senderIncarnations.workspaceId, workspaceId),
-    eq(senderIncarnations.agentId, sender.id),
-    isNull(senderIncarnations.retiredAt),
-  ));
+  await retireNoticeIncarnations(db, workspaceId, sender.id);
   return sender.id;
 }
 
