@@ -1,7 +1,7 @@
 {
   "name": "@relaycast/observer-dashboard",
-  "version": "13.0.0",
-  "license": "FSL-1.1-ALv2",
+  "version": "14.0.0",
+  "license": "BUSL-1.1",
   "private": true,
   "scripts": {
     "dev": "next dev --port 3100",
@@ -13,9 +13,9 @@
     "start": "next start"
   },
   "dependencies": {
-    "@relaycast/react": "13.0.0",
-    "@relaycast/sdk": "13.0.0",
-    "@relaycast/types": "13.0.0",
+    "@relaycast/react": "14.0.0",
+    "@relaycast/sdk": "14.0.0",
+    "@relaycast/types": "14.0.0",
     "clsx": "^2.1.0",
     "lucide-react": "^0.400.0",
     "next": "^16.4.5",

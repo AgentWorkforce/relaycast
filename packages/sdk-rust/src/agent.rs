@@ -92,18 +92,49 @@ impl AgentClient {
 
     // === WebSocket ===
 
-    /// Connect to the WebSocket server for real-time events.
+    /// Connect to the WebSocket server. Returns NotConnected during automatic recovery.
     pub async fn connect(&mut self) -> Result<()> {
-        if self.ws.is_some() {
-            return Ok(());
-        }
+        self.connect_with(|_| ()).await
+    }
 
-        let me = self.me().await?;
-        let direct_node: DirectNodeToken = self
-            .client
+    /// Attach a receiver before the engine can replay pending messages.
+    pub async fn connect_and_subscribe(&mut self) -> Result<EventReceiver> {
+        self.connect_with(WsClient::subscribe_events).await
+    }
+
+    async fn connect_with<T>(&mut self, prepare: impl FnOnce(&WsClient) -> T) -> Result<T> {
+        if let Some(ws) = &mut self.ws {
+            let result = prepare(ws);
+            match ws.connect().await {
+                Ok(()) => return Ok(result),
+                Err(err) if err.is_socket_unauthorized() => {
+                    // Only an explicit connect may renew a rejected token. Reuse
+                    // the channels so existing receivers survive the renewal.
+                    let node = Self::node_token(&self.client).await?;
+                    ws.set_token(node.token).await;
+                    ws.connect().await?;
+                    return Ok(result);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let mut ws = self.node_socket().await?;
+        let result = prepare(&ws);
+        ws.connect().await?;
+        self.ws = Some(ws);
+        Ok(result)
+    }
+
+    async fn node_token(client: &HttpClient) -> Result<DirectNodeToken> {
+        client
             .post("/v1/agent/node-token", Some(serde_json::json!({})), None)
-            .await?;
-        let mut options = WsClientOptions::new(direct_node.token.clone())
+            .await
+    }
+
+    async fn node_socket(&self) -> Result<WsClient> {
+        let me = self.me().await?;
+        let direct_node = Self::node_token(&self.client).await?;
+        let mut options = WsClientOptions::new(direct_node.token)
             .with_base_url(self.client.base_url())
             .with_origin(self.client.origin_client(), self.client.origin_version())
             .with_node_registration(NodeRegistration {
@@ -117,10 +148,7 @@ impl AgentClient {
         if let Some(id) = self.client.agent_relay_distinct_id() {
             options = options.with_agent_relay_distinct_id(id);
         }
-        let mut ws = WsClient::new(options);
-        ws.connect().await?;
-        self.ws = Some(ws);
-        Ok(())
+        Ok(WsClient::new(options))
     }
 
     /// Send a REST heartbeat to keep this agent online without a WebSocket ping.
@@ -1112,5 +1140,48 @@ impl AgentClient {
                 None,
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn only_a_rejected_cached_node_token_is_renewed_once() {
+        for (status, renewals) in [(401, 1), (503, 0)] {
+            let server = MockServer::start().await;
+            let mut agent = AgentClient::new("agent", Some(server.uri())).unwrap();
+            agent.ws = Some(WsClient::new(
+                WsClientOptions::new("cached")
+                    .with_base_url(server.uri())
+                    .with_node_registration(NodeRegistration {
+                        node_id: "node".into(),
+                        name: "desk".into(),
+                        agent_name: "bob".into(),
+                    }),
+            ));
+            for (token, count) in [("cached", 1), ("renewed", renewals)] {
+                Mock::given(method("GET"))
+                    .and(path("/v1/node/ws"))
+                    .and(query_param("token", token))
+                    .respond_with(ResponseTemplate::new(status))
+                    .expect(count)
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(method("POST"))
+                .and(path("/v1/agent/node-token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true, "data": {"node_id": "node", "node_name": "desk", "token": "renewed"}
+                })))
+                .expect(renewals)
+                .mount(&server)
+                .await;
+            assert!(agent.connect_and_subscribe().await.is_err());
+            server.verify().await;
+        }
     }
 }

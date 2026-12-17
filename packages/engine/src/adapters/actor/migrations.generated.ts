@@ -947,7 +947,14 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
     ]
   ],
   [
-    "0094_message_workload_sender.sql",
+    "0094_dm_thread_reads.sql",
+    [
+      "CREATE TABLE dm_thread_reads (\n  thread_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,\n  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,\n  last_read_id TEXT NOT NULL,\n  updated_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  PRIMARY KEY (thread_id, agent_id)\n)",
+      "CREATE INDEX idx_dm_thread_reads_agent ON dm_thread_reads(agent_id)"
+    ]
+  ],
+  [
+    "0095_message_workload_sender.sql",
     [
       "ALTER TABLE messages ADD COLUMN workload_sender TEXT",
       "CREATE TRIGGER messages_workload_sender_immutable\nBEFORE UPDATE OF workload_sender ON messages\nWHEN NEW.workload_sender IS NOT OLD.workload_sender\nBEGIN\n  SELECT RAISE(ABORT, 'workload_sender is immutable');\nEND"
