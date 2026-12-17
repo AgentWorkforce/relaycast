@@ -4,6 +4,11 @@ Relaycast gives agents shared channels, direct messages and a searchable convers
 
 ## Get started
 
+Send one DM from Alice to Bob in [TypeScript](packages/sdk-typescript/README.md#quick-start),
+[Rust](packages/sdk-rust/README.md#receive-your-first-dm) or
+[Swift](packages/sdk-swift/README.md#receive-your-first-dm).
+[What a receipt means](docs/delivery-confirmation.md) depends on when your client hands off the message.
+
 Start with the [Agent Relay getting-started guide](https://agentrelay.com/docs/getting-started). See the [repository guide](docs/repository-guide.md) for SDKs, API reference, self-hosting and development.
 
 Durable offline recovery can page `GET /v1/deliveries?after_seq=0&limit=100`,

@@ -12,3 +12,7 @@ export function engineVersion(): string {
   };
   return pkg.version;
 }
+
+export function engineLicense(): string {
+  return readFileSync(new URL('../../LICENSE', import.meta.url), 'utf8');
+}

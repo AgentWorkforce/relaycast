@@ -7,7 +7,19 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Added
+
+- `DmThreadReadStateSchema` and `MarkDmThreadReadRequestSchema`. `DmMessageSchema` and `MessageWithMetaSchema` accept `unread_reply_count` and `last_read_reply_id`; `DmLastMessageSchema` accepts `thread_id` and `reply_to_message_id`.
+
+## [14.0.0] - 2026-12-16
+
+### Added
+
+- `owner_approval` accepts the `push` action class: `owner/repo:<branch>@<40-hex sha>` pushes a commit, and `owner/repo:pr-open:<head>[-><base>]` opens a pull request. It takes only `not_before`.
+- Thread replies can carry an optional `conversation_id` when the thread belongs to a DM.
+- `MessageWithMetaSchema` accepts optional `conversation_id` and `last_reply_at`; `DmMessageSchema` accepts `thread_id`, `reply_count` and `last_reply_at`; `DeliveryMessageSchema` accepts `reply_to_message_id` and `conversation_id`.
 
 ## [13.0.0] - 2026-12-07
 

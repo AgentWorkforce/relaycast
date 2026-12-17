@@ -6,6 +6,12 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 
 ## [Unreleased]
 
+## [14.0.0] - 2026-12-16
+
+### Breaking Changes
+
+- Agent sockets require `delivery.ack.delivery_id` (engine 12.10.0+). An incompatible registration reports an error and stops reconnecting. Acknowledgements follow matching synchronous callbacks and cover only the named message.
+
 ## [13.0.0] - 2026-12-07
 
 ### Added

@@ -137,6 +137,15 @@ const dir = mkdtempSync(join(tmpdir(), 'relaycast-engine-smoke-'));
 const db = join(dir, 'relaycast.db');
 let server;
 try {
+  step('--license');
+  const license = execFileSync(binary, ['--license'], { encoding: 'utf8' });
+  assert(
+    license.includes('Business Source License 1.1') &&
+      license.includes('Additional Use Grant') &&
+      license.includes('Earlier releases and commits'),
+    'missing engine license or notice',
+  );
+
   step('--version');
   const printed = execFileSync(binary, ['--version'], { encoding: 'utf8' }).trim();
   assert(/^\d+\.\d+\.\d+/.test(printed), `--version printed ${JSON.stringify(printed)}`);

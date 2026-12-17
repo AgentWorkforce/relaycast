@@ -65,6 +65,7 @@ export const ThreadReplyEventSchema = z.object({
   id: z.string().uuid(),
   type: z.literal('thread.reply'),
   channel: z.string(),
+  conversation_id: z.string().optional(),
   parent_id: z.string(),
   message: CoreMessagePayloadSchema,
 });
