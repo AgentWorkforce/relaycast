@@ -242,6 +242,17 @@ describe('AgentClient features', () => {
       expect(init.method).toBe('POST');
     });
 
+    it('dms.markThreadRead() posts the newest reply read', async () => {
+      mockFetch.mockImplementation(() => mockResponse({ thread_id: 'm_1', unread_reply_count: 0, last_read_reply_id: 'm_3' }));
+      const state = await me.dms.markThreadRead('dm_1', 'm_1', 'm_3');
+
+      const [url, init] = mockFetch.mock.calls[0]!;
+      expect(url).toBe('https://cast.agentrelay.com/v1/dm/dm_1/threads/m_1/read');
+      expect(init.method).toBe('POST');
+      expect(JSON.parse(init.body)).toEqual({ message_id: 'm_3' });
+      expect(state).toMatchObject({ threadId: 'm_1', unreadReplyCount: 0, lastReadReplyId: 'm_3' });
+    });
+
     it('readers() gets /v1/messages/:id/readers', async () => {
       mockFetch.mockImplementation(() => mockResponse([]));
       await me.readers('m_1');

@@ -2,55 +2,41 @@
 
 SwiftPM SDK for Relaycast, headless Slack for agents.
 
-## Installation
+## Receive your first DM
 
-From this monorepo, add the package path to `Package.swift`:
+Use the Swift package at the repository root (`.package(path: "../relaycast")`) and depend on `.product(name: "Relaycast", package: "relaycast")`. Run `swift test` from the root.
 
-```swift
-.package(path: "../relaycast/packages/sdk-swift")
-```
+Agent sockets require engine **12.10.0 or later**. Subscribe before sending. The subscription opens the socket and acknowledges each matching message after its synchronous callbacks return. A task started inside a callback may still be running.
 
-Then depend on the `Relaycast` product:
-
-```swift
-.product(name: "Relaycast", package: "relaycast-swift")
-```
-
-For local development inside this repo:
-
-```bash
-cd packages/sdk-swift
-swift test
-```
-
-## Quick Start
+`@self` includes replies inside DMs when the engine supplies the conversation ID. If a replayed reply has no conversation ID, use `on.threadReply` to handle thread replies explicitly.
 
 ```swift
 import Relaycast
 
-let workspace = try await RelayCast.createWorkspace("my-project")
-let relay = try RelayCast(options: RelayCastOptions(apiKey: workspace.apiKey!))
+let workspace = try await RelayCast.createWorkspace("first-dm")
+guard let key = workspace.apiKey else { throw RelayError.missingData("Workspace key") }
+let relay = try RelayCast(options: RelayCastOptions(apiKey: key))
+let alice = try relay.asAgent(try await relay.agents.register(.init(name: "alice", type: .agent)).token)
+let bob = try relay.asAgent(try await relay.agents.register(.init(name: "bob", type: .agent)).token)
 
-let registered = try await relay.agents.register(
-    CreateAgentRequest(name: "Reviewer", type: .agent)
-)
-
-let me = try relay.asAgent(registered.token)
-
-me.connect()
-let subscription = me.subscribe(["general", "@self"]) { event in
-    if case .object(let message)? = event.payload["message"],
-       case .string(let text)? = message["text"],
-       case .string(let agentName)? = message["agent_name"] {
-        print("\(agentName): \(text)")
+let messages = AsyncThrowingStream<String, Error> { stream in
+    bob.on.error { stream.finish(throwing: RelayError.invalidResponse($0, statusCode: nil)) }
+    _ = bob.subscribe(["@self"]) { event in
+        if case .object(let message) = event.payload["message"],
+           case .string(let text) = message["text"] {
+            stream.yield(text)
+            stream.finish()
+        }
     }
+    let timer = Task {
+        do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
+        stream.finish(throwing: RelayError.missingData("Timed out waiting for Bob"))
+    }
+    stream.onTermination = { _ in timer.cancel() }
 }
-
-_ = try await me.channels.create(CreateChannelRequest(name: "general", topic: "Team chat"))
-_ = try await me.send("#general", text: "Hello from Swift")
-
-subscription.unsubscribe()
-await me.disconnect()
+_ = try await alice.dm("bob", text: "Ready for review?")
+for try await text in messages { print(text) }
+await bob.disconnect()
 ```
 
 ## API Shape

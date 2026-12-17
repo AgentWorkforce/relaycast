@@ -10,7 +10,7 @@ import type { EngineUpdateSet } from '../ports/engineDb.js';
 import type { DurableDeliveryFrame, NodeConnectionRegistry } from '../ports/realtime.js';
 import { isProviderAgentDeliveryReady } from '../ports/realtime.js';
 import { buildDeliverFrame, buildDeliverPayload, buildMessageCreatedEventData, buildThreadReplyEventData, buildDmReceivedEventData, buildGroupDmReceivedEventData } from './deliveryWire.js';
-import { displayAgentName, publicMessageMetadata } from './messageMetadata.js';
+import { displayAgentName, isApprovalDecisionNotice, publicMessageMetadata } from './messageMetadata.js';
 import { messageHasOwnerApproval, ownerApprovalFlag } from './ownerApproval.js';
 import { senderAddressField } from './address.js';
 import { workloadSenderField } from '../auth/workload.js';
@@ -208,9 +208,11 @@ async function listDeliveriesUnlabeled(
       hasOwnerApproval: messageHasOwnerApproval(),
       replyRequired: messages.replyRequired,
       workloadSender: messages.workloadSender,
+      conversationId: dmConversations.id,
     })
     .from(messages)
     .leftJoin(agents, eq(messages.agentId, agents.id))
+    .leftJoin(dmConversations, eq(dmConversations.channelId, messages.channelId))
     .where(inArray(messages.id, messageIds));
   const msgById = new Map(msgRows.map((m) => [m.id, m]));
   // Only messages flagged with attachments need hydration; text-only replays
@@ -235,6 +237,8 @@ async function listDeliveriesUnlabeled(
           ...senderAddressField(msg.metadata),
           text: msg.body,
           thread_id: msg.threadId ?? null,
+          reply_to_message_id: msg.replyToMessageId ?? null,
+          ...(msg.conversationId ? { conversation_id: msg.conversationId } : {}),
           created_at: msg.createdAt.toISOString(),
           attachments: attachmentsByMessageId.get(msg.id) ?? [],
           ...ownerApprovalFlag(msg.hasOwnerApproval),
@@ -286,9 +290,9 @@ async function getOwnedDelivery(
   workspaceId: string,
   agentId: string,
   deliveryId: string,
-): Promise<DeliveryWithChannel | null> {
+): Promise<(DeliveryWithChannel & { approvalNotice: boolean }) | null> {
   const [row] = await db
-    .select({ delivery: deliveries, channelId: messages.channelId })
+    .select({ delivery: deliveries, channelId: messages.channelId, metadata: messages.metadata })
     .from(deliveries)
     .innerJoin(messages, eq(deliveries.messageId, messages.id))
     .where(
@@ -298,7 +302,7 @@ async function getOwnedDelivery(
         eq(deliveries.agentId, agentId),
       ),
     );
-  return row ? { ...row.delivery, channelId: row.channelId } : null;
+  return row ? { ...row.delivery, channelId: row.channelId, approvalNotice: isApprovalDecisionNotice(row.metadata) } : null;
 }
 
 // The outcome of a transition: the (possibly unchanged) delivery plus whether
@@ -307,6 +311,7 @@ async function getOwnedDelivery(
 export type TransitionResult = {
   delivery: ReturnType<typeof serializeDelivery>;
   changed: boolean;
+  approvalNotice?: true;
   /** Set by {@link ackDelivery}: the ack applied the row's pending reply link (see {@link markDeliveriesReplied}). */
   repliedDeliveryIds?: string[];
 };
@@ -386,7 +391,7 @@ export async function ackDelivery(
   // replay. The row's `acked` status already excludes it from replay.
   // The ack applies a reply recorded while the row was queued in the same write.
   const { rows: [updated], repliedIds } = await ackRows(db, workspaceId, agentId, [existing]);
-  const result = await resolveTransition(db, workspaceId, agentId, deliveryId, updated, existing.channelId);
+  const result = await resolveTransition(db, workspaceId, agentId, deliveryId, updated, existing);
   return result && repliedIds.length > 0 ? { ...result, repliedDeliveryIds: repliedIds } : result;
 }
 
@@ -425,7 +430,7 @@ export async function failDelivery(
     })
     .where(and(eq(deliveries.id, deliveryId), notInArray(deliveries.status, ['acked', 'dead_lettered', 'failed'])))
     .returning();
-  return resolveTransition(db, workspaceId, agentId, deliveryId, updated, existing.channelId);
+  return resolveTransition(db, workspaceId, agentId, deliveryId, updated, existing);
 }
 
 /**
@@ -494,7 +499,7 @@ export async function deferDelivery(
       throw new WorkspaceDeliveryCapacityError('Workspace delivery depth cap prevents restoring a failed delivery');
     }
   }
-  return resolveTransition(db, workspaceId, agentId, deliveryId, updated, existing.channelId);
+  return resolveTransition(db, workspaceId, agentId, deliveryId, updated, existing);
 }
 
 /** The delivery row this ack is allowed to settle. A dead-lettered row is not one of them. */
@@ -1372,6 +1377,7 @@ export async function expireDueDeliveryBatch(
     .select({
       delivery: deliveries,
       senderAgentId: messages.agentId,
+      metadata: messages.metadata,
       targetAgentName: agents.name,
     })
     .from(deliveries)
@@ -1409,7 +1415,7 @@ export async function expireDueDeliveryBatch(
   const updatedIds = new Set(updated.map((row) => row.id));
 
   const notices = due
-    .filter((row) => row.senderAgentId && updatedIds.has(row.delivery.id))
+    .filter((row) => row.senderAgentId && updatedIds.has(row.delivery.id) && !isApprovalDecisionNotice(row.metadata))
     .map((row) => ({
       workspace_id: row.delivery.workspaceId,
       delivery_id: row.delivery.id,
@@ -1495,6 +1501,7 @@ export async function deadLetterUnreachableDeliveryBatch(
     .select({
       delivery: indexedDeliveryColumns(),
       senderAgentId: messages.agentId,
+      metadata: messages.metadata,
       targetAgentName: agents.name,
     })
     .from(sql`${deliveries} ${sqlx.indexedBy(db, 'idx_deliveries_active_location_node')}`)
@@ -1533,7 +1540,7 @@ export async function deadLetterUnreachableDeliveryBatch(
   const updatedIds = new Set(updated.map((row) => row.id));
 
   const notices = due
-    .filter((row) => row.senderAgentId && updatedIds.has(row.delivery.id))
+    .filter((row) => row.senderAgentId && updatedIds.has(row.delivery.id) && !isApprovalDecisionNotice(row.metadata))
     .map((row) => ({
       workspace_id: row.delivery.workspaceId,
       delivery_id: row.delivery.id,
@@ -1631,6 +1638,7 @@ function buildRoutableDeliveryEvent(
         id: row.delivery.messageId,
         channel_id: row.channelId,
         channel_name: row.channelName,
+        ...(row.conversationId ? { conversation_id: row.conversationId } : {}),
         agent_id: row.senderAgentId,
         agent_name: senderName,
         ...senderAddressField(row.metadata as Record<string, unknown> | null),
@@ -2168,9 +2176,13 @@ async function resolveTransition(
   agentId: string,
   deliveryId: string,
   updated: DeliveryRow | undefined,
-  channelId: string,
+  existing: { channelId: string; approvalNotice: boolean },
 ): Promise<TransitionResult | null> {
-  if (updated) return { delivery: serializeDelivery({ ...updated, channelId }), changed: true };
+  if (updated) return {
+    delivery: serializeDelivery({ ...updated, channelId: existing.channelId }),
+    changed: true,
+    ...(existing.approvalNotice ? { approvalNotice: true } : {}),
+  };
   const current = await getOwnedDelivery(db, workspaceId, agentId, deliveryId);
   return current ? { delivery: serializeDelivery(current), changed: false } : null;
 }
