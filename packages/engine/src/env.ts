@@ -1,4 +1,4 @@
-import type { WorkloadPrincipal } from './auth/workload.js';
+import type { WorkloadSenderRef } from '@relaycast/types';
 import type { workspaces, agents, nodes, observerTokens } from './db/tables.js';
 import type { Logger } from './lib/logger.js';
 import type { AdmissionDenial } from './ports/admission.js';
@@ -23,7 +23,7 @@ export interface EngineRuntime extends EnginePorts, EngineProviders {
 
 /** Hono context variables set by middleware. */
 export interface AppVariables {
-  workloadSender?: WorkloadPrincipal;
+  workloadSender?: WorkloadSenderRef;
   /** Exact validated signed UTF-8 JSON, captured before admission parsing. */
   senderRawBody?: string;
   workspace: typeof workspaces.$inferSelect;

@@ -14,7 +14,7 @@ export type WorkloadSender = {
 };
 
 export function workloadSenderField(
-  sender?: WorkloadSender | null,
+  sender?: WorkloadSenderRef | null,
 ): { workload_sender?: WorkloadSenderRef } {
   return sender ? { workload_sender: { issuer: sender.issuer, subject: sender.subject } } : {};
 }

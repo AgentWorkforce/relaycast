@@ -81,8 +81,7 @@ import {
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
-import type { WorkloadSender } from '../auth/workload.js';
-import type { FleetCapability } from '@relaycast/types';
+import type { FleetCapability, WorkloadSenderRef } from '@relaycast/types';
 import type {
   ObserverTokenFilters,
   TaskInvocationState,
@@ -901,7 +900,7 @@ export const messages = pgTable(
     // refuses any UPDATE that changes it. Only the recipient's by-message
     // proof route returns the content; payloads carry `has_owner_approval`.
     ownerApproval: jsonb('owner_approval').$type<Record<string, unknown>>(),
-    workloadSender: jsonb('workload_sender').$type<WorkloadSender>(),
+    workloadSender: jsonb('workload_sender').$type<WorkloadSenderRef>(),
     createdAt: epochSeconds('created_at').notNull().default(epochNow),
     updatedAt: epochSeconds('updated_at'),
     // FTS5 search handled via separate virtual table + triggers

@@ -55,7 +55,8 @@ function messageSender(legacy: typeof requireSender) {
     c.set('agentCredentialHash', await sha256Hex(token));
     c.set('node', undefined);
     c.set('observerToken', undefined);
-    c.set('workloadSender', principal);
+    const { issuer, subject } = principal.sender;
+    c.set('workloadSender', { issuer, subject });
     await next();
   });
 }

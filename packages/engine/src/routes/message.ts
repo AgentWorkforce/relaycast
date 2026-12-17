@@ -208,7 +208,7 @@ messageRoutes.post(
             channel.id,
             senderAgentId,
             { text, blocks, attachments, data, content_type, mode, owner_approval, ...(reply_required !== undefined ? { reply_required } : {}) },
-            { mailbox, workspaceDeliveryPolicy, workloadSender: c.get('workloadSender')?.sender },
+            { mailbox, workspaceDeliveryPolicy, workloadSender: c.get('workloadSender') },
           );
         },
         afterOperation: async (data) => {
