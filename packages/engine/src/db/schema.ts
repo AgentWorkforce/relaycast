@@ -1,3 +1,4 @@
+import type { WorkloadSender } from '../auth/workload.js';
 import {
   sqliteTable,
   text,
@@ -756,6 +757,8 @@ export const messages = sqliteTable(
     // refuses any UPDATE that changes it. Only the recipient's by-message
     // proof route returns the content; payloads carry `has_owner_approval`.
     ownerApproval: text('owner_approval', { mode: 'json' }).$type<Record<string, unknown>>(),
+    /** Verified workload at message admission. The row supplies the RelayCast workspace and agent. */
+    workloadSender: text('workload_sender', { mode: 'json' }).$type<WorkloadSender>(),
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
     updatedAt: integer('updated_at', { mode: 'timestamp' }),
     // FTS5 search handled via separate virtual table + triggers

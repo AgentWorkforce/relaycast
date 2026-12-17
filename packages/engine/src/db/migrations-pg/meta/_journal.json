@@ -155,6 +155,20 @@
       "when": 1797489965177,
       "tag": "0021_dm_thread_reads",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1797513334628,
+      "tag": "0022_message_workload_sender",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1797513334978,
+      "tag": "0023_message_workload_sender_immutable",
+      "breakpoints": true
     }
   ]
 }

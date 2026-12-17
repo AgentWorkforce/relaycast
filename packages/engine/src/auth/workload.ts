@@ -2,9 +2,16 @@ import { z } from 'zod';
 
 export const WORKLOAD_MESSAGE_SCOPE = 'relay:message:send';
 
-export type WorkloadPrincipal = {
+export type WorkloadSender = {
   issuer: string;
   subject: string;
+  ownerId: string;
+  controlWorkspaceId: string;
+  spawnId: string;
+};
+
+export type WorkloadPrincipal = {
+  sender: WorkloadSender;
   workspaceId: string;
   agentId: string;
   scopes: readonly string[];
@@ -23,6 +30,9 @@ const accessPrincipal = z.object({
   principal_type: z.literal('relay_workload'),
   iss: z.url({ protocol: /^https$/ }),
   sub: z.string().min(1),
+  owner_id: z.string().min(1),
+  workspace: z.string().min(1),
+  spawn_id: z.string().min(1),
   relaycast_workspace: z.string().min(1),
   relaycast_agent: z.string().min(1),
   scopes: z.array(z.string()).max(64),
@@ -62,7 +72,10 @@ export function createWorkloadIntrospector(options: {
     const data = parsed.data;
     if (data.exp * 1000 <= Date.now()) return null;
     return {
-      issuer: data.iss, subject: data.sub,
+      sender: {
+        issuer: data.iss, subject: data.sub, ownerId: data.owner_id,
+        controlWorkspaceId: data.workspace, spawnId: data.spawn_id,
+      },
       workspaceId: data.relaycast_workspace, agentId: data.relaycast_agent,
       scopes: data.scopes, expiresAt: data.exp,
     };

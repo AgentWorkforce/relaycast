@@ -98,8 +98,12 @@ describe('routing', () => {
         workloadIntrospector: async presented => {
           if (!available) throw new Error('Control is unreachable');
           return presented === token ? {
-            workspaceId: WORKSPACE_ID, agentId: 'verified-sender', issuer: 'https://control.example',
-            subject: 'fixture', expiresAt: Math.floor(Date.now() / 1000) + 60, scopes,
+            workspaceId: WORKSPACE_ID, agentId: 'verified-sender',
+            sender: {
+              issuer: 'https://control.example', subject: 'fixture',
+              ownerId: 'owner', controlWorkspaceId: 'workspace', spawnId: 'spawn',
+            },
+            expiresAt: Math.floor(Date.now() / 1000) + 60, scopes,
           } : null;
         },
       },

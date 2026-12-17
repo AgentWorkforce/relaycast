@@ -20,6 +20,7 @@ import type { WorkspaceDeliveryPolicy } from './workspaceDeliveryPolicy.js';
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
+import type { WorkloadSender } from '../auth/workload.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -39,7 +40,7 @@ export async function postMessage(
     /** Validated by the route; stored in its own immutable column. */
     owner_approval?: OwnerApproval | null;
   },
-  options: { mailbox?: MailboxConfig; workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy } = {},
+  options: { mailbox?: MailboxConfig; workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy; workloadSender?: WorkloadSender } = {},
 ) {
   const startedAtMs = Date.now();
   const messageId = generateId();
@@ -81,6 +82,7 @@ export async function postMessage(
           sessionRef,
           hasAttachments,
           ownerApproval: data.owner_approval ?? null,
+          workloadSender: options.workloadSender,
           replyRequired: data.reply_required ?? null,
           createdAt,
         })
