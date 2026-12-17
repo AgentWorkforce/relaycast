@@ -538,4 +538,16 @@ describe('owner approval decision notices', () => {
     await stack.settle();
     expect(sock.received).toHaveLength(framesBefore);
   });
+
+  it('refuses a system notice when the sender is no longer the reserved identity', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-sender-lost');
+    const sender = await registerAgent(stack.app, workspaceKey, 'ordinary-sender');
+    const recipient = await registerAgent(stack.app, workspaceKey, 'ordinary-recipient');
+    await expect(sendDm(stack.runtime.deps.db, workspaceId, sender.agentId, {
+      to: recipient.name, text: 'must not publish as an ordinary DM', reply_required: false,
+    }, { systemNotice: true, recipientAgentId: recipient.agentId })).rejects.toMatchObject({
+      code: 'approval_notice_unavailable', status: 503,
+    });
+    expect(await stack.runtime.deps.db.select().from(messages).where(eq(messages.body, 'must not publish as an ordinary DM'))).toEqual([]);
+  });
 });

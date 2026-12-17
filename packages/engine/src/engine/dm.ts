@@ -740,6 +740,9 @@ export async function sendDm(
   const approvalNotice = options.systemNotice === true
     && fromAgent.name === APPROVAL_NOTICE_AGENT_NAME
     && fromAgent.type === 'system';
+  if (options.systemNotice === true && !approvalNotice) {
+    throw codedError('Approval notice sender is unavailable', 'approval_notice_unavailable', 503);
+  }
 
   // Resolved once: the owner-approval guard below and the dispatch decision
   // must agree on whether this recipient is an external A2A agent.

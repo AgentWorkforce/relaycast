@@ -5,7 +5,7 @@ import type { AppEnv } from '../env.js';
 import { isWorkspaceExpired } from '../auth/workspaceExpiry.js';
 import { agentNodeBindings, agents, channelMembers, dmParticipants, nodes, senderIncarnations } from '../db/tables.js';
 import { sendDm } from '../engine/dm.js';
-import { activeAgentNameConflictFilter, deleteAgent } from '../engine/agent.js';
+import { activeAgentNameConflictFilter, buildDeadLetterReleasedAgentDeliveriesWrite, deleteAgent } from '../engine/agent.js';
 import { buildDmReceivedEventData } from '../engine/deliveryWire.js';
 import { resolveMailboxConfig } from '../engine/mailboxConfig.js';
 import { APPROVAL_NOTICE_AGENT_NAME } from '../engine/messageMetadata.js';
@@ -109,6 +109,7 @@ async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) 
   // would see the notices as from 'unknown'.
   const engineOwned = sender.type === 'system' && sender.metadata?.purpose === ENGINE_NOTICE_PURPOSE;
   const reclaimedTokenHash = await sha256Hex(crypto.randomUUID());
+  const reclaimedAt = new Date();
   await runAtomicWrites(db, (writeDb) => [
     writeDb.update(agents).set({
       name: APPROVAL_NOTICE_AGENT_NAME,
@@ -123,7 +124,10 @@ async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) 
       metadata: { system: true, purpose: ENGINE_NOTICE_PURPOSE },
     }).where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, sender.id))),
     writeDb.delete(channelMembers).where(eq(channelMembers.agentId, sender.id)),
-    ...(engineOwned ? [] : [writeDb.delete(dmParticipants).where(eq(dmParticipants.agentId, sender.id))]),
+    ...(engineOwned ? [] : [
+      writeDb.delete(dmParticipants).where(eq(dmParticipants.agentId, sender.id)),
+      buildDeadLetterReleasedAgentDeliveriesWrite(writeDb, workspaceId, sender.id, reclaimedAt),
+    ]),
     writeDb.delete(agentNodeBindings).where(eq(agentNodeBindings.agentId, sender.id)),
     writeDb.delete(nodes).where(eq(nodes.id, directNodeIdForAgent(sender.id))),
   ], { requireAtomic: true });
