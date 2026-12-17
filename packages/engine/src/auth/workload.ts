@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { WorkloadSenderRef } from '@relaycast/types';
 
 export const WORKLOAD_MESSAGE_SCOPE = 'relay:message:send';
 
@@ -9,6 +10,12 @@ export type WorkloadSender = {
   controlWorkspaceId: string;
   spawnId: string;
 };
+
+export function workloadSenderField(
+  sender?: WorkloadSender | null,
+): { workload_sender?: WorkloadSenderRef } {
+  return sender ? { workload_sender: { issuer: sender.issuer, subject: sender.subject } } : {};
+}
 
 export type WorkloadPrincipal = {
   sender: WorkloadSender;

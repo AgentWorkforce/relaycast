@@ -20,7 +20,7 @@ import type { WorkspaceDeliveryPolicy } from './workspaceDeliveryPolicy.js';
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
-import type { WorkloadSender } from '../auth/workload.js';
+import { workloadSenderField, type WorkloadSender } from '../auth/workload.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -178,7 +178,7 @@ export async function getMessages(
   db: Db,
   workspaceId: string,
   channelId: string,
-  opts: { limit?: number; before?: string; after?: string } = {},
+  opts: { limit?: number; before?: string; after?: string; includeWorkloadSender?: boolean } = {},
 ) {
   const limit = Math.min(Math.max(opts.limit || 50, 1), 100);
 
@@ -204,6 +204,7 @@ export async function getMessages(
         body: sql`${messages.body}`.mapWith(messages.body),
         blocks: sql`${messages.blocks}`.mapWith(messages.blocks),
         metadata: sql`${messages.metadata}`.mapWith(messages.metadata),
+        workloadSender: sql`${messages.workloadSender}`.mapWith(messages.workloadSender),
         hasAttachments: sql`${messages.hasAttachments}`.mapWith(messages.hasAttachments),
         createdAt: sql`${messages.createdAt}`.mapWith(messages.createdAt),
         updatedAt: sql`${messages.updatedAt}`.mapWith(messages.updatedAt),
@@ -282,6 +283,7 @@ export async function getMessages(
     agent_id: row.agentId,
     agent_name: displayAgentName(row.metadata, row.agentName),
     ...senderAddressField(row.metadata),
+    ...workloadSenderField(opts.includeWorkloadSender ? row.workloadSender : undefined),
     text: row.body,
     blocks: (row.blocks as unknown[] | null) || null,
     metadata: publicMessageMetadata(row.metadata),

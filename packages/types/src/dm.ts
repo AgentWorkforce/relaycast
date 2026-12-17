@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { SentDeliverySchema } from './delivery.js';
+import { SentDeliverySchema, WorkloadSenderRefSchema } from './delivery.js';
 import { AgentTypeSchema } from './agent.js';
 import { CoreMessagePayloadSchema, MessageInjectionModeSchema, OwnerApprovalSchema } from './message.js';
 
@@ -107,6 +107,7 @@ export const GroupDmMessageResponseSchema = z.object({
 export type GroupDmMessageResponse = z.infer<typeof GroupDmMessageResponseSchema>;
 
 export const DmMessageSchema = CoreMessagePayloadSchema.extend({
+  workload_sender: WorkloadSenderRefSchema.optional(),
   /** Thread root id when this DM is a thread reply (`POST /v1/messages/{id}/replies`); null on top-level DMs. */
   thread_id: z.string().nullable().optional(),
   /** Number of thread replies under this message (0 unless it is a thread root). */

@@ -354,7 +354,7 @@ dmRoutes.get(
         workspace.id,
         conversationId,
         agent!.id,
-        { limit, before, after },
+        { limit, before, after, includeWorkloadSender: c.req.query('include_workload_sender') === 'true' },
       );
       return jsonOk(c, msgs);
     } catch (err: unknown) {

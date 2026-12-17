@@ -25,6 +25,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - DM threads have a per-agent read cursor: `POST /v1/dm/{conversation_id}/threads/{thread_id}/read` marks a thread read, and DM history returns each thread's unread count. Requires the new `dm_thread_reads` migration.
 - Add an opt-in Relay workload credential verifier for direct and channel message sends.
 - Persist verified workload sender attribution at message admission.
+- Let authorized message history and delivery readers opt in to the verified workload issuer and subject.
 
 ## [14.0.0] - 2026-12-16
 
