@@ -4018,6 +4018,11 @@ paths:
       responses:
         '204':
           description: Agent deleted
+        '400':
+          description: >-
+            The name is reserved for an engine-owned sender
+            (`invalid_agent_name`), including a different spelling of
+            `__relay_approval_notice__` or `__relay_webhook__`.
 
   /agents/{name}/card:
     get:
@@ -4320,6 +4325,11 @@ paths:
                     type: boolean
                   data:
                     $ref: '#/components/schemas/AgentIdentityRecovery'
+        '400':
+          description: >-
+            The name is reserved for an engine-owned sender
+            (`invalid_agent_name`), including a different spelling of
+            `__relay_approval_notice__` or `__relay_webhook__`.
         '409':
           description: expected_agent_id does not match the current identity
 
@@ -5946,6 +5956,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '400':
+          description: >-
+            The authenticated agent is an engine-owned sender
+            (`invalid_agent_name`): `__relay_approval_notice__` or
+            `__relay_webhook__`, including a different spelling of those names.
 
   /workspace/rotate-key:
     post:

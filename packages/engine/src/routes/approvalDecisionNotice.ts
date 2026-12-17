@@ -17,6 +17,7 @@ import { generateId } from '../engine/snowflake.js';
 import { getWorkspaceExpiry } from '../engine/workspace.js';
 import { resolveWorkspaceDeliveryPolicyFor } from '../engine/workspaceDeliveryPolicy.js';
 import { sha256Hex } from '../lib/crypto.js';
+import { queryInChunks } from '../lib/queryChunks.js';
 import { codedError, errorResponse } from '../lib/httpError.js';
 import { jsonCreated, jsonError, parseJsonBody } from '../lib/httpResponse.js';
 import { runInBackground } from './background.js';
@@ -164,8 +165,9 @@ export async function reclaimNoticeSender(
   // entry for every channel the sender just left.
   const left = results[0] as Array<{ channelId: string }>;
   if (left.length) {
-    const rooms = await db.select({ name: channels.name }).from(channels)
-      .where(and(eq(channels.workspaceId, workspaceId), inArray(channels.id, left.map((row) => row.channelId))));
+    const rooms = await queryInChunks(left.map((row) => row.channelId), (ids) => db
+      .select({ name: channels.name }).from(channels)
+      .where(and(eq(channels.workspaceId, workspaceId), inArray(channels.id, ids))));
     await Promise.all(rooms.map((room) => invalidateChannelCache(workspaceId, room.name)));
   }
   return sender.id;
