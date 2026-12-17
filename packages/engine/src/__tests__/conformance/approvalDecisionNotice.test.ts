@@ -253,5 +253,41 @@ describe('owner approval decision notices', () => {
     expect(text).toContain(`owner approval request ${requestId} expired.`);
     expect(text).not.toContain('expired at');
     expect(await deliveries(requester.token)).toHaveLength(1);
+
+    const [sender] = await stack.runtime.deps.db.select({ id: agents.id }).from(agents)
+      .where(eq(agents.name, APPROVAL_NOTICE_AGENT_NAME));
+    const takeover = await stack.app.request(`/v1/agents/${APPROVAL_NOTICE_AGENT_NAME}/takeover`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${workspaceKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        expected_agent_id: sender.id, actor: 'operator-test', reason: 'notice sender is engine-owned',
+        session_ref: 'session-test', node_id: 'node-test',
+      }),
+    });
+    expect(takeover.status).toBe(400);
+  });
+
+  it('conflicts when the same key is reused with an expiry the DM text does not show', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-fingerprint');
+    const requester = await registerAgent(stack.app, workspaceKey, 'fingerprint-requester');
+    const key = `owner-approval-decision:${requestId}`;
+    const body = {
+      request_id: requestId, recipient_agent_id: requester.agentId, decision: 'approved',
+      approval_expires_at: '2026-12-17T07:00:00.000Z',
+    };
+    const first = await post(workspaceId, body, key);
+    expect(first.status).toBe(201);
+    const receipt = await first.json();
+    const replay = await post(workspaceId, body, key);
+    expect(replay.headers.get('Idempotency-Replayed')).toBe('true');
+    expect(await replay.json()).toEqual(receipt);
+    const changed = await post(workspaceId, { ...body, approval_expires_at: '2026-12-17T08:00:00.000Z' }, key);
+    expect(changed.status).toBe(409);
+    await stack.settle();
+    const [queued] = await deliveries(requester.token);
+    const text = JSON.stringify(queued);
+    expect(text).toContain(`owner approval request ${requestId} was approved.`);
+    expect(text).not.toContain('2026-12-17T07:00:00.000Z');
+    expect(text).not.toContain('2026-12-17T08:00:00.000Z');
   });
 });

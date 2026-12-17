@@ -18,6 +18,7 @@ import { runInBackground } from './background.js';
 import { routeDeliveryOutcomes } from './deliveryRouting.js';
 
 const APPROVAL_ID = /^apv_[A-Za-z0-9]{8,64}$/;
+const ENGINE_NOTICE_PURPOSE = 'owner_approval_decision';
 const noticeTimestamp = z.string().datetime({ offset: true });
 const noticeDecisions = ['approved', 'denied', 'expired'] as const;
 type NoticeDecision = (typeof noticeDecisions)[number];
@@ -61,18 +62,41 @@ function noticeText(input: {
 
 async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) {
   const where = and(eq(agents.workspaceId, workspaceId), eq(agents.name, APPROVAL_NOTICE_AGENT_NAME));
-  const read = async () => (await db.select({ id: agents.id, type: agents.type }).from(agents).where(where).limit(1))[0];
+  const read = async () => (await db.select({ id: agents.id, type: agents.type, metadata: agents.metadata }).from(agents).where(where).limit(1))[0];
   let sender = await read();
   if (!sender) {
     // No credential with this hash is issued. Only the engine uses this identity.
     await db.insert(agents).values({
       id: generateId(), workspaceId, name: APPROVAL_NOTICE_AGENT_NAME, type: 'system',
       tokenHash: await sha256Hex(crypto.randomUUID()), status: 'offline', persona: 'Agent Relay approval notices',
+      metadata: { system: true, purpose: ENGINE_NOTICE_PURPOSE },
     }).onConflictDoNothing();
     sender = await read();
   }
   if (sender?.type !== 'system') throw codedError('Approval notice sender is unavailable', 'approval_notice_unavailable', 503);
+  // A row created before this name was reserved may still hold an issued token.
+  // Replace that hash once. The engine addresses this identity by id, never by token.
+  if (sender.metadata?.purpose !== ENGINE_NOTICE_PURPOSE) {
+    await db.update(agents).set({
+      tokenHash: await sha256Hex(crypto.randomUUID()),
+      metadata: { ...sender.metadata, system: true, purpose: ENGINE_NOTICE_PURPOSE },
+    }).where(and(where, eq(agents.id, sender.id), eq(agents.type, 'system')));
+  }
   return sender.id;
+}
+
+function noticeClaimBody(input: {
+  decision: NoticeDecision;
+  decidedAt?: string | null;
+  approvalId?: string;
+  approvalExpiresAt?: string | null;
+}): Record<string, unknown> {
+  return {
+    decision: input.decision,
+    decided_at: input.decidedAt ?? null,
+    approval_id: input.approvalId ?? null,
+    approval_expires_at: input.approvalExpiresAt ?? null,
+  };
 }
 
 // This is a private wake from the engine, with no owner-approval attachment.
@@ -100,6 +124,10 @@ export async function sendApprovalDecisionNotice(c: Context<AppEnv>, workspaceId
       reply_required: false,
     }, {
       recipientAgentId: recipientId, idempotencyKey: key, skipA2aIntercept: true,
+      idempotencyBody: noticeClaimBody({
+        decision, decidedAt: parsed.data.decided_at,
+        approvalId: parsed.data.approval_id, approvalExpiresAt: parsed.data.approval_expires_at,
+      }),
       mailbox: resolveMailboxConfig(engine.config, workspaceId),
       resolveWorkspaceDeliveryPolicy: () => resolveWorkspaceDeliveryPolicyFor(engine.config, { id: workspaceId }),
     });

@@ -94,6 +94,12 @@ interface SendDmOptions {
   address?: string;
   /** A server-selected recipient for a system notice, never a name or address alias. */
   recipientAgentId?: string;
+  /**
+   * Server-derived material included in the direct-DM idempotency claim and
+   * not stored on the message. A retry whose rendered text matches still
+   * conflicts when this body differs.
+   */
+  idempotencyBody?: Record<string, unknown>;
 }
 
 /**
@@ -588,7 +594,8 @@ export async function sendDm(
     : null;
   const directFingerprint = directRequestId
     ? await sha256Hex(canonicalJson({ data, address: options.address ?? null,
-      ...(options.recipientAgentId ? { recipient_agent_id: options.recipientAgentId } : {}) }))
+      ...(options.recipientAgentId ? { recipient_agent_id: options.recipientAgentId } : {}),
+      ...(options.idempotencyBody !== undefined ? { idempotency_body: options.idempotencyBody } : {}) }))
     : '';
   // The request claim is transport-independent. If the recipient changes
   // between direct and A2A routing, both attempts still contend on one ID.
