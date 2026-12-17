@@ -1,8 +1,9 @@
 import { and, eq, isNull } from 'drizzle-orm';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { issueCredential } from '../../auth/credentials.js';
-import { agentNodeBindings, agents, channelMembers, channels, directDmIdempotency, dmConversations, dmParticipants, messageLogs, messages, nodes, pendingEvents, senderIncarnations, workspaceEvents } from '../../db/tables.js';
+import { agentNodeBindings, agents, channelMembers, channels, deliveries as deliveryRows, directDmIdempotency, dmConversations, dmParticipants, messageLogs, messages, nodes, pendingEvents, senderIncarnations, workspaceEvents } from '../../db/tables.js';
 import { sendDm } from '../../engine/dm.js';
+import { readNoticeSender, reclaimNoticeSender } from '../../routes/approvalDecisionNotice.js';
 import { APPROVAL_NOTICE_AGENT_NAME, isApprovalDecisionNotice, WEBHOOK_AGENT_NAME } from '../../engine/messageMetadata.js';
 import { sha256Hex } from '../../lib/crypto.js';
 import { sweepExpiredDeliveries } from '../../routes/deliveryRouting.js';
@@ -537,6 +538,191 @@ describe('owner approval decision notices', () => {
     expect(posted.status).toBe(201);
     await stack.settle();
     expect(sock.received).toHaveLength(framesBefore);
+  });
+
+  async function noticeConversationHasSender(messageId: string, senderId: string) {
+    const db = stack.runtime.deps.db;
+    const [message] = await db.select().from(messages).where(eq(messages.id, messageId));
+    const [conversation] = await db.select().from(dmConversations).where(eq(dmConversations.channelId, message!.channelId));
+    const live = await db.select().from(dmParticipants).where(and(
+      eq(dmParticipants.conversationId, conversation!.id), eq(dmParticipants.agentId, senderId), isNull(dmParticipants.leftAt),
+    ));
+    return live.length === 1;
+  }
+
+  it('fails closed instead of sending an ordinary DM when the notice sender changed', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-fail-closed');
+    const recipient = await registerAgent(stack.app, workspaceKey, 'fail-closed-recipient');
+    const db = stack.runtime.deps.db;
+    expect((await post(workspaceId, {
+      request_id: 'apq_failclosed1', recipient_agent_id: recipient.agentId, decision: 'denied',
+    }, 'owner-approval-decision:apq_failclosed1')).status).toBe(201);
+    const [sender] = await db.select().from(agents).where(eq(agents.name, APPROVAL_NOTICE_AGENT_NAME));
+    // The row is renamed between the route resolving it and sendDm reading it,
+    // as a concurrent release would do.
+    await db.update(agents).set({ name: 'renamed-notice-sender', canonicalName: 'renamed-notice-sender' })
+      .where(eq(agents.id, sender!.id));
+    const eventsBefore = (await db.select().from(workspaceEvents).where(eq(workspaceEvents.workspaceId, workspaceId))).length;
+    await expect(sendDm(db, workspaceId, sender!.id, {
+      to: recipient.name, text: 'private approval decision', reply_required: false,
+    }, {
+      recipientAgentId: recipient.agentId, idempotencyKey: 'owner-approval-decision:apq_failclosed2',
+      skipA2aIntercept: true, systemNotice: true,
+    })).rejects.toMatchObject({ code: 'approval_notice_unavailable', status: 503 });
+    expect(await db.select().from(messages).where(eq(messages.body, 'private approval decision'))).toEqual([]);
+    expect(await db.select().from(directDmIdempotency)
+      .where(eq(directDmIdempotency.workspaceId, workspaceId))).toHaveLength(1);
+    expect(await db.select().from(workspaceEvents).where(eq(workspaceEvents.workspaceId, workspaceId))).toHaveLength(eventsBefore);
+  });
+
+  it('refuses workspace edits, deletes and releases of engine-owned sender names', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-route-guard');
+    const recipient = await registerAgent(stack.app, workspaceKey, 'route-guard-recipient');
+    const db = stack.runtime.deps.db;
+    const body = { request_id: 'apq_routeguard1', recipient_agent_id: recipient.agentId, decision: 'denied' };
+    const first = await post(workspaceId, body, 'owner-approval-decision:apq_routeguard1');
+    expect(first.status).toBe(201);
+    const receipt = await first.json();
+    const [before] = await db.select().from(agents).where(eq(agents.name, APPROVAL_NOTICE_AGENT_NAME));
+    const headers = { authorization: `Bearer ${workspaceKey}`, 'content-type': 'application/json' };
+    const refused = async (response: Response) => {
+      expect(response.status).toBe(400);
+      expect((await response.json()).error.code).toBe('invalid_agent_name');
+    };
+    for (const name of [APPROVAL_NOTICE_AGENT_NAME, '__Relay_Approval_Notice__', WEBHOOK_AGENT_NAME]) {
+      const path = `/v1/agents/${encodeURIComponent(name)}`;
+      await refused(await stack.app.request(path, {
+        method: 'PATCH', headers, body: JSON.stringify({ metadata: { purpose: 'other' } }),
+      }));
+      await refused(await stack.app.request(`${path}/legacy-identity`, {
+        method: 'PATCH', headers, body: JSON.stringify({ identity_key_hash: 'a'.repeat(64) }),
+      }));
+      await refused(await stack.app.request(path, { method: 'DELETE', headers }));
+      await refused(await stack.app.request('/v1/agents/release', {
+        method: 'POST', headers, body: JSON.stringify({ name, delete_agent: true }),
+      }));
+      await refused(await stack.app.request('/v1/agents/release-exact', {
+        method: 'POST', headers: { ...headers, 'idempotency-key': `guard-${name}` },
+        body: JSON.stringify({ name, expected_agent_id: before!.id, delete_agent: true }),
+      }));
+    }
+    const [after] = await db.select().from(agents).where(eq(agents.id, before!.id));
+    expect(after).toMatchObject({ name: APPROVAL_NOTICE_AGENT_NAME, type: 'system', status: before!.status, metadata: before!.metadata });
+    // With the sender id stable, a retry inside the replay window replays the receipt.
+    const replay = await post(workspaceId, body, 'owner-approval-decision:apq_routeguard1');
+    expect(replay.headers.get('Idempotency-Replayed')).toBe('true');
+    expect(await replay.json()).toEqual(receipt);
+    expect(await noticeConversationHasSender(receipt.data.message_id, before!.id)).toBe(true);
+  });
+
+  it('closes a duplicate holder socket before releasing its row', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-dup-socket');
+    const recipient = await registerAgent(stack.app, workspaceKey, 'dup-socket-recipient');
+    const db = stack.runtime.deps.db;
+    const duplicate = await plantReserved(workspaceId, workspaceKey, APPROVAL_NOTICE_AGENT_NAME, 'agent', {});
+    await db.update(agents).set({ name: '__Relay_Approval_Notice__' }).where(eq(agents.id, duplicate.agentId));
+    const exact = await registerAgent(stack.app, workspaceKey, 'dup-socket-exact');
+    await db.update(agents).set({ name: APPROVAL_NOTICE_AGENT_NAME, canonicalName: null }).where(eq(agents.id, exact.agentId));
+    const { sock, nodeId } = await attachDirectNodeSocket(stack, workspaceId, duplicate);
+    await stack.settle();
+    // Record the row's state at the moment its socket is closed. A close that
+    // runs after the release is never retried, because a later notice no
+    // longer finds the released row.
+    const realtime = stack.runtime.realtime;
+    const disconnect = realtime.disconnectNode.bind(realtime);
+    const statusAtClose: string[] = [];
+    const spy = vi.spyOn(realtime, 'disconnectNode').mockImplementation(async (ws: string, node: string) => {
+      if (node === nodeId) {
+        const [row] = await db.select({ status: agents.status }).from(agents).where(eq(agents.id, duplicate.agentId));
+        statusAtClose.push(row!.status);
+      }
+      return disconnect(ws, node);
+    });
+    try {
+      expect((await post(workspaceId, {
+        request_id: 'apq_dupsocket01', recipient_agent_id: recipient.agentId, decision: 'denied',
+      }, 'owner-approval-decision:apq_dupsocket01')).status).toBe(201);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(statusAtClose).toHaveLength(1);
+    expect(statusAtClose[0]).not.toBe('released');
+    expect(sock.closed).toBe(true);
+    const [released] = await db.select().from(agents).where(eq(agents.id, duplicate.agentId));
+    expect(released?.status).toBe('released');
+    const [epoch] = await db.select().from(senderIncarnations).where(eq(senderIncarnations.agentId, duplicate.agentId));
+    expect(epoch?.retiredAt).toBeInstanceOf(Date);
+  });
+
+  it('drops cached channel details that still list the reclaimed holder', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-channel-cache');
+    const recipient = await registerAgent(stack.app, workspaceKey, 'channel-cache-recipient');
+    const holder = await registerAgent(stack.app, workspaceKey, 'channel-cache-holder');
+    const db = stack.runtime.deps.db;
+    const headers = { authorization: `Bearer ${workspaceKey}`, 'content-type': 'application/json' };
+    expect((await stack.app.request('/v1/channels', {
+      method: 'POST', headers, body: JSON.stringify({ name: 'cache-room' }),
+    })).status).toBe(201);
+    expect((await stack.app.request('/v1/channels/cache-room/join', {
+      method: 'POST', headers: { authorization: `Bearer ${holder.token}` },
+    })).status).toBeLessThan(300);
+    const members = async () => {
+      const response = await stack.app.request('/v1/channels/cache-room', { headers });
+      expect(response.status).toBe(200);
+      return ((await response.json()).data.members as Array<{ agent_id: string }>).map(member => member.agent_id);
+    };
+    expect(await members()).toContain(holder.agentId);
+    await db.update(agents).set({ name: APPROVAL_NOTICE_AGENT_NAME, canonicalName: APPROVAL_NOTICE_AGENT_NAME })
+      .where(eq(agents.id, holder.agentId));
+    expect((await post(workspaceId, {
+      request_id: 'apq_chancache01', recipient_agent_id: recipient.agentId, decision: 'denied',
+    }, 'owner-approval-decision:apq_chancache01')).status).toBe(201);
+    expect(await members()).not.toContain(holder.agentId);
+  });
+
+  it('does not clear a notice conversation when a stale read reclaims after another notice', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-reclaim-race');
+    const db = stack.runtime.deps.db;
+    const holder = await registerAgent(stack.app, workspaceKey, 'race-holder');
+    const recipient = await registerAgent(stack.app, workspaceKey, 'race-recipient');
+    await db.update(agents).set({ name: APPROVAL_NOTICE_AGENT_NAME, canonicalName: APPROVAL_NOTICE_AGENT_NAME })
+      .where(eq(agents.id, holder.agentId));
+    // Request A reads the legacy row. Request B then reclaims it and commits its
+    // notice before A runs its reclaim, so A acts on a stale "legacy" read.
+    const stale = await readNoticeSender(db, workspaceId);
+    expect(stale.sender.id).toBe(holder.agentId);
+    const noticeB = await post(workspaceId, {
+      request_id: 'apq_reclaimrace1', recipient_agent_id: recipient.agentId, decision: 'denied',
+    }, 'owner-approval-decision:apq_reclaimrace1');
+    expect(noticeB.status).toBe(201);
+    const messageB = (await noticeB.json()).data.message_id;
+    expect(await noticeConversationHasSender(messageB, holder.agentId)).toBe(true);
+    await reclaimNoticeSender(db, stack.runtime.realtime, workspaceId, stale);
+    expect(await noticeConversationHasSender(messageB, holder.agentId)).toBe(true);
+  });
+
+  it('dead-letters deliveries still queued for a reclaimed legacy holder', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-dead-letter');
+    const db = stack.runtime.deps.db;
+    const recipient = await registerAgent(stack.app, workspaceKey, 'dead-letter-recipient');
+    const peer = await registerAgent(stack.app, workspaceKey, 'dead-letter-peer');
+    const holder = await registerAgent(stack.app, workspaceKey, 'dead-letter-holder');
+    expect((await stack.app.request('/v1/dm', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${peer.token}`, 'content-type': 'application/json', 'idempotency-key': 'dead-letter-dm' },
+      body: JSON.stringify({ to: holder.name, text: 'queued for the holder' }),
+    })).status).toBe(201);
+    await stack.settle();
+    const deliveryState = { id: deliveryRows.id, status: deliveryRows.status, retryable: deliveryRows.retryable };
+    const queued = await db.select(deliveryState).from(deliveryRows).where(eq(deliveryRows.agentId, holder.agentId));
+    expect(queued.map(row => row.status)).toEqual(['queued']);
+    await db.update(agents).set({ name: APPROVAL_NOTICE_AGENT_NAME, canonicalName: APPROVAL_NOTICE_AGENT_NAME })
+      .where(eq(agents.id, holder.agentId));
+    expect((await post(workspaceId, {
+      request_id: 'apq_deadletter1', recipient_agent_id: recipient.agentId, decision: 'denied',
+    }, 'owner-approval-decision:apq_deadletter1')).status).toBe(201);
+    const [settled] = await db.select(deliveryState).from(deliveryRows).where(eq(deliveryRows.id, queued[0]!.id));
+    expect(settled).toMatchObject({ status: 'dead_lettered', retryable: false });
   });
 
   it('refuses a system notice when the sender is no longer the reserved identity', async () => {

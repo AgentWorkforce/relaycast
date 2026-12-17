@@ -1,11 +1,12 @@
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Context } from 'hono';
 import { z } from 'zod';
 import type { AppEnv } from '../env.js';
 import { isWorkspaceExpired } from '../auth/workspaceExpiry.js';
-import { agentNodeBindings, agents, channelMembers, dmParticipants, nodes, senderIncarnations } from '../db/tables.js';
+import { agentNodeBindings, agents, channelMembers, channels, dmParticipants, nodes, senderIncarnations } from '../db/tables.js';
 import { sendDm } from '../engine/dm.js';
 import { activeAgentNameConflictFilter, buildDeadLetterReleasedAgentDeliveriesWrite, deleteAgent } from '../engine/agent.js';
+import { invalidateChannelCache } from '../engine/cache.js';
 import { buildDmReceivedEventData } from '../engine/deliveryWire.js';
 import { resolveMailboxConfig } from '../engine/mailboxConfig.js';
 import { APPROVAL_NOTICE_AGENT_NAME } from '../engine/messageMetadata.js';
@@ -64,22 +65,21 @@ function noticeText(input: {
   return [lead, ...details, lookup].join(' ');
 }
 
-async function retireNoticeIncarnations(db: AppEnv['Variables']['db'], workspaceId: string, agentId: string) {
-  await db.update(senderIncarnations).set({
-    retiredAt: new Date(),
-    fence: sql`${senderIncarnations.fence} + 1`,
-  }).where(and(
-    eq(senderIncarnations.workspaceId, workspaceId),
-    eq(senderIncarnations.agentId, agentId),
-    isNull(senderIncarnations.retiredAt),
-  ));
+type NoticeNodeConnections = Pick<AppEnv['Variables']['engine']['nodeConnections'], 'disconnectNode'>;
+
+async function noticeSender(db: AppEnv['Variables']['db'], nodeConnections: NoticeNodeConnections, workspaceId: string) {
+  return reclaimNoticeSender(db, nodeConnections, workspaceId, await readNoticeSender(db, workspaceId));
 }
 
-async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) {
+type NoticeSenderSnapshot = Awaited<ReturnType<typeof readNoticeSender>>;
+
+/** Read, or provision, every row holding the notice sender name. Exported for tests. */
+export async function readNoticeSender(db: AppEnv['Variables']['db'], workspaceId: string) {
   // Match every active spelling, including a pre-0089 duplicate whose
   // canonical_name stayed null. Prefer the row that already has the exact name.
-  const read = () => db.select({ id: agents.id, name: agents.name, type: agents.type, metadata: agents.metadata }).from(agents)
-    .where(activeAgentNameConflictFilter(db, workspaceId, APPROVAL_NOTICE_AGENT_NAME));
+  const read = () => db.select({
+    id: agents.id, name: agents.name, type: agents.type, metadata: agents.metadata, tokenHash: agents.tokenHash,
+  }).from(agents).where(activeAgentNameConflictFilter(db, workspaceId, APPROVAL_NOTICE_AGENT_NAME));
   let rows = await read();
   if (!rows.length) {
     // No credential with this hash is issued. Only the engine uses this identity.
@@ -93,24 +93,47 @@ async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) 
   }
   const sender = rows.find((row) => row.name === APPROVAL_NOTICE_AGENT_NAME) ?? rows[0];
   if (!sender) throw codedError('Approval notice sender is unavailable', 'approval_notice_unavailable', 503);
+  return { rows, sender };
+}
+
+/**
+ * Reclaim the sender from a snapshot that may already be stale. Exported for
+ * tests, so a concurrent reclaim can run between the read and this step.
+ */
+export async function reclaimNoticeSender(
+  db: AppEnv['Variables']['db'], nodeConnections: NoticeNodeConnections, workspaceId: string,
+  { rows, sender }: NoticeSenderSnapshot,
+) {
   // Free the exact name before renaming the chosen row onto it. Release each
-  // extra spelling through the agent-removal path, so it also leaves its
-  // channels, DMs and node binding, and its pending deliveries are dead-lettered.
-  const detachedAgentIds = rows.map((row) => row.id);
+  // extra spelling through the agent-removal path. That path also drops its
+  // channels, DMs and node binding, and dead-letters its pending deliveries.
+  // The release trigger retires its incarnations in the same statement.
+  // Close the socket first: once the row is released, a later notice no longer
+  // finds it, so a close after the release would never be retried.
   for (const row of rows) {
     if (row.id === sender.id) continue;
+    await nodeConnections.disconnectNode(workspaceId, directNodeIdForAgent(row.id));
     await deleteAgent(db, workspaceId, row.name);
-    await retireNoticeIncarnations(db, workspaceId, row.id);
   }
-  // DM memberships are cleared only when a pre-reservation row is reclaimed.
-  // An engine-owned sender is a participant in every notice conversation it
-  // has sent. Clearing them on each notice, or on a replayed retry that never
-  // rejoins, would drop the sender from earlier conversations, and recipients
-  // would see the notices as from 'unknown'.
+  // A pre-reservation row being reclaimed also loses its DMs and its queued
+  // deliveries. An engine-owned sender keeps its DMs, because it is a
+  // participant in every notice conversation it has sent. Clearing them on
+  // every notice, or on a replayed retry that never rejoins, would leave
+  // recipients seeing earlier notices as from 'unknown'.
+  // Both writes are guarded on the token hash this request read. Every reclaim
+  // rotates it, so a concurrent request that already reclaimed the row turns
+  // them into no-ops.
   const engineOwned = sender.type === 'system' && sender.metadata?.purpose === ENGINE_NOTICE_PURPOSE;
+  const now = new Date();
+  const unchanged = sql`EXISTS (SELECT 1 FROM ${agents} WHERE ${agents.id} = ${sender.id} AND ${agents.tokenHash} = ${sender.tokenHash})`;
   const reclaimedTokenHash = await sha256Hex(crypto.randomUUID());
-  const reclaimedAt = new Date();
-  await runAtomicWrites(db, (writeDb) => [
+  const results = await runAtomicWrites(db, (writeDb) => [
+    writeDb.delete(channelMembers).where(eq(channelMembers.agentId, sender.id))
+      .returning({ channelId: channelMembers.channelId }),
+    ...(engineOwned ? [] : [
+      writeDb.delete(dmParticipants).where(and(eq(dmParticipants.agentId, sender.id), unchanged)),
+      buildDeadLetterReleasedAgentDeliveriesWrite(writeDb, workspaceId, sender.id, now, unchanged),
+    ]),
     writeDb.update(agents).set({
       name: APPROVAL_NOTICE_AGENT_NAME,
       canonicalName: APPROVAL_NOTICE_AGENT_NAME,
@@ -123,17 +146,29 @@ async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) 
       locationNodeId: null,
       metadata: { system: true, purpose: ENGINE_NOTICE_PURPOSE },
     }).where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, sender.id))),
-    writeDb.delete(channelMembers).where(eq(channelMembers.agentId, sender.id)),
-    ...(engineOwned ? [] : [
-      writeDb.delete(dmParticipants).where(eq(dmParticipants.agentId, sender.id)),
-      buildDeadLetterReleasedAgentDeliveriesWrite(writeDb, workspaceId, sender.id, reclaimedAt),
-    ]),
     writeDb.delete(agentNodeBindings).where(eq(agentNodeBindings.agentId, sender.id)),
     writeDb.delete(nodes).where(eq(nodes.id, directNodeIdForAgent(sender.id))),
+    writeDb.update(senderIncarnations).set({
+      retiredAt: now,
+      fence: sql`${senderIncarnations.fence} + 1`,
+    }).where(and(
+      eq(senderIncarnations.workspaceId, workspaceId),
+      eq(senderIncarnations.agentId, sender.id),
+      isNull(senderIncarnations.retiredAt),
+    )),
   ], { requireAtomic: true });
-  await retireNoticeIncarnations(db, workspaceId, sender.id);
-  await invalidateDirectPresence(db, workspaceId, detachedAgentIds);
-  return { senderId: sender.id, detachedAgentIds };
+  // The sender is matched on every notice, so a failed close here is retried.
+  await nodeConnections.disconnectNode(workspaceId, directNodeIdForAgent(sender.id));
+  await invalidateDirectPresence(db, workspaceId, rows.map((row) => row.id));
+  // Channel details are cached with their member list, so drop the cache
+  // entry for every channel the sender just left.
+  const left = results[0] as Array<{ channelId: string }>;
+  if (left.length) {
+    const rooms = await db.select({ name: channels.name }).from(channels)
+      .where(and(eq(channels.workspaceId, workspaceId), inArray(channels.id, left.map((row) => row.channelId))));
+    await Promise.all(rooms.map((room) => invalidateChannelCache(workspaceId, room.name)));
+  }
+  return sender.id;
 }
 
 function noticeClaimBody(input: {
@@ -165,10 +200,7 @@ export async function sendApprovalDecisionNotice(c: Context<AppEnv>, workspaceId
     const db = c.get('db');
     const workspace = await getWorkspaceExpiry(db, workspaceId);
     if (!workspace || isWorkspaceExpired(workspace)) return jsonError(c, 'not_found', 'Workspace not found', 404);
-    const { senderId, detachedAgentIds } = await noticeSender(db, workspaceId);
-    for (const agentId of detachedAgentIds) {
-      await engine.nodeConnections.disconnectNode(workspaceId, directNodeIdForAgent(agentId));
-    }
+    const senderId = await noticeSender(db, engine.nodeConnections, workspaceId);
     const result = await sendDm(db, workspaceId, senderId, {
       to: recipientId,
       text: noticeText({

@@ -52,9 +52,16 @@ import {
 } from '../lib/httpResponse.js';
 import { positiveIntQueryParam } from '../lib/httpQuery.js';
 import { agents } from '../db/tables.js';
-import { APPROVAL_NOTICE_AGENT_NAME, WEBHOOK_AGENT_NAME } from '../engine/messageMetadata.js';
+import { APPROVAL_NOTICE_AGENT_NAME, isEngineOwnedSenderName, WEBHOOK_AGENT_NAME } from '../engine/messageMetadata.js';
 import type { EngineDb } from '../ports/database.js';
 
+
+// The engine owns its sender identities. Editing, deleting or releasing one
+// would let a workspace caller change a notice sender's state or identity
+// between notices, so these routes refuse the names, as rotate-token does.
+function reservedSenderName(c: Context<AppEnv>, name: string) {
+  return jsonError(c, 'invalid_agent_name', `Agent name "${name}" is reserved`, 400);
+}
 export const agentRoutes = new Hono<AppEnv>();
 
 // Explicit workspace-admin maintenance; never run implicitly on roster reads.
@@ -734,6 +741,7 @@ agentRoutes.patch(
       const db = c.get('db');
       const workspace = c.get('workspace');
       const name = c.req.param('name');
+      if (isEngineOwnedSenderName(name)) return reservedSenderName(c, name);
       const parsed = await parseJsonBody(c, updateAgentSchema, 'invalid agent update body');
       if (!parsed.ok) {
         return parsed.response;
@@ -818,6 +826,7 @@ agentRoutes.patch(
       const db = c.get('db');
       const workspace = c.get('workspace');
       const name = c.req.param('name');
+      if (isEngineOwnedSenderName(name)) return reservedSenderName(c, name);
       const parsed = await parseJsonBody(
         c,
         legacyIdentityClaimSchema,
@@ -891,6 +900,7 @@ agentRoutes.delete(
       const db = c.get('db');
       const workspace = c.get('workspace');
       const name = c.req.param('name');
+      if (isEngineOwnedSenderName(name)) return reservedSenderName(c, name);
       const deleted = await agentEngine.deleteAgent(db, workspace.id, name);
       if (!deleted) {
         return agentNotFound(c, name);
@@ -1151,6 +1161,7 @@ agentRoutes.post(
         return parsed.response;
       }
       const { name, reason, delete_agent, expected_token_hash } = parsed.data;
+      if (isEngineOwnedSenderName(name)) return reservedSenderName(c, name);
 
       const input = {
         name,
@@ -1215,6 +1226,7 @@ agentRoutes.post(
       const callerNode = c.get('node');
       const parsed = await parseJsonBody(c, exactReleaseAgentSchema, 'name and expected_agent_id are required');
       if (!parsed.ok) return parsed.response;
+      if (isEngineOwnedSenderName(parsed.data.name)) return reservedSenderName(c, parsed.data.name);
 
       const { key: idempotencyKey, error: idempotencyError } = parseIdempotencyKey(c.req.header('Idempotency-Key'));
       if (idempotencyError) return jsonError(c, 'invalid_idempotency_key', idempotencyError, 400);

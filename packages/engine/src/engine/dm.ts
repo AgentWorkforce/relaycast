@@ -740,6 +740,9 @@ export async function sendDm(
   const approvalNotice = options.systemNotice === true
     && fromAgent.name === APPROVAL_NOTICE_AGENT_NAME
     && fromAgent.type === 'system';
+  // A notice is private to its recipient. If the sender row changed after the
+  // route resolved it, fail closed: an ordinary DM would publish the decision
+  // to the workspace stream and the message log. Nothing has been written yet.
   if (options.systemNotice === true && !approvalNotice) {
     throw codedError('Approval notice sender is unavailable', 'approval_notice_unavailable', 503);
   }
