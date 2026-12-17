@@ -7,7 +7,11 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Added
+
+- `DmThreadReadStateSchema` and `MarkDmThreadReadRequestSchema`. `DmMessageSchema` and `MessageWithMetaSchema` accept `unread_reply_count` and `last_read_reply_id`; `DmLastMessageSchema` accepts `thread_id` and `reply_to_message_id`.
 
 ## [14.0.0] - 2026-12-16
 

@@ -725,6 +725,7 @@ GET    /sessions/:session_ref/messages?limit=<1-500>&after=<message-id>
 POST   /messages/:id/replies
 POST   /dm
 GET    /dm/conversations?limit=<1-100>  List the agent's newest DM conversations (limit optional)
+POST   /dm/:conversation_id/threads/:thread_id/read  Move the agent's read cursor in one DM thread
 GET    /dm/conversations/all?limit=<1-500>&cursor=<conversation-id>  Page workspace-wide DMs
 GET    /inbox
 GET    /search

@@ -1,7 +1,7 @@
 import * as sqlx from '../db/sqlx.js';
 import { z } from 'zod';
 import { eq, and, sql, lte, isNull, inArray, desc } from 'drizzle-orm';
-import type { DmMessage } from '@relaycast/types';
+import type { DmMessage, DmThreadReadState } from '@relaycast/types';
 import type { getDb } from '../db/index.js';
 import {
   messages,
@@ -10,6 +10,7 @@ import {
   dmConversations,
   dmConversationReservations,
   dmParticipants,
+  dmThreadReads,
   messageAttachments,
   a2aEgress,
   a2aEgressContext,
@@ -38,7 +39,7 @@ import {
 } from './workspaceDeliveryPolicy.js';
 import { A2A_EGRESS_RETRY_WINDOW_MS, dispatchA2aEgress, expireA2aEgressForReuse } from './a2aEgress.js';
 import { buildDmReceivedEventData } from './deliveryWire.js';
-import { fetchThreadReplyStats } from './thread.js';
+import { fetchThreadReplyStats, threadUnreadFields } from './thread.js';
 import { buildReplyLinkWrite, repliedByReplyLinkWrite } from './delivery.js';
 import { buildWorkspaceEventWrite } from './workspaceEvents.js';
 import { seqLockedWrite } from './seqLock.js';
@@ -1130,19 +1131,27 @@ export async function listConversations(
     .where(inArray(messages.channelId, ids))
     .groupBy(messages.channelId));
 
-  const latestMessageIds = await queryInChunks(channelIds, (ids) => db
-    .select({ channelId: messages.channelId, lastId: sql<string>`max(${messages.id})` })
-    .from(messages)
-    .where(inArray(messages.channelId, ids))
-    .groupBy(messages.channelId));
+  // Newest by numeric snowflake order (length, then text): one
+  // idx_messages_channel_length_id seek per conversation.
+  const latestMessageIds = await queryInChunks(conversationIds, (ids) => db
+    .select({
+      lastId: sql<string | null>`(
+        SELECT m.id FROM messages m WHERE m.channel_id = dm_conversations.channel_id
+        ORDER BY length(m.id) DESC, ${sqlx.binaryText(db, sql`m.id`)} DESC LIMIT 1
+      )`,
+    })
+    .from(dmConversations)
+    .where(inArray(dmConversations.id, ids)));
 
-  const lastIds = latestMessageIds.map((row) => row.lastId).filter(Boolean);
+  const lastIds = latestMessageIds.flatMap((row) => row.lastId ?? []);
   const lastMessages = await queryInChunks(lastIds, (ids) => db
     .select({
       id: messages.id,
       channelId: messages.channelId,
       agentId: messages.agentId,
       body: messages.body,
+      threadId: messages.threadId,
+      replyToMessageId: messages.replyToMessageId,
       createdAt: messages.createdAt,
     })
     .from(messages)
@@ -1175,6 +1184,8 @@ export async function listConversations(
           id: lastMessage.id,
           text: lastMessage.body,
           agent_id: lastMessage.agentId,
+          thread_id: lastMessage.threadId,
+          reply_to_message_id: lastMessage.replyToMessageId,
           created_at: lastMessage.createdAt.toISOString(),
         }
         : null,
@@ -1184,15 +1195,8 @@ export async function listConversations(
   });
 }
 
-export async function getDmMessages(
-  db: Db,
-  workspaceId: string,
-  conversationId: string,
-  agentId: string,
-  opts: { limit?: number; before?: string; after?: string } = {},
-): Promise<DmMessage[]> {
-  const limit = Math.min(Math.max(opts.limit || 50, 1), 100);
-
+/** The conversation, provided `agentId` currently takes part in it. */
+async function requireDmParticipation(db: Db, workspaceId: string, conversationId: string, agentId: string) {
   // Verify agent is a participant
   const [participant] = await db
     .select()
@@ -1224,6 +1228,20 @@ export async function getDmMessages(
     throw codedError('Conversation not found', 'not_found', 404);
   }
 
+  return conv;
+}
+
+export async function getDmMessages(
+  db: Db,
+  workspaceId: string,
+  conversationId: string,
+  agentId: string,
+  opts: { limit?: number; before?: string; after?: string } = {},
+): Promise<DmMessage[]> {
+  const limit = Math.min(Math.max(opts.limit || 50, 1), 100);
+
+  const conv = await requireDmParticipation(db, workspaceId, conversationId, agentId);
+
   // Snowflake ids are variable-width decimal TEXT: page numerically over
   // idx_messages_channel_length_id (channel_id, length(id), id).
   const rows = await newestSnowflakePage(db, messages.id, { ...opts, limit }, (cursor, orderBy, pageLimit) =>
@@ -1248,7 +1266,7 @@ export async function getDmMessages(
   const [attachmentMap, threadStats] = await Promise.all([
     fetchAttachmentsBatch(db, workspaceId, pageIds),
     // Only top-level messages can be thread roots.
-    fetchThreadReplyStats(db, workspaceId, conv.channelId, rows.filter((r) => !r.threadId).map((r) => r.id)),
+    fetchThreadReplyStats(db, workspaceId, conv.channelId, rows.filter((r) => !r.threadId).map((r) => r.id), agentId),
   ]);
 
   return rows.map((r) => ({
@@ -1264,6 +1282,59 @@ export async function getDmMessages(
     thread_id: r.threadId,
     reply_count: threadStats.get(r.id)?.replyCount ?? 0,
     last_reply_at: threadStats.get(r.id)?.lastReplyAt ?? null,
+    ...threadUnreadFields(threadStats.get(r.id)),
     created_at: r.createdAt.toISOString(),
   }));
+}
+
+/**
+ * Move `agentId`'s cursor in one DM thread forward to `messageId`, a reply in
+ * it. An older or repeated id changes nothing. Only this cursor moves: no read
+ * receipt, delivery acknowledgement or conversation cursor, and no event.
+ */
+export async function markDmThreadRead(
+  db: Db,
+  workspaceId: string,
+  conversationId: string,
+  threadId: string,
+  agentId: string,
+  messageId: string,
+): Promise<DmThreadReadState> {
+  const conv = await requireDmParticipation(db, workspaceId, conversationId, agentId);
+
+  const rows = await db
+    .select({ id: messages.id, threadId: messages.threadId })
+    .from(messages)
+    .where(and(
+      inArray(messages.id, [threadId, messageId]),
+      eq(messages.workspaceId, workspaceId),
+      eq(messages.channelId, conv.channelId),
+    ));
+  const root = rows.find((row) => row.id === threadId);
+  // Only a top-level message is a thread root.
+  if (!root || root.threadId) {
+    throw codedError('Thread not found', 'thread_not_found', 404);
+  }
+  if (rows.find((row) => row.id === messageId)?.threadId !== threadId) {
+    throw codedError('"message_id" must be a reply in this thread', 'message_not_in_thread', 400);
+  }
+
+  const updatedAt = new Date();
+  await db
+    .insert(dmThreadReads)
+    .values({ threadId, agentId, lastReadId: messageId, updatedAt })
+    .onConflictDoUpdate({
+      target: [dmThreadReads.threadId, dmThreadReads.agentId],
+      set: { lastReadId: messageId, updatedAt },
+      setWhere: sql`${sqlx.castNumeric(db, dmThreadReads.lastReadId)} < ${sqlx.castNumeric(db, sql`${messageId}`)}`,
+    });
+
+  const stats = (await fetchThreadReplyStats(db, workspaceId, conv.channelId, [threadId], agentId)).get(threadId);
+  return {
+    conversation_id: conversationId,
+    thread_id: threadId,
+    reply_count: stats?.replyCount ?? 0,
+    last_reply_at: stats?.lastReplyAt ?? null,
+    ...threadUnreadFields(stats),
+  };
 }

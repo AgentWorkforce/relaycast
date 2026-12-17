@@ -53,6 +53,11 @@ const listDmConversationsQuerySchema = z.object({
   limit: positiveIntQueryParam({ max: 100 }),
 });
 
+const markThreadReadSchema = z.object({
+  /** The newest reply read. */
+  message_id: z.string().min(1).max(64),
+});
+
 // POST /v1/dm - send a DM
 dmRoutes.post(
   '/dm',
@@ -351,6 +356,31 @@ dmRoutes.get(
         return errorResponse(c, err);
       }
       throw err;
+    }
+  },
+);
+
+// POST /v1/dm/:conversation_id/threads/:thread_id/read - mark a DM thread read
+dmRoutes.post(
+  '/dm/:conversation_id/threads/:thread_id/read',
+  requireAgentToken,
+  rateLimit,
+  async (c) => {
+    try {
+      const parsed = await parseJsonBody(c, markThreadReadSchema, '"message_id" is required');
+      if (!parsed.ok) {
+        return parsed.response;
+      }
+      return jsonOk(c, await dmEngine.markDmThreadRead(
+        c.get('db'),
+        c.get('workspace').id,
+        c.req.param('conversation_id'),
+        c.req.param('thread_id'),
+        c.get('agent')!.id,
+        parsed.data.message_id,
+      ));
+    } catch (err: unknown) {
+      return errorResponse(c, err);
     }
   },
 );
