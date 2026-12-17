@@ -94,6 +94,8 @@ interface SendDmOptions {
   address?: string;
   /** A server-selected recipient for a system notice, never a name or address alias. */
   recipientAgentId?: string;
+  /** Set only by the owner-approval notice route. A matching sender name is not enough. */
+  systemNotice?: boolean;
   /**
    * Server-derived material included in the direct-DM idempotency claim and
    * not stored on the message. A retry whose rendered text matches still
@@ -735,7 +737,9 @@ export async function sendDm(
     throw codedError('Sender agent not found', 'internal_error', 500);
   }
   const senderAddress = formatAgentAddress(fromAgent.name, fromAgent.node);
-  const approvalNotice = fromAgent.name === APPROVAL_NOTICE_AGENT_NAME && fromAgent.type === 'system';
+  const approvalNotice = options.systemNotice === true
+    && fromAgent.name === APPROVAL_NOTICE_AGENT_NAME
+    && fromAgent.type === 'system';
 
   // Resolved once: the owner-approval guard below and the dispatch decision
   // must agree on whether this recipient is an external A2A agent.

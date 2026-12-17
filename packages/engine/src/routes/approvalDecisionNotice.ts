@@ -1,9 +1,9 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { Context } from 'hono';
 import { z } from 'zod';
 import type { AppEnv } from '../env.js';
 import { isWorkspaceExpired } from '../auth/workspaceExpiry.js';
-import { agents } from '../db/tables.js';
+import { agents, senderIncarnations } from '../db/tables.js';
 import { sendDm } from '../engine/dm.js';
 import { buildDmReceivedEventData } from '../engine/deliveryWire.js';
 import { resolveMailboxConfig } from '../engine/mailboxConfig.js';
@@ -62,26 +62,37 @@ function noticeText(input: {
 
 async function noticeSender(db: AppEnv['Variables']['db'], workspaceId: string) {
   const where = and(eq(agents.workspaceId, workspaceId), eq(agents.name, APPROVAL_NOTICE_AGENT_NAME));
-  const read = async () => (await db.select({ id: agents.id, type: agents.type, metadata: agents.metadata }).from(agents).where(where).limit(1))[0];
+  const read = async () => (await db.select({ id: agents.id }).from(agents).where(where).limit(1))[0];
   let sender = await read();
   if (!sender) {
     // No credential with this hash is issued. Only the engine uses this identity.
     await db.insert(agents).values({
-      id: generateId(), workspaceId, name: APPROVAL_NOTICE_AGENT_NAME, type: 'system',
-      tokenHash: await sha256Hex(crypto.randomUUID()), status: 'offline', persona: 'Agent Relay approval notices',
+      id: generateId(), workspaceId, name: APPROVAL_NOTICE_AGENT_NAME, canonicalName: APPROVAL_NOTICE_AGENT_NAME,
+      type: 'system', tokenHash: await sha256Hex(crypto.randomUUID()), status: 'offline',
+      persona: 'Agent Relay approval notices',
       metadata: { system: true, purpose: ENGINE_NOTICE_PURPOSE },
     }).onConflictDoNothing();
     sender = await read();
   }
-  if (sender?.type !== 'system') throw codedError('Approval notice sender is unavailable', 'approval_notice_unavailable', 503);
-  // A row created before this name was reserved may still hold an issued token.
-  // Replace that hash once. The engine addresses this identity by id, never by token.
-  if (sender.metadata?.purpose !== ENGINE_NOTICE_PURPOSE) {
-    await db.update(agents).set({
-      tokenHash: await sha256Hex(crypto.randomUUID()),
-      metadata: { ...sender.metadata, system: true, purpose: ENGINE_NOTICE_PURPOSE },
-    }).where(and(where, eq(agents.id, sender.id), eq(agents.type, 'system')));
-  }
+  if (!sender) throw codedError('Approval notice sender is unavailable', 'approval_notice_unavailable', 503);
+  // A row that existed before this name was reserved may be any type and may
+  // still hold an issued token, a grace slot, or a live sender incarnation.
+  // Reclaim it on every notice. External auth also refuses the name.
+  await db.update(agents).set({
+    type: 'system',
+    tokenHash: await sha256Hex(crypto.randomUUID()),
+    previousTokenHash: null,
+    previousTokenExpiresAt: null,
+    metadata: { system: true, purpose: ENGINE_NOTICE_PURPOSE },
+  }).where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, sender.id)));
+  await db.update(senderIncarnations).set({
+    retiredAt: new Date(),
+    fence: sql`${senderIncarnations.fence} + 1`,
+  }).where(and(
+    eq(senderIncarnations.workspaceId, workspaceId),
+    eq(senderIncarnations.agentId, sender.id),
+    isNull(senderIncarnations.retiredAt),
+  ));
   return sender.id;
 }
 
@@ -123,7 +134,7 @@ export async function sendApprovalDecisionNotice(c: Context<AppEnv>, workspaceId
       }),
       reply_required: false,
     }, {
-      recipientAgentId: recipientId, idempotencyKey: key, skipA2aIntercept: true,
+      recipientAgentId: recipientId, idempotencyKey: key, skipA2aIntercept: true, systemNotice: true,
       idempotencyBody: noticeClaimBody({
         decision, decidedAt: parsed.data.decided_at,
         approvalId: parsed.data.approval_id, approvalExpiresAt: parsed.data.approval_expires_at,

@@ -1,8 +1,12 @@
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { agents, directDmIdempotency, messageLogs, pendingEvents, workspaceEvents } from '../../db/tables.js';
-import { APPROVAL_NOTICE_AGENT_NAME } from '../../engine/messageMetadata.js';
+import { issueCredential } from '../../auth/credentials.js';
+import { agents, directDmIdempotency, messageLogs, messages, pendingEvents, senderIncarnations, workspaceEvents } from '../../db/tables.js';
+import { sendDm } from '../../engine/dm.js';
+import { APPROVAL_NOTICE_AGENT_NAME, isApprovalDecisionNotice, WEBHOOK_AGENT_NAME } from '../../engine/messageMetadata.js';
+import { sha256Hex } from '../../lib/crypto.js';
 import { sweepExpiredDeliveries } from '../../routes/deliveryRouting.js';
+import { rotateAgentToken } from '../../engine/tokenRotate.js';
 import { attachDirectNodeSocket, createWorkspace, deliverFramesOfType, FakeSocket, makeNodeStack, registerAgent, type TestStack } from './harness.js';
 
 describe('owner approval decision notices', () => {
@@ -289,5 +293,91 @@ describe('owner approval decision notices', () => {
     expect(text).toContain(`owner approval request ${requestId} was approved.`);
     expect(text).not.toContain('2026-12-17T07:00:00.000Z');
     expect(text).not.toContain('2026-12-17T08:00:00.000Z');
+  });
+
+  async function plantReserved(workspaceId: string, workspaceKey: string, name: string, type: 'system' | 'agent', metadata: Record<string, unknown>) {
+    const planted = await registerAgent(stack.app, workspaceKey, `plant-${name}-${type}`);
+    const db = stack.runtime.deps.db;
+    const graceToken = await issueCredential(db, 'agent', workspaceId);
+    await db.update(agents).set({
+      name, canonicalName: name, type, metadata,
+      previousTokenHash: await sha256Hex(graceToken),
+      previousTokenExpiresAt: new Date(Date.now() + 60_000),
+    }).where(eq(agents.id, planted.agentId));
+    await db.insert(senderIncarnations).values({
+      id: `si_${planted.agentId}`, workspaceId, agentId: planted.agentId, publicKey: `pk_${planted.agentId}`,
+      enrollmentRef: 'enr_planted', enrollmentRevision: '1', logicalRuntimeId: 'runtime_planted',
+      issuedAt: new Date(), observedAt: new Date(), validUntil: new Date(Date.now() + 60_000),
+    });
+    const [row] = await db.select({ tokenHash: agents.tokenHash }).from(agents).where(eq(agents.id, planted.agentId));
+    return { ...planted, graceToken, tokenHash: row!.tokenHash };
+  }
+
+  async function authed(token: string, path = '/v1/deliveries') {
+    return stack.app.request(path, { headers: { authorization: `Bearer ${token}` } });
+  }
+
+  it('revokes a pre-sealed notice sender, its grace slot, rotation, and incarnation', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-presealed');
+    const recipient = await registerAgent(stack.app, workspaceKey, 'presealed-recipient');
+    const planted = await plantReserved(workspaceId, workspaceKey, APPROVAL_NOTICE_AGENT_NAME, 'system', {
+      purpose: 'owner_approval_decision',
+    });
+    expect((await authed(planted.token)).status).toBe(401);
+    expect((await authed(planted.graceToken)).status).toBe(401);
+    const rotate = await stack.app.request(`/v1/agents/${APPROVAL_NOTICE_AGENT_NAME}/rotate-token`, {
+      method: 'POST', headers: { authorization: `Bearer ${planted.token}` },
+    });
+    expect(rotate.status).toBe(401);
+    await expect(rotateAgentToken(stack.runtime.deps.db, workspaceId, APPROVAL_NOTICE_AGENT_NAME)).rejects.toMatchObject({
+      code: 'invalid_agent_name', status: 400,
+    });
+    const webhook = await plantReserved(workspaceId, workspaceKey, WEBHOOK_AGENT_NAME, 'system', {});
+    expect((await authed(webhook.token)).status).toBe(401);
+    await expect(rotateAgentToken(stack.runtime.deps.db, workspaceId, WEBHOOK_AGENT_NAME)).rejects.toMatchObject({
+      code: 'invalid_agent_name', status: 400,
+    });
+
+    const notice = await post(workspaceId, {
+      request_id: 'apq_presealed1', recipient_agent_id: recipient.agentId, decision: 'expired', decided_at: null,
+    }, 'owner-approval-decision:apq_presealed1');
+    expect(notice.status).toBe(201);
+    const db = stack.runtime.deps.db;
+    const [row] = await db.select().from(agents).where(eq(agents.id, planted.agentId));
+    expect(row?.type).toBe('system');
+    expect(row?.tokenHash).not.toBe(planted.tokenHash);
+    expect(row?.previousTokenHash).toBeNull();
+    expect(row?.previousTokenExpiresAt).toBeNull();
+    const [epoch] = await db.select().from(senderIncarnations).where(eq(senderIncarnations.agentId, planted.agentId));
+    expect(epoch?.retiredAt).toBeInstanceOf(Date);
+    expect((await authed(planted.token)).status).toBe(401);
+    expect((await authed(planted.graceToken)).status).toBe(401);
+    const spoof = await stack.app.request('/v1/dm', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${planted.token}`, 'content-type': 'application/json', 'idempotency-key': 'spoof-notice' },
+      body: JSON.stringify({ to: recipient.name, text: 'spoofed approval notice' }),
+    });
+    expect(spoof.status).toBe(401);
+    await sendDm(db, workspaceId, planted.agentId, { to: recipient.name, text: 'direct send is not a notice', reply_required: false });
+    const [direct] = await db.select().from(messages).where(eq(messages.body, 'direct send is not a notice'));
+    expect(isApprovalDecisionNotice(direct?.metadata)).toBe(false);
+  });
+
+  it('reclaims a pre-existing agent row that holds the reserved notice name', async () => {
+    const { workspaceId, workspaceKey } = await createWorkspace(stack.app, 'approval-reclaim');
+    const recipient = await registerAgent(stack.app, workspaceKey, 'reclaim-recipient');
+    const planted = await plantReserved(workspaceId, workspaceKey, APPROVAL_NOTICE_AGENT_NAME, 'agent', {});
+    const notice = await post(workspaceId, {
+      request_id: 'apq_reclaim001', recipient_agent_id: recipient.agentId, decision: 'denied',
+    }, 'owner-approval-decision:apq_reclaim001');
+    expect(notice.status).toBe(201);
+    const [row] = await stack.runtime.deps.db.select().from(agents).where(eq(agents.id, planted.agentId));
+    expect(row?.type).toBe('system');
+    expect(row?.tokenHash).not.toBe(planted.tokenHash);
+    expect(row?.previousTokenHash).toBeNull();
+    const [epoch] = await stack.runtime.deps.db.select().from(senderIncarnations).where(eq(senderIncarnations.agentId, planted.agentId));
+    expect(epoch?.retiredAt).toBeInstanceOf(Date);
+    expect((await authed(planted.token)).status).toBe(401);
+    expect((await authed(planted.graceToken)).status).toBe(401);
   });
 });
