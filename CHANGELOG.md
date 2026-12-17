@@ -16,7 +16,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Added
+
+- DM threads have a per-agent read cursor: `POST /v1/dm/{conversation_id}/threads/{thread_id}/read` marks a thread read, and DM history returns each thread's unread count. Requires the new `dm_thread_reads` migration.
 
 ## [14.0.0] - 2026-12-16
 

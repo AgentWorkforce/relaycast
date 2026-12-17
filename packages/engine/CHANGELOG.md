@@ -7,7 +7,14 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Added
+
+- `POST /v1/dm/{conversation_id}/threads/{thread_id}/read` moves the calling agent's cursor in one DM thread. It creates no receipt, acknowledges no delivery and leaves the conversation's unread count alone.
+- DM history and DM thread parents return `unread_reply_count` and `last_read_reply_id` for the calling agent.
+- `GET /v1/dm/conversations` returns `thread_id` and `reply_to_message_id` on `last_message`.
+- New table `dm_thread_reads` (SQLite `0094_dm_thread_reads.sql`, PostgreSQL `0021_dm_thread_reads.sql`). Apply it before serving this version; existing tables are unchanged.
 
 ## [14.0.0] - 2026-12-16
 

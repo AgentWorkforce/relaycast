@@ -1064,6 +1064,32 @@ export const readReceipts = sqliteTable(
 );
 
 // ============================================
+// DM Thread Reads
+// ============================================
+// How far an agent has read one DM thread. Separate from the conversation
+// cursor (dm_participants.last_read_id) and from read receipts and deliveries:
+// moving it changes none of them.
+export const dmThreadReads = sqliteTable(
+  'dm_thread_reads',
+  {
+    // The canonical thread root message.
+    threadId: text('thread_id')
+      .notNull()
+      .references(() => messages.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id')
+      .notNull()
+      .references(() => agents.id, { onDelete: 'cascade' }),
+    // Newest reply read. No reference: it still orders after that reply is pruned.
+    lastReadId: text('last_read_id').notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  },
+  (table) => [
+    primaryKey({ columns: [table.threadId, table.agentId] }),
+    index('idx_dm_thread_reads_agent').on(table.agentId),
+  ],
+);
+
+// ============================================
 // Usage Records
 // ============================================
 export const usageRecords = sqliteTable(

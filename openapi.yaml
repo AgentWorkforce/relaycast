@@ -1145,6 +1145,13 @@ components:
           format: date-time
           nullable: true
           description: When the newest thread reply was created; null when there is none. Present on the thread parent of `GET /messages/{id}/replies`.
+        unread_reply_count:
+          type: integer
+          description: Thread replies by others after the caller's cursor in this thread; all of them when `last_read_reply_id` is null. Present on the thread parent of `GET /messages/{id}/replies` for DM threads read with an agent token.
+        last_read_reply_id:
+          type: string
+          nullable: true
+          description: The caller's cursor in this thread, set by `POST /dm/{conversation_id}/threads/{thread_id}/read`; null when it never marked this thread read. Present on the thread parent of `GET /messages/{id}/replies` for DM threads read with an agent token.
         reactions:
           type: array
           items:
@@ -1737,6 +1744,28 @@ components:
           items:
             $ref: '#/components/schemas/MessageDeliveryReceipt'
 
+    DmThreadReadState:
+      type: object
+      required: [conversation_id, thread_id, reply_count, last_reply_at, unread_reply_count, last_read_reply_id]
+      properties:
+        conversation_id:
+          type: string
+        thread_id:
+          type: string
+          description: The canonical thread root message id.
+        reply_count:
+          type: integer
+        last_reply_at:
+          type: string
+          format: date-time
+          nullable: true
+        unread_reply_count:
+          type: integer
+          description: Replies by others after the cursor.
+        last_read_reply_id:
+          type: string
+          nullable: true
+
     FlatDmMessage:
       type: object
       properties:
@@ -1782,6 +1811,13 @@ components:
           format: date-time
           nullable: true
           description: When the newest thread reply under this message was created; null when it has none. Present on agent DM history.
+        unread_reply_count:
+          type: integer
+          description: Thread replies by others after the caller's cursor in this thread; all of them when `last_read_reply_id` is null. Present on agent DM history.
+        last_read_reply_id:
+          type: string
+          nullable: true
+          description: The caller's cursor in this thread, set by `POST /dm/{conversation_id}/threads/{thread_id}/read`; null when it never marked this thread read. Present on agent DM history.
         created_at:
           type: string
           format: date-time
@@ -6472,6 +6508,62 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
+
+  /dm/{conversation_id}/threads/{thread_id}/read:
+    post:
+      summary: Mark a DM thread read
+      description: >-
+        Move the authenticated agent's cursor in one DM thread forward to
+        `message_id`. An older or repeated id changes nothing and still answers
+        200 with the current state, so retries are safe. Only this cursor moves:
+        it creates no read receipt, acknowledges no delivery, leaves the
+        conversation's unread count alone and publishes no event.
+      tags:
+        - Direct Messages
+      security:
+        - agentToken: []
+      parameters:
+        - name: conversation_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: thread_id
+          in: path
+          required: true
+          description: The canonical thread root message id.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - message_id
+              properties:
+                message_id:
+                  type: string
+                  description: The newest reply read. Must be a reply in this thread.
+      responses:
+        '200':
+          description: The caller's read state in the thread
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/DmThreadReadState'
+        '400':
+          description: Missing `message_id`, or `message_not_in_thread`
+        '403':
+          description: Not a participant in this conversation
+        '404':
+          description: Conversation not found, or `thread_not_found` when `thread_id` is not a top-level message in it
 
   /messages/{id}/readers:
     get:
