@@ -27,6 +27,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A device token cannot register an A2A agent (`POST /v1/a2a/register`, 403 `device_token_forbidden`).
 - `agent_device` is also served on reconnect replay of channel posts and group DMs and in workspace DM history. `ar_ad_` tokens are redacted in logs and observer text.
 
+### Fixed
+
+- Hardened device-bound node socket lifecycle: retry transient failures when closing revoked device sockets, isolate individual dead-device socket teardown failures on actor wake so sibling teardowns still run, and check untracked direct-node checkpoint heartbeats against cached node device liveness (evicting cache on revocation).
+
 ## [14.1.0] - 2026-12-17
 
 ### Added

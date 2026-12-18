@@ -336,6 +336,44 @@ export function forgetDeviceLiveness(tokenHashes: readonly string[]): void {
   for (const hash of tokenHashes) deviceLiveness.delete(hash);
 }
 
+const nodeBindingLiveness = new Map<string, number>();
+
+/**
+ * nodeBindingDead for checkpoint heartbeats of sockets whose host does not
+ * track bindings, without a read on every beat: a "not dead" answer is reused
+ * for DEVICE_LIVENESS_RECHECK_MS per node. A dead answer is never cached.
+ */
+export async function nodeBindingDeadCached(db: Db, workspaceId: string, nodeId: string, now = Date.now()): Promise<boolean> {
+  const key = `${workspaceId}:${nodeId}`;
+  const checkedAt = nodeBindingLiveness.get(key);
+  if (checkedAt !== undefined && now - checkedAt < DEVICE_LIVENESS_RECHECK_MS) return false;
+  const dead = await nodeBindingDead(db, workspaceId, nodeId, new Date(now));
+  if (dead) {
+    nodeBindingLiveness.delete(key);
+    return true;
+  }
+  if (nodeBindingLiveness.size >= DEVICE_LIVENESS_CACHE_MAX) nodeBindingLiveness.delete(nodeBindingLiveness.keys().next().value!);
+  nodeBindingLiveness.set(key, now);
+  return false;
+}
+
+/** Attempts to close a revoked device's sockets before giving up to the heartbeat check. */
+const DISCONNECT_ATTEMPTS = 3;
+
+async function retryDisconnect(close: () => Promise<void>): Promise<void> {
+  // A failed close leaves a dead device's socket open until its heartbeat
+  // check runs (cached up to DEVICE_LIVENESS_RECHECK_MS): retry it.
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await close();
+      return;
+    } catch (err) {
+      if (attempt >= DISCONNECT_ATTEMPTS - 1) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
+    }
+  }
+}
+
 /**
  * Close a direct node's sockets opened with a device token that is no longer
  * live, so that device loses node transport at once, not at its next heartbeat.
@@ -355,9 +393,10 @@ export async function disconnectDeadNodeDeviceSockets(
 ): Promise<void> {
   try {
     forgetDeviceLiveness(killed);
+    nodeBindingLiveness.delete(`${workspaceId}:${nodeId}`);
     if (!registry.disconnectNodeDeviceSockets) {
       if (killed.length > 0 || await nodeBindingDead(db, workspaceId, nodeId)) {
-        await registry.disconnectNode(workspaceId, nodeId);
+        await retryDisconnect(() => registry.disconnectNode(workspaceId, nodeId));
       }
       return;
     }
@@ -371,7 +410,9 @@ export async function disconnectDeadNodeDeviceSockets(
         console.warn('[agent.device] bound node liveness sweep failed', { workspaceId, error: String(err) });
       }
     }
-    if (dead.size > 0) await registry.disconnectNodeDeviceSockets(workspaceId, nodeId, [...dead]);
+    if (dead.size > 0) {
+      await retryDisconnect(() => registry.disconnectNodeDeviceSockets!(workspaceId, nodeId, [...dead]));
+    }
   } catch (err) {
     console.warn('[agent.device] bound node disconnect failed', { workspaceId, error: String(err) });
   }

@@ -490,24 +490,29 @@ export class ActorRealtime implements RealtimeBus, ConnectionRegistry, NodeConne
     // the actor slept, as a close would (offline only if nothing else holds the node).
     for (const row of this.deadDeviceRows.splice(0)) {
       if (!row.nodeId) continue;
-      const stale = this.inner.attachNodeSocket(row.workspaceId, row.nodeId, this.engineSocket(row.socketId), {
-        connectionId: row.socketId,
-        earlyDrain: false,
-        deviceTokenHash: row.deviceTokenHash,
-      });
-      // Restore the expired socket's provider binding only when no surviving
-      // socket owns that provider, so `handleClose()` cleans up persisted
-      // provider/agent state without disrupting a healthy sibling.
-      if (row.providerName && this.inner.providerConnectionId(row.workspaceId, row.nodeId, row.providerName) === undefined) {
-        this.inner.restoreNodeConnectionState(row.socketId, {
-          providerName: row.providerName,
-          instanceId: row.instanceId ?? undefined,
-          deliveryReadyAgentIds: row.deliveryMode === null ? undefined : row.deliveryMode === 'immediate' ? null : row.deliveryReady ?? [],
-          callerAwareActions: row.callerAwareActions,
-          lastSeen: row.lastSeen,
+      // One failed teardown must not drop the rest of the batch.
+      try {
+        const stale = this.inner.attachNodeSocket(row.workspaceId, row.nodeId, this.engineSocket(row.socketId), {
+          connectionId: row.socketId,
+          earlyDrain: false,
+          deviceTokenHash: row.deviceTokenHash,
         });
+        // Restore the expired socket's provider binding only when no surviving
+        // socket owns that provider, so `handleClose()` cleans up persisted
+        // provider/agent state without disrupting a healthy sibling.
+        if (row.providerName && this.inner.providerConnectionId(row.workspaceId, row.nodeId, row.providerName) === undefined) {
+          this.inner.restoreNodeConnectionState(row.socketId, {
+            providerName: row.providerName,
+            instanceId: row.instanceId ?? undefined,
+            deliveryReadyAgentIds: row.deliveryMode === null ? undefined : row.deliveryMode === 'immediate' ? null : row.deliveryReady ?? [],
+            callerAwareActions: row.callerAwareActions,
+            lastSeen: row.lastSeen,
+          });
+        }
+        await stale.handleClose();
+      } catch (err) {
+        console.warn('[actor.realtime] dead-device socket teardown failed', { socketId: row.socketId, error: String(err) });
       }
-      await stale.handleClose();
     }
 
     for (const id of [...this.attached.keys()]) {
