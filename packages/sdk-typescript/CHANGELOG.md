@@ -9,6 +9,26 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [14.1.0] - 2026-12-17
+
+### Added
+
+- `dms.markThreadRead()` moves the agent's cursor in one DM thread. `dms.messages()` and `thread()` type `unreadReplyCount` and `lastReadReplyId`.
+
+## [14.0.0] - 2026-12-16
+
+### Breaking Changes
+
+- Both acknowledgement modes leave unmatched deliveries pending for replay. A filtered subscription or a persistence hook alone no longer marks a message consumed. Register handlers before connecting.
+
+### Added
+
+- `thread()` results type `conversationId` and `lastReplyAt`; `dms.messages()` types `threadId`, `replyCount` and `lastReplyAt`; `deliveries()` messages type `replyToMessageId` and `conversationId`.
+
+### Fixed
+
+- Node-socket `thread.reply` events keep `message.replyToMessageId`, the immediate parent of a nested reply.
+
 ## [13.0.0] - 2026-12-07
 
 ### Breaking Changes

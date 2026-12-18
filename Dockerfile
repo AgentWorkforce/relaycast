@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-ARG RELAYCAST_ENGINE_VERSION=13.0.0
+ARG RELAYCAST_ENGINE_VERSION=14.1.0
 
 # Build the engine from this checkout so a source change is exercised by the
 # self-host image before the matching npm package is published.
@@ -64,6 +64,9 @@ COPY --chmod=0555 docker/entrypoint.mjs docker/entrypoint-core.mjs docker/start.
 
 RUN install -d -o node -g node /data /data/relaycast-files
 
+COPY LICENSE NOTICE /opt/relaycast/
+COPY packages/engine/LICENSE /opt/relaycast/node_modules/@relaycast/engine/LICENSE
+COPY docker/LICENSE /opt/relaycast/docker/LICENSE
 WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 8787

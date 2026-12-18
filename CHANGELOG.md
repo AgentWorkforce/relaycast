@@ -23,6 +23,26 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - `@relaycast/engine` requires Node.js `^22.20.0 || >=24.5.0`. Those releases link OpenSSL 3.5, and its default TLS group list includes `X25519MLKEM768`. Node.js 22.14 through 22.19, Node.js 23, and Node.js 24.0 through 24.4 are no longer supported.
 - The self-host image and actors gateway run on Node.js 24.23.0, whose default TLS groups include `X25519MLKEM768`.
 
+## [14.1.0] - 2026-12-17
+
+### Added
+
+- Workspace services can notify an approval requester through a private, idempotent DM addressed to the requester's immutable agent ID. The notification carries no approval credential.
+- Owner approval decision notices also accept `expired`, optional `decided_at`, `approval_id`, and `approval_expires_at`, and one idempotency key per recipient and decision (`owner-approval-decision:<request_id>:<recipient_agent_id>:<decision>`). An approved notice names the approval id and its expiry. `owner-approval-decision:<request_id>` still addresses one recipient. The notice still carries no secret.
+- DM threads have a per-agent read cursor: `POST /v1/dm/{conversation_id}/threads/{thread_id}/read` marks a thread read, and DM history returns each thread's unread count. Requires the new `dm_thread_reads` migration.
+
+## [14.0.0] - 2026-12-16
+
+### Breaking Changes
+
+- Upgrade engines serving Swift and Rust agent sockets to 12.10.0 or later first. Both SDKs now require individual delivery acknowledgements. Rust ships separately on crates.io.
+- TypeScript, Swift and Rust leave messages pending when no listener matches. Subscribe before connecting to receive queued work. Unhandled messages can replay and count toward mailbox limits.
+
+### Added
+
+- `owner_approval` accepts the `push` action class: `owner/repo:<branch>@<40-hex sha>` pushes a commit, and `owner/repo:pr-open:<head>[-><base>]` opens a pull request. It takes only `not_before`.
+- Workspace administrators can restore the verified historical owner of an existing Codex Desktop registration with an atomic, audited update that preserves its agent token and message history. Later metadata edits preserve the recovered session binding.
+
 ## [13.0.0] - 2026-12-07
 
 ### Breaking Changes
@@ -1168,7 +1188,9 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 Earlier releases are available on the [GitHub releases page](https://github.com/AgentWorkforce/relaycast/releases).
 
-[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v13.0.0...HEAD
+[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v14.1.0...HEAD
+[14.1.0]: https://github.com/AgentWorkforce/relaycast/compare/v14.0.0...v14.1.0
+[14.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v13.0.0...v14.0.0
 [13.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v12.16.0...v13.0.0
 [12.16.0]: https://github.com/AgentWorkforce/relaycast/compare/v12.15.0...v12.16.0
 [12.15.0]: https://github.com/AgentWorkforce/relaycast/compare/v12.14.0...v12.15.0

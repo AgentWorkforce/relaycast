@@ -1,6 +1,6 @@
 {
   "name": "relaycast",
-  "version": "13.0.0",
+  "version": "14.1.0",
   "license": "Apache-2.0",
   "type": "module",
   "main": "dist/index.js",
@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.0",
-    "@relaycast/mcp": "13.0.0"
+    "@relaycast/mcp": "14.1.0"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

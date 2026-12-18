@@ -53,6 +53,8 @@ const NON_SDK_OPENAPI_PATHS = new Set([
   '/v1/agent/sender-incarnation/outcome',
   '/v1/agent/sender-incarnations/{param}',
   '/v1/messages/{param}/sender-incarnation',
+  // Desktop uses the workspace key to restore a verified historical owner.
+  '/v1/agents/{param}/desktop-owner-recovery',
   // Node provider control: node-addressed invoke and provider removal. The
   // node-provider client that consumes these lands with the SDK step of the
   // node-providers work; the engine surface ships first.
@@ -83,6 +85,7 @@ const NON_SDK_OPENAPI_PATHS = new Set([
   '/v1/internal/workspaces',
   '/v1/internal/workspaces/{param}',
   '/v1/internal/workspaces/{param}/api-key',
+  '/v1/internal/workspaces/{param}/owner-approval-decisions',
   '/v1/internal/workspaces/{param}/expiry',
   '/v1/internal/workspaces/{param}/import',
 ]);

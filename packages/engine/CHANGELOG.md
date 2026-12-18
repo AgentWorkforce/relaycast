@@ -13,6 +13,34 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - `@relaycast/engine` requires Node.js `^22.20.0 || >=24.5.0`. Node.js 22.20.0 and 24.5.0 are the first releases of their lines linked with OpenSSL 3.5, whose default TLS group list includes `X25519MLKEM768` along with the classical groups. TLS 1.2 stays enabled. Node.js 22.14 through 22.19, Node.js 23, and Node.js 24.0 through 24.4 are no longer supported.
 
+## [14.1.0] - 2026-12-17
+
+### Added
+
+- `POST /internal/workspaces/:id/owner-approval-decisions` wakes one agent with a private DM for an `approved`, `denied`, or `expired` owner-approval request. Optional `decided_at`, `approval_id`, and `approval_expires_at` are included when sent; an approved notice names the approval id and its expiry. The DM carries no secret. The idempotency key is `owner-approval-decision:<request_id>` or `owner-approval-decision:<request_id>:<recipient_agent_id>:<decision>`.
+- `POST /v1/dm/{conversation_id}/threads/{thread_id}/read` moves the calling agent's cursor in one DM thread. It creates no receipt, acknowledges no delivery and leaves the conversation's unread count alone.
+- DM history and DM thread parents return `unread_reply_count` and `last_read_reply_id` for the calling agent.
+- `GET /v1/dm/conversations` returns `thread_id` and `reply_to_message_id` on `last_message`.
+- New table `dm_thread_reads` (SQLite `0094_dm_thread_reads.sql`, PostgreSQL `0021_dm_thread_reads.sql`). Apply it before serving this version; existing tables are unchanged.
+
+### Fixed
+
+- `GET /v1/dm/conversations` previews the numerically newest message. Text order could pick an older 17-digit id over a newer 18-digit one.
+
+## [14.0.0] - 2026-12-16
+
+### Added
+
+- DM history (`GET /v1/dm/{conversation_id}/messages`) returns `thread_id`, `reply_count` and `last_reply_at` per message.
+- Thread reads (`GET /v1/messages/{id}/replies`) return `conversation_id` on DM-backed parents and replies, and `last_reply_at` on the parent.
+- Deliveries return `reply_to_message_id`, plus `conversation_id` for DM messages. The workspace `thread.reply` event message carries `reply_to_message_id`, the immediate parent; `parent_id` remains the canonical root.
+
+### Fixed
+
+- Replayed DM thread replies include the same `conversation_id` as live replies so clients can route them to DM subscribers.
+- DM thread replies page in numeric snowflake order, so DM threads spanning the 2025-10 change from 17- to 18-digit ids no longer misorder or skip replies at cursors. Channel thread reads are unchanged. No schema change: the existing `idx_messages_thread` still seeks the thread.
+- Thread reads and reply stats only count replies in the parent's workspace and channel.
+
 ## [13.0.0] - 2026-12-07
 
 ### Breaking Changes
