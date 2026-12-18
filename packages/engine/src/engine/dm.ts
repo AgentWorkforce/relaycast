@@ -49,11 +49,12 @@ import {
   addressNodeSelection,
   addressNotFound,
   addressSplits,
-  formatAgentAddress,
+  PERSON_AGENT_TYPE,
   selectAddressedRecipient,
-  SENDER_ADDRESS_METADATA_KEY,
-  senderAddressField,
+  senderFields,
+  senderStampMetadata,
 } from './address.js';
+import type { AgentDeviceStamp } from '../ports/auth.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
 import { APPROVAL_NOTICE_AGENT_NAME, APPROVAL_NOTICE_ORIGIN, canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
@@ -65,6 +66,11 @@ type Db = ReturnType<typeof getDb>;
 const DIRECT_DM_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 interface SendDmOptions {
+  /**
+   * The device the sender authenticated as (a person's per-device token).
+   * Server-owned: routes pass `c.get('agentDevice')`, never caller input.
+   */
+  senderDevice?: AgentDeviceStamp | null;
   /** Qualified local admission cannot dispatch external effects before its outer commit. */
   senderQualified?: boolean;
   skipA2aIntercept?: boolean;
@@ -315,16 +321,16 @@ async function resolveConversation(
  * Persisted DM metadata. Server-owned keys go after caller metadata so a
  * federated peer cannot override how the local runtime is injected, and
  * `sanitizeUserMessageMetadata` already drops any caller-supplied
- * `__relaycast_` key such as the sender address.
+ * `__relaycast_` key such as the sender address or device.
  */
 function dmMessageMetadata(
   data: { mode?: 'wait' | 'steer'; data?: Record<string, unknown> | null },
-  senderAddress: string | null | undefined,
+  senderStamp: Record<string, unknown> | null | undefined,
 ): Record<string, unknown> {
   return {
     ...sanitizeUserMessageMetadata(data.data),
     injection_mode: data.mode ?? 'wait',
-    ...(senderAddress ? { [SENDER_ADDRESS_METADATA_KEY]: senderAddress } : {}),
+    ...(senderStamp ?? {}),
   };
 }
 
@@ -352,7 +358,7 @@ function buildDmMessageWrites(
   metadata: Record<string, unknown>,
   createdAt = new Date(),
   inboundRegistration?: { id: string; tokenHash?: string },
-  addressedRecipient?: { agentId: string; nodeId: string; machine: string },
+  addressedRecipient?: { agentId: string; nodeId: string; machine: string; anyMachine?: boolean },
 ): AtomicWrite[] {
   const hasAttachments = attachments.length > 0;
   const sessionRef = requireSessionRefFromMetadata(metadata);
@@ -382,7 +388,7 @@ function buildDmMessageWrites(
             SELECT 1 FROM agents a JOIN nodes n ON n.id = a.location_node_id
             WHERE a.id = ${addressedRecipient.agentId} AND a.workspace_id = ${workspaceId}
               AND a.status <> 'released' AND a.location_node_id = ${addressedRecipient.nodeId}
-              AND (
+              AND (${addressedRecipient.anyMachine ? 1 : 0} = 1 OR
                 (n.role = 'direct' AND (${addressedRecipient.machine} = 'direct' OR n.machine_id = ${addressedRecipient.machine}))
                 OR (n.role <> 'direct' AND ${addressedRecipient.machine} <> 'direct'
                   AND (n.name = ${addressedRecipient.machine} OR n.machine_id = ${addressedRecipient.machine}))
@@ -433,7 +439,7 @@ function buildDmResult(
       id: message.id,
       agent_id: message.agentId,
       agent_name: fromAgent.name,
-      ...senderAddressField(message.metadata),
+      ...senderFields(message.metadata),
       text: message.body,
       injection_mode: injectionMode,
       attachments,
@@ -716,11 +722,14 @@ export async function sendDm(
     ? await options.resolveWorkspaceDeliveryPolicy() : options.workspaceDeliveryPolicy;
 
   const recipient = await resolveDirectRecipient(db, workspaceId, fromAgentId, data.to, options.address, options.recipientAgentId);
+  // A person's machine part is display only (machineMatches): the admission
+  // guard still checks the agent, its node and its status, but not the machine.
   const addressedRecipient = options.address !== undefined && recipient?.agent.locationNodeId
     ? {
       agentId: recipient.agent.id,
       nodeId: recipient.agent.locationNodeId,
       machine: addressSplits(options.address).find((split) => split.agent === recipient.agent.name)!.machine,
+      anyMachine: recipient.agent.type === PERSON_AGENT_TYPE,
     }
     : undefined;
   const toAgent = recipient?.agent;
@@ -737,7 +746,7 @@ export async function sendDm(
   if (!fromAgent?.name) {
     throw codedError('Sender agent not found', 'internal_error', 500);
   }
-  const senderAddress = formatAgentAddress(fromAgent.name, fromAgent.node);
+  const senderStamp = senderStampMetadata(fromAgent, options.senderDevice);
   const approvalNotice = options.systemNotice === true
     && fromAgent.name === APPROVAL_NOTICE_AGENT_NAME
     && fromAgent.type === 'system';
@@ -827,7 +836,7 @@ export async function sendDm(
   }
 
   const deliveryId = toAgent.id !== fromAgentId ? `del_${generateId()}` : null;
-  const metadata = dmMessageMetadata(data, senderAddress);
+  const metadata = dmMessageMetadata(data, senderStamp);
   if (approvalNotice) metadata.__relaycast_origin = APPROVAL_NOTICE_ORIGIN;
 
   const publicResult = buildDmResult({
@@ -1273,7 +1282,7 @@ export async function getDmMessages(
     id: r.id,
     agent_id: r.agentId,
     agent_name: r.agentName,
-    ...senderAddressField(r.metadata),
+    ...senderFields(r.metadata),
     text: r.body,
     injection_mode: r.metadata?.injection_mode as 'wait' | 'steer' | undefined,
     metadata: publicMessageMetadata(r.metadata),

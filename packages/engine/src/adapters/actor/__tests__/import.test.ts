@@ -248,8 +248,12 @@ describe('workspace actor import', () => {
       sql.exec(`CREATE TRIGGER import_version_guard BEFORE UPDATE ON workspaces BEGIN SELECT RAISE(ABORT, 'old definition'); END`);
       const tables = migrationPlan().map((table) => ({ name: table.name, columns: [...table.columns] }));
       expect((await importer.run({ op: 'begin', run_id: RUN, tables }, tag)).status).toBe(201);
-      // A new activation installs 0093 while the older import still owns state.
-      expect(applyActorMigrations(sql, { trackingTableExists: true }).applied).toEqual(['0093_op_sender_incarnation.sql', '0094_dm_thread_reads.sql']);
+      // A new activation installs 0093+ while the older import still owns state.
+      expect(applyActorMigrations(sql, { trackingTableExists: true }).applied).toEqual([
+        '0093_op_sender_incarnation.sql',
+        '0094_dm_thread_reads.sql',
+        '0095_agent_device_tokens.sql',
+      ]);
       sql.exec(`CREATE TRIGGER import_version_guard BEFORE UPDATE ON workspaces BEGIN SELECT RAISE(ABORT, 'new definition'); END`);
       const empty = new FakeWorkspaceActor(WORKSPACE_ID);
       await step(empty, { op: 'status' });

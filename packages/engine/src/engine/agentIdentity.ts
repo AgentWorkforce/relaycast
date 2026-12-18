@@ -3,6 +3,7 @@ import type { getDb } from '../db/index.js';
 import { agentIdentityAudit, agentRecoveryCredentials, agents, nodes, senderIncarnations } from '../db/tables.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
+import { deleteAgentDeviceTokens } from './agentDevice.js';
 import { runAtomicWrites } from '../ports/database.js';
 import { generateId } from './snowflake.js';
 import { AGENT_TOKEN_GRACE_MS } from './tokenRotate.js';
@@ -215,7 +216,7 @@ export async function rotateAgentIdentity(
   target: AgentIdentityTarget,
   audit: AgentIdentityAuditContext,
   action: 'recover' | 'takeover' = 'recover',
-  options: { requireAtomic?: boolean; alreadyAtomic?: boolean } = {},
+  options: { requireAtomic?: boolean; alreadyAtomic?: boolean; onRevokedDeviceTokens?: (hashes: string[]) => void } = {},
 ): Promise<{ agent_id: string; name: string; token: string; audit_id: string }> {
   const token = await issueCredential(db, 'agent', target.workspaceId);
   const tokenHash = await sha256Hex(token);
@@ -245,6 +246,10 @@ export async function rotateAgentIdentity(
       nodeId: audit.nodeId ?? null,
       originActor: audit.originActor,
     }),
+    // Recovery and takeover hand the identity to a new holder: no device of
+    // the previous one keeps speaking as it (engine/agentDevice.ts). Only when
+    // the token change above applied.
+    deleteAgentDeviceTokens(writeDb, target.workspaceId, target.agentId, tokenHash),
     writeDb.update(senderIncarnations).set({ retiredAt: sqlx.greatest(writeDb, sqlx.now(writeDb), senderIncarnations.issuedAt), fence: sql`${senderIncarnations.fence} + 1` }).where(and(
       eq(senderIncarnations.workspaceId, target.workspaceId), eq(senderIncarnations.agentId, target.agentId), isNull(senderIncarnations.retiredAt),
       exists(writeDb.select({ id: agents.id }).from(agents).where(and(targetPredicate(target), eq(agents.tokenHash, tokenHash)))),
@@ -268,6 +273,8 @@ export async function rotateAgentIdentity(
     );
   }
 
+  const deletedDevices = (results[2] as Array<{ tokenHash: string }> | undefined)?.map((row) => row.tokenHash) ?? [];
+  options.onRevokedDeviceTokens?.(deletedDevices);
   return { agent_id: target.agentId, name: target.agentName, token, audit_id: auditId };
 }
 
@@ -275,17 +282,19 @@ export async function takeOverAgentIdentity(
   db: Db,
   target: AgentIdentityTarget,
   audit: Omit<AgentIdentityAuditContext, 'authority'>,
+  options: { onRevokedDeviceTokens?: (hashes: string[]) => void } = {},
 ): Promise<{ agent_id: string; name: string; token: string; audit_id: string }> {
   return rotateAgentIdentity(db, target, {
     ...audit,
     authority: 'workspace_admin',
-  }, 'takeover');
+  }, 'takeover', options);
 }
 
 export async function revokeAgentIdentityTokens(
   db: Db,
   target: AgentIdentityTarget,
   audit: Omit<AgentIdentityAuditContext, 'authority'>,
+  options: { onRevokedDeviceTokens?: (hashes: string[]) => void } = {},
 ): Promise<{ agent_id: string; name: string; audit_id: string }> {
   const replacementHash = await sha256Hex(`revoked:${target.agentId}:${randomHex(16)}`);
   const auditId = `aid_${generateId()}`;
@@ -312,6 +321,7 @@ export async function revokeAgentIdentityTokens(
       nodeId: audit.nodeId ?? null,
       originActor: audit.originActor,
     }),
+    deleteAgentDeviceTokens(writeDb, target.workspaceId, target.agentId, replacementHash),
     writeDb.update(senderIncarnations).set({ retiredAt: sqlx.greatest(writeDb, sqlx.now(writeDb), senderIncarnations.issuedAt), fence: sql`${senderIncarnations.fence} + 1` }).where(and(
       eq(senderIncarnations.workspaceId, target.workspaceId), eq(senderIncarnations.agentId, target.agentId), isNull(senderIncarnations.retiredAt),
       exists(writeDb.select({ id: agents.id }).from(agents).where(and(targetPredicate(target), eq(agents.tokenHash, replacementHash)))),
@@ -325,5 +335,7 @@ export async function revokeAgentIdentityTokens(
       409,
     );
   }
+  const deletedDevices = (results[2] as Array<{ tokenHash: string }> | undefined)?.map((row) => row.tokenHash) ?? [];
+  options.onRevokedDeviceTokens?.(deletedDevices);
   return { agent_id: target.agentId, name: target.agentName, audit_id: auditId };
 }

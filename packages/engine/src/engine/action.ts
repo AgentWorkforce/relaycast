@@ -1,7 +1,8 @@
 import { invalidateDirectPresence, nodeLive, nodeReady, providerLive } from './nodeLiveness.js';
 import { and, asc, eq, gt, inArray, isNotNull, isNull, like, lt, lte, or, sql, type AnyColumn } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
-import { actions, actionInvocations, agents, agentNodeBindings, channelMembers, dmParticipants, nodes } from '../db/tables.js';
+import { actions, actionInvocations, agentDeviceTokens, agents, agentNodeBindings, channelMembers, dmParticipants, nodes } from '../db/tables.js';
+import { disconnectDeadNodeDeviceSockets, forgetDeviceLiveness } from './agentDevice.js';
 import { waitForPendingInvocationRetry } from './invocationRetry.js';
 import { generateId } from './snowflake.js';
 import {
@@ -1698,6 +1699,7 @@ async function dispatchRelease(args: {
       ${exitNodeId}
     )`;
 
+    let deviceDeleteIndex = -1;
     const results = await runAtomicWrites(args.db, (writeDb) => {
       const writes: AtomicWrite[] = [];
 
@@ -1809,6 +1811,18 @@ async function dispatchRelease(args: {
           invocationCompleted,
           generationStillCurrent,
         )));
+      // A tombstone keeps the agent row so the FK cascade never fires: drop
+      // any per-device tokens in the same atomic unit.
+      deviceDeleteIndex = writes.length;
+      writes.push(writeDb
+        .delete(agentDeviceTokens)
+        .where(and(
+          eq(agentDeviceTokens.workspaceId, args.workspaceId),
+          eq(agentDeviceTokens.agentId, agent.id),
+          invocationCompleted,
+          generationStillCurrent,
+        ))
+        .returning({ tokenHash: agentDeviceTokens.tokenHash }));
 
       // Tombstone after the invocation has won its completion CAS. The whole
       // batch/transaction rolls back together, while this ordering lets the
@@ -1857,7 +1871,22 @@ async function dispatchRelease(args: {
 
     // External completion effects belong after the durable atomic unit: an
     // aborted local reap must never publish agent.exited.
-    if (completed.length > 0) await invalidateDirectPresence(args.db, args.workspaceId, [agent.id]);
+    if (completed.length > 0) {
+      const deletedDeviceHashes = deviceDeleteIndex >= 0
+        ? (results[deviceDeleteIndex] as Array<{ tokenHash: string }>).map((row) => row.tokenHash)
+        : [];
+      if (deletedDeviceHashes.length > 0) forgetDeviceLiveness(deletedDeviceHashes);
+      if (args.registry) {
+        await disconnectDeadNodeDeviceSockets(
+          args.db,
+          args.registry,
+          args.workspaceId,
+          `node_direct_${agent.id}`,
+          deletedDeviceHashes,
+        );
+      }
+      await invalidateDirectPresence(args.db, args.workspaceId, [agent.id]);
+    }
     if (completed.length > 0 && args.completionDeps && completedExitNodeId) {
       await emitAgentExitedEffects(args.completionDeps, args.workspaceId, {
         agentId: agent.id,
@@ -3153,6 +3182,7 @@ async function completeReleaseNodeInvocation(
   invocation: Pick<InvocationRow, 'id' | 'actionName' | 'input'>,
   data: { output?: unknown },
   deps?: InvocationCompletionDeps,
+  registry?: NodeConnectionRegistry,
 ): Promise<ReturnType<typeof publicInvocation> | null> {
   const input = recordInput(invocation.input);
   const name = typeof input.name === 'string' ? input.name : null;
@@ -3244,6 +3274,7 @@ async function completeReleaseNodeInvocation(
   const releasedName = releasedAgentName(agent.name, agent.id);
   const releasedTokenHash = await sha256Hex(`released:${agent.id}:${randomHex(16)}`);
   let successIndex = -1;
+  let deviceDeleteIndex = -1;
 
   const results = await runAtomicWrites(db, (writeDb) => {
     const writes: AtomicWrite[] = [];
@@ -3349,6 +3380,18 @@ async function completeReleaseNodeInvocation(
         completedAt,
         and(invocationCompleted, generationStillCurrent),
       ));
+      // A tombstone keeps the agent row so the FK cascade never fires: drop
+      // any per-device tokens while the release generation is still current.
+      deviceDeleteIndex = writes.length;
+      writes.push(writeDb
+        .delete(agentDeviceTokens)
+        .where(and(
+          eq(agentDeviceTokens.workspaceId, workspaceId),
+          eq(agentDeviceTokens.agentId, agent.id),
+          invocationCompleted,
+          generationStillCurrent,
+        ))
+        .returning({ tokenHash: agentDeviceTokens.tokenHash }));
       writes.push(writeDb
         .update(agents)
         .set({
@@ -3418,7 +3461,31 @@ async function completeReleaseNodeInvocation(
   const settled = completed[0] ?? generationConflict[0];
   if (!settled) return null;
 
-  if (completed[0]) await invalidateDirectPresence(db, workspaceId, [agent.id]);
+  if (completed[0]) {
+    const deletedDeviceHashes = deviceDeleteIndex >= 0
+      ? (results[deviceDeleteIndex] as Array<{ tokenHash: string }>).map((row) => row.tokenHash)
+      : [];
+    if (deletedDeviceHashes.length > 0) forgetDeviceLiveness(deletedDeviceHashes);
+    if (input.delete_agent === true && registry) {
+      const directNodeId = `node_direct_${agent.id}`;
+      // Completing on the agent's own direct node may run inside its
+      // `serializeNodeOp` lock — avoid awaiting disconnect synchronously so
+      // closing a provider-attached socket cannot deadlock on the same lock.
+      const disconnect = disconnectDeadNodeDeviceSockets(db, registry, workspaceId, directNodeId, deletedDeviceHashes);
+      if (nodeId === directNodeId) {
+        void disconnect.catch((err) => {
+          console.warn('[action.release] direct device disconnect failed', {
+            workspaceId,
+            agentId: agent.id,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        });
+      } else {
+        await disconnect;
+      }
+    }
+    await invalidateDirectPresence(db, workspaceId, [agent.id]);
+  }
   if (completed[0] && deps) {
     await emitAgentExitedEffects(deps, workspaceId, {
       agentId: agent.id,
@@ -5257,6 +5324,7 @@ export async function completeNodeInvocation(
       existing,
       data,
       deps,
+      registry,
     );
   }
 

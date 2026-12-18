@@ -86,6 +86,9 @@ const DRAIN_STEPS: readonly DrainStep[] = [
   { table: 'dm_conversations', chunk: D1_SAFE_IN_QUERY_CHUNK_SIZE, children: [{ table: 'dm_participants', key: 'conversation_id' }] },
   // Cascades webhooks.
   { table: 'channels', chunk: D1_SAFE_IN_QUERY_CHUNK_SIZE, children: [{ table: 'channel_members', key: 'channel_id' }] },
+  // A person agent can hold many device tokens. Drain them in pages before the
+  // agents cascade removes them in one statement.
+  { table: 'agent_device_tokens', chunk: 500 },
   // Last of the bulk tables: messages, channels and files are NO ACTION
   // references to agents, so an agent still referenced is left to the cascade.
   {

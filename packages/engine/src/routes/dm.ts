@@ -184,7 +184,7 @@ dmRoutes.post(
         },
         operation: (tx) => {
           assertMessageAdmitted(c);
-          return dmEngine.sendDm(tx, workspace.id, agent!.id, { to, text, attachments: normalizedAttachments, data, mode, reply_to_message_id: replyToMessageId, ...(reply_required !== undefined ? { reply_required } : {}), ...(owner_approval ? { owner_approval } : {}) }, { mailbox, address, workspaceDeliveryPolicy: qualifiedPolicy, senderQualified: true, afterAdmission: (...args) => { capturedAdmission = args; } });
+          return dmEngine.sendDm(tx, workspace.id, agent!.id, { to, text, attachments: normalizedAttachments, data, mode, reply_to_message_id: replyToMessageId, ...(reply_required !== undefined ? { reply_required } : {}), ...(owner_approval ? { owner_approval } : {}) }, { mailbox, address, workspaceDeliveryPolicy: qualifiedPolicy, senderDevice: c.get('agentDevice'), senderQualified: true, afterAdmission: (...args) => { capturedAdmission = args; } });
         },
       }) : undefined;
       const idempotent = protectedResult ? { ...protectedResult, status: 201 } : await runIdempotent({
@@ -213,6 +213,7 @@ dmRoutes.post(
             ...(reply_required !== undefined ? { reply_required } : {}),
             ...(owner_approval ? { owner_approval } : {}),
           }, { mailbox, resolveWorkspaceDeliveryPolicy: () => resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace), idempotencyKey, address,
+            senderDevice: c.get('agentDevice'),
             hasWebhookSubscriptions,
             afterAdmission,
           });
