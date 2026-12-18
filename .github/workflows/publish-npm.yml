@@ -199,17 +199,18 @@ jobs:
             // placeholder bump until packing supplies exact tarball integrities.
             // Candidate preparation projects those immutable bytes before any
             // package is published; it does not query the registry.
-            const dockerfilePath = 'Dockerfile';
-            const dockerfile = fs.readFileSync(dockerfilePath, 'utf8');
-            const updatedDockerfile = dockerfile.replace(
-              /^ARG RELAYCAST_ENGINE_VERSION=\S+/m,
-              'ARG RELAYCAST_ENGINE_VERSION=' + version,
-            );
-            if (updatedDockerfile === dockerfile) {
-              throw new Error('Dockerfile ARG RELAYCAST_ENGINE_VERSION default not found to bump');
+            for (const dockerfilePath of ['Dockerfile', 'Dockerfile.render']) {
+              const dockerfile = fs.readFileSync(dockerfilePath, 'utf8');
+              const updatedDockerfile = dockerfile.replace(
+                /^ARG RELAYCAST_ENGINE_VERSION=\S+/m,
+                'ARG RELAYCAST_ENGINE_VERSION=' + version,
+              );
+              if (updatedDockerfile === dockerfile) {
+                throw new Error(dockerfilePath + ' ARG RELAYCAST_ENGINE_VERSION default not found to bump');
+              }
+              fs.writeFileSync(dockerfilePath, updatedDockerfile);
+              console.log(dockerfilePath + ' ARG RELAYCAST_ENGINE_VERSION -> ' + version);
             }
-            fs.writeFileSync(dockerfilePath, updatedDockerfile);
-            console.log('Dockerfile ARG RELAYCAST_ENGINE_VERSION -> ' + version);
 
             const dockerManifestPath = path.join('docker', 'package.json');
             const dockerManifest = JSON.parse(fs.readFileSync(dockerManifestPath, 'utf8'));
@@ -345,6 +346,7 @@ jobs:
             packages/cli/src/version.ts
             packages/*/dist/
             Dockerfile
+            Dockerfile.render
             docker/package.json
             docker/package-lock.json
             RUNBOOK.md
