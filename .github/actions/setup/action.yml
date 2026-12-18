@@ -5,6 +5,11 @@ inputs:
   build:
     description: Run turbo build after install
     default: 'false'
+  node-version:
+    description: Node.js release to install
+    # Node.js 24.23.0 LTS links OpenSSL 3.5, whose default TLS group
+    # list includes X25519MLKEM768. The engine suite asserts that list.
+    default: '24.23.0'
 
 runs:
   using: composite
@@ -12,7 +17,7 @@ runs:
     - name: Setup Node.js
       uses: actions/setup-node@v4
       with:
-        node-version: "22.14.0"
+        node-version: ${{ inputs.node-version }}
         cache: npm
 
     - name: Install dependencies

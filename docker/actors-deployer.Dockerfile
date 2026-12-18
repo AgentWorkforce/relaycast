@@ -6,11 +6,11 @@
 # Build from the repository root:
 #   docker build -f docker/actors-deployer.Dockerfile -t relaycast-actors-deployer .
 #
-# Node 22.23.2, pinned to the same multi-platform bookworm-slim index as the
+# Node 24.23.0, pinned to the same multi-platform bookworm-slim index as the
 # self-host engine image (Dockerfile at the repository root): npm owns the
 # workspace install (the root package-lock.json is npm's), Bun only runs the
 # deployer, because the durable-actors SDK compiler targets Bun.
-FROM node:22.23.2-bookworm-slim@sha256:d649c27dae7ba0137b3cef5dd75baa422c08dc3d9e3fc0c23dfb172dc3cc6436 AS build
+FROM node:24.23.0-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS build
 
 WORKDIR /workspace
 COPY package.json package-lock.json tsconfig.base.json ./
@@ -34,7 +34,7 @@ RUN npm ci --ignore-scripts --no-audit --no-fund \
 # dependencies (durable-actors brings its own typescript and esbuild), kept in
 # npm's workspace layout so `durable-actors/host` and `@relaycast/engine`
 # resolve from /opt/relaycast/node_modules exactly as in the checkout.
-FROM node:22.23.2-bookworm-slim@sha256:d649c27dae7ba0137b3cef5dd75baa422c08dc3d9e3fc0c23dfb172dc3cc6436 AS install
+FROM node:24.23.0-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS install
 
 WORKDIR /opt/relaycast
 COPY --from=build /workspace/package.json /workspace/package-lock.json ./
