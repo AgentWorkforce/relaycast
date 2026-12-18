@@ -33,7 +33,7 @@ RUN apt-get update \
 WORKDIR /opt/relaycast
 COPY docker/package.json docker/package-lock.json ./
 
-# The lockfile pins @relaycast/engine to 8.5.5 and the source-build setting
+# The lockfile pins @relaycast/engine to 13.0.0 and the source-build setting
 # exercises the C/C++ toolchain for better-sqlite3 on every target architecture.
 ENV npm_config_build_from_source=true
 RUN test "$(node -p "require('./package.json').dependencies['@relaycast/engine']")" = "$RELAYCAST_ENGINE_VERSION" \

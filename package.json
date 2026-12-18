@@ -14,7 +14,7 @@
     "test:release": "node --test scripts/check-published-engine-migrations.test.mjs scripts/npm-dist-tag.test.mjs scripts/project-release-lock.test.mjs scripts/refresh-docker-lock.test.mjs scripts/release-contract.test.mjs scripts/release-repair.test.mjs scripts/release-repair-workflow.test.mjs scripts/release-workflow-contract.test.mjs scripts/fast-path-workflow.test.mjs",
     "test:release-preparation": "node --test scripts/prepared-release.test.mjs",
     "test:container": "node --test test/container-entrypoint.test.mjs test/container-start.test.mjs",
-    "test:container-image": "node --test test/container-image-integration.test.mjs",
+    "test:container-image": "node --test --test-concurrency=1 test/container-image-integration.test.mjs test/container-render-image.test.mjs",
     "lint": "turbo lint",
     "dev": "turbo dev --parallel --filter=@relaycast/observer-dashboard",
     "e2e": "npx tsx scripts/e2e.ts",
