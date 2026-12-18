@@ -264,6 +264,20 @@ describe("release version parity", () => {
     );
   });
 
+  it("keeps the real Dockerfile.render ARG default equal to docker/package.json", () => {
+    const repoRoot = path.resolve(import.meta.dirname, "..");
+    const expected = JSON.parse(
+      readFileSync(path.join(repoRoot, "docker", "package.json"), "utf8"),
+    ).dependencies["@relaycast/engine"];
+    const dockerfile = readFileSync(
+      path.join(repoRoot, "Dockerfile.render"),
+      "utf8",
+    );
+    const match = dockerfile.match(/^ARG RELAYCAST_ENGINE_VERSION=(\S+)$/m);
+    assert.ok(match, "Dockerfile.render must declare the ARG default");
+    assert.equal(match[1], expected);
+  });
+
   it("accepts a historical v8.8.0 repair tree without Dockerfile.render", () => {
     const root = repositoryFixture("8.8.0");
     rmSync(path.join(root, "Dockerfile.render"));
