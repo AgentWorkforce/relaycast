@@ -63,6 +63,7 @@ type TableName =
   | 'fileCleanupQueue'
   | 'messageAttachments'
   | 'readReceipts'
+  | 'dmThreadReads'
   | 'usageRecords'
   | 'webhooks'
   | 'eventSubscriptions'
@@ -201,6 +202,7 @@ export let files: EngineSchema['files'] = unbound('files');
 export let fileCleanupQueue: EngineSchema['fileCleanupQueue'] = unbound('fileCleanupQueue');
 export let messageAttachments: EngineSchema['messageAttachments'] = unbound('messageAttachments');
 export let readReceipts: EngineSchema['readReceipts'] = unbound('readReceipts');
+export let dmThreadReads: EngineSchema['dmThreadReads'] = unbound('dmThreadReads');
 export let usageRecords: EngineSchema['usageRecords'] = unbound('usageRecords');
 export let webhooks: EngineSchema['webhooks'] = unbound('webhooks');
 export let eventSubscriptions: EngineSchema['eventSubscriptions'] = unbound('eventSubscriptions');
@@ -254,6 +256,7 @@ function assign(s: EngineSchema): void {
   fileCleanupQueue = s.fileCleanupQueue;
   messageAttachments = s.messageAttachments;
   readReceipts = s.readReceipts;
+  dmThreadReads = s.dmThreadReads;
   usageRecords = s.usageRecords;
   webhooks = s.webhooks;
   eventSubscriptions = s.eventSubscriptions;

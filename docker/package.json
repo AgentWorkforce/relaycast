@@ -1,11 +1,11 @@
 {
   "name": "relaycast-self-host-image",
   "private": true,
-  "version": "13.0.0",
+  "version": "14.1.0",
   "license": "BUSL-1.1",
   "dependencies": {
     "@aws-sdk/client-s3": "3.984.0",
-    "@relaycast/engine": "13.0.0"
+    "@relaycast/engine": "14.1.0"
   },
   "overrides": {
     "@relaycast/engine@12.16.0": {

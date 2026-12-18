@@ -253,6 +253,10 @@ export const MessageWithMetaSchema = z.object({
   reply_count: z.number(),
   /** Newest reply time, on a thread read's parent; `null` when it has no replies. */
   last_reply_at: z.string().nullable().optional(),
+  /** On a DM thread read's parent, for agent callers: replies by others after the caller's thread cursor. */
+  unread_reply_count: z.number().optional(),
+  /** On a DM thread read's parent, for agent callers: the caller's thread cursor; null before its first mark-read. */
+  last_read_reply_id: z.string().nullable().optional(),
   /** The DM conversation, on thread reads of a DM message. Omitted for channel messages. */
   conversation_id: z.string().optional(),
   reactions: z.array(ReactionGroupSchema),

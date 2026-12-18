@@ -12,6 +12,7 @@ import { parseAuthToken, validateTokenRequirement } from './tokenKind.js';
 import { credentialFormat } from './credentials.js';
 import { upgradedLegacyCredential } from '../engine/credentialUpgrade.js';
 import { isWorkspaceExpired, workspaceExpiredAuthResult } from './workspaceExpiry.js';
+import { isEngineOwnedSenderName } from '../engine/messageMetadata.js';
 
 export {
   isWorkspaceExpired,
@@ -118,7 +119,11 @@ async function authenticateLegacy(
         eq(agents.tokenHash, hash),
         and(eq(agents.previousTokenHash, hash), gt(agents.previousTokenExpiresAt, now)),
       ));
-    return row ? resolved(row.workspace, { agent: row.agent }) : unauthorized('Invalid agent token', 'agent_token_invalid');
+    if (!row) return unauthorized('Invalid agent token', 'agent_token_invalid');
+    // Reserved engine senders are addressed by id from inside the engine.
+    // A current token and a grace-slot token are both refused.
+    if (isEngineOwnedSenderName(row.agent.name)) return unauthorized('Invalid agent token', 'agent_token_invalid');
+    return resolved(row.workspace, { agent: row.agent });
   }
 
   if (kind === 'node') {
@@ -219,7 +224,9 @@ async function authenticateAr(
           and(eq(agents.previousTokenHash, hash), gt(agents.previousTokenExpiresAt, now)),
         ),
       ));
-    return row ? resolved(row.workspace, { agent: row.agent }) : unauthorized('Invalid agent token', 'agent_token_invalid');
+    if (!row) return unauthorized('Invalid agent token', 'agent_token_invalid');
+    if (isEngineOwnedSenderName(row.agent.name)) return unauthorized('Invalid agent token', 'agent_token_invalid');
+    return resolved(row.workspace, { agent: row.agent });
   }
   if (kind === 'node') {
     const [row] = await db.select({ node: nodes, workspace: workspaces, device: agentDeviceTokens }).from(nodes)

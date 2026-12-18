@@ -16,7 +16,21 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased - Major]
+## [Unreleased]
+
+### Added
+
+- Per-device person tokens: the workspace key mints (`POST /v1/agents/:name/device-tokens`) and revokes (`DELETE /v1/agents/:name/device-tokens/:device_id`) a token per device for a person (`type: human`) agent. What a device token sends carries the server-stamped `agent_device` (`{ id, name, kind }`) next to `agent_address` on DMs, group DMs, channel posts, thread replies, deliveries and events, so receivers see which device a person spoke from. A caller cannot set it. A node token minted with a device token dies with that device.
+
+## [14.1.0] - 2026-12-17
+
+### Added
+
+- Workspace services can notify an approval requester through a private, idempotent DM addressed to the requester's immutable agent ID. The notification carries no approval credential.
+- Owner approval decision notices also accept `expired`, optional `decided_at`, `approval_id`, and `approval_expires_at`, and one idempotency key per recipient and decision (`owner-approval-decision:<request_id>:<recipient_agent_id>:<decision>`). An approved notice names the approval id and its expiry. `owner-approval-decision:<request_id>` still addresses one recipient. The notice still carries no secret.
+- DM threads have a per-agent read cursor: `POST /v1/dm/{conversation_id}/threads/{thread_id}/read` marks a thread read, and DM history returns each thread's unread count. Requires the new `dm_thread_reads` migration.
+
+## [14.0.0] - 2026-12-16
 
 ### Breaking Changes
 
@@ -27,7 +41,6 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - `owner_approval` accepts the `push` action class: `owner/repo:<branch>@<40-hex sha>` pushes a commit, and `owner/repo:pr-open:<head>[-><base>]` opens a pull request. It takes only `not_before`.
 - Workspace administrators can restore the verified historical owner of an existing Codex Desktop registration with an atomic, audited update that preserves its agent token and message history. Later metadata edits preserve the recovered session binding.
-- Per-device person tokens: the workspace key mints (`POST /v1/agents/:name/device-tokens`) and revokes (`DELETE /v1/agents/:name/device-tokens/:device_id`) a token per device for a person (`type: human`) agent. What a device token sends carries the server-stamped `agent_device` (`{ id, name, kind }`) next to `agent_address` on DMs, group DMs, channel posts, thread replies, deliveries and events, so receivers see which device a person spoke from. A caller cannot set it. A node token minted with a device token dies with that device.
 
 ### Changed
 
@@ -1178,7 +1191,9 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 Earlier releases are available on the [GitHub releases page](https://github.com/AgentWorkforce/relaycast/releases).
 
-[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v13.0.0...HEAD
+[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v14.1.0...HEAD
+[14.1.0]: https://github.com/AgentWorkforce/relaycast/compare/v14.0.0...v14.1.0
+[14.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v13.0.0...v14.0.0
 [13.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v12.16.0...v13.0.0
 [12.16.0]: https://github.com/AgentWorkforce/relaycast/compare/v12.15.0...v12.16.0
 [12.15.0]: https://github.com/AgentWorkforce/relaycast/compare/v12.14.0...v12.15.0

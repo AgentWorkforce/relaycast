@@ -398,6 +398,8 @@ export const PG_UNIQUE_CONSTRAINTS: Readonly<Record<string, readonly [table: str
   dm_conversations_rowid_unique: ['dm_conversations', ['rowid']],
   dm_participants_conversation_id_agent_id_pk: ['dm_participants', ['conversation_id', 'agent_id']],
   dm_participants_rowid_unique: ['dm_participants', ['rowid']],
+  dm_thread_reads_rowid_unique: ['dm_thread_reads', ['rowid']],
+  dm_thread_reads_thread_id_agent_id_pk: ['dm_thread_reads', ['thread_id', 'agent_id']],
   event_subscriptions_pkey: ['event_subscriptions', ['id']],
   event_subscriptions_rowid_unique: ['event_subscriptions', ['rowid']],
   file_cleanup_queue_pkey: ['file_cleanup_queue', ['storage_key']],

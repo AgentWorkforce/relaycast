@@ -2,7 +2,7 @@ import { prepareAuthorityFanout } from './deliveryWrites.js';
 import { eq, and, sql, lt, gt, count, max, type SQL } from 'drizzle-orm';
 import { toIso } from '../lib/serialize.js';
 import type { getDb } from '../db/index.js';
-import { messages, channels, agents, dmConversations, nodes } from '../db/tables.js';
+import { messages, channels, agents, dmConversations, dmThreadReads, nodes } from '../db/tables.js';
 import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import { generateId } from './snowflake.js';
 import {
@@ -29,7 +29,22 @@ import { afterSnowflake, beforeSnowflake, snowflakeAsc } from './retention.js';
 
 type Db = ReturnType<typeof getDb>;
 
-export type ThreadReplyStats = { replyCount: number; lastReplyAt: string | null };
+export type ThreadReplyStats = {
+  replyCount: number;
+  lastReplyAt: string | null;
+  /** The reader's thread cursor; null without a reader or before its first mark-read. */
+  lastReadReplyId: string | null;
+  /** Replies by others after that cursor (all of them without one); 0 without a reader. */
+  unreadReplyCount: number;
+};
+
+/** The reader's unread state, as DM history and DM thread reads send it. */
+export function threadUnreadFields(stats: ThreadReplyStats | undefined) {
+  return {
+    unread_reply_count: stats?.unreadReplyCount ?? 0,
+    last_read_reply_id: stats?.lastReadReplyId ?? null,
+  };
+}
 
 /**
  * Reply count and newest reply time for each candidate thread root in one
@@ -37,31 +52,73 @@ export type ThreadReplyStats = { replyCount: number; lastReplyAt: string | null 
  * ids bind as one JSON array (`sqlx.inJsonArray`), so a full 100-message
  * history page stays within D1's 100-parameter limit. SQLite cannot estimate a
  * json_each list and would otherwise scan the workspace's messages, hence
- * INDEXED BY. Ids with no replies are absent.
+ * INDEXED BY. Ids with no replies and no cursor are absent. With `readerId`, the
+ * same scan also counts that agent's unread replies.
  */
 export async function fetchThreadReplyStats(
   db: Db,
   workspaceId: string,
   channelId: string,
   rootIds: readonly string[],
+  readerId?: string,
 ): Promise<Map<string, ThreadReplyStats>> {
   const stats = new Map<string, ThreadReplyStats>();
   if (rootIds.length === 0) return stats;
-  const rows = await db
+  const query = db
     .select({
       threadId: sql<string | null>`${messages.threadId}`,
       replyCount: count(),
       lastReplyAt: max(messages.createdAt),
+      ...(readerId ? {
+        // One cursor row per (thread, reader), so max() only unwraps the group.
+        // Same statement as the count, so a concurrent mark-read moves both.
+        lastReadReplyId: sql<string | null>`max(${dmThreadReads.lastReadId})`,
+        unreadReplyCount: sql<number>`count(CASE WHEN ${messages.agentId} <> ${readerId}
+          AND (${dmThreadReads.lastReadId} IS NULL
+            OR ${sqlx.castNumeric(db, sql`${messages.id}`)} > ${sqlx.castNumeric(db, sql`${dmThreadReads.lastReadId}`)})
+          THEN 1 END)`,
+      } : {}),
     })
-    .from(sql`${messages} ${sqlx.indexedBy(db, 'idx_messages_thread')}`)
-    .where(and(
-      sqlx.inJsonArray(db, messages.threadId, [...new Set(rootIds)]),
-      eq(messages.workspaceId, workspaceId),
-      eq(messages.channelId, channelId),
-    ))
-    .groupBy(messages.threadId);
+    .from(sql`${messages} ${sqlx.indexedBy(db, 'idx_messages_thread')}`);
+  const where = and(
+    sqlx.inJsonArray(db, messages.threadId, [...new Set(rootIds)]),
+    eq(messages.workspaceId, workspaceId),
+    eq(messages.channelId, channelId),
+  );
+  const rows: {
+    threadId: string | null;
+    replyCount: number;
+    lastReplyAt: Date | null;
+    lastReadReplyId?: string | null;
+    unreadReplyCount?: number;
+  }[] = readerId
+    ? await query
+      .leftJoin(dmThreadReads, and(eq(dmThreadReads.threadId, messages.threadId), eq(dmThreadReads.agentId, readerId)))
+      .where(where)
+      .groupBy(messages.threadId)
+    : await query.where(where).groupBy(messages.threadId);
   for (const row of rows) {
-    if (row.threadId) stats.set(row.threadId, { replyCount: Number(row.replyCount), lastReplyAt: toIso(row.lastReplyAt) });
+    if (!row.threadId) continue;
+    stats.set(row.threadId, {
+      replyCount: Number(row.replyCount),
+      lastReplyAt: toIso(row.lastReplyAt),
+      lastReadReplyId: row.lastReadReplyId ?? null,
+      unreadReplyCount: Number(row.unreadReplyCount ?? 0),
+    });
+  }
+  const withoutReplies = readerId ? [...new Set(rootIds)].filter((id) => !stats.has(id)) : [];
+  if (readerId && withoutReplies.length > 0) {
+    // A cursor outlives its pruned replies.
+    const cursors = await db
+      .select({ threadId: dmThreadReads.threadId, lastReadId: dmThreadReads.lastReadId })
+      .from(dmThreadReads)
+      .where(and(
+        sqlx.inJsonArray(db, dmThreadReads.threadId, withoutReplies),
+        eq(dmThreadReads.agentId, readerId),
+      ));
+    for (const cursor of cursors) {
+      stats.set(cursor.threadId, { replyCount: 0, lastReplyAt: null, lastReadReplyId: cursor.lastReadId, unreadReplyCount: 0 });
+    }
   }
   return stats;
 }
@@ -242,7 +299,7 @@ export async function getThread(
   db: Db,
   workspaceId: string,
   parentId: string,
-  opts: { limit?: number; before?: string; after?: string } = {},
+  opts: { limit?: number; before?: string; after?: string; readerId?: string } = {},
 ) {
   const limit = Math.min(Math.max(opts.limit || 50, 1), 100);
 
@@ -273,7 +330,9 @@ export async function getThread(
   // Replies share the parent's channel, so they share its DM conversation.
   const conversationField = parent.conversationId ? { conversation_id: parent.conversationId } : {};
 
-  const stats = (await fetchThreadReplyStats(db, workspaceId, parent.channelId, [parentId])).get(parentId);
+  // Read cursors exist for DM threads only.
+  const readerId = parent.conversationId ? opts.readerId : undefined;
+  const stats = (await fetchThreadReplyStats(db, workspaceId, parent.channelId, [parentId], readerId)).get(parentId);
 
   // Replies live in the parent's workspace and channel.
   const conditions = [
@@ -335,6 +394,7 @@ export async function getThread(
       created_at: parent.createdAt.toISOString(),
       reply_count: stats?.replyCount ?? 0,
       last_reply_at: stats?.lastReplyAt ?? null,
+      ...(readerId ? threadUnreadFields(stats) : {}),
     },
     replies: replies.map((r) => ({
       id: r.id,

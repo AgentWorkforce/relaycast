@@ -10,6 +10,7 @@ import type {
   SendDmRequest,
   SendDmResponse,
   DmMessage,
+  DmThreadReadState,
   CreateGroupDmRequest,
   CreateGroupDmResponse,
   GroupDmMessageResponse,
@@ -783,6 +784,20 @@ export class AgentClient {
         query,
       );
     },
+
+    /**
+     * Move this agent's cursor in one DM thread forward to `messageId`, the
+     * newest reply it has read. Acknowledges nothing and sends no receipt.
+     */
+    markThreadRead: (
+      conversationId: string,
+      threadId: string,
+      messageId: string,
+    ): Promise<DmThreadReadState> =>
+      this.client.post(
+        `/v1/dm/${encodeURIComponent(conversationId)}/threads/${encodeURIComponent(threadId)}/read`,
+        { messageId },
+      ),
 
     createGroup: (
       opts: CreateGroupDmRequest,

@@ -53,7 +53,8 @@ describe('registered invocation handler snapshot backfill', () => {
         '0091_delivery_settlement.sql',
         '0092_message_reply_intent.sql',
         '0093_op_sender_incarnation.sql',
-        '0094_agent_device_tokens.sql',
+        '0094_dm_thread_reads.sql',
+        '0095_agent_device_tokens.sql',
       ]);
       expect(handle.sqlite.prepare(`
         SELECT id, handler_agent_id, handler_node_id, spawn_dispatch_generation

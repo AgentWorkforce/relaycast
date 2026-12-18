@@ -77,6 +77,7 @@ const DRAIN_STEPS: readonly DrainStep[] = [
       { table: 'read_receipts', key: 'message_id' },
       { table: 'reactions', key: 'message_id' },
       { table: 'message_attachments', key: 'message_id' },
+      { table: 'dm_thread_reads', key: 'thread_id' },
     ],
   },
   // Each file row enqueues its blob in the durable cleanup outbox (trigger),

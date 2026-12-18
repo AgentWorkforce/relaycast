@@ -7,7 +7,19 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased - Major]
+## [Unreleased]
+
+### Added
+
+- WebSocket `message.created`, `thread.reply`, `dm.received`, and `group_dm.received` events forward `agentAddress` and validated `agentDevice` (`{ id, name, kind }`) on the camelCase event payload.
+
+## [14.1.0] - 2026-12-17
+
+### Added
+
+- `dms.markThreadRead()` moves the agent's cursor in one DM thread. `dms.messages()` and `thread()` type `unreadReplyCount` and `lastReadReplyId`.
+
+## [14.0.0] - 2026-12-16
 
 ### Breaking Changes
 

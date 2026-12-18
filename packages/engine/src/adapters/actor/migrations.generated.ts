@@ -947,7 +947,14 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
     ]
   ],
   [
-    "0094_agent_device_tokens.sql",
+    "0094_dm_thread_reads.sql",
+    [
+      "CREATE TABLE dm_thread_reads (\n  thread_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,\n  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,\n  last_read_id TEXT NOT NULL,\n  updated_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  PRIMARY KEY (thread_id, agent_id)\n)",
+      "CREATE INDEX idx_dm_thread_reads_agent ON dm_thread_reads(agent_id)"
+    ]
+  ],
+  [
+    "0095_agent_device_tokens.sql",
     [
       "CREATE TABLE agent_device_tokens (\n  id TEXT PRIMARY KEY NOT NULL,\n  workspace_id TEXT NOT NULL,\n  agent_id TEXT NOT NULL,\n  device_id TEXT NOT NULL,\n  device_name TEXT NOT NULL,\n  device_kind TEXT NOT NULL,\n  token_hash TEXT NOT NULL,\n  expires_at INTEGER,\n  created_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  updated_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,\n  FOREIGN KEY (workspace_id, agent_id) REFERENCES agents(workspace_id, id) ON DELETE CASCADE\n)",
       "CREATE UNIQUE INDEX agent_device_tokens_agent_device_unique\n  ON agent_device_tokens(workspace_id, agent_id, device_id)",

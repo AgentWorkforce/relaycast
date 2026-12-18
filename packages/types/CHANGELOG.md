@@ -7,15 +7,26 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased - Minor]
+## [Unreleased]
+
+### Added
+
+- `AgentDeviceSchema` / `AgentDevice` (`{ id, name, kind: desktop|cli|web|unknown }`) and an optional `agent_device` beside `agent_address` on message and delivery schemas.
+- `parseCredential` classifies agent device tokens (`at_live_dv_…`, `ar_ad_…`) as kind `agent` with `agentDevice: true`; `encodeArCredential` takes `agentDevice`. `AR_AGENT_DEVICE_CODE` and `LEGACY_AGENT_DEVICE_PREFIX` name the shapes, and `redactCredentials` redacts `ar_ad_` tokens.
+
+## [14.1.0] - 2026-12-17
+
+### Added
+
+- `DmThreadReadStateSchema` and `MarkDmThreadReadRequestSchema`. `DmMessageSchema` and `MessageWithMetaSchema` accept `unread_reply_count` and `last_read_reply_id`; `DmLastMessageSchema` accepts `thread_id` and `reply_to_message_id`.
+
+## [14.0.0] - 2026-12-16
 
 ### Added
 
 - `owner_approval` accepts the `push` action class: `owner/repo:<branch>@<40-hex sha>` pushes a commit, and `owner/repo:pr-open:<head>[-><base>]` opens a pull request. It takes only `not_before`.
 - Thread replies can carry an optional `conversation_id` when the thread belongs to a DM.
 - `MessageWithMetaSchema` accepts optional `conversation_id` and `last_reply_at`; `DmMessageSchema` accepts `thread_id`, `reply_count` and `last_reply_at`; `DeliveryMessageSchema` accepts `reply_to_message_id` and `conversation_id`.
-- `AgentDeviceSchema` / `AgentDevice` (`{ id, name, kind: desktop|cli|web|unknown }`) and an optional `agent_device` beside `agent_address` on message and delivery schemas.
-- `parseCredential` classifies agent device tokens (`at_live_dv_…`, `ar_ad_…`) as kind `agent` with `agentDevice: true`; `encodeArCredential` takes `agentDevice`. `AR_AGENT_DEVICE_CODE` and `LEGACY_AGENT_DEVICE_PREFIX` name the shapes, and `redactCredentials` redacts `ar_ad_` tokens.
 
 ## [13.0.0] - 2026-12-07
 
