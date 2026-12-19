@@ -88,6 +88,43 @@ describe('routing', () => {
     expect(typeof log?.ms).toBe('number');
   });
 
+  it('routes only scoped workload sends to the workspace resolved by Control', async () => {
+    const token = 'relay_wat_' + 'a'.repeat(43);
+    let scopes = ['relay:message:send'];
+    let available = true;
+    harness = await startHarness({
+      workspace: echoWorkspace,
+      gateway: {
+        workloadIntrospector: async presented => {
+          if (!available) throw new Error('Control is unreachable');
+          return presented === token ? {
+            workspaceId: WORKSPACE_ID, agentId: 'verified-sender', issuer: 'https://control.example',
+            subject: 'fixture', expiresAt: Math.floor(Date.now() / 1000) + 60, scopes,
+          } : null;
+        },
+      },
+    });
+    const post = (path: string) => fetch(`${harness!.baseUrl}${path}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'x-workspace-id': OTHER_WORKSPACE_ID },
+      body: JSON.stringify({ to: 'recipient', text: 'test' }),
+    });
+    expect((await post('/v1/workspaces')).status).toBe(401);
+    expect((await post('/v1/dm/group')).status).toBe(401);
+    scopes = ['relay:agent:read'];
+    expect((await post('/v1/dm')).status).toBe(403);
+    available = false;
+    expect((await post('/v1/dm')).status).toBe(503);
+    expect(harness.controlPlane.invocations).toHaveLength(0);
+
+    scopes = ['relay:message:send'];
+    available = true;
+    const routed = await post('/v1/dm');
+    expect(routed.status).toBe(200);
+    expect(harness.controlPlane.invocations[0]).toMatchObject({ actorId: WORKSPACE_ID, method: 'handle' });
+    expect((await readJson(routed)).data).toMatchObject({ headers: { authorization: `Bearer ${token}` } });
+  });
+
   it('creates a workspace with a fresh id and a tag the keyring verifies', async () => {
     harness = await startHarness({ workspace: echoWorkspace });
     const response = await fetch(`${harness.baseUrl}/v1/workspaces`, {
