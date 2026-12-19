@@ -4,7 +4,7 @@
 # entrypoint (derives --base-url from RENDER_EXTERNAL_URL and chowns the Render disk), and the
 # final stage starts as root only long enough for that chown. Keep the rest in step with ./Dockerfile.
 
-ARG RELAYCAST_ENGINE_VERSION=13.0.0
+ARG RELAYCAST_ENGINE_VERSION=14.1.0
 
 # Build the engine from this checkout so a source change is exercised by the
 # self-host image before the matching npm package is published.
@@ -37,7 +37,7 @@ RUN apt-get update \
 WORKDIR /opt/relaycast
 COPY docker/package.json docker/package-lock.json ./
 
-# The lockfile pins @relaycast/engine to 13.0.0 and the source-build setting
+# The lockfile pins @relaycast/engine to the docker/package.json version and the source-build setting
 # exercises the C/C++ toolchain for better-sqlite3 on every target architecture.
 ENV npm_config_build_from_source=true
 RUN test "$(node -p "require('./package.json').dependencies['@relaycast/engine']")" = "$RELAYCAST_ENGINE_VERSION" \
