@@ -37,5 +37,6 @@ const SHORTCODE_TO_EMOJI: Record<string, string> = {
  */
 export function resolveEmoji(input: string): string {
   const trimmed = input.trim().replace(/^:|:$/g, '');
-  return SHORTCODE_TO_EMOJI[trimmed.toLowerCase()] ?? input;
+  const key = trimmed.toLowerCase();
+  return Object.hasOwn(SHORTCODE_TO_EMOJI, key) ? SHORTCODE_TO_EMOJI[key] : input;
 }
