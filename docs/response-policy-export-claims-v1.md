@@ -1,0 +1,11 @@
+# Synthetic export proof claims v1
+
+Fixture profile for joint review against authority contract 526852b138e9ec9e636b086206f0a15f99b433cc. The following line, excluding its trailing newline, is the entire JWS payload in UTF-8 for the contract's overdue sender notice vector.
+
+```json
+{"action_id":"n","audience_role":"sender","audience_subject_id":"s","breach_id":"b","claim_id":"claim-1","contract_version":"response-policy.export-claims.v1","decision_id":"d","delivery_id":"v","expires_at":"2026-11-30T00:03:00Z","host_exporter_id":"exporter-1","intended_verifier":"bridge-1","issued_at":"2026-11-30T00:02:00Z","issuer":"issuer-1","message_id":"m","notice_id":"n","notice_sha256":"5afd08a32d62f9f4ce2773c33d529ff466328acad321d988031bfe4d124286a8","owner_id":"o","policy_version":"response-sla.v1","proof_id":"proof-1","publisher_id":"publisher-1","purpose":"response-policy.export.v1","recipient_id":"r","recovery_id":null,"revision":1,"sender_id":"s","session_id":"t","workspace_id":"w"}
+```
+
+All keys are required and the object is closed. The contract_version, policy_version and purpose literals above are fixed. IDs are nonempty case-sensitive strings. For overdue evidence require its breach_id and null recovery_id. For recovered evidence require its recovery_id and null breach_id. The digest binds the complete notice in both cases. Match the decision ID and positive safe-integer revision to the historical notice. Match action_id to notice_id and the audience role and subject to the notice and original enrollment. Use lowercase hexadecimal SHA-256. For this profile proof times are valid UTC Gregorian timestamps at whole-second precision as shown; require issued_at <= verification time < expires_at. These synthetic values prescribe no production proof lifetime.
+
+Issuer identifies the signing authority. host_exporter_id identifies the exporter authorized for this host and enrollment. publisher_id identifies the claimant of the publication action. Independently resolve and verify each binding. intended_verifier identifies the bridge. workspace_id has the Relay enrollment's namespace; resolving the Cloud home workspace and typed subjects requires authoritative mappings. No field selects a trust store or grants publication authority.
