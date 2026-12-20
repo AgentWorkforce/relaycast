@@ -11,6 +11,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `SendDmRequestSchema` accepts `expected_recipient_id` for guarded DM sends.
 - `AgentDeviceSchema` / `AgentDevice` (`{ id, name, kind: desktop|cli|web|unknown }`) and an optional `agent_device` beside `agent_address` on message and delivery schemas.
 - `parseCredential` classifies agent device tokens (`at_live_dv_…`, `ar_ad_…`) as kind `agent` with `agentDevice: true`; `encodeArCredential` takes `agentDevice`. `AR_AGENT_DEVICE_CODE` and `LEGACY_AGENT_DEVICE_PREFIX` name the shapes, and `redactCredentials` redacts `ar_ad_` tokens.
 

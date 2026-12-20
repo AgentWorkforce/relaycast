@@ -6,6 +6,10 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 
 ## [Unreleased]
 
+### Added
+
+- `AgentClient.dmGuarded` sends an expected recipient ID through the distinct guarded DM endpoint.
+
 ## [14.0.0] - 2026-12-16
 
 ### Breaking Changes

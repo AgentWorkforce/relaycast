@@ -418,6 +418,39 @@ impl AgentClient {
         self.client.post("/v1/dm", Some(body), options).await
     }
 
+    /// Send a DM only if the recipient still has the expected immutable ID.
+    /// The distinct path makes unsupported servers fail closed with 404.
+    pub async fn dm_guarded(
+        &self,
+        agent: &str,
+        expected_recipient_id: &str,
+        text: &str,
+        idempotency_key: &str,
+        opts: Option<DmOptions>,
+    ) -> Result<serde_json::Value> {
+        #[derive(serde::Serialize)]
+        struct GuardedDmRequest {
+            #[serde(flatten)]
+            base: SendDmRequest,
+            expected_recipient_id: String,
+        }
+        let opts = opts.unwrap_or_default();
+        let body = GuardedDmRequest {
+            base: SendDmRequest {
+                to: agent.to_string(),
+                text: text.to_string(),
+                attachments: opts.attachments,
+                mode: Some(opts.mode),
+            },
+            expected_recipient_id: expected_recipient_id.to_string(),
+        };
+        self.client.post(
+            "/v1/dm/guarded",
+            Some(body),
+            Some(RequestOptions::with_idempotency_key(idempotency_key.to_string())),
+        ).await
+    }
+
     /// Get DM conversations.
     pub async fn dm_conversations(&self) -> Result<Vec<DmConversationSummary>> {
         self.client.get("/v1/dm/conversations", None, None).await

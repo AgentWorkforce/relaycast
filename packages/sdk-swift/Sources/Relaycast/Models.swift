@@ -808,6 +808,19 @@ public struct SendDMRequest: Codable, Equatable, Sendable {
     }
 }
 
+struct GuardedDMRequest: Encodable, Sendable {
+    let to: String
+    let text: String
+    let attachments: [String]?
+    let mode: MessageInjectionMode
+    let expectedRecipientId: String
+
+    enum CodingKeys: String, CodingKey {
+        case to, text, attachments, mode
+        case expectedRecipientId = "expected_recipient_id"
+    }
+}
+
 public struct SendDMResponse: Codable, Equatable, Sendable {
     public let conversationId: String
     public let message: CoreMessagePayload

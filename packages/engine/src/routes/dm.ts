@@ -32,6 +32,7 @@ export const dmRoutes = new Hono<AppEnv>();
 const sendDmSchema = z.object({
   to: z.string().min(1).optional(),
   address: z.string().min(1).optional(),
+  expected_recipient_id: z.string().min(1).optional(),
   text: z.string().min(1),
   /** Explicit authenticated sender intent; omission remains unknown. */
   reply_required: z.boolean().optional(),
@@ -58,9 +59,10 @@ const markThreadReadSchema = z.object({
   message_id: z.string().min(1).max(64),
 });
 
-// POST /v1/dm - send a DM
-dmRoutes.post(
-  '/dm',
+// Guarded sends have a distinct endpoint so older servers return 404 rather
+// than silently dropping an unknown expected-recipient field.
+for (const path of ['/dm', '/dm/guarded'] as const) dmRoutes.post(
+  path,
   requireAgentToken,
   rateLimit,
   captureSenderBody,
@@ -83,7 +85,13 @@ dmRoutes.post(
       if (!parsed.ok) {
         return parsed.response;
       }
-      const { address, text, attachments, data, mode, reply_to_message_id: replyToMessageId, reply_required } = parsed.data;
+      const { address, text, attachments, data, mode, reply_to_message_id: replyToMessageId, reply_required,
+        expected_recipient_id: expectedRecipientId } = parsed.data;
+      if ((path === '/dm/guarded') !== (expectedRecipientId !== undefined)) {
+        return jsonError(c, 'invalid_request', path === '/dm/guarded'
+          ? 'expected_recipient_id is required for a guarded DM'
+          : 'Use /v1/dm/guarded for an expected recipient ID', 400);
+      }
       const wait = resolveSendWaitMs(c, parsed.data.wait_ms);
       if (!wait.ok) return wait.response;
       const ownerApproval = parseOwnerApproval(parsed.data.owner_approval);
@@ -108,6 +116,7 @@ dmRoutes.post(
       const fingerprintBody = {
         to,
         ...(address !== undefined ? { address } : {}),
+        ...(expectedRecipientId !== undefined ? { expected_recipient_id: expectedRecipientId } : {}),
         text,
         ...(normalizedAttachments ? { attachments: normalizedAttachments } : {}),
         ...(data !== undefined ? { data_sha256: await sha256Hex(canonicalJson(data)) } : {}),
@@ -135,6 +144,9 @@ dmRoutes.post(
       const { key: idempotencyKey, error: idempotencyError } = parseIdempotencyKey(c.req.header('Idempotency-Key'));
       if (idempotencyError) {
         return jsonError(c, 'invalid_idempotency_key', idempotencyError, 400);
+      }
+      if (expectedRecipientId !== undefined && !idempotencyKey) {
+        return jsonError(c, 'invalid_request', 'A guarded DM requires Idempotency-Key', 400);
       }
 
       const { incarnation, proof: runtimeProof, translation, qualified } = senderQualification(c.req);
@@ -179,12 +191,15 @@ dmRoutes.post(
         prepareFresh: async () => { qualifiedPolicy = await resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace); },
         recipientIds: async (tx) => {
           const recipient = await dmEngine.resolveDirectRecipient(tx, workspace.id, agent!.id, to, address);
+          if (expectedRecipientId !== undefined && recipient?.agent.id !== expectedRecipientId) {
+            throw dmEngine.recipientIdentityMismatch();
+          }
           if (!recipient) return [];
           return [recipient.agent.id];
         },
         operation: (tx) => {
           assertMessageAdmitted(c);
-          return dmEngine.sendDm(tx, workspace.id, agent!.id, { to, text, attachments: normalizedAttachments, data, mode, reply_to_message_id: replyToMessageId, ...(reply_required !== undefined ? { reply_required } : {}), ...(owner_approval ? { owner_approval } : {}) }, { mailbox, address, workspaceDeliveryPolicy: qualifiedPolicy, senderDevice: c.get('agentDevice'), senderQualified: true, afterAdmission: (...args) => { capturedAdmission = args; } });
+          return dmEngine.sendDm(tx, workspace.id, agent!.id, { to, text, attachments: normalizedAttachments, data, mode, reply_to_message_id: replyToMessageId, ...(reply_required !== undefined ? { reply_required } : {}), ...(owner_approval ? { owner_approval } : {}) }, { mailbox, address, expectedRecipientAgentId: expectedRecipientId, workspaceDeliveryPolicy: qualifiedPolicy, senderDevice: c.get('agentDevice'), senderQualified: true, afterAdmission: (...args) => { capturedAdmission = args; } });
         },
       }) : undefined;
       const idempotent = protectedResult ? { ...protectedResult, status: 201 } : await runIdempotent({
@@ -213,6 +228,7 @@ dmRoutes.post(
             ...(reply_required !== undefined ? { reply_required } : {}),
             ...(owner_approval ? { owner_approval } : {}),
           }, { mailbox, resolveWorkspaceDeliveryPolicy: () => resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace), idempotencyKey, address,
+            expectedRecipientAgentId: expectedRecipientId,
             senderDevice: c.get('agentDevice'),
             hasWebhookSubscriptions,
             afterAdmission,
