@@ -10,6 +10,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Added
 
+- `AgentClient::dm_guarded` sends an expected recipient ID through the distinct guarded DM endpoint.
 - Use `AgentClient::connect_and_subscribe()` to attach a receiver before replay starts.
 - Support the purpose-specific `credential-intake:read` observer scope. This adds a public enum case; downstream exhaustive switches must handle it or include an appropriate fallback.
 

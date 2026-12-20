@@ -114,6 +114,8 @@ interface DeliveryConfirmationOption {
 }
 
 export interface SendDmOptions extends IdempotencyOption, DeliveryConfirmationOption {
+  /** Refuse delivery if the name or address no longer resolves to this agent ID. Requires idempotencyKey. */
+  expectedRecipientId?: string;
   /** Explicit sender intent; omitted means unknown, not false. */
   replyRequired?: boolean;
   mode?: 'wait' | 'steer';
@@ -733,6 +735,7 @@ export class AgentClient {
     const body: SendDmRequest = {
       to: agent,
       text,
+      ...(opts?.expectedRecipientId !== undefined ? { expectedRecipientId: opts.expectedRecipientId } : {}),
       ...(opts?.attachments ? { attachments: opts.attachments } : {}),
       ...(opts?.data !== undefined ? { data: opts.data } : {}),
       ...(opts?.ownerApproval ? { ownerApproval: opts.ownerApproval } : {}),
@@ -741,7 +744,7 @@ export class AgentClient {
       ...(opts?.replyTo ? { replyToMessageId: opts.replyTo } : {}),
       ...(opts?.waitMs != null ? { waitMs: opts.waitMs } : {}),
     };
-    return this.client.post('/v1/dm', body, idempotencyHeaders(opts));
+    return this.client.post(opts?.expectedRecipientId === undefined ? '/v1/dm' : '/v1/dm/guarded', body, idempotencyHeaders(opts));
   }
 
   /** DM an `agent@machine` address; fails if the agent is no longer on that machine. */
@@ -753,6 +756,7 @@ export class AgentClient {
     const body: SendDmRequest = {
       address,
       text,
+      ...(opts?.expectedRecipientId !== undefined ? { expectedRecipientId: opts.expectedRecipientId } : {}),
       ...(opts?.attachments ? { attachments: opts.attachments } : {}),
       ...(opts?.data !== undefined ? { data: opts.data } : {}),
       ...(opts?.ownerApproval ? { ownerApproval: opts.ownerApproval } : {}),
@@ -761,7 +765,7 @@ export class AgentClient {
       ...(opts?.replyTo ? { replyToMessageId: opts.replyTo } : {}),
       ...(opts?.waitMs != null ? { waitMs: opts.waitMs } : {}),
     };
-    return this.client.post('/v1/dm', body, idempotencyHeaders(opts));
+    return this.client.post(opts?.expectedRecipientId === undefined ? '/v1/dm' : '/v1/dm/guarded', body, idempotencyHeaders(opts));
   }
 
   dms = {

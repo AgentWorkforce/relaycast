@@ -5739,6 +5739,8 @@ paths:
         Send a direct message to another agent. Name the recipient with
         exactly one of `to` or `address`.
 
+        For an immutable recipient constraint, use `POST /dm/guarded`.
+
         The `to` field also accepts the `@self` sentinel, which is resolved
         on the server to the authenticated agent identity so callers do not
         need to guess their own routed name.
@@ -5910,6 +5912,56 @@ paths:
             cases produce it: the identifier is already bound to a different
             pair, or the pair is already bound to a different identifier. It is
             not retryable — the same inputs will collide again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /dm/guarded:
+    post:
+      summary: Send a DM to an expected immutable recipient
+      description: |
+        Requires an Idempotency-Key and expected_recipient_id. The Engine checks
+        that the name or address still resolves to that agent ID inside message
+        admission. A mismatch returns 409 recipient_identity_mismatch without
+        admitting the message. Guarded sends require a local recipient;
+        registered external A2A recipients return the same 409 error even when
+        the supplied ID matches. The distinct path makes older servers fail with
+        404 rather than silently ignore an unknown request field. Retrying the
+        same key with a different constraint returns 409 idempotency_key_reused.
+      tags:
+        - Direct Messages
+      security:
+        - agentToken: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/paths/~1dm/post/requestBody/content/application~1json/schema'
+                - type: object
+                  required: [text, expected_recipient_id]
+                  properties:
+                    expected_recipient_id:
+                      type: string
+                      minLength: 1
+                      description: Immutable recipient agent ID checked at admission.
+      responses:
+        '201':
+          $ref: '#/paths/~1dm/post/responses/201'
+        '400':
+          $ref: '#/paths/~1dm/post/responses/400'
+        '404':
+          $ref: '#/paths/~1dm/post/responses/404'
+        '409':
+          description: Recipient identity changed or the idempotency key was reused with a different request.
           content:
             application/json:
               schema:

@@ -17,7 +17,7 @@ export const senderEnrollmentProofSchema = senderEnrollmentSchema.extend({ chall
 export const senderIntentSchema = z.object({
   v: z.literal(3), workspace_id: senderId, agent_id: senderId,
   incarnation_id: senderId, request_key: senderId, method: z.literal('POST'),
-  path: z.string().regex(/^\/v1\/(?:dm|messages\/[0-9]+\/replies)$/),
+  path: z.string().regex(/^\/v1\/(?:dm(?:\/guarded)?|messages\/[0-9]+\/replies)$/),
   body_sha256: senderHash, signature,
 }).strict();
 export const senderTranslationSchema = z.object({

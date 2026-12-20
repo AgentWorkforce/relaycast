@@ -11,6 +11,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `dm()` and `sendTo()` accept `expectedRecipientId` and use the guarded DM endpoint, which fails closed on older engines.
 - WebSocket `message.created`, `thread.reply`, `dm.received`, and `group_dm.received` events forward `agentAddress` and validated `agentDevice` (`{ id, name, kind }`) on the camelCase event payload.
 
 ## [14.1.0] - 2026-12-17

@@ -99,6 +99,8 @@ interface SendDmOptions {
    * agent moves, and re-checked inside the admission write.
    */
   address?: string;
+  /** Refuse admission if name resolution no longer names this immutable agent ID. */
+  expectedRecipientAgentId?: string;
   /** A server-selected recipient for a system notice, never a name or address alias. */
   recipientAgentId?: string;
   /** Set only by the owner-approval notice route. A matching sender name is not enough. */
@@ -358,7 +360,8 @@ function buildDmMessageWrites(
   metadata: Record<string, unknown>,
   createdAt = new Date(),
   inboundRegistration?: { id: string; tokenHash?: string },
-  addressedRecipient?: { agentId: string; nodeId: string; machine: string; anyMachine?: boolean },
+  addressedRecipient?: { agentId: string; name: string; nodeId: string; machine: string; anyMachine?: boolean },
+  expectedRecipient?: { agentId: string; name?: string },
 ): AtomicWrite[] {
   const hasAttachments = attachments.length > 0;
   const sessionRef = requireSessionRefFromMetadata(metadata);
@@ -383,17 +386,24 @@ function buildDmMessageWrites(
         // NULL violates messages.body when an addressed recipient left the
         // addressed node (or was released) after it was selected, so the whole
         // admission rolls back instead of delivering to its new location.
-        body: addressedRecipient ? sql<string>`(
-          SELECT ${data.text} WHERE EXISTS (
+        body: addressedRecipient || expectedRecipient ? sql<string>`(
+          SELECT ${data.text} WHERE
+          ${expectedRecipient ? sql`EXISTS (
+            SELECT 1 FROM agents a WHERE a.id = ${expectedRecipient.agentId}
+              AND a.workspace_id = ${workspaceId} AND a.status <> 'released'
+              ${expectedRecipient.name === undefined ? sql`` : sql`AND a.name = ${expectedRecipient.name}`}
+          )` : sql`1 = 1`}
+          AND ${addressedRecipient ? sql`EXISTS (
             SELECT 1 FROM agents a JOIN nodes n ON n.id = a.location_node_id
-            WHERE a.id = ${addressedRecipient.agentId} AND a.workspace_id = ${workspaceId}
+            WHERE a.id = ${addressedRecipient.agentId} AND a.name = ${addressedRecipient.name}
+              AND a.workspace_id = ${workspaceId}
               AND a.status <> 'released' AND a.location_node_id = ${addressedRecipient.nodeId}
               AND (${addressedRecipient.anyMachine ? 1 : 0} = 1 OR
                 (n.role = 'direct' AND (${addressedRecipient.machine} = 'direct' OR n.machine_id = ${addressedRecipient.machine}))
                 OR (n.role <> 'direct' AND ${addressedRecipient.machine} <> 'direct'
                   AND (n.name = ${addressedRecipient.machine} OR n.machine_id = ${addressedRecipient.machine}))
               )
-          )
+          )` : sql`1 = 1`}
         )` : data.text,
         hasAttachments,
         metadata,
@@ -403,6 +413,16 @@ function buildDmMessageWrites(
       })
       .returning(),
   ];
+
+  if (expectedRecipient) {
+    // On PostgreSQL, hold the same recipient row lock used by delivery
+    // allocation before checking identity in the message insert. A release
+    // must then happen wholly before this check (which rejects it) or after
+    // the delivery has committed. SQLite already serializes these writes.
+    writes[0] = seqLockedWrite(db, {
+      kind: 'delivery', workspaceId, agentIds: [expectedRecipient.agentId],
+    }, writes[0]!);
+  }
 
   const sessionWrite = buildMessageSessionWrite(
     db,
@@ -580,6 +600,10 @@ export async function resolveDirectRecipient(db: Db, workspaceId: string, fromAg
   return recipient;
 }
 
+export function recipientIdentityMismatch() {
+  return codedError('Recipient identity changed before DM admission', 'recipient_identity_mismatch', 409);
+}
+
 export async function sendDm(
   db: Db,
   workspaceId: string,
@@ -603,6 +627,7 @@ export async function sendDm(
     : null;
   const directFingerprint = directRequestId
     ? await sha256Hex(canonicalJson({ data, address: options.address ?? null,
+      ...(options.expectedRecipientAgentId ? { expected_recipient_id: options.expectedRecipientAgentId } : {}),
       ...(options.recipientAgentId ? { recipient_agent_id: options.recipientAgentId } : {}),
       ...(options.idempotencyBody !== undefined ? { idempotency_body: options.idempotencyBody } : {}) }))
     : '';
@@ -612,10 +637,10 @@ export async function sendDm(
     ? `a2ae_${await sha256Hex(JSON.stringify([workspaceId, fromAgentId, options.idempotencyKey]))}`
     : null;
   const requestEgressFingerprint = requestEgressId
-    ? await sha256Hex(canonicalJson(data))
+    ? await sha256Hex(canonicalJson(options.expectedRecipientAgentId ? { data, expected_recipient_id: options.expectedRecipientAgentId } : data))
     : '';
   const legacyRequestEgressFingerprint = requestEgressId
-    ? await sha256Hex(JSON.stringify(data))
+    ? await sha256Hex(JSON.stringify(options.expectedRecipientAgentId ? { data, expected_recipient_id: options.expectedRecipientAgentId } : data))
     : '';
   const idempotencyNow = new Date();
   let [acceptedDirect] = directRequestId
@@ -727,12 +752,16 @@ export async function sendDm(
   const addressedRecipient = options.address !== undefined && recipient?.agent.locationNodeId
     ? {
       agentId: recipient.agent.id,
+      name: recipient.agent.name,
       nodeId: recipient.agent.locationNodeId,
       machine: addressSplits(options.address).find((split) => split.agent === recipient.agent.name)!.machine,
       anyMachine: recipient.agent.type === PERSON_AGENT_TYPE,
     }
     : undefined;
   const toAgent = recipient?.agent;
+  if (options.expectedRecipientAgentId !== undefined && toAgent?.id !== options.expectedRecipientAgentId) {
+    throw recipientIdentityMismatch();
+  }
   if (!toAgent || (options.recipientAgentId && toAgent.status === 'released')) {
     throw codedError(`Agent "${data.to}" not found`, 'agent_not_found', 404);
   }
@@ -763,6 +792,7 @@ export async function sendDm(
     ? null
     : await a2aEngine.getA2aAgentByRelayName(db, workspaceId, toAgent.name);
   if (a2aTarget && options.senderQualified) throw codedError('Qualified sender requires a local DM recipient', 'sender_incarnation_invalid', 403);
+  if (a2aTarget && options.expectedRecipientAgentId !== undefined) throw codedError('Guarded DM requires a local recipient', 'recipient_identity_mismatch', 409);
   // Reply intent is not negotiated on A2A. Refuse rather than claiming the
   // external transport carries the sender fact. An external A2A agent also
   // has no relay node to ask Cloud for an approval attestation
@@ -868,7 +898,11 @@ export async function sendDm(
   const persist = () => runAtomicWrites(db, (writeDb) => {
     const writes = buildDmMessageWrites(writeDb, workspaceId, fromAgentId, conv.channelId, data, attachments, messageId, metadata, createdAt,
       options.receivedA2aAgentId ? { id: options.receivedA2aAgentId, tokenHash: options.receivedA2aTokenHash } : undefined,
-      addressedRecipient);
+      addressedRecipient,
+      options.expectedRecipientAgentId === undefined ? undefined : {
+        agentId: options.expectedRecipientAgentId,
+        ...(options.address === undefined && data.to !== '@self' ? { name: data.to } : {}),
+      });
 
     if (directClaimId) {
       // The unique claim is the first statement in the atomic admission. A
@@ -1011,6 +1045,9 @@ export async function sendDm(
       repliedDeliveryIds = repliedByReplyLinkWrite(results[replyLinkIndex] as { id: string; repliedAt: Date | null }[]);
     }
   } catch (error) {
+    if (options.expectedRecipientAgentId !== undefined && databaseConstraintKind(error) === 'address_changed') {
+      throw recipientIdentityMismatch();
+    }
     if (options.address !== undefined && databaseConstraintKind(error) === 'address_changed') {
       throw addressNotFound(options.address);
     }
