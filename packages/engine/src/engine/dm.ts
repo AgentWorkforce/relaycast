@@ -414,6 +414,16 @@ function buildDmMessageWrites(
       .returning(),
   ];
 
+  if (expectedRecipient) {
+    // On PostgreSQL, hold the same recipient row lock used by delivery
+    // allocation before checking identity in the message insert. A release
+    // must then happen wholly before this check (which rejects it) or after
+    // the delivery has committed. SQLite already serializes these writes.
+    writes[0] = seqLockedWrite(db, {
+      kind: 'delivery', workspaceId, agentIds: [expectedRecipient.agentId],
+    }, writes[0]!);
+  }
+
   const sessionWrite = buildMessageSessionWrite(
     db,
     workspaceId,

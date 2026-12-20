@@ -73,6 +73,7 @@ describe('rate limit route buckets', () => {
 
   it('does not disturb the existing data-plane keys', () => {
     expect(getRouteKey('POST', '/v1/dm')).toBe('POST:/dm');
+    expect(getRouteKey('POST', '/v1/dm/guarded')).toBe('POST:/dm');
     expect(getRouteKey('POST', '/v1/dm/group')).toBe('POST:/dm/group');
     expect(getRouteKey('GET', '/v1/channels/abc/messages')).toBe('GET:/channels/*/messages');
     expect(getRouteKey('POST', '/v1/channels/abc/messages')).toBe('POST:/channels/*/messages');

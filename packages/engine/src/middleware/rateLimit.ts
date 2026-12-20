@@ -61,6 +61,7 @@ export function getRouteKey(method: string, path: string): string | null {
   // Normalize path: /v1/channels/foo/messages -> /channels/*/messages
   const normalized = path
     .replace(/^\/v1/, '')
+    .replace(/^\/dm\/guarded$/, '/dm')
     // Anchored to the routes they actually describe. Unanchored, they matched
     // ANY `/<segment>/messages`, so an agent legitimately named `messages`
     // turned `/agents/messages` into `/*/messages` -- an unmapped key -- and

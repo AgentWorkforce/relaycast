@@ -258,7 +258,7 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
       const accepted = await replay(tx); if (accepted) return accepted;
       if (typeof namespace.response.legacy_until === 'number' && namespace.response.legacy_until > Date.now()) throw conflict();
       let recipientIds: string[];
-      if (input.path === '/v1/dm') {
+      if (input.path === '/v1/dm' || input.path === '/v1/dm/guarded') {
         if (!input.recipientIds) throw unavailable();
         recipientIds = await input.recipientIds(tx);
       } else {
@@ -291,7 +291,7 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
       const [conversation] = await tx.select().from(dmConversations).where(eq(dmConversations.channelId, message.channelId));
       if (!conversation || conversation.dmType !== '1:1') throw invalid(); // OP intake is local one-to-one DM only.
       let directParticipants: string[] | undefined;
-      if (input.path === '/v1/dm') {
+      if (input.path === '/v1/dm' || input.path === '/v1/dm/guarded') {
         directParticipants = (await tx.select({ id: dmParticipants.agentId }).from(dmParticipants).where(eq(dmParticipants.conversationId, conversation.id))).map((p) => p.id);
         const planned = new Set([input.agentId, ...recipientIds]);
         // A mutable name can resolve differently after lock planning. Never
@@ -303,7 +303,7 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
         if (!directParticipants) throw invalid();
         if (!directParticipants.includes(targetId!) || (targetId === input.agentId && directParticipants.some((id) => id !== input.agentId))) throw invalid();
       }
-      if (input.path !== '/v1/dm') {
+      if (input.path !== '/v1/dm' && input.path !== '/v1/dm/guarded') {
         const eventData = buildThreadReplyEventData(result, { channelName: typeof result.channel_name === 'string' ? result.channel_name : '', fromName: typeof result.agent_name === 'string' ? result.agent_name : 'unknown' });
         const recipients = await tx.select({ agent_id: deliveries.agentId, agent_name: agents.name, delivery_id: deliveries.id, seq: deliveries.seq }).from(deliveries).innerJoin(agents, eq(agents.id, deliveries.agentId)).where(and(eq(deliveries.workspaceId, input.workspaceId), eq(deliveries.messageId, message.id)));
         const webhookData = { ...eventData, recipients };
