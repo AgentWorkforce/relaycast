@@ -5924,7 +5924,9 @@ paths:
         Requires an Idempotency-Key and expected_recipient_id. The Engine checks
         that the name or address still resolves to that agent ID inside message
         admission. A mismatch returns 409 recipient_identity_mismatch without
-        admitting the message. The distinct path makes older servers fail with
+        admitting the message. Guarded sends require a local recipient;
+        registered external A2A recipients return the same 409 error even when
+        the supplied ID matches. The distinct path makes older servers fail with
         404 rather than silently ignore an unknown request field. Retrying the
         same key with a different constraint returns 409 idempotency_key_reused.
       tags:
