@@ -4,7 +4,7 @@
 # entrypoint (derives --base-url from RENDER_EXTERNAL_URL and chowns the Render disk), and the
 # final stage starts as root only long enough for that chown. Keep the rest in step with ./Dockerfile.
 
-ARG RELAYCAST_ENGINE_VERSION=14.1.0
+ARG RELAYCAST_ENGINE_VERSION=15.0.0
 
 # Build the engine from this checkout so a source change is exercised by the
 # self-host image before the matching npm package is published.
