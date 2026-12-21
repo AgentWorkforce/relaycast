@@ -14,6 +14,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `dm()` and `sendTo()` accept `expectedRecipientId` and use the guarded DM endpoint, which fails closed on older engines.
 - WebSocket `message.created`, `thread.reply`, `dm.received`, and `group_dm.received` events forward `agentAddress` and validated `agentDevice` (`{ id, name, kind }`) on the camelCase event payload.
 
+### Fixed
+
+- Reconnecting or connecting after `disconnect()` no longer lets an earlier WebSocket token lookup open a stale socket.
+- A stale WebSocket token lookup no longer emits an error or triggers reconnecting after a newer connection attempt supersedes it.
+
 ## [14.1.0] - 2026-12-17
 
 ### Added

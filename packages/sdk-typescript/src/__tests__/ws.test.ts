@@ -52,6 +52,79 @@ describe('WsClient', () => {
     vi.useRealTimers();
   });
 
+  it('does not open a stale socket when reconnect supersedes an async token lookup', async () => {
+    const resolveTokens: Array<(token: string) => void> = [];
+    const client = new WsClient({
+      token: () => new Promise<string>((resolve) => resolveTokens.push(resolve)),
+    });
+
+    client.connect();
+    client.reconnect();
+    expect(resolveTokens).toHaveLength(2);
+
+    resolveTokens[1]!('new-token');
+    await Promise.resolve();
+    resolveTokens[0]!('stale-token');
+    await Promise.resolve();
+
+    const sockets = [...MockWebSocket.instances];
+    client.disconnect();
+    expect(sockets).toHaveLength(1);
+    expect(new URL(sockets[0]!.url).searchParams.get('token')).toBe('new-token');
+  });
+
+  it('ignores a stale token rejection after reconnect succeeds', async () => {
+    const rejectTokens: Array<(error: Error) => void> = [];
+    const resolveTokens: Array<(token: string) => void> = [];
+    const client = new WsClient({
+      token: () => new Promise<string>((resolve, reject) => {
+        resolveTokens.push(resolve);
+        rejectTokens.push(reject);
+      }),
+    });
+    const onError = vi.fn();
+    const onReconnecting = vi.fn();
+    client.on('error', onError);
+    client.on('reconnecting', onReconnecting);
+
+    client.connect();
+    client.reconnect();
+    resolveTokens[1]!('new-token');
+    await Promise.resolve();
+    MockWebSocket.instances[0]!.simulateOpen();
+
+    rejectTokens[0]!(new Error('old token lookup failed'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(onError).not.toHaveBeenCalled();
+    expect(onReconnecting).not.toHaveBeenCalled();
+    client.disconnect();
+  });
+
+  it('invalidates a pending token lookup on disconnect before a later connect', async () => {
+    const resolveTokens: Array<(token: string) => void> = [];
+    const client = new WsClient({
+      token: () => new Promise<string>((resolve) => resolveTokens.push(resolve)),
+    });
+
+    client.connect();
+    client.disconnect();
+    expect(MockWebSocket.instances).toHaveLength(0);
+
+    client.connect();
+    resolveTokens[1]!('new-token');
+    await Promise.resolve();
+    resolveTokens[0]!('stale-token');
+    await Promise.resolve();
+
+    const sockets = [...MockWebSocket.instances];
+    client.disconnect();
+    expect(sockets).toHaveLength(1);
+    expect(new URL(sockets[0]!.url).searchParams.get('token')).toBe('new-token');
+  });
+
   it('connects to correct URL with token and sdk origin', () => {
     const client = new WsClient({ token: 'at_live_test' });
     client.connect();
