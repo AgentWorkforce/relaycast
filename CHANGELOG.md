@@ -31,6 +31,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 ### Fixed
 
 - TypeScript SDK reconnects ignore stale asynchronous token lookups so superseded attempts cannot replace the active WebSocket or trigger a reconnect.
+- MCP resource WebSocket connections and subscriptions close with their owning MCP session.
 
 ## [14.1.0] - 2026-12-17
 
