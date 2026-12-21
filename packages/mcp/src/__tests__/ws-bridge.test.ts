@@ -343,6 +343,29 @@ describe('WsBridge lifecycle', () => {
     expect(internal.__wsClients[0].disconnect).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['before', 'after'] as const)(
+    'preserves a caller onclose assigned %s transport connection and cleans up the bridge',
+    async (assignment) => {
+      const internal = await import('@relaycast/sdk/internal') as any;
+      const otherServer = createRelayMcpServer({ agentToken: 'at_extra', agentName: 'ExtraBot' });
+      const otherClient = new Client({ name: 'caller-close-client', version: '0.1.0' });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const callerOnClose = vi.fn();
+      if (assignment === 'before') otherServer.server.onclose = callerOnClose;
+      await Promise.all([otherClient.connect(clientTransport), otherServer.connect(serverTransport)]);
+      if (assignment === 'after') otherServer.server.onclose = callerOnClose;
+
+      const wsClient = internal.__wsClients[1];
+      expect(wsClient.connect).toHaveBeenCalledTimes(1);
+      await serverTransport.close();
+      expect(callerOnClose).toHaveBeenCalled();
+      expect(otherServer.server.transport).toBeUndefined();
+      expect(wsClient.unsubscribe).toHaveBeenCalledTimes(1);
+      expect(wsClient.disconnect).toHaveBeenCalledTimes(1);
+      expect(internal.__wsClients[0].disconnect).not.toHaveBeenCalled();
+    },
+  );
+
   it('preserves a transport close handler installed before SDK connection', async () => {
     const existingOnClose = vi.fn();
     const otherServer = createRelayMcpServer({});
@@ -363,27 +386,31 @@ describe('WsBridge lifecycle', () => {
     expect(internal.__wsClients[0].disconnect).toHaveBeenCalledTimes(1);
   });
 
-  it('does not create a bridge when registration finishes after closure', async () => {
-    const internal = await import('@relaycast/sdk/internal') as any;
-    const lateServer = createRelayMcpServer({ apiKey: 'rk_live_alpha', baseUrl: 'https://api.test.dev' });
-    const lateClient = new Client({ name: 'late-register-client', version: '0.1.0' });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([lateClient.connect(clientTransport), lateServer.connect(serverTransport)]);
-    let finishRegistration!: (value: { agent: { name: string }; token: string }) => void;
-    let registrationStarted!: () => void;
-    const started = new Promise<void>((resolve) => { registrationStarted = resolve; });
-    internal.__registerAgent.mockImplementationOnce(() => new Promise((resolve) => {
-      finishRegistration = resolve;
-      registrationStarted();
-    }));
-    const registration = lateClient.callTool({ name: 'agent.register', arguments: { name: 'LateBot' } }).catch(() => {});
-    await started;
-    await lateServer.close();
-    finishRegistration({ agent: { name: 'LateBot' }, token: 'at_late' });
-    await registration;
-    expect(internal.__wsClients).toHaveLength(1);
-    expect(internal.__wsClients[0].disconnect).not.toHaveBeenCalled();
-  });
+  it.each(['server', 'transport'] as const)(
+    'does not create a bridge when registration finishes after %s closure',
+    async (closure) => {
+      const internal = await import('@relaycast/sdk/internal') as any;
+      const lateServer = createRelayMcpServer({ apiKey: 'rk_live_alpha', baseUrl: 'https://api.test.dev' });
+      const lateClient = new Client({ name: 'late-register-client', version: '0.1.0' });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await Promise.all([lateClient.connect(clientTransport), lateServer.connect(serverTransport)]);
+      let finishRegistration!: (value: { agent: { name: string }; token: string }) => void;
+      let registrationStarted!: () => void;
+      const started = new Promise<void>((resolve) => { registrationStarted = resolve; });
+      internal.__registerAgent.mockImplementationOnce(() => new Promise((resolve) => {
+        finishRegistration = resolve;
+        registrationStarted();
+      }));
+      const registration = lateClient.callTool({ name: 'agent.register', arguments: { name: 'LateBot' } }).catch(() => {});
+      await started;
+      if (closure === 'server') await lateServer.close();
+      else await serverTransport.close();
+      finishRegistration({ agent: { name: 'LateBot' }, token: 'at_late' });
+      await registration;
+      expect(internal.__wsClients).toHaveLength(1);
+      expect(internal.__wsClients[0].disconnect).not.toHaveBeenCalled();
+    },
+  );
 
   it('does not recreate the bridge when the active agent token changes inside the same workspace', async () => {
     const internal = await import('@relaycast/sdk/internal') as any;
