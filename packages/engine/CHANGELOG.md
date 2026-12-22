@@ -7,7 +7,11 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Changed
+
+- Settlement (`POST /v1/deliveries/:id/settle`) and explicit consume (`POST /v1/deliveries/:id/consume`) are served on Cloudflare D1, which has no interactive transaction. There, settlement is one native `batch()` of the reply-link pre-read plus an UPDATE guarded on `settlement IS NULL` and an active status, and consume is one UPDATE guarded on `explicit_consume IS NULL` and the exact settlement it was checked against. Hosted D1 therefore advertises `delivery.settle_without_read.v1` and serves both writes instead of answering `501 capability_unavailable`. Node SQLite, PostgreSQL and durable actors keep reading and writing evidence in one interactive transaction. Exact retries, conflicts, terminal races, reply reporting and the no-read rule are unchanged. A handle with neither transactions nor batch still advertises nothing and answers 501.
 
 ## [15.0.0] - 2026-12-21
 

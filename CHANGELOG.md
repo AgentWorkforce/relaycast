@@ -16,7 +16,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Changed
+
+- Hosted (Cloudflare D1) engines now serve recipient settlement and explicit consume and advertise `delivery.settle_without_read.v1`. On D1 both writes are compare-and-set operations, so they need no interactive transaction. Adapters with interactive transactions keep their transactional path, and semantics are unchanged on every adapter.
 
 ## [15.0.0] - 2026-12-21
 

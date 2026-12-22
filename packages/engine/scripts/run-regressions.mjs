@@ -19,6 +19,7 @@ for (const name of [
   'a2a-redirect-regression',
   'public-consumer-compile',
   'task-invocations-regression',
+  'delivery-evidence-d1-regression',
 ]) {
   console.log(`Running ${name}`);
   const result = spawnSync(process.execPath, [fileURLToPath(new URL(`${name}.mjs`, import.meta.url))], {
