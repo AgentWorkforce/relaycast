@@ -48,13 +48,14 @@ For later-turn consumption, POST /consume accepts one additional optional field,
 
 ## Serving adapters
 
-Both writes are compare-and-set. Settlement is one atomic unit (the reply-link
-pre-read and an UPDATE guarded on `settlement IS NULL` and an active status);
-consume is a single UPDATE guarded on `explicit_consume IS NULL` and the exact
-settlement it was checked against. Node SQLite, PostgreSQL and durable actor
-SQLite run the unit in an interactive transaction; hosted Cloudflare D1 runs it
-as one native `batch()`. A handle with neither returns an empty discovery list
-and rejects the writes with `501 capability_unavailable`.
+Node SQLite, PostgreSQL and durable actor SQLite read, check and write each
+evidence record inside one interactive transaction. Hosted Cloudflare D1 has no
+interactive transaction, so both writes there are compare-and-set: settlement
+runs the reply-link pre-read and an UPDATE guarded on `settlement IS NULL` and
+an active status as one native `batch()`, and consume is a single UPDATE guarded
+on `explicit_consume IS NULL` and the exact settlement it was checked against. A
+handle with neither returns an empty discovery list and rejects the writes with
+`501 capability_unavailable`.
 Settlement evidence is retained with its delivery row under existing settled
 delivery history retention. The sender snapshot is the reconciliation source for
 explicit consume.

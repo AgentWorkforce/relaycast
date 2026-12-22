@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { and, eq } from 'drizzle-orm';
-import { agents, channelMembers, dmParticipants } from '../../db/tables.js';
+import { agents, channelMembers, deliveries, dmParticipants } from '../../db/tables.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   attachDirectNodeSocket,
@@ -486,6 +486,78 @@ describe('delivery confirmation', () => {
     expect(deliveryEngine.supportsDeliveryEvidence({ withTransaction: async () => undefined } as never)).toBe(true);
     expect(deliveryEngine.supportsDeliveryEvidence({ batch: async () => [] } as never)).toBe(true);
     expect(deliveryEngine.supportsDeliveryEvidence({} as never)).toBe(false);
+  });
+
+  it('never replays or acknowledges evidence inside an unrelated shared-memory transaction that rolls back', async (ctx) => {
+    if (conformancePgDb()) return ctx.skip('Only the shared in-memory Node SQLite connection exposes the window');
+    const db = stack.runtime.deps.db;
+    const ws = await createWorkspace(stack.app, 'settlement-shared-memory');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const send = () => sendDm(alice.token, { to: 'bob', text: 'request' });
+    type Sent = Awaited<ReturnType<typeof send>>;
+    const evidenceFor = (sent: Sent, overrides: Record<string, unknown> = {}) => ({
+      message_id: sent.data.id, evidence_id: `accept-${sent.data.id}`, kind: 'native_accepted',
+      adapter: 'codex', session_id: 'session', turn_id: 'turn',
+      source_at: null, source_authority: null, observed_at: '2026-11-30T06:15:00Z', ...overrides,
+    });
+    const consumeFor = (sent: Sent) => evidenceFor(sent, { kind: 'explicit_consume', evidence_id: `consume-${sent.data.id}` });
+    const record = (sent: Sent, body: Record<string, unknown>) =>
+      deliveryEngine.recordDeliveryEvidence(db, ws.workspaceId, bob.agentId, sent.data.delivery!.id, body as never);
+    const stored = async (sent: Sent) => (await db
+      .select({ settlement: deliveries.settlement, explicitConsume: deliveries.explicitConsume })
+      .from(deliveries).where(eq(deliveries.id, sent.data.delivery!.id)))[0]!;
+    const asStored = (sent: Sent, body: Record<string, unknown>) => JSON.stringify({
+      ...body, delivery_id: sent.data.delivery!.id, recipient_agent_id: bob.agentId, recorded_at: '2026-11-30T06:15:01.000Z',
+    });
+    // Hold an unrelated transaction open (after `inside` ran in it), start the
+    // evidence write, let every pending statement run, then roll it back.
+    const duringRolledBackTransaction = async <T>(inside: (tx: typeof db) => Promise<unknown>, call: () => Promise<T>): Promise<T> => {
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let opened!: () => void;
+      const open = new Promise<void>((resolve) => { opened = resolve; });
+      const unrelated = db.withTransaction(async (tx) => {
+        await inside(tx as typeof db);
+        opened();
+        await held;
+        throw new Error('unrelated rollback');
+      });
+      await open;
+      const pending = call();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      release();
+      await expect(unrelated).rejects.toThrow('unrelated rollback');
+      return pending;
+    };
+
+    // Consume: its write must not join, and vanish with, the open transaction.
+    const consumed = await send();
+    expect(await record(consumed, evidenceFor(consumed))).toMatchObject({ changed: true });
+    const consume = await duringRolledBackTransaction(async () => undefined, () => record(consumed, consumeFor(consumed)));
+    expect.soft(consume).toMatchObject({ changed: true });
+    expect.soft(JSON.parse((await stored(consumed)).explicitConsume!)).toEqual((consume as { evidence: unknown }).evidence);
+
+    // Settlement replay: an uncommitted identical settlement is not evidence.
+    const settled = await send();
+    const settle = await duringRolledBackTransaction(
+      (tx) => tx.update(deliveries).set({ settlement: asStored(settled, evidenceFor(settled)), status: 'acked' })
+        .where(eq(deliveries.id, settled.data.delivery!.id)),
+      () => record(settled, evidenceFor(settled)),
+    );
+    expect.soft(settle).toMatchObject({ changed: true });
+    expect.soft(JSON.parse((await stored(settled)).settlement!)).toEqual((settle as { evidence: unknown }).evidence);
+
+    // Consume replay: an uncommitted identical consume is not evidence either.
+    const replayed = await send();
+    expect(await record(replayed, evidenceFor(replayed))).toMatchObject({ changed: true });
+    const replay = await duringRolledBackTransaction(
+      (tx) => tx.update(deliveries).set({ explicitConsume: asStored(replayed, consumeFor(replayed)) })
+        .where(eq(deliveries.id, replayed.data.delivery!.id)),
+      () => record(replayed, consumeFor(replayed)),
+    );
+    expect.soft(replay).toMatchObject({ changed: true });
+    expect.soft(JSON.parse((await stored(replayed)).explicitConsume!)).toEqual((replay as { evidence: unknown }).evidence);
   });
 
   it('settles and consumes by compare-and-set on a D1-shaped handle, resolving lost races by re-reading', async (ctx) => {

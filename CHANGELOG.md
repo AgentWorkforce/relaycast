@@ -20,7 +20,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Changed
 
-- Hosted (Cloudflare D1) engines now serve recipient settlement and explicit consume and advertise `delivery.settle_without_read.v1`. Both writes are compare-and-set operations, so they no longer need an interactive transaction. Their semantics are unchanged on every adapter.
+- Hosted (Cloudflare D1) engines now serve recipient settlement and explicit consume and advertise `delivery.settle_without_read.v1`. On D1 both writes are compare-and-set operations, so they need no interactive transaction. Adapters with interactive transactions keep their transactional path, and semantics are unchanged on every adapter.
 
 ## [15.0.0] - 2026-12-21
 
