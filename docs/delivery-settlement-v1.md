@@ -48,9 +48,13 @@ For later-turn consumption, POST /consume accepts one additional optional field,
 
 ## Serving adapters
 
-Node SQLite, PostgreSQL and durable actor SQLite provide the interactive transaction
-required by both writes. Adapters without that transaction capability return an
-empty discovery list and reject the writes with `501 capability_unavailable`.
+Both writes are compare-and-set. Settlement is one atomic unit (the reply-link
+pre-read and an UPDATE guarded on `settlement IS NULL` and an active status);
+consume is a single UPDATE guarded on `explicit_consume IS NULL` and the exact
+settlement it was checked against. Node SQLite, PostgreSQL and durable actor
+SQLite run the unit in an interactive transaction; hosted Cloudflare D1 runs it
+as one native `batch()`. A handle with neither returns an empty discovery list
+and rejects the writes with `501 capability_unavailable`.
 Settlement evidence is retained with its delivery row under existing settled
 delivery history retention. The sender snapshot is the reconciliation source for
 explicit consume.

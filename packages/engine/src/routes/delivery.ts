@@ -2,7 +2,6 @@ import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { AppEnv } from '../env.js';
 import { requireAgentToken, requireWorkspaceRead } from '../middleware/auth.js';
-import { hasTransactionCapability } from '../ports/database.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import * as deliveryEngine from '../engine/delivery.js';
 import { notifySenderDeliveryReceipts, wakeDeliveryStateWaiters } from '../engine/deliveryReceipts.js';
@@ -37,7 +36,7 @@ export const deliveryRoutes = new Hono<AppEnv>();
 
 deliveryRoutes.get('/deliveries/capabilities', requireAgentToken, rateLimit, (c) =>
   jsonOk(c, {
-    capabilities: hasTransactionCapability(c.get('db')) ? [DELIVERY_SETTLEMENT_CAPABILITY] : [],
+    capabilities: deliveryEngine.supportsDeliveryEvidence(c.get('db')) ? [DELIVERY_SETTLEMENT_CAPABILITY] : [],
   }),
 );
 
@@ -45,7 +44,7 @@ function recordEvidence(schema: typeof DeliverySettlementRequestSchema | typeof 
   return async (c: Context<AppEnv, '/deliveries/:id/settle' | '/deliveries/:id/consume'>) => {
     try {
       const db = c.get('db');
-      if (!hasTransactionCapability(db)) {
+      if (!deliveryEngine.supportsDeliveryEvidence(db)) {
         return jsonError(c, 'capability_unavailable', 'Delivery settlement is unavailable', 501);
       }
       const parsed = await parseJsonBody<DeliveryEvidenceRequest>(c, schema, 'Invalid delivery evidence');

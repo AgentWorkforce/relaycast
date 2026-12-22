@@ -5,7 +5,7 @@ import { eq, and, asc, exists, isNull, isNotNull, inArray, lt, ne, not, notInArr
 import type { getDb } from '../db/index.js';
 import { deliveries, messages, agents, nodes, readReceipts, channelMembers, channels, dmConversations } from '../db/tables.js';
 import type { DeliveryEvidenceRequest, DeliveryState, DeliveryStatus, RecordedDeliveryEvidence } from '@relaycast/types';
-import { requireTransactionCapability, runAtomic, runAtomicWrites, type AtomicWrite } from '../ports/database.js';
+import { hasAtomicWriteCapability, runAtomicWrites, type AtomicWrite, type RunAtomicWritesOptions } from '../ports/database.js';
 import type { EngineUpdateSet } from '../ports/engineDb.js';
 import type { DurableDeliveryFrame, NodeConnectionRegistry } from '../ports/realtime.js';
 import { isProviderAgentDeliveryReady } from '../ports/realtime.js';
@@ -912,6 +912,7 @@ async function transitionWithReplyLinks(
   scope: SQL,
   where: SQL,
   set: EngineUpdateSet<typeof deliveries>,
+  options?: RunAtomicWritesOptions,
 ): Promise<{ updated: { id: string }[]; appliedReplies: string[] }> {
   const [locked, updated] = await runAtomicWrites(db, (tx) => [
     lockReplyLinks(tx, scope),
@@ -919,7 +920,7 @@ async function transitionWithReplyLinks(
       .set({ ...set, repliedAt: repliedAtOnTransition(tx) })
       .where(and(scope, where))
       .returning({ id: deliveries.id, repliedAt: deliveries.repliedAt }),
-  ]) as [ReplyLinkState[], { id: string; repliedAt: Date | null }[]];
+  ], options) as [ReplyLinkState[], { id: string; repliedAt: Date | null }[]];
   return { updated, appliedReplies: appliedReplyLinks(locked, updated) };
 }
 
@@ -1059,6 +1060,51 @@ function parseRecordedEvidence(value: string | null): RecordedDeliveryEvidence |
   return value === null ? null : JSON.parse(value) as RecordedDeliveryEvidence;
 }
 
+/**
+ * Whether this handle can record settlement and explicit consume safely, and so
+ * may advertise `delivery.settle_without_read.v1`. Settlement needs an atomic
+ * unit (transaction, or a D1 native batch) for its reply-link pre-read and
+ * guarded UPDATE; consume is a single guarded UPDATE and is atomic anywhere.
+ */
+export function supportsDeliveryEvidence(db: Db): boolean {
+  return hasAtomicWriteCapability(db);
+}
+
+/**
+ * Attempts {@link recordDeliveryEvidence} makes. A lost compare-and-set means
+ * a concurrent write landed; the columns it guards are write-once, so the next
+ * read classifies it (replay, conflict, terminal). Only a row that is deleted
+ * and recreated mid-call could need more, and that is reported as an error.
+ */
+const EVIDENCE_WRITE_ATTEMPTS = 3;
+
+function sameEvidence(request: DeliveryEvidenceRequest, existing: RecordedDeliveryEvidence): boolean {
+  const { delivery_id: _deliveryId, recipient_agent_id: _recipientId, recorded_at: _recordedAt, ...stored } = existing;
+  return Object.keys(request).length === Object.keys(stored).length
+    && Object.entries(request).every(([key, value]) => stored[key as keyof typeof stored] === value);
+}
+
+/**
+ * Record a recipient's `native_accepted` settlement or later `explicit_consume`
+ * for exactly one delivery: owned by `agentId` in `workspaceId`, for
+ * `request.message_id`. Neither touches read receipts, read cursors or
+ * `acked_at`.
+ *
+ * Both are compare-and-set writes, with no interactive transaction required
+ * (hosted D1 has none):
+ *  - settlement moves an active row to the replay-terminal status only while
+ *    `settlement IS NULL AND status IN ('queued', 'delivered')`, so a racing
+ *    fail or expiry and a racing settlement each have one winner. The guarded
+ *    UPDATE shares one atomic unit ({@link transitionWithReplyLinks}: a
+ *    transaction, or one D1 batch) with the reply-link pre-read, so a pending
+ *    reply it applies is reported exactly once.
+ *  - consume writes only while `explicit_consume IS NULL` and `settlement` is
+ *    still the exact text whose adapter, session and turn it was checked
+ *    against: one statement, atomic on every adapter.
+ *
+ * A caller that loses the race re-reads and gets the winner's stored evidence
+ * back unchanged when its request is identical, otherwise a conflict.
+ */
 export async function recordDeliveryEvidence(
   db: Db,
   workspaceId: string,
@@ -1071,19 +1117,19 @@ export async function recordDeliveryEvidence(
     eq(deliveries.agentId, agentId),
     eq(deliveries.id, deliveryId),
     eq(deliveries.messageId, request.message_id),
-  );
-  return runAtomic(requireTransactionCapability(db), async (tx) => {
-    const [row] = await sqlx.lockSelectedRows(tx, tx.select().from(deliveries).where(scope));
+  )!;
+  const consuming = request.kind === 'explicit_consume';
+  for (let attempt = 0; attempt < EVIDENCE_WRITE_ATTEMPTS; attempt += 1) {
+    const [row] = await db
+      .select({ status: deliveries.status, settlement: deliveries.settlement, explicitConsume: deliveries.explicitConsume })
+      .from(deliveries)
+      .where(scope);
     if (!row) return null;
 
     const settlement = parseRecordedEvidence(row.settlement);
-    const consuming = request.kind === 'explicit_consume';
     const existing = consuming ? parseRecordedEvidence(row.explicitConsume) : settlement;
     if (existing) {
-      const { delivery_id: _deliveryId, recipient_agent_id: _recipientId, recorded_at: _recordedAt, ...stored } = existing;
-      const matches = Object.keys(request).length === Object.keys(stored).length
-        && Object.entries(request).every(([key, value]) => stored[key as keyof typeof stored] === value);
-      return matches ? { evidence: existing, changed: false, replied: false } : { error: 'evidence_conflict' };
+      return sameEvidence(request, existing) ? { evidence: existing, changed: false, replied: false } : { error: 'evidence_conflict' };
     }
     if (consuming) {
       if (!settlement) return { error: 'settlement_required' };
@@ -1098,19 +1144,28 @@ export async function recordDeliveryEvidence(
 
     const now = new Date();
     const evidence = { ...request, delivery_id: deliveryId, recipient_agent_id: agentId, recorded_at: now.toISOString() };
-    await tx.update(deliveries).set(consuming
-      ? { explicitConsume: JSON.stringify(evidence), updatedAt: now }
-      : {
-          settlement: JSON.stringify(evidence),
-          status: TERMINAL_SUCCESS_STATUS,
-          acceptedAt: sql`coalesce(${deliveries.acceptedAt}, ${sqlx.now(tx)})`,
-          nextAttemptAt: null,
-          lastDispatchError: null,
-          repliedAt: repliedAtOnTransition(tx),
-          updatedAt: now,
-        }).where(scope);
-    return { evidence, changed: true, replied: !consuming && row.replyMessageId !== null && row.repliedAt === null };
-  });
+    if (consuming) {
+      const written = await db.update(deliveries)
+        .set({ explicitConsume: JSON.stringify(evidence), updatedAt: now })
+        .where(and(scope, isNull(deliveries.explicitConsume), eq(deliveries.settlement, row.settlement!)))
+        .returning({ id: deliveries.id });
+      if (written.length > 0) return { evidence, changed: true, replied: false };
+    } else {
+      const { updated, appliedReplies } = await transitionWithReplyLinks(db, scope, and(
+        isNull(deliveries.settlement),
+        inArray(deliveries.status, [...ACTIVE_DELIVERY_STATUSES]),
+      )!, {
+        settlement: JSON.stringify(evidence),
+        status: TERMINAL_SUCCESS_STATUS,
+        acceptedAt: sql`coalesce(${deliveries.acceptedAt}, ${sqlx.now(db)})`,
+        nextAttemptAt: null,
+        lastDispatchError: null,
+        updatedAt: now,
+      }, { requireAtomic: true });
+      if (updated.length > 0) return { evidence, changed: true, replied: appliedReplies.length > 0 };
+    }
+  }
+  throw new Error('Delivery evidence write did not settle after repeated concurrent changes');
 }
 
 /** The current sender-facing state of each of `deliveryIds`, read in D1-safe chunks. */
