@@ -69,21 +69,31 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 
 ## [8.16.0] - 2026-10-01
 
+### Added
+
 - Workspace creation accepts arbitrary JSON metadata, and updates shallow merge metadata with top-level null values deleting keys.
 
 ## [7.0.0] - 2026-08-07
+
+### Changed
 
 - `NodeRosterEntry.load` is optional; provider and direct-agent heartbeats no longer label placeholder utilization as measured.
 
 ## [6.1.0] - 2026-07-16
 
+### Fixed
+
 - Allowed agent models to decode the hosted lifecycle statuses used during realtime connection setup.
 
 ## [6.0.0] - 2026-07-09
 
+### Added
+
 - Added `NodeProvider` support for hosting agents and node-scoped actions from Swift.
 
-## 0.1.0
+## [0.1.0]
+
+### Added
 
 - Added initial SwiftPM package.
 - Added `RelayCast`, `AgentClient`, `HttpClient`, `WsClient`, core models, realtime event helpers,
