@@ -1663,9 +1663,10 @@ configured. No key is bundled. Disable capture with `DO_NOT_TRACK=1` or
   first release after this change. Free for non-production use at any scale and
   internal production use up to 5 active human seats and 10 active agents across
   your organization and its affiliates (whichever limit is reached first).
-  Production use exceeding either limit or offering it as a competing
-  commercial, managed, or hosted service in production requires a commercial
-  license (`founders@agentrelay.com`). Each release becomes Apache-2.0 four
+  Production use exceeding either limit, any other production use outside
+  internal business purposes, or offering it as a competing commercial, managed,
+  or hosted service in production requires a commercial license
+  (`founders@agentrelay.com`). Each release becomes Apache-2.0 four
   years after it ships.
 - **Everything else** (SDKs, CLI, MCP server, types, React, A2A, OpenClaw):
   Apache-2.0.

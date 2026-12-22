@@ -19,8 +19,9 @@ keep their respective licenses and authors' notices, and are included in this
 work under those terms.
 
 Production use exceeding five (5) active human seats or ten (10) active agents,
-or competing commercial, managed, or hosted offerings in production, requires
-an Agent Relay commercial license. Contact founders@agentrelay.com.
+any other production use outside internal business purposes, or competing
+commercial, managed, or hosted offerings in production requires an Agent Relay
+commercial license. Contact founders@agentrelay.com.
 
 Planned Enterprise features (single sign-on, SCIM provisioning, audit logs,
 hard delete and retention controls, multi-team administration, and

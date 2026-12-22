@@ -26,8 +26,10 @@ For purposes of this Additional Use Grant:
 - "Production use" means operating the Licensed Work to support live business
   operations or to provide a live service.
 - "Active human seat" means one distinct natural person with active membership
-  and access to the Licensed Work, counted once across accounts, teams, and
-  deployments (excluding bots, agents, pending invites, and service accounts).
+  and access to the Licensed Work in production, counted once across accounts,
+  teams, and production deployments (excluding bots, agents, pending invites,
+  service accounts, and non-production development, testing, staging, and
+  evaluation users).
 - "Active agent" means one distinct registered or connected agent operating in
   production that is online or has had authenticated activity within the
   preceding five (5) minutes across all production deployments (excluding
