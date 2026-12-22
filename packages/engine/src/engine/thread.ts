@@ -1,8 +1,9 @@
 import { prepareAuthorityFanout } from './deliveryWrites.js';
-import { eq, and, sql, lt, gt, count, max, type SQL } from 'drizzle-orm';
+import { eq, and, sql, lt, gt, count, max, isNull, type SQL } from 'drizzle-orm';
 import { toIso } from '../lib/serialize.js';
 import type { getDb } from '../db/index.js';
-import { messages, channels, agents, dmConversations, dmThreadReads, nodes } from '../db/tables.js';
+import { messages, channels, agents, dmConversations, dmParticipants, dmThreadReads, nodes } from '../db/tables.js';
+import { assertMayMessageEach, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import { generateId } from './snowflake.js';
 import {
@@ -164,6 +165,18 @@ export async function postReply(
     .leftJoin(nodes, eq(nodes.id, agents.locationNodeId))
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, agentId)));
 
+  // Messaging policy, DM-backed parents only (channels are out of scope):
+  // every other active participant receives this reply. Answering a message
+  // the recipient sent this replier is the reply exception.
+  const { gate: messagingGate, recipientIds } = dmConversation
+    ? await assertMayMessageEach(db, workspaceId, agentId, async () => db
+      .select({ id: agents.id, name: agents.name })
+      .from(dmParticipants)
+      .innerJoin(agents, eq(agents.id, dmParticipants.agentId))
+      .where(and(eq(dmParticipants.conversationId, dmConversation.id), isNull(dmParticipants.leftAt))),
+    { surface: 'thread.reply', replyToMessageId: parent.id })
+    : { gate: null, recipientIds: [] as string[] };
+
   const replyId = generateId();
   // Server-owned sender keys after the caller's sanitized metadata.
   const metadata = {
@@ -251,6 +264,8 @@ export async function postReply(
         }),
     );
 
+    writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds));
+
     // A thread reply answers its parent: that message's delivery to the
     // replier is marked with the reply itself, so a crash after commit cannot
     // lose it and a replayed retry has nothing left to mark. Last statement.
@@ -260,6 +275,7 @@ export async function postReply(
 
     return writes;
   }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy) });
+  noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds);
   const [reply] = results[0] as (typeof messages.$inferSelect)[];
   const repliedDeliveryIds = repliedByReplyLinkWrite(results[results.length - 1] as { id: string; repliedAt: Date | null }[]);
   const deliveryOutcomes: DeliveryOutcomeRecords = dmConversation

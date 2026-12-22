@@ -961,6 +961,17 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
       "CREATE UNIQUE INDEX agent_device_tokens_token_hash_unique\n  ON agent_device_tokens(token_hash)",
       "ALTER TABLE nodes ADD COLUMN device_token_hash TEXT"
     ]
+  ],
+  [
+    "0096_messaging_policy.sql",
+    [
+      "CREATE TABLE messaging_policies (\n  workspace_id TEXT PRIMARY KEY NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,\n  generation INTEGER NOT NULL,\n  mode TEXT NOT NULL,\n  default_scope TEXT NOT NULL,\n  fingerprint TEXT NOT NULL,\n  updated_at INTEGER NOT NULL DEFAULT (unixepoch())\n)",
+      "CREATE TABLE messaging_policy_people (\n  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,\n  person_id TEXT NOT NULL,\n  scope TEXT NOT NULL,\n  allow TEXT NOT NULL,\n  teams TEXT NOT NULL,\n  admin INTEGER NOT NULL,\n  guest INTEGER NOT NULL,\n  PRIMARY KEY (workspace_id, person_id)\n)",
+      "CREATE TABLE messaging_policy_guest_grants (\n  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,\n  guest_id TEXT NOT NULL,\n  person_id TEXT NOT NULL,\n  PRIMARY KEY (workspace_id, guest_id, person_id)\n)",
+      "CREATE TABLE messaging_policy_agents (\n  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,\n  agent_id TEXT NOT NULL,\n  person_id TEXT NOT NULL,\n  PRIMARY KEY (workspace_id, agent_id)\n)",
+      "CREATE TABLE messaging_reply_grants (\n  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,\n  from_agent_id TEXT NOT NULL,\n  to_agent_id TEXT NOT NULL,\n  granted_at INTEGER NOT NULL,\n  PRIMARY KEY (workspace_id, from_agent_id, to_agent_id)\n)",
+      "CREATE INDEX idx_messaging_reply_grants_granted ON messaging_reply_grants(workspace_id, granted_at)"
+    ]
   ]
 ];
 

@@ -61,6 +61,7 @@ import { APPROVAL_NOTICE_AGENT_NAME, APPROVAL_NOTICE_ORIGIN, canonicalJson, cano
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
 import { newestSnowflakePage } from './snowflakePage.js';
 import { queryInChunks } from '../lib/queryChunks.js';
+import { assertMayMessage, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 
 type Db = ReturnType<typeof getDb>;
 const DIRECT_DM_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
@@ -765,6 +766,15 @@ export async function sendDm(
   if (!toAgent || (options.recipientAgentId && toAgent.status === 'released')) {
     throw codedError(`Agent "${data.to}" not found`, 'agent_not_found', 404);
   }
+  // Messaging policy: a denial is the same 404 as a missing agent. The
+  // owner-approval notice is a server-selected system message, never policy-gated.
+  const messagingGate = options.systemNotice === true
+    ? null
+    : await assertMayMessage(db, workspaceId, fromAgentId, toAgent.id, {
+      surface: 'dm',
+      replyToMessageId: data.reply_to_message_id,
+      notFound: () => codedError(`Agent "${data.to}" not found`, 'agent_not_found', 404),
+    });
 
   const [fromAgent] = await db
     .select({ name: agents.name, type: agents.type, node: addressNodeSelection() })
@@ -999,6 +1009,8 @@ export async function sendDm(
           .where(eq(a2aEgressContext.id, egressId)));
       }
     }
+    // Reply exception (mode not off): the recipient may answer this sender.
+    if (deliveryId) writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, fromAgentId, [toAgent.id]));
     if (persistWebhookOutbox) {
       // `recipients` is read from the delivery row written earlier in this
       // batch, so the stored copy carries its SQL-assigned `seq`; no row
@@ -1081,6 +1093,7 @@ export async function sendDm(
     }
     return sendDm(db, workspaceId, fromAgentId, data, options);
   }
+  noteReplyGrants(db, workspaceId, messagingGate, fromAgentId, [toAgent.id]);
   const deliveryOutcomes: DeliveryOutcomeRecords = deliveryId
     ? await fetchDirectDeliveryOutcomes(db, { messageId, recipientAgentId: toAgent.id })
     : { deliveries: [], rejections: [] };

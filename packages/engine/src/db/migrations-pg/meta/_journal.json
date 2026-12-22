@@ -162,6 +162,13 @@
       "when": 1797564223452,
       "tag": "0022_agent_device_tokens",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1797973468359,
+      "tag": "0023_messaging_policy",
+      "breakpoints": true
     }
   ]
 }

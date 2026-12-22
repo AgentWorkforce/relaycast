@@ -1902,3 +1902,65 @@ export const senderEnrollmentOperations = pgTable('sender_enrollment_operations'
     uniqueIndex('sender_enrollment_operations_rowid_unique').on(table.rowid),
     index('sender_enrollment_operations_actor').on(table.workspaceId, table.agentId),
   ]);
+
+// ============================================
+// Messaging policy
+// ============================================
+// See schema.ts.
+export const messagingPolicies = pgTable('messaging_policies', {
+  rowid: rowid(),
+  workspaceId: text('workspace_id').primaryKey().references(() => workspaces.id, { onDelete: 'cascade' }),
+  generation: bigint('generation', { mode: 'number' }).notNull(),
+  mode: text('mode').notNull(),
+  defaultScope: text('default_scope').notNull(),
+  fingerprint: text('fingerprint').notNull(),
+  updatedAt: epochSeconds('updated_at').notNull().default(epochNow),
+}, (table) => [
+  uniqueIndex('messaging_policies_rowid_unique').on(table.rowid),
+]);
+
+export const messagingPolicyPeople = pgTable('messaging_policy_people', {
+  rowid: rowid(),
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  personId: text('person_id').notNull(),
+  scope: text('scope').notNull(),
+  allow: jsonb('allow').$type<string[]>().notNull(),
+  teams: jsonb('teams').$type<string[]>().notNull(),
+  admin: boolean('admin').notNull(),
+  guest: boolean('guest').notNull(),
+}, (table) => [
+  uniqueIndex('messaging_policy_people_rowid_unique').on(table.rowid),
+  primaryKey({ columns: [table.workspaceId, table.personId] }),
+]);
+
+export const messagingPolicyGuestGrants = pgTable('messaging_policy_guest_grants', {
+  rowid: rowid(),
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  guestId: text('guest_id').notNull(),
+  personId: text('person_id').notNull(),
+}, (table) => [
+  uniqueIndex('messaging_policy_guest_grants_rowid_unique').on(table.rowid),
+  primaryKey({ name: 'messaging_policy_guest_grants_pk', columns: [table.workspaceId, table.guestId, table.personId] }),
+]);
+
+export const messagingPolicyAgents = pgTable('messaging_policy_agents', {
+  rowid: rowid(),
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  agentId: text('agent_id').notNull(),
+  personId: text('person_id').notNull(),
+}, (table) => [
+  uniqueIndex('messaging_policy_agents_rowid_unique').on(table.rowid),
+  primaryKey({ columns: [table.workspaceId, table.agentId] }),
+]);
+
+export const messagingReplyGrants = pgTable('messaging_reply_grants', {
+  rowid: rowid(),
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  fromAgentId: text('from_agent_id').notNull(),
+  toAgentId: text('to_agent_id').notNull(),
+  grantedAt: epochSeconds('granted_at').notNull(),
+}, (table) => [
+  uniqueIndex('messaging_reply_grants_rowid_unique').on(table.rowid),
+  primaryKey({ name: 'messaging_reply_grants_pk', columns: [table.workspaceId, table.fromAgentId, table.toAgentId] }),
+  index('idx_messaging_reply_grants_granted').on(table.workspaceId, table.grantedAt),
+]);

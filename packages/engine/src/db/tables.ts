@@ -64,6 +64,11 @@ type TableName =
   | 'messageAttachments'
   | 'readReceipts'
   | 'dmThreadReads'
+  | 'messagingPolicies'
+  | 'messagingPolicyPeople'
+  | 'messagingPolicyGuestGrants'
+  | 'messagingPolicyAgents'
+  | 'messagingReplyGrants'
   | 'usageRecords'
   | 'webhooks'
   | 'eventSubscriptions'
@@ -203,6 +208,11 @@ export let fileCleanupQueue: EngineSchema['fileCleanupQueue'] = unbound('fileCle
 export let messageAttachments: EngineSchema['messageAttachments'] = unbound('messageAttachments');
 export let readReceipts: EngineSchema['readReceipts'] = unbound('readReceipts');
 export let dmThreadReads: EngineSchema['dmThreadReads'] = unbound('dmThreadReads');
+export let messagingPolicies: EngineSchema['messagingPolicies'] = unbound('messagingPolicies');
+export let messagingPolicyPeople: EngineSchema['messagingPolicyPeople'] = unbound('messagingPolicyPeople');
+export let messagingPolicyGuestGrants: EngineSchema['messagingPolicyGuestGrants'] = unbound('messagingPolicyGuestGrants');
+export let messagingPolicyAgents: EngineSchema['messagingPolicyAgents'] = unbound('messagingPolicyAgents');
+export let messagingReplyGrants: EngineSchema['messagingReplyGrants'] = unbound('messagingReplyGrants');
 export let usageRecords: EngineSchema['usageRecords'] = unbound('usageRecords');
 export let webhooks: EngineSchema['webhooks'] = unbound('webhooks');
 export let eventSubscriptions: EngineSchema['eventSubscriptions'] = unbound('eventSubscriptions');
@@ -257,6 +267,11 @@ function assign(s: EngineSchema): void {
   messageAttachments = s.messageAttachments;
   readReceipts = s.readReceipts;
   dmThreadReads = s.dmThreadReads;
+  messagingPolicies = s.messagingPolicies;
+  messagingPolicyPeople = s.messagingPolicyPeople;
+  messagingPolicyGuestGrants = s.messagingPolicyGuestGrants;
+  messagingPolicyAgents = s.messagingPolicyAgents;
+  messagingReplyGrants = s.messagingReplyGrants;
   usageRecords = s.usageRecords;
   webhooks = s.webhooks;
   eventSubscriptions = s.eventSubscriptions;

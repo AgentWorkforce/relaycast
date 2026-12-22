@@ -110,6 +110,23 @@ export interface BatchCapability {
 function inheritHandleBindings(tx: EngineDb, db: EngineDb): void {
   configureNodeLiveness(tx, nodeLivenessAuthority(db));
   inheritCredentials(tx, db);
+  linkRootHandle(tx, db);
+}
+
+const rootHandles = new WeakMap<object, object>();
+
+/**
+ * Remember that `child` (a transaction handle, or a wrapper of one) belongs to
+ * `parent`'s database, so per-database process caches keyed by
+ * {@link rootHandleOf} are shared by the handle and its transactions.
+ */
+export function linkRootHandle(child: object, parent: object): void {
+  if (child !== parent) rootHandles.set(child, rootHandleOf(parent));
+}
+
+/** The long-lived handle a transaction handle was opened from (or the handle itself). */
+export function rootHandleOf(db: object): object {
+  return rootHandles.get(db) ?? db;
 }
 
 function buildStatements(input: AtomicWriteInput, db: EngineDb): readonly AtomicWrite[] {
@@ -415,6 +432,16 @@ export const PG_UNIQUE_CONSTRAINTS: Readonly<Record<string, readonly [table: str
   message_logs_rowid_unique: ['message_logs', ['rowid']],
   message_sessions_rowid_unique: ['message_sessions', ['rowid']],
   message_sessions_workspace_id_session_ref_pk: ['message_sessions', ['workspace_id', 'session_ref']],
+  messaging_policies_pkey: ['messaging_policies', ['workspace_id']],
+  messaging_policies_rowid_unique: ['messaging_policies', ['rowid']],
+  messaging_policy_agents_rowid_unique: ['messaging_policy_agents', ['rowid']],
+  messaging_policy_agents_workspace_id_agent_id_pk: ['messaging_policy_agents', ['workspace_id', 'agent_id']],
+  messaging_policy_guest_grants_rowid_unique: ['messaging_policy_guest_grants', ['rowid']],
+  messaging_policy_guest_grants_pk: ['messaging_policy_guest_grants', ['workspace_id', 'guest_id', 'person_id']],
+  messaging_policy_people_rowid_unique: ['messaging_policy_people', ['rowid']],
+  messaging_policy_people_workspace_id_person_id_pk: ['messaging_policy_people', ['workspace_id', 'person_id']],
+  messaging_reply_grants_rowid_unique: ['messaging_reply_grants', ['rowid']],
+  messaging_reply_grants_pk: ['messaging_reply_grants', ['workspace_id', 'from_agent_id', 'to_agent_id']],
   messages_pkey: ['messages', ['id']],
   messages_rowid_unique: ['messages', ['rowid']],
   node_providers_node_name_unique: ['node_providers', ['workspace_id', 'node_id', 'name']],

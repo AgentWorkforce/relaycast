@@ -1,3 +1,4 @@
+import { filterMessageableAgents } from '../engine/messagingPolicy.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppEnv } from '../env.js';
@@ -142,7 +143,11 @@ consoleRoutes.get('/console/agents', requireWorkspaceRead('agents:read'), rateLi
         days,
         limit,
       );
-    return jsonOk(c, data);
+    // Messaging policy: an agent caller sees only agents it may message.
+    const caller = c.get('agent');
+    return jsonOk(c, caller
+      ? await filterMessageableAgents(db, workspace.id, caller.id, data, (row) => row.agent_id, 'console.agents')
+      : data);
   } catch (err: unknown) {
     return errorResponse(c, err);
   }

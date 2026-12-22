@@ -17,6 +17,7 @@ import { publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMet
 import { senderFields, senderStampMetadata } from './address.js';
 import type { AgentDeviceStamp } from '../ports/auth.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
+import { assertMayMessage, assertMayMessageEach, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -37,6 +38,9 @@ export async function createGroupDm(
     if (!agent) {
       throw codedError(`Agent "${name}" not found`, 'agent_not_found', 404);
     }
+    // Messaging policy: a participant the creator may not message is reported
+    // exactly like a missing one.
+    await assertMayMessage(db, workspaceId, creatorAgentId, agent.id, { surface: 'group_dm.create', recipientName: name });
     participantAgents.push(agent);
   }
 
@@ -137,6 +141,13 @@ export async function postGroupMessage(
     throw codedError('Sender agent not found', 'internal_error', 500);
   }
 
+  // Messaging policy: every active participant is a recipient of this post.
+  const { gate: messagingGate, recipientIds } = await assertMayMessageEach(db, workspaceId, agentId, async () => db
+    .select({ id: agents.id, name: agents.name })
+    .from(dmParticipants)
+    .innerJoin(agents, eq(agents.id, dmParticipants.agentId))
+    .where(and(eq(dmParticipants.conversationId, conversationId), isNull(dmParticipants.leftAt))), { surface: 'group_dm.post' });
+
   const attachments = await resolveSendAttachments(db, workspaceId, data.attachments);
   const messageId = generateId();
   const hasAttachments = attachments.length > 0;
@@ -207,9 +218,11 @@ export async function postGroupMessage(
         workspacePolicy: options.workspaceDeliveryPolicy,
       }),
     );
+    writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds));
 
     return writes;
   }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy) });
+  noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds);
   const [message] = results[0] as (typeof messages.$inferSelect)[];
   const deliveryOutcomes: DeliveryOutcomeRecords = await fetchGroupDeliveryOutcomes(db, {
     messageId,
@@ -281,6 +294,7 @@ export async function addParticipant(
   if (!invitee) {
     throw codedError(`Agent "${inviteeAgentName}" not found`, 'agent_not_found', 404);
   }
+  await assertMayMessage(db, workspaceId, agentId, invitee.id, { surface: 'group_dm.add_participant', recipientName: inviteeAgentName });
 
   // Check if already a participant
   const [existing] = await db

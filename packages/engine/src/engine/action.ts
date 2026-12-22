@@ -1,3 +1,4 @@
+import { assertMayMessage } from './messagingPolicy.js';
 import { invalidateDirectPresence, nodeLive, nodeReady, providerLive } from './nodeLiveness.js';
 import { and, asc, eq, gt, inArray, isNotNull, isNull, like, lt, lte, or, sql, type AnyColumn } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
@@ -1628,6 +1629,26 @@ async function dispatchRelease(args: {
     }
     throw codedError(`Agent "${name}" not found`, 'agent_not_found', 404);
   }
+  // Messaging policy: releasing another person's agent needs the same right
+  // as messaging it, and a denial is the 404 a missing agent gets. A
+  // workspace-key or node caller has no caller agent and is not gated.
+  if (args.data.caller_id && args.data.caller_id !== agent.id) {
+    try {
+      await assertMayMessage(args.db, args.workspaceId, args.data.caller_id, agent.id, { surface: 'action.release', recipientName: name });
+    } catch (error) {
+      if (exactClaim) {
+        await args.db
+          .update(actionInvocations)
+          .set({ status: 'failed', error: 'agent_not_found', completedAt: new Date() })
+          .where(and(
+            eq(actionInvocations.workspaceId, args.workspaceId),
+            eq(actionInvocations.id, exactClaim.invocation.id),
+            inArray(actionInvocations.status, OPEN_INVOCATION_STATUSES),
+          ));
+      }
+      throw error;
+    }
+  }
   // Legacy requests retain their prior behavior: invalid names/generation
   // guards fail before creating an invocation. Exact requests have already
   // claimed so their post-release replay survives the tombstone rename.
@@ -2963,6 +2984,15 @@ export async function invokeAction(
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, action.handlerAgentId)));
   if (!handlerAgent || handlerAgent.locationType !== 'via_node' || !handlerAgent.locationNodeId) {
     throw codedError(`Action "${actionName}" handler is not bound to a node`, 'handler_unavailable', 503);
+  }
+  // Messaging policy: invoking an action is messaging its handler agent. A
+  // denial is the 404 an unknown action gets; a workspace-key caller has no
+  // caller agent and is not gated.
+  if (data.caller_id && data.caller_id !== handlerAgent.id) {
+    await assertMayMessage(db, workspaceId, data.caller_id, handlerAgent.id, {
+      surface: 'action.invoke',
+      notFound: () => codedError(`Action "${actionName}" not found`, 'action_not_found', 404),
+    });
   }
 
   // Fail fast when the handler agent's connection is not live: an invocation
