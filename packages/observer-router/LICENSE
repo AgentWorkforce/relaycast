@@ -10,17 +10,41 @@ Licensed Work: AgentWorkforce/relaycast/packages/observer-router, each version s
 excluding separately licensed material. Copyright 2025-2026 Agent Workforce, Inc.
 
 Additional Use Grant:
-Subject to your compliance with this License, you may make production use of the
-Licensed Work free of charge solely for your organization's internal business
-purposes with no more than ten (10) active agents at any time across your
-organization (including all legal entities that control, are controlled by, or
-are under common control with you), provided that you do not make the Licensed
-Work available in production to third parties as a commercial product, managed
-service, or hosted offering that substitutes for, or provides substantially
-similar functionality to, the Licensed Work or any commercial product or service
-offered by the Licensor. For production use exceeding ten (10) active agents, or
-any other production use not permitted above, you must obtain a commercial
-license from Agent Workforce, Inc. (founders@agentrelay.com).
+Non-production use (development, testing, staging, and evaluation) is free at
+any scale. Subject to your compliance with this License, you may make
+production use of the Licensed Work free of charge solely for your
+organization's internal business purposes provided that, at any time across
+your organization and all of its affiliates, you have BOTH (a) no more than
+five (5) active human seats AND (b) no more than ten (10) active agents
+(exceeding either limit requires a commercial license), and provided further
+that you do not make the Licensed Work available in production to third parties
+as a commercial product, managed service, or hosted offering that substitutes
+for, or provides substantially similar functionality to, the Licensed Work or
+any commercial product or service offered by the Licensor.
+
+For purposes of this Additional Use Grant:
+- "Production use" means operating the Licensed Work to support live business
+  operations or to provide a live service.
+- "Active human seat" means one distinct natural person with active membership
+  and access to the Licensed Work in production, counted once across accounts,
+  teams, and production deployments (excluding bots, agents, pending invites,
+  service accounts, and non-production development, testing, staging, and
+  evaluation users).
+- "Active agent" means one distinct registered or connected agent operating in
+  production that is online or has had authenticated activity within the
+  preceding five (5) minutes across all production deployments (excluding
+  non-production development, testing, staging, and evaluation agents).
+- "Organization" means the legal entity using the Licensed Work together with
+  all affiliates (all legal entities that directly or indirectly control, are
+  controlled by, or are under common control with that entity, where "control"
+  means the power to direct management or policies through ownership,
+  agreement, or otherwise).
+
+For production use exceeding five (5) active human seats or ten (10) active
+agents, or for any other production use not permitted above (including any
+competing commercial, managed, or hosted offering in production), you must
+obtain a commercial license from Agent Workforce, Inc.
+(founders@agentrelay.com).
 
 Change Date: Four (4) years from the date each version of the Licensed Work is
 first made available by the Licensor.
