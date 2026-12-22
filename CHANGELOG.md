@@ -92,6 +92,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - Marking a message read (`POST /v1/messages/:id/read`) now sends the sender `delivery.acked` and answers a send waiting with `wait_ms`, like acknowledging the delivery directly. Before, the read consumed the delivery without telling the sender, and a waiting send ran out its full budget.
 - Bare cumulative delivery acknowledgements no longer consume queued or failed deliveries, keeping unfinished work available for replay.
 
+### Fixed
+
+- The inbox (`unread_channels`, `unread_dms`, `recent_reactions`), DM conversation participants (including the workspace-wide DM list) and the agent list now come back in the same order on PostgreSQL and SQLite, so responses compare equal across backends and across a migration between them.
+
 ### Security
 
 - Observer tokens limited to certain channels, or without DM access, no longer receive sender delivery receipts (the sender-side `delivery.delivered`, `delivery.acked` and `delivery.replied`) for messages outside those channels or for DMs. Receipts now include the message's channel (`channel_id`, `channel`) or DM conversation (`conversation_id`); older receipts in the workspace event log are checked against their message's channel or DM on replay.
