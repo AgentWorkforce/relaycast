@@ -31,7 +31,9 @@ Each agent may have an owner (a person). For a message from agent S to agent R:
 An agent with no known owner sending a message is a non-member with no teams, so only an
 `everyone` recipient admits it.
 
-Channels are out of scope: channel posts and channel thread replies are not gated.
+Ordinary channels are out of scope: their posts and thread replies are not gated. A
+channel that backs a DM or group DM is that conversation, so every way of writing into it
+is checked (see below).
 
 ## Rollout modes
 
@@ -46,7 +48,8 @@ Log lines are one JSON object on stderr (`console.warn`):
 They never carry message content. `reason` is the rule that decided (for example
 `not_in_allow_list`, `no_shared_team`, `guest_without_grant`); `surface` is the admission
 path (`dm`, `group_dm.create`, `group_dm.post`, `group_dm.add_participant`,
-`thread.reply`, `action.invoke`, `action.release`).
+`thread.reply`, `channel.dm_post`, `webhook.dm_post`, `integration.dm_post`,
+`action.invoke`, `action.release`).
 
 ## Where it is enforced
 
@@ -60,8 +63,16 @@ covered:
 | Group DM post | sender to every other active participant | `404 agent_not_found` (the whole post is refused) |
 | Group DM add participant | requester to invitee | `404 agent_not_found` |
 | Thread reply on a DM-backed parent | replier to every other active participant | `404 agent_not_found` |
+| Channel post into a DM-backed channel (`POST /v1/channels/:name/messages`, attachments included) | sender to every other active participant | `404 channel_not_found`, as for a non-participant (the whole post is refused) |
+| Inbound webhook bound to a DM-backed channel (`POST /v1/hooks/:id`) | the hook's agent to every active participant | `404 webhook_not_found` |
+| Relayfile integration message into a DM-backed channel | the integration agent to every active participant | skipped as `channel_not_found` |
 | Action invoke with a handler agent | caller agent to handler agent | `404 action_not_found` |
 | Agent release (`/v1/agents/release`, `/v1/agents/release-exact`, the `release` action) | caller agent to target agent | `404 agent_not_found` |
+
+A channel backs a DM or group DM when a `dm_conversations` row names it. Thread replies
+on any message in such a channel, including one posted through the channel route, are the
+thread-reply row above. Messages cannot be edited, and a file reaches a DM only as an
+attachment of a checked post. Reactions are not gated.
 
 The owner-approval decision notice (a system message) is never gated. A workspace-key or
 node caller has no caller agent and is not gated. Built-in `spawn` names a node, not an

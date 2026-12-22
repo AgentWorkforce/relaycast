@@ -431,6 +431,28 @@ export async function assertMayMessageEach(
   return { gate: gate ?? { mode: 'audit', recordReplies: false }, recipientIds: rows.map((row) => row.id) };
 }
 
+/**
+ * Messaging policy for a post into a channel by id. A channel that backs a DM
+ * or group DM (a `dm_conversations` row names it) is checked like that
+ * conversation: every other active participant is a recipient, and one denial
+ * refuses the whole post. An ordinary channel is out of scope and passes. Mode
+ * `off` returns before any query.
+ */
+export async function assertMayPostToChannel(
+  db: Db,
+  workspaceId: string,
+  channelId: string,
+  fromAgentId: string,
+  ctx: Omit<MessagingCheckContext, 'recipientName'>,
+): Promise<{ gate: MessagingGate | null; recipientIds: string[] }> {
+  return assertMayMessageEach(db, workspaceId, fromAgentId, async () => db
+    .select({ id: agents.id, name: agents.name })
+    .from(dmConversations)
+    .innerJoin(dmParticipants, and(eq(dmParticipants.conversationId, dmConversations.id), isNull(dmParticipants.leftAt)))
+    .innerJoin(agents, eq(agents.id, dmParticipants.agentId))
+    .where(and(eq(dmConversations.channelId, channelId), eq(dmConversations.workspaceId, workspaceId))), ctx);
+}
+
 // ---------------------------------------------------------------------------
 // Enforcement
 // ---------------------------------------------------------------------------

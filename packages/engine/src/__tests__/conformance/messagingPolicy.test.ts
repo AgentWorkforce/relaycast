@@ -9,12 +9,17 @@ import {
 } from './harness.js';
 import {
   agents,
+  channels,
+  dmConversations,
+  messageAttachments,
+  messages,
   messagingPolicies,
   messagingPolicyAgents,
   messagingPolicyPeople,
   messagingReplyGrants,
 } from '../../db/tables.js';
 import { loadMessagingPolicy, POLICY_RECHECK_MS } from '../../engine/messagingPolicy.js';
+import { triggerIntegrationMessage } from '../../engine/inboundWebhook.js';
 import { conformancePgDb } from './pgMode.js';
 
 /**
@@ -477,6 +482,196 @@ describe('messaging policy enforcement', () => {
       await push(w, policyBody(w, 'enforce', 2));
       await admitted(await call(w.stack, w.workspaceKey, '/agents/release', { name: 'bob-agent' }));
       await admitted(await call(w.stack, w.bob.token, '/agents/release', { name: 'alice-agent' }));
+    });
+  });
+
+  describe('posts into DM-backed channels', () => {
+    const TEXT_BYTES = new TextEncoder().encode('attached bytes\n');
+
+    /** The channel behind a DM or group DM, by its conversation id. */
+    async function backingChannel(w: World, conversationId: string): Promise<{ id: string; name: string }> {
+      const [row] = await w.stack.runtime.deps.db.select({ id: channels.id, name: channels.name })
+        .from(dmConversations).innerJoin(channels, eq(channels.id, dmConversations.channelId))
+        .where(eq(dmConversations.id, conversationId));
+      expect(row).toBeDefined();
+      return row;
+    }
+
+    /** A DM between alice and bob, opened before any policy, and its channel. */
+    async function aliceBobChannel(w: World) {
+      const sent = await dm(w, w.alice, 'bob-agent');
+      expect(sent.status).toBe(201);
+      return backingChannel(w, (await json<{ data: { conversation_id: string } }>(sent)).data.conversation_id);
+    }
+
+    function post(w: World, token: string, channelName: string, body: Record<string, unknown> = {}) {
+      return call(w.stack, token, `/channels/${encodeURIComponent(channelName)}/messages`, { text: 'secret body text', ...body });
+    }
+
+    async function messageCount(w: World, channelId: string): Promise<number> {
+      return (await w.stack.runtime.deps.db.select({ id: messages.id }).from(messages).where(eq(messages.channelId, channelId))).length;
+    }
+
+    async function storeFile(w: World, token: string): Promise<string> {
+      const upload = await call(w.stack, token, '/files/upload', { filename: 'note.txt', content_type: 'text/plain', size_bytes: TEXT_BYTES.byteLength });
+      expect(upload.status).toBe(201);
+      const { id, upload_url: uploadUrl } = (await json<{ data: { id: string; upload_url: string } }>(upload)).data;
+      const put = await w.stack.runtime.fileHandler(new Request(uploadUrl, { method: 'PUT', headers: { 'content-type': 'text/plain' }, body: TEXT_BYTES }));
+      expect(put.status).toBe(200);
+      expect((await w.stack.app.request(`/v1/files/${id}/complete`, { method: 'POST', headers: { authorization: `Bearer ${token}` } })).status).toBe(200);
+      return id;
+    }
+
+    async function webhookInto(w: World, channelName: string) {
+      const created = await call(w.stack, w.workspaceKey, '/webhooks', { name: 'dm-hook', channel: channelName });
+      expect(created.status).toBe(201);
+      const hook = (await json<{ data: { webhook_id: string; token: string } }>(created)).data;
+      return () => w.stack.app.request(`/v1/hooks/${hook.webhook_id}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${hook.token}` },
+        body: JSON.stringify({ text: 'secret body text', source: 'ci' }),
+      });
+    }
+
+    it('enforce refuses a channel-route post into a DM with the 404 an outsider gets', async () => {
+      w = await world(null);
+      const channel = await aliceBobChannel(w);
+      await push(w, policyBody(w, 'enforce'));
+      const before = await messageCount(w, channel.id);
+
+      const lines = await policyLines(async () => {
+        const denied = await post(w, w.alice.token, channel.name);
+        expect(denied.status).toBe(404);
+        const outsider = await post(w, w.carol.token, channel.name);
+        expect(outsider.status).toBe(404);
+        const deniedBody = await json(denied);
+        expect(deniedBody).toEqual(await json(outsider));
+        expect(deniedBody).toMatchObject({ error: { code: 'channel_not_found', message: `Channel "${channel.name}" not found` } });
+      });
+      expect(lines).toEqual([expect.objectContaining({
+        event: 'messaging_policy.denied', from_agent_id: w.alice.agentId, to_agent_id: w.bob.agentId, surface: 'channel.dm_post',
+      })]);
+      expect(await messageCount(w, channel.id)).toBe(before);
+
+      // bob may message alice; his post is a conversation he started, so she may answer.
+      expect((await post(w, w.bob.token, channel.name)).status).toBe(201);
+      expect((await post(w, w.alice.token, channel.name)).status).toBe(201);
+    });
+
+    it('enforce refuses a group DM channel post when any recipient denies, and leaves ordinary channels alone', async () => {
+      w = await world(null);
+      const created = await call(w.stack, w.alice.token, '/dm/group', { participants: ['bob-agent', 'carol-agent'] });
+      expect(created.status).toBe(201);
+      const channel = await backingChannel(w, (await json<{ data: { id: string } }>(created)).data.id);
+      const general = await call(w.stack, w.alice.token, '/channels', { name: 'policy-open' });
+      expect(general.status).toBeLessThan(300);
+      expect((await call(w.stack, w.bob.token, '/channels/policy-open/join', {})).status).toBe(200);
+      await push(w, policyBody(w, 'enforce'));
+
+      // carol may message alice but not bob: the whole post is refused.
+      const denied = await post(w, w.carol.token, channel.name);
+      expect(denied.status).toBe(404);
+      expect(await json(denied)).toMatchObject({ error: { code: 'channel_not_found' } });
+      // bob may message both.
+      expect((await post(w, w.bob.token, channel.name)).status).toBe(201);
+      // An ordinary channel is out of scope.
+      expect((await post(w, w.alice.token, 'policy-open')).status).toBe(201);
+    });
+
+    it('enforce refuses a post carrying attachments and attaches nothing', async () => {
+      w = await world(null);
+      const channel = await aliceBobChannel(w);
+      const fileId = await storeFile(w, w.alice.token);
+      await push(w, policyBody(w, 'enforce'));
+      const denied = await post(w, w.alice.token, channel.name, { attachments: [fileId] });
+      expect(denied.status).toBe(404);
+      const attached = await w.stack.runtime.deps.db.select().from(messageAttachments).where(eq(messageAttachments.fileId, fileId));
+      expect(attached).toEqual([]);
+    });
+
+    it('enforce checks a thread reply on a channel-route message in a DM', async () => {
+      w = await world(null);
+      const channel = await aliceBobChannel(w);
+      const parent = await post(w, w.alice.token, channel.name);
+      expect(parent.status).toBe(201);
+      const parentId = (await json<{ data: { id: string } }>(parent)).data.id;
+      await push(w, policyBody(w, 'enforce'));
+      const denied = await call(w.stack, w.alice.token, `/messages/${parentId}/replies`, { text: 'more' });
+      expect(denied.status).toBe(404);
+      expect(await json(denied)).toMatchObject({ error: { code: 'agent_not_found' } });
+      expect((await call(w.stack, w.bob.token, `/messages/${parentId}/replies`, { text: 'ok' })).status).toBe(201);
+    });
+
+    it('enforce refuses a webhook bound to a DM channel as a missing webhook', async () => {
+      w = await world(null);
+      const channel = await aliceBobChannel(w);
+      const fire = await webhookInto(w, channel.name);
+      await push(w, policyBody(w, 'enforce'));
+      const before = await messageCount(w, channel.id);
+      // The hook's agent has no owner: only bob's scope (only) refuses it.
+      const denied = await fire();
+      expect(denied.status).toBe(404);
+      expect(await json(denied)).toMatchObject({ error: { code: 'webhook_not_found' } });
+      expect(await messageCount(w, channel.id)).toBe(before);
+    });
+
+    it('enforce refuses an integration message into a DM channel as a missing channel', async () => {
+      w = await world(null);
+      const channel = await aliceBobChannel(w);
+      await push(w, policyBody(w, 'enforce'));
+      await expect(triggerIntegrationMessage(w.stack.runtime.deps.db, w.workspaceId, channel.id, {
+        text: 'secret body text', source: 'relayfile:github', author: 'relayfile',
+      })).rejects.toMatchObject({ code: 'channel_not_found' });
+    });
+
+    it('audit logs would_deny without content and delivers every path', async () => {
+      w = await world(null);
+      const channel = await aliceBobChannel(w);
+      const fileId = await storeFile(w, w.alice.token);
+      const fire = await webhookInto(w, channel.name);
+      await push(w, policyBody(w, 'audit'));
+      const lines = await policyLines(async () => {
+        const posted = await post(w, w.alice.token, channel.name, { attachments: [fileId] });
+        expect(posted.status).toBe(201);
+        const parentId = (await json<{ data: { id: string } }>(posted)).data.id;
+        expect((await call(w.stack, w.alice.token, `/messages/${parentId}/replies`, { text: 'more' })).status).toBe(201);
+        expect((await fire()).status).toBe(201);
+        await triggerIntegrationMessage(w.stack.runtime.deps.db, w.workspaceId, channel.id, {
+          text: 'secret body text', source: 'relayfile:github', author: 'relayfile',
+        });
+      });
+      expect(lines.map((line) => [line.event, line.surface])).toEqual([
+        ['messaging_policy.would_deny', 'channel.dm_post'],
+        ['messaging_policy.would_deny', 'thread.reply'],
+        ['messaging_policy.would_deny', 'webhook.dm_post'],
+        ['messaging_policy.would_deny', 'integration.dm_post'],
+      ]);
+      expect(JSON.stringify(lines)).not.toContain('secret body text');
+      const attached = await w.stack.runtime.deps.db.select().from(messageAttachments).where(eq(messageAttachments.fileId, fileId));
+      expect(attached).toHaveLength(1);
+    });
+
+    it('no policy and mode off are unchanged on every path and write no reply grants', async () => {
+      for (const mode of [null, 'off'] as const) {
+        w = await world(null);
+        const channel = await aliceBobChannel(w);
+        const fileId = await storeFile(w, w.alice.token);
+        const fire = await webhookInto(w, channel.name);
+        if (mode) await push(w, policyBody(w, mode));
+        const lines = await policyLines(async () => {
+          const posted = await post(w, w.alice.token, channel.name, { attachments: [fileId] });
+          expect(posted.status).toBe(201);
+          const parentId = (await json<{ data: { id: string } }>(posted)).data.id;
+          expect((await call(w.stack, w.alice.token, `/messages/${parentId}/replies`, { text: 'more' })).status).toBe(201);
+          expect((await fire()).status).toBe(201);
+          await triggerIntegrationMessage(w.stack.runtime.deps.db, w.workspaceId, channel.id, {
+            text: 'secret body text', source: 'relayfile:github', author: 'relayfile',
+          });
+        });
+        expect(lines).toEqual([]);
+        expect(await replyGrantCount(w)).toBe(0);
+        await w.stack.close();
+      }
     });
   });
 });
