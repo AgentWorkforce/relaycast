@@ -1165,11 +1165,12 @@ components:
           description: DM conversation id when the message belongs to a direct or group DM. Present on thread reply creation responses and thread reads; omitted for channel messages.
         reply_count:
           type: integer
+          description: Number of replies under this message. For scoped observer tokens, counts only replies allowed by the token's `agent_ids` filter.
         last_reply_at:
           type: string
           format: date-time
           nullable: true
-          description: When the newest thread reply was created; null when there is none. Present on the thread parent of `GET /messages/{id}/replies`.
+          description: When the newest thread reply was created; null when there is none. Present on the thread parent of `GET /messages/{id}/replies`. For scoped observer tokens, reflects only replies allowed by the token's `agent_ids` filter.
         unread_reply_count:
           type: integer
           description: Thread replies by others after the caller's cursor in this thread; all of them when `last_read_reply_id` is null. Present on the thread parent of `GET /messages/{id}/replies` for DM threads read with an agent token.

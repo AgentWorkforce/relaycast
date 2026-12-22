@@ -52,6 +52,14 @@ describe('thread reads with retained workspace history', () => {
     expect(plan).not.toContain('idx_messages_workspace');
     expect(plan).not.toContain('USE TEMP B-TREE');
     expect((await getThread(f.db, 'ws', 'parent')).replies.map(r => r.id)).toEqual(['reply-1', 'reply-2', 'reply-3']);
+    f.queries.length = 0;
+    const filtered = await getThread(f.db, 'ws', 'parent', { limit: 1, observer: { filters: { agent_ids: ['agent'] } } });
+    expect(filtered.replies.map(r => r.id)).toEqual(['reply-1']);
+    const filteredQuery = f.queries.find(q => q.sql.includes('left join') && q.sql.includes('order by'))!;
+    const filteredPlan = JSON.stringify(f.sqlite.prepare('EXPLAIN QUERY PLAN ' + filteredQuery.sql).all(...filteredQuery.params));
+    expect(filteredPlan).toContain('SEARCH messages USING INDEX idx_messages_thread');
+    expect(filteredPlan).not.toContain('idx_messages_workspace');
+    expect(filteredPlan).not.toContain('USE TEMP B-TREE');
     await expect(getThread(f.db, 'other', 'parent')).rejects.toMatchObject({ code: 'message_not_found' });
   });
 });

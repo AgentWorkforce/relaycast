@@ -380,7 +380,7 @@ messageRoutes.get(
         db,
         workspace.id,
         channel.id,
-        { limit, before, after },
+        { limit, before, after, observer },
       );
       return jsonOk(c, messages.filter((message) => observerAllowsMessage(observer, message)));
     } catch (err: unknown) {
@@ -410,7 +410,7 @@ messageRoutes.get(
           return jsonNotFound(c, 'message_not_found', 'Message not found');
         }
       }
-      const message = await messageEngine.getMessage(db, workspace.id, messageId);
+      const message = await messageEngine.getMessage(db, workspace.id, messageId, { observer });
       if (!message) {
         return jsonNotFound(c, 'message_not_found', 'Message not found');
       }
