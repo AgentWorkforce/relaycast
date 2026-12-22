@@ -1136,4 +1136,53 @@ describe('observer tokens', () => {
       source_basis: 'declared',
     });
   });
+
+  it('counts only the replies an observer may read on a thread parent', async () => {
+    const ws = await createWorkspace(stack.app, 'observer-thread-stats-ws');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const post = async (path: string, token: string, text: string) => {
+      const res = await stack.app.request(path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ text }),
+      });
+      expect(res.status).toBe(201);
+      return (await res.json() as { data: { id: string } }).data;
+    };
+    // created_at has one-second resolution, so the replies need distinct seconds.
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 1100));
+
+    const parent = await post('/v1/channels/general/messages', alice.token, 'parent');
+    const aliceReply = await post(`/v1/messages/${parent.id}/replies`, alice.token, 'alice reply');
+    await pause();
+    const bobReply = await post(`/v1/messages/${parent.id}/replies`, bob.token, 'bob reply');
+    const full = await stack.app.request(`/v1/messages/${parent.id}/replies`, {
+      headers: { authorization: `Bearer ${ws.workspaceKey}` },
+    });
+    const createdAt = new Map((await full.json() as {
+      data: { replies: { id: string; created_at: string }[] };
+    }).data.replies.map((reply) => [reply.id, reply.created_at]));
+    expect(createdAt.get(bobReply.id)! > createdAt.get(aliceReply.id)!).toBe(true);
+
+    const readParent = async (filters: Record<string, unknown>) => {
+      const observer = await createObserverToken(stack, ws.workspaceKey, {
+        name: `thread-stats-${Object.keys(filters)[0]}`,
+        scopes: ['threads:read'],
+        filters,
+      });
+      const res = await stack.app.request(`/v1/messages/${parent.id}/replies`, {
+        headers: { authorization: `Bearer ${observer.data.token}` },
+      });
+      expect(res.status).toBe(200);
+      return (await res.json() as {
+        data: { parent: { reply_count: number; last_reply_at: string | null }; replies: { id: string }[] };
+      }).data;
+    };
+
+    const byAgent = await readParent({ agent_ids: [alice.agentId] });
+    expect(byAgent.replies.map((reply) => reply.id)).toEqual([aliceReply.id]);
+    expect(byAgent.parent.reply_count).toBe(1);
+    expect(byAgent.parent.last_reply_at).toBe(createdAt.get(aliceReply.id));
+  });
 });

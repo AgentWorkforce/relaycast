@@ -32,6 +32,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `GET /v1/messages/:id/replies` gives a scoped observer token a thread parent whose `reply_count` and `last_reply_at` cover only the replies its `agent_ids` filter allows. They used to count every reply.
 - Hardened device-bound node socket lifecycle: retry transient failures when closing revoked device sockets, isolate individual dead-device socket teardown failures on actor wake so sibling teardowns still run, and check untracked direct-node checkpoint heartbeats against cached node device liveness (evicting cache on revocation).
 - SQLite FTS search filters hits by workspace rowids before message lookup and BM25 scoring.
 

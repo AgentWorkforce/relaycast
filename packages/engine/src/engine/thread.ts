@@ -26,6 +26,7 @@ import type { AgentDeviceStamp } from '../ports/auth.js';
 import * as sqlx from '../db/sqlx.js';
 import { buildReplyLinkWrite, repliedByReplyLinkWrite } from './delivery.js';
 import { afterSnowflake, beforeSnowflake, snowflakeAsc } from './retention.js';
+import { normalizeObserverFilters, type ObserverToken } from './observerToken.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -53,7 +54,11 @@ export function threadUnreadFields(stats: ThreadReplyStats | undefined) {
  * history page stays within D1's 100-parameter limit. SQLite cannot estimate a
  * json_each list and would otherwise scan the workspace's messages, hence
  * INDEXED BY. Ids with no replies and no cursor are absent. With `readerId`, the
- * same scan also counts that agent's unread replies.
+ * same scan also counts that agent's unread replies. With `observer`, only the
+ * replies its agent filter allows count, as the replies route filters them, so a
+ * scoped observer learns nothing about replies it cannot read. (Its created_after
+ * filter needs no clause: a parent it can read is newer than the cutoff, and so
+ * is every reply.)
  */
 export async function fetchThreadReplyStats(
   db: Db,
@@ -61,6 +66,7 @@ export async function fetchThreadReplyStats(
   channelId: string,
   rootIds: readonly string[],
   readerId?: string,
+  observer?: Pick<ObserverToken, 'filters'>,
 ): Promise<Map<string, ThreadReplyStats>> {
   const stats = new Map<string, ThreadReplyStats>();
   if (rootIds.length === 0) return stats;
@@ -80,10 +86,12 @@ export async function fetchThreadReplyStats(
       } : {}),
     })
     .from(sql`${messages} ${sqlx.indexedBy(db, 'idx_messages_thread')}`);
+  const observerAgentIds = observer ? normalizeObserverFilters(observer.filters).agent_ids : undefined;
   const where = and(
     sqlx.inJsonArray(db, messages.threadId, [...new Set(rootIds)]),
     eq(messages.workspaceId, workspaceId),
     eq(messages.channelId, channelId),
+    observerAgentIds ? sqlx.inJsonArray(db, messages.agentId, observerAgentIds) : undefined,
   );
   const rows: {
     threadId: string | null;
@@ -299,7 +307,7 @@ export async function getThread(
   db: Db,
   workspaceId: string,
   parentId: string,
-  opts: { limit?: number; before?: string; after?: string; readerId?: string } = {},
+  opts: { limit?: number; before?: string; after?: string; readerId?: string; observer?: Pick<ObserverToken, 'filters'> } = {},
 ) {
   const limit = Math.min(Math.max(opts.limit || 50, 1), 100);
 
@@ -332,7 +340,7 @@ export async function getThread(
 
   // Read cursors exist for DM threads only.
   const readerId = parent.conversationId ? opts.readerId : undefined;
-  const stats = (await fetchThreadReplyStats(db, workspaceId, parent.channelId, [parentId], readerId)).get(parentId);
+  const stats = (await fetchThreadReplyStats(db, workspaceId, parent.channelId, [parentId], readerId, opts.observer)).get(parentId);
 
   // Replies live in the parent's workspace and channel.
   const conditions = [
