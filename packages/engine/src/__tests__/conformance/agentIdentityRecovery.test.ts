@@ -278,6 +278,17 @@ describe('explicit agent identity recovery', () => {
     }
   });
 
+  // SQLite LIKE stops at an embedded NUL and would miss the `@`. PostgreSQL text cannot hold NUL.
+  it.skipIf(Boolean(conformancePgDb()))('recovers name@direct when the machineId has @ after an embedded NUL (#770)', async () => {
+    const { workspace, id, path, body } = await directAddressDesktop(
+      'codex-owner-nul-machine',
+      (db, agentId) => setDirectMachineId(db, agentId, 'mbp\u0000@home'),
+    );
+    const recovery = await post(path, workspace.workspaceKey, body);
+    expect(recovery.status).toBe(200);
+    await expect(recovery.json()).resolves.toMatchObject({ data: { agent_id: id, recovered: true } });
+  });
+
   it('refuses name@direct when the direct node carries a valid machineId, and accepts name@<machineId> (#770 safety)', async () => {
     const workspace = await createWorkspace(stack.app, 'codex-owner-direct-safety');
     const registration = await post('/v1/agents', workspace.workspaceKey, {

@@ -107,7 +107,7 @@ export async function recoverDesktopAgentOwner(
       eq(nodes.id, agents.locationNodeId),
       eq(nodes.workspaceId, target.workspaceId),
       eq(nodes.role, 'direct'),
-      eq(sql`${agents.name} || '@' || CASE WHEN ${nodes.machineId} IS NOT NULL AND ${nodes.machineId} <> '' AND ${nodes.machineId} NOT LIKE '%@%' THEN ${nodes.machineId} ELSE ${DIRECT_MACHINE} END`, proof.address),
+      eq(sql`${agents.name} || '@' || CASE WHEN ${nodes.machineId} IS NOT NULL AND ${nodes.machineId} <> '' AND replace(${nodes.machineId}, '@', '') = ${nodes.machineId} THEN ${nodes.machineId} ELSE ${DIRECT_MACHINE} END`, proof.address),
     ))),
   );
   const results = await runAtomicWrites(db, writeDb => {
