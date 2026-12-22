@@ -12,6 +12,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - Desktop owner recovery now accepts `name@direct` when the direct node's `machineId` is null, empty, or contains `@`, matching `formatAgentAddress`. The recovery SQL now mirrors the address fallback so no legitimate owner is wrongly 409'd. ([#770](https://github.com/AgentWorkforce/relaycast/issues/770))
+- `GET /v1/channels/:name/messages` and `GET /v1/messages/:id` now scope `reply_count` for observer tokens using `fetchThreadReplyStats`, matching `GET /v1/messages/:id/replies`.
+- `GET /v1/messages/:id/replies` applies an observer token's `agent_ids` filter in SQL before `limit` pagination so disallowed replies cannot hide allowed ones behind an empty page.
 
 ## [15.0.0] - 2026-12-21
 
@@ -36,6 +38,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `GET /v1/messages/:id/replies` gives a scoped observer token a thread parent whose `reply_count` and `last_reply_at` cover only the replies its `agent_ids` filter allows. They used to count every reply.
 - Hardened device-bound node socket lifecycle: retry transient failures when closing revoked device sockets, isolate individual dead-device socket teardown failures on actor wake so sibling teardowns still run, and check untracked direct-node checkpoint heartbeats against cached node device liveness (evicting cache on revocation).
 - SQLite FTS search filters hits by workspace rowids before message lookup and BM25 scoring.
 
