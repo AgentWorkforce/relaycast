@@ -32,6 +32,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - TypeScript SDK reconnects ignore stale asynchronous token lookups so superseded attempts cannot replace the active WebSocket or trigger a reconnect.
 
+### Changed
+
+- A person agent's `agent_address` on what it sends is now `<person>@<device id>`, or `<person>@direct` for its shared token, instead of the machine id of whichever device last registered the person's direct node. Any machine part in an address to a person still reaches the person.
+
 ## [14.1.0] - 2026-12-17
 
 ### Added
@@ -51,10 +55,15 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - `owner_approval` accepts the `push` action class: `owner/repo:<branch>@<40-hex sha>` pushes a commit, and `owner/repo:pr-open:<head>[-><base>]` opens a pull request. It takes only `not_before`.
 - Workspace administrators can restore the verified historical owner of an existing Codex Desktop registration with an atomic, audited update that preserves its agent token and message history. Later metadata edits preserve the recovered session binding.
+- DM history (`GET /v1/dm/{conversation_id}/messages`) exposes `thread_id`, `reply_count`, and `last_reply_at`; thread reads (`GET /v1/messages/{id}/replies`) return `conversation_id` and `last_reply_at`; deliveries and `thread.reply` events carry `reply_to_message_id` and `conversation_id` (matching TypeScript SDK types).
 
 ### Changed
 
-- A person agent's `agent_address` on what it sends is now `<person>@<device id>`, or `<person>@direct` for its shared token, instead of the machine id of whichever device last registered the person's direct node. Any machine part in an address to a person still reaches the person.
+- Server packages (`@relaycast/engine`, Docker image, `actors-gateway`, `actors-workspace`, `observer-dashboard`, and `observer-router`) are relicensed from FSL-1.1-ALv2 to BUSL-1.1 with an Additional Use Grant permitting internal production use up to 10 active agents across an organization (converting to Apache-2.0 after 4 years; SDKs, CLI, MCP, types, React, A2A, and OpenClaw remain Apache-2.0). `relaycast-engine --license` prints the embedded license and notice.
+
+### Fixed
+
+- Replayed DM thread replies carry `conversation_id`, DM thread replies page in numeric snowflake order across the 17- to 18-digit id transition, and thread reply counts are scoped to the parent's workspace and channel.
 
 ## [13.0.0] - 2026-12-07
 
@@ -68,7 +77,6 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - Agents can immediately add or remove their own immutable workspace leader membership through agent-token `POST`/`DELETE /v1/workspace/leaders/self`, without approval.
 - Workspace leader changes are audited, including no-op requests, while preserving administrator patterns and other agents.
-
 - Bind original DMs and replies to approved sender incarnations with proof of possession; deployments must opt in and use canonical enrollment.
 - Prevent replay across sender generations.
 - Add a purpose-scoped historical observer for qualified sender metadata.
@@ -78,7 +86,6 @@ Packages without a separate changelog are covered by the cross-package notes bel
 ### Fixed
 
 - Marking a message read (`POST /v1/messages/:id/read`) now sends the sender `delivery.acked` and answers a send waiting with `wait_ms`, like acknowledging the delivery directly. Before, the read consumed the delivery without telling the sender, and a waiting send ran out its full budget.
-
 - Bare cumulative delivery acknowledgements no longer consume queued or failed deliveries, keeping unfinished work available for replay.
 
 ### Security
@@ -173,8 +180,8 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Fixed
 
-- Address #669 review: create-only migration copy, unreadable dirs fail, no endpoint secrets
-- Re-registered agents adopt their released predecessor's directory entry
+- `migrate-files-to-s3` uses create-only `PutObject` (`If-None-Match: *`) so it never overwrites newer bytes, fails on unreadable volume directories instead of treating them as empty, and `RELAYCAST_FILE_S3_ENDPOINT` rejects embedded credentials, query strings, and fragments.
+- Re-registering a previously released agent name adopts its predecessor's directory entry instead of failing with `500` when publishing skills.
 
 ## [12.10.0] - 2026-11-15
 
@@ -198,6 +205,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - Hosts can supply a message-search backend through the optional `search` engine dependency (`SearchIndex`); without it, existing SQLite search behavior is unchanged. Configured backend errors propagate without falling back to SQLite.
 - Self-hosted servers can export analytics to a collector inside the installation: set `RELAYCAST_TELEMETRY_COLLECTOR_URL` together with the required `RELAYCAST_TELEMETRY_COLLECTOR_TOKEN(_FILE)` and `RELAYCAST_TELEMETRY_DEPLOYMENT_ID` (startup refuses with `missing_telemetry_collector_token` / `missing_telemetry_collector_deployment_id`; there is no hostname default). `RELAYCAST_TELEMETRY_DESTINATION` may select `none` or `collector` explicitly (`collector` without a URL refuses with `missing_telemetry_collector_url`; other values with `invalid_telemetry_destination`); a token with whitespace or control characters refuses with `invalid_telemetry_collector_token`, and a deployment id equal to the replica hostname with `invalid_telemetry_collector_deployment_id`. Optional bounds: `RELAYCAST_TELEMETRY_QUEUE_MAX`, `_QUEUE_MAX_BYTES`, `_BATCH_MAX`, `_BATCH_MAX_BYTES`, `_EVENT_MAX_BYTES`, `_FLUSH_MS`, `_MAX_ATTEMPTS`, `_BACKOFF_MS`, `_RETRY_AFTER_MAX_MS`, `_REQUEST_TIMEOUT_MS`, `_DELIVERY_DEADLINE_MS`, `_SHUTDOWN_TIMEOUT_MS`, with conservative producer defaults documented in `docs/self-hosting.md`. Batches follow the collector's `agent-relay.analytics.batch/v1` contract (`POST` to the collector's `/v1/events`, per-producer bearer credential from a Secret file, a required `trace_id` taken from the request id on every event; events without one are counted and not sent) and export only a reviewed field allowlist with a value rule per field: no content, tokens, credential hashes, agent/channel names, commands, slugs, skills or sender names, origin strings reduced to registered enums, and `tenant_id` never sent. Export is bounded in events and UTF-8 bytes (oversized events and queue overflow are dropped and counted), only `204` counts as accepted, `401`/`403` surface as configuration failures, redirects are never followed, `413` splits the batch, and retries honor `Retry-After` within a total delivery deadline. Only native workspace ids are exported as `workspace_id`, and shutdown cancels the request still in flight and counts it once (delivery stays at-least-once at best). Export never affects requests. Off by default, with no hosted fallback. See `docs/self-hosting.md`.
 
+### Changed
+
+- Server packages (`@relaycast/engine`, Docker image, `actors-gateway`, `actors-workspace`, `observer-dashboard`, and `observer-router`) are relicensed from Apache-2.0 to FSL-1.1-ALv2 (earlier releases and prior Apache-2.0 contributions retain Apache-2.0; SDKs and client packages remain Apache-2.0).
+
 ### Fixed
 
 - The self-host container sizes Node's heap at 75 % of its memory limit (768 MB in a 1 Gi pod) instead of Node's default of about half, so it no longer dies of heap exhaustion with memory to spare; an explicit `--max-old-space-size` in `NODE_OPTIONS` still wins.
@@ -213,7 +224,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ## [12.8.0] - 2026-11-04
 
-- Prevent stalled webhook delivery attempts from overwriting a newer attempt’s status or retry deadline after their lease is reclaimed.
+### Added
 
 - A sender can follow its message. `POST /v1/dm` answers with `delivery: { id, status, expires_at } | null` and `POST /v1/channels/:name/messages` with `deliveries: [{ id, agent_id, status, expires_at }]` (first 50, plus `deliveries_truncated`). The sender then receives `delivery.delivered` when a row reaches the recipient's socket or push endpoint and the new `delivery.acked` when the recipient acks it (REST ack, node cumulative ack, or `http_push` `on_2xx` / `response`), each with the recipient's `agent_id` / `agent_name`, `status` and `at`. `GET /v1/messages/:id/deliveries` lists every recipient's delivery and read state (`read_at`) for a message the caller sent; a workspace key or an admitted observer reads any message. Recipient-side events are unchanged.
 - SDKs: TypeScript `agent.messageDeliveries(id)`, `relay.messages.deliveries(id)` and `on.deliveryAcked`. Rust and Swift SDKs do not yet wrap the new route or event.
@@ -227,15 +238,30 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - Signed `/_relayfiles` URLs are served from a `local` directory or a `gcs` / `s3` bucket (`RELAYCAST_FILE_STORE`). The object stores let several gateway replicas share files.
 - The actor deployer uploads bundles to S3 (AWS or MinIO) with `DURABLE_ACTORS_ARTIFACT_STORE=s3`, so relaycast runs on a durable-actors control plane with the S3 storage backend. It reads `DURABLE_ACTORS_S3_REGION` (or `AWS_REGION`), `DURABLE_ACTORS_S3_ENDPOINT` and `DURABLE_ACTORS_S3_FORCE_PATH_STYLE`, and takes credentials from the AWS SDK default chain (e.g. EKS Pod Identity). GCS stays the default.
 
+### Fixed
+
+- Prevent stalled webhook delivery attempts from overwriting a newer attempt’s status or retry deadline after their lease is reclaimed.
+
 ## [12.7.0] - 2026-11-03
 
-- **Removed:** agent detail (`GET /v1/agent`, `GET /v1/agents/:name`) no longer returns `actions_provided` or `actions_available_to`. List actions with `GET /v1/actions`.
-- Node heartbeats no longer read action rows to check them; only a change to a provider's action capabilities rewrites them.
-- An action's workspace-global alias passes to another node's default provider as soon as its owner (an agent-hosted action, or another node's alias) is deleted or stops being offered.
-- `DELETE /v1/actions/:name` deletes only actions registered through the API; a name only node providers offer returns `409 action_provider_owned`.
+### Added
+
 - `GET /v1/deliveries?wait=<ms>` long-polls (0–25000 ms): an empty answer waits until a matching delivery is created for the agent or the wait expires, and reads nothing while it waits.
 - SDKs pass `wait`: TypeScript `deliveries({ waitMs })`, Rust `wait_for_deliveries(opts, wait_ms)`, Swift `ListDeliveriesOptions(waitMs:)`.
 - The self-hosted server wakes waiters in process; other hosts supply a `DeliveryWaiters` provider, and an engine without one answers `wait` at once.
+
+### Changed
+
+- Node heartbeats no longer read action rows to check them; only a change to a provider's action capabilities rewrites them.
+- An action's workspace-global alias passes to another node's default provider as soon as its owner (an agent-hosted action, or another node's alias) is deleted or stops being offered.
+- `DELETE /v1/actions/:name` deletes only actions registered through the API; a name only node providers offer returns `409 action_provider_owned`.
+
+### Removed
+
+- Agent detail (`GET /v1/agent`, `GET /v1/agents/:name`) no longer returns `actions_provided` or `actions_available_to`. List actions with `GET /v1/actions`.
+
+### Fixed
+
 - `GET /v1/nodes?status=online` answers promptly in hosted workspaces with many historical nodes instead of timing out.
 - `GET /v1/nodes` honors `limit` on a `status` selection without `history`, returning the first matches in `id` order.
 - `GET /v1/inbox` returns mentions for agents with long names (about 47 bytes or more) on Cloudflare D1 instead of `500 internal_error`.
@@ -244,13 +270,19 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ## [12.6.2] - 2026-11-02
 
+### Fixed
+
 - A broker's periodic inventory sync no longer redispatches in-flight non-spawn actions to another node; it only reschedules spawns whose agents it no longer lists.
 
 ## [12.6.1] - 2026-11-02
 
+### Changed
+
 - Legacy credentials (`rk_live_`, `at_live_`, `nt_live_`, `ot_live_`) authenticate in one database query, including a key or agent token inside its rotation grace. Agent, node and observer tokens used to take two.
 
 ## [12.6.0] - 2026-11-01
+
+### Changed
 
 - A broker's changing live-agent roster no longer rewrites its action rows on every heartbeat.
 - A heartbeat writes the node aggregate in one statement and reads drain state in one statement.
@@ -261,15 +293,24 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ## [12.5.0] - 2026-11-01
 
+### Removed
+
 - Authenticated requests and WebSocket connects no longer report a `request.authenticated` observation. Legacy-credential responses still carry `Deprecation`, `Link` and `Sunset`.
 
 ## [12.4.0] - 2026-11-01
 
-- Hosted roster reads are much cheaper. Under node liveness authority, `GET /v1/agents?status=<s>` now bounds its SQL to rows that can resolve to that status instead of reading and probing the whole workspace, the default roster no longer reads or probes long-dead hosted rows that always resolve to offline, and each distinct node is asked for liveness once per read instead of once per agent. Results are unchanged.
+### Added
+
 - `GET /v1/agents?names=a&names=b` looks up up to 100 agents in one read, replacing one `GET /v1/agents/:name` per agent.
 - `GET /v1/agents` returns a weak `ETag` and answers a matching `If-None-Match` with `304`.
 
+### Changed
+
+- Hosted roster reads are much cheaper. Under node liveness authority, `GET /v1/agents?status=<s>` now bounds its SQL to rows that can resolve to that status instead of reading and probing the whole workspace, the default roster no longer reads or probes long-dead hosted rows that always resolve to offline, and each distinct node is asked for liveness once per read instead of once per agent. Results are unchanged.
+
 ## [12.3.0] - 2026-10-31
+
+### Added
 
 - Every deployment accepts `ar_` credentials, `ar_<kind>_<wsid>_<tag>_<secret><crc>`, alongside legacy `rk_live_` / `at_live_` / `nt_live_` / `ot_live_` / `wh_live_`. The workspace and a keyring-signed tag let a gateway route and refuse forged workspaces with no lookup; a CRC-32 rejects typos offline. Which family a deployment mints is per deployment (`credentialFormat`, default `legacy`), so existing deployments keep minting `*_live_*`. The workspace actor runtime (`@relaycast/engine/adapters/actor`) accepts only `ar_` credentials.
 - `POST /v1/credentials/upgrade` exchanges a legacy credential for an `ar_` one for the same principal; the legacy one keeps working for a grace period (30 days by default). Workspace keys upgrade there only on deployments that own them (`allowWorkspaceKeyRotation`); a control plane that owns them issues the `ar_ws_` key. Responses to legacy credentials carry `Deprecation`, `Link` and (when configured) `Sunset` headers. The TypeScript, Rust and Swift SDKs expose the upgrade.
@@ -281,16 +322,24 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - [`examples/terse`](examples/terse) runs relaycast on Terse durable actors.
 - `@relaycast/engine/adapters/actor` runs the engine inside a durable actor that holds one workspace on its own SQLite, and `@relaycast/engine/gateway` has what a stateless gateway in front of those actors needs.
 - The MCP server, the observer dashboard and the Rust SDK accept `ar_` credentials (`ar_ws_…`, `ar_ob_…`) wherever they accepted `rk_live_` / `ot_live_`.
+- Self-hosted engines now serve `DELETE /v1/nodes/:name`, so `relay.nodes.delete()` can prune dead nodes from a self-hosted roster instead of returning 404.
 - Observer token `expires_at` and `filters.created_after` accept RFC 3339 numeric-offset timestamps (for example `+05:30`); the stored expiry is the same instant as the equivalent UTC timestamp.
 
 ## [12.2.1] - 2026-10-29
+
+### Fixed
 
 - A DM participant's inbox unread count drops after they mark a message read, and stays dropped across later inbox reads.
 - Inbox channel unread counts stay correct when message ids gain a digit.
 
 ## [12.2.0] - 2026-10-29
 
+### Added
+
 - Hosts can use connection-owned presence leases instead of database heartbeat timestamps for live routing and presence decisions.
+
+### Changed
+
 - The TypeScript SDK avoids duplicate automatic HTTP heartbeats while recent WebSocket acknowledgements confirm agent presence, with fallback for older servers and lost acknowledgements.
 
 ## [12.1.0] - 2026-10-28
@@ -298,7 +347,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 ### Added
 
 - Hosts can cap devices (nodes), agents and human members: every new registration passes through the host's admission hook with the workspace's live count, and a denial refuses it on HTTP and on the node `agent.register` frame. Re-enrolling an existing node or re-registering an existing name is never denied.
-- Self-hosted engines now serve `DELETE /v1/nodes/:name`, so `relay.nodes.delete()` can prune dead nodes from a self-hosted roster instead of returning 404.
+- Hosts can observe the engine's expensive database operations and long-running cleanups, and server errors carry the workspace, caller and operation they occurred in.
 
 ### Changed
 
@@ -317,10 +366,6 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ## [12.0.0] - 2026-10-27
 
-### Added
-
-- Hosts can observe the engine's expensive database operations and long-running cleanups, and server errors carry the workspace, caller and operation they occurred in.
-
 ### Changed
 
 - The engine has no plans, usage quotas or billing. Self-hosted workspaces are never quota-limited; every workspace has a per-minute request ceiling of 30,000 by default (`rateLimitPerMinute`). Hosting deployments add their own quotas through admission hooks, which refuse requests or message sends with the host's own error code.
@@ -331,11 +376,16 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - The engine no longer returns `plan_limit_exceeded`; a hosting deployment's admission policy returns its own codes.
 - The Python SDK (`relaycast-sdk`) is no longer developed or published from this repository.
 
+### Fixed
+
+- Raw JSON inbound webhook bodies (including `{}`) appear in the delivered message instead of a generic event line. Their fields are rendered as text only and never read as message metadata.
+- Swift SDK: `ActionInvocation` decodes hosted records keyed by `invocation_id`.
+
 ## [11.1.1] - 2026-10-27
 
 ### Fixed
 
-- 401, not 500, when an agent route's auth result has no agent
+- Agent-, node- and observer-token routes answer 401 when a host auth provider returns a result without that identity, instead of a 500 (agent routes) or unscoped workspace access (observer reads).
 
 ## [11.1.0] - 2026-10-27
 
@@ -349,7 +399,6 @@ Packages without a separate changelog are covered by the cross-package notes bel
 ### Fixed
 
 - Listing deliveries filtered by status no longer scans the whole workspace's delivery history.
-- Agent-, node- and observer-token routes answer 401 when a host auth provider returns a result without that identity, instead of a 500 (agent routes) or unscoped workspace access (observer reads).
 
 ## [11.0.0] - 2026-10-22
 
@@ -376,9 +425,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - Inbox mention lookup uses a workspace-scoped index after its bounded backfill completes; delivery sweeps and per-node agent reads avoid full-history scans that stalled the shared database and surfaced as `database_overloaded`.
 - Every response includes its request id in the `X-Request-Id` header.
-- Raw JSON inbound webhook bodies (including `{}`) appear in the delivered message instead of a generic event line. Their fields are rendered as text only and never read as message metadata.
 
 ## [10.6.3] - 2026-10-19
+
+### Fixed
 
 - Unlimited-capacity nodes retain explicitly reported load for placement; load ties count both active and reserved agents.
 
@@ -488,27 +538,19 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Fixed
 
-- Roll back recovered admission when replayed landing fails
-- Recover committed admission after a lost batch response
-- Make refused agent-slot admission abort the atomic group
-- Batch agent.register statement groups on D1
-- Compare is_global in the heartbeat drift check
-- Slim the node.heartbeat statement count
-- Index the global stale-online-node reconcile scan
-- Make the tombstone index provable under bound parameters
-- Index cancelled-spawn tombstone check on agent.register
+- Brokered agent registration issues three batched D1 statement groups instead of ~11 sequential queries, keeping spawns inside the node liveness deadline on a loaded database.
+- Batched `agent.register` aborts atomically on a refused slot, recovers committed admission after a lost batch response (rolling back if replayed landing fails), and heartbeat drift checks compare `is_global`.
+- Agent registration through a node no longer scans the full failed-invocation history on every `agent.register`, removing the ~2s read that tipped hosted node-control frames into `d1_pressure` timeouts on large workspaces.
+- The hosted maintenance sweep that reconciles stale online nodes no longer full-scans the node table every tick, removing a recurring ~24k-row read from the liveness path.
+- Node heartbeats no longer re-materialize identical action manifests and no longer write the provider row twice per beat, cutting the steady-state statement count on the hosted node liveness path by more than half.
 
 ## [10.0.2] - 2026-10-11
 
 ### Fixed
 
-- Brokered agent registration issues three batched D1 statement groups instead of ~11 sequential queries, keeping spawns inside the node liveness deadline on a loaded database.
 - Official SDK workspace-wide DM listing uses bounded cursor pages internally while preserving its complete-array return value; legacy unpaginated HTTP callers and scoped observer links retain their existing full-list behavior.
 - Conversation-scoped observer links load only their allowed direct messages instead of enriching every DM in the workspace first.
 - Relay Connect observer pages refresh only the affected conversation after a realtime DM and reconcile the full scoped list every five minutes, avoiding a full conversation-list read on every event or 15-second tick.
-- Agent registration through a node no longer scans the full failed-invocation history on every `agent.register`, removing the ~2s read that tipped hosted node-control frames into `d1_pressure` timeouts on large workspaces.
-- The hosted maintenance sweep that reconciles stale online nodes no longer full-scans the node table every tick, removing a recurring ~24k-row read from the liveness path.
-- Node heartbeats no longer re-materialize identical action manifests and no longer write the provider row twice per beat, cutting the steady-state statement count on the hosted node liveness path by more than half.
 
 ## [10.0.1] - 2026-10-11
 
@@ -526,6 +568,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 ### Fixed
 
 - Thread reads seek the requested thread instead of scanning retained workspace history.
+
 ## [9.2.0] - 2026-10-09
 
 ### Added
@@ -575,6 +618,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - Direct-message idempotency is now enforced atomically across direct and A2A routing, so concurrent retries reaching different server isolates cannot create duplicate rows or lose post-commit notification recovery.
 - Server telemetry events can no longer be emitted with an unlisted name, a missing required property, or an overridden `workspace_id`, any of which made hosted ingestion silently drop them.
 - Fix webhook listing responses so published SDKs can deserialize them, restoring webhook cleanup for integrations.
+- Observer chat and activity now scroll independently within the viewport, display oldest to newest, and preserve reading position when new entries arrive. Clearing activity resumes following new events.
 
 ## [8.16.0] - 2026-10-01
 
@@ -584,7 +628,6 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Fixed
 
-- Observer chat and activity now scroll independently within the viewport, display oldest to newest, and preserve reading position when new entries arrive. Clearing activity resumes following new events.
 - Python and Rust workspace reads accept public responses without private API-key hashes; Python workspace creation retries safely only when an idempotency key is supplied.
 
 ## [8.15.0] - 2026-10-01
@@ -657,31 +700,46 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Fixed
 
-- Preserve server-owned cloud:* tags when a node re-registers
+- Keep a node's enrollment-time `cloud:*` tags when its broker re-registers, and stop brokers from adding or removing them. `cloud:` is now a reserved node-tag namespace: `cloud:*` tags in `node.register` are ignored with a server-side warning, and re-enrolling is how to change or clear them.
 
 ## [8.11.1] - 2026-09-17
+
+### Fixed
 
 - Agent realtime clients reuse their direct node token across reconnect attempts instead of minting a new one per attempt. Minting rotates the token through the workspace's shared write capacity, so a client that could not connect would generate write load with every retry and crowd out ordinary writes — including binding a newly spawned agent to its node.
 
 ## [8.11.0] - 2026-09-17
 
-- Fix authenticated requests returning HTTP 429 `plan_limit_exceeded` permanently once a workspace passed its plan's API-call limit: the counter accumulated for the workspace's lifetime instead of resetting each billing period.
+### Added
+
+- Add opt-in durable task actions with execution fencing, final-result receipts, and restart reconciliation.
+
+### Changed
+
 - Rate limit `GET /v1/workspace` in its own bucket so credential validation and launch preflight stay reachable while the workspace's other traffic is at its ceiling.
 - Put a retry contract on every 429: `Retry-After` and `X-RateLimit-Reset` now distinguish a per-minute throttle that clears in seconds from a plan quota that only clears at the period boundary.
-- Add opt-in durable task actions with execution fencing, final-result receipts, and restart reconciliation.
-- Keep a node's enrollment-time `cloud:*` tags when its broker re-registers, and stop brokers from adding or removing them. `cloud:` is now a reserved node-tag namespace: `cloud:*` tags in `node.register` are ignored with a server-side warning, and re-enrolling is how to change or clear them.
+
+### Fixed
+
+- Fix authenticated requests returning HTTP 429 `plan_limit_exceeded` permanently once a workspace passed its plan's API-call limit: the counter accumulated for the workspace's lifetime instead of resetting each billing period.
 - `GET /v1/inbox`: unread counts no longer include archived channels, and mentions are matched with the exact `@handle` token contract (escaped `\@x`, email addresses, and prefix/superstring text are not mentions); mention results are limited to live channels the agent has joined or DMs the agent participates in.
 
 ## [8.10.1] - 2026-09-13
+
+### Fixed
 
 - Fix deletion getting stuck for agents that never connected, while preserving protection for active agents.
 
 ## [8.10.0] - 2026-09-13
 
-- Reject malformed or unsupported inbound webhook requests before admission; `message/send` and `message/stream` require a valid message.
+### Added
 
-- Enforce workspace delivery capacity across HTTP producers with retryable 429 responses.
 - Expose the async workspace capacity resolver through public engine configuration.
+
+### Fixed
+
+- Reject malformed or unsupported inbound webhook requests before admission; `message/send` and `message/stream` require a valid message.
+- Enforce workspace delivery capacity across HTTP producers with retryable 429 responses.
 - Admit outbound A2A messages durably before transport and recover accepted sends without losing local notifications.
 - Send a stable HTTP Idempotency-Key on outbound retries and recovery.
 - Bound outbound transport retries and refuse credentialed HTTP, redirects, and invalid JSON/protocol responses.
@@ -697,12 +755,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ## [8.9.1] - 2026-09-11
 
-- Keep channel member-count queries within D1 parameter limits for large workspaces.
-
-- Prevent recipient self-invitations from restoring a released subscription membership.
-
 ### Fixed
 
+- Keep channel member-count queries within D1 parameter limits for large workspaces.
+- Prevent recipient self-invitations from restoring a released subscription membership.
 - Durable message replay preserves exact hyphenated mentions and webhook display names, and raw webhook deliveries use the same payload shape as live messages.
 - Subscription joins cannot recreate membership for an agent released during the request.
 
@@ -711,6 +767,8 @@ Packages without a separate changelog are covered by the cross-package notes bel
 ### Added
 
 - Authenticated node registration replies identify the server admission contract so brokers can verify create-only provider binding, channel isolation, and guarded identity cleanup before spawning.
+- Add workspace-admin bulk reclamation for stale, unowned agent identities, with default dry-run reports, resumable pages, a configurable CLI `--limit` of 1–100 rows, and protection for broker associations and retained authorship.
+- `POST /v1/agents/release-exact` atomically pins broker cleanup to an immutable agent identity and durable idempotency key, so a same-name replacement cannot be released by a retry.
 
 ### Fixed
 
@@ -718,6 +776,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - `GET /v1/nodes` no longer fetches a workspace's entire node history to serve a default listing: `name`, `capability`, and a new `status` liveness selector are now pushed into SQL, and `status=online` returns only fresh-heartbeat live nodes. An explicit `history=true` mode adds bounded, non-truncating cursor pagination for reading full history (e.g. `--all`). `active_agents` is now flagged with `active_agents_stale` once a node is offline, so a frozen historical count is never presented as current occupancy. (Fixes [#422](https://github.com/AgentWorkforce/relaycast/issues/422))
 - Keyed agent session events now survive lost responses without duplicate events, while conflicting key reuse returns a typed error. A `status.*` event's status mutation and durable completion marker are applied atomically so retries cannot leave a stale agent row behind a successful response.
 - Migration `0056_session_event_status_completion.sql` reconciles pre-existing keyed status events without fabricating completion, recovering only rows proven older than the event and conservatively preserving rows touched by later status or liveness writers.
+- NPM release reconciliation now waits for all package dist-tags within one bounded propagation window and preserves unrelated Docker lockfile resolutions.
 
 ## [8.8.0] - 2026-09-10
 
@@ -727,14 +786,9 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Added
 
-- Add workspace-admin bulk reclamation for stale, unowned agent identities, with default dry-run reports, resumable pages, a configurable CLI `--limit` of 1–100 rows, and protection for broker associations and retained authorship.
-
 - Rust SDK `WorkspaceBootstrapOptions` supports crash-safe anonymous keyed workspace creation without a deployment secret and opt-in self-host bootstrap proof without exposing it to hosted Relaycast.
-- `POST /v1/agents/release-exact` atomically pins broker cleanup to an immutable agent identity and durable idempotency key, so a same-name replacement cannot be released by a retry.
 
 ### Fixed
-
-- NPM release reconciliation now waits for all package dist-tags within one bounded propagation window and preserves unrelated Docker lockfile resolutions.
 
 - Rust and TypeScript SDK anonymous keyed workspace bootstrap refuses remote HTTP and redirects, keeping its recovery capability on the intended origin.
 
@@ -743,9 +797,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 ### Added
 
 - Node credentials can read their own dispatched spawn results, allowing served fleet actions to confirm broker readiness with node-scoped authority.
-
 - Agent registration accepts `auto_join_general: false` on HTTP and node control for isolated workers; recovery preserves existing memberships.
-
 - Node-control `agent.deregister` acknowledges requests with an ID after teardown, allowing brokers to confirm cleanup before deleting owned identities.
 - `POST /v1/agents/{name}/subscription-channel` provisions an exact identity-bound delivery channel without rotating recipient credentials.
 
@@ -753,9 +805,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - Thread replies resolve full hyphenated mentions; subscription setup rejects recipients released during membership creation.
 - Verified spawn checks the selected provider heartbeat, and inventory reconciliation honors only canonical `verify_ready` input. Empty explicit targets retain legacy spawn routing.
-
 - Relayfile messages expose provider payloads from Cloud sync envelopes, preserving titles, authors, and terminal PR state for subscribers.
-
 - Subscription routes reject conflicting legacy memberships; agent removal invalidates channels actually removed by the release transaction.
 
 - Agent deletion invalidates cached membership so subscription route checks reflect the released identity.
@@ -808,6 +858,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 ### Fixed
 
 - Batched workspace-event appends allocate sequences with bounded index lookups, avoiding scans of retained event history that can overload busy databases.
+- Fleet inventory reconciliation isolates stale or conflicting members, so one bad identity can no longer expire every healthy sibling on the same node and strand their inbound deliveries. A member whose own entry is rejected stays online: it is excluded from renewal and delivery readiness, but the missing-agent sweep no longer mistakes it for a departed agent and emits a false `agent.exited`.
 
 ## [8.5.1] - 2026-09-07
 
@@ -859,7 +910,6 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Fixed
 
-- Fleet inventory reconciliation isolates stale or conflicting members, so one bad identity can no longer expire every healthy sibling on the same node and strand their inbound deliveries. A member whose own entry is rejected stays online: it is excluded from renewal and delivery readiness, but the missing-agent sweep no longer mistakes it for a departed agent and emits a false `agent.exited`.
 - Never-dispatched pending action invocations are now bounded by absolute age (default 72h), so stale spawn queues can no longer drain into live agents that evict an existing resident under the same name.
 - Retried action invocations reuse the original invocation instead of executing a provider action twice, wait for a durable dispatch outcome, and preserve locally completed release routing identity.
 
@@ -1189,7 +1239,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ## [5.0.0] - 2026-06-25
 
-### Breaking
+### Breaking Changes
 
 - Made the engine cast-only; SDK clients now own base URL defaults.
 
@@ -1275,6 +1325,38 @@ Earlier releases are available on the [GitHub releases page](https://github.com/
 [8.7.0]: https://github.com/AgentWorkforce/relaycast/compare/v8.6.1...v8.7.0
 [8.6.1]: https://github.com/AgentWorkforce/relaycast/compare/v8.6.0...v8.6.1
 [8.6.0]: https://github.com/AgentWorkforce/relaycast/compare/v8.5.5...v8.6.0
+[8.5.5]: https://github.com/AgentWorkforce/relaycast/compare/v8.5.4...v8.5.5
+[8.5.4]: https://github.com/AgentWorkforce/relaycast/compare/v8.5.3...v8.5.4
+[8.5.3]: https://github.com/AgentWorkforce/relaycast/compare/v8.5.2...v8.5.3
+[8.5.2]: https://github.com/AgentWorkforce/relaycast/compare/v8.5.1...v8.5.2
+[8.5.1]: https://github.com/AgentWorkforce/relaycast/compare/v8.5.0...v8.5.1
+[8.5.0]: https://github.com/AgentWorkforce/relaycast/compare/v8.4.0...v8.5.0
+[8.4.0]: https://github.com/AgentWorkforce/relaycast/compare/v8.3.1...v8.4.0
+[8.3.1]: https://github.com/AgentWorkforce/relaycast/compare/v8.3.0...v8.3.1
+[8.3.0]: https://github.com/AgentWorkforce/relaycast/compare/v8.2.2...v8.3.0
+[8.2.2]: https://github.com/AgentWorkforce/relaycast/compare/v8.2.1...v8.2.2
+[8.2.1]: https://github.com/AgentWorkforce/relaycast/compare/v8.2.0...v8.2.1
+[8.2.0]: https://github.com/AgentWorkforce/relaycast/compare/v8.1.3...v8.2.0
+[8.1.3]: https://github.com/AgentWorkforce/relaycast/compare/v8.1.2...v8.1.3
+[8.1.2]: https://github.com/AgentWorkforce/relaycast/compare/v8.1.1...v8.1.2
+[8.1.1]: https://github.com/AgentWorkforce/relaycast/compare/v8.1.0...v8.1.1
+[8.1.0]: https://github.com/AgentWorkforce/relaycast/compare/v8.0.7...v8.1.0
+[8.0.7]: https://github.com/AgentWorkforce/relaycast/compare/v8.0.6...v8.0.7
+[8.0.6]: https://github.com/AgentWorkforce/relaycast/compare/v8.0.5...v8.0.6
+[8.0.5]: https://github.com/AgentWorkforce/relaycast/compare/v8.0.4...v8.0.5
+[8.0.4]: https://github.com/AgentWorkforce/relaycast/compare/v8.0.3...v8.0.4
+[8.0.3]: https://github.com/AgentWorkforce/relaycast/compare/v8.0.2...v8.0.3
+[8.0.2]: https://github.com/AgentWorkforce/relaycast/compare/v8.0.1...v8.0.2
+[8.0.1]: https://github.com/AgentWorkforce/relaycast/compare/v8.0.0...v8.0.1
+[8.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v7.0.0...v8.0.0
+[7.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v6.3.2...v7.0.0
+[6.3.2]: https://github.com/AgentWorkforce/relaycast/compare/v6.3.1...v6.3.2
+[6.3.1]: https://github.com/AgentWorkforce/relaycast/compare/v6.3.0...v6.3.1
+[6.3.0]: https://github.com/AgentWorkforce/relaycast/compare/v6.2.0...v6.3.0
+[6.2.0]: https://github.com/AgentWorkforce/relaycast/compare/v6.1.0...v6.2.0
+[6.1.0]: https://github.com/AgentWorkforce/relaycast/compare/v6.0.5...v6.1.0
+[6.0.5]: https://github.com/AgentWorkforce/relaycast/compare/v6.0.4...v6.0.5
+[6.0.4]: https://github.com/AgentWorkforce/relaycast/compare/v6.0.3...v6.0.4
 [6.0.3]: https://github.com/AgentWorkforce/relaycast/compare/v6.0.2...v6.0.3
 [6.0.2]: https://github.com/AgentWorkforce/relaycast/compare/v6.0.1...v6.0.2
 [6.0.1]: https://github.com/AgentWorkforce/relaycast/compare/v6.0.0...v6.0.1

@@ -44,6 +44,8 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 - A cached `ar_ws_…` workspace key is reused like an `rk_…` key instead of triggering a new workspace.
 
+## [11.0.0] - 2026-10-29
+
 ### Removed
 
 - `Workspace::plan`; servers no longer return it.

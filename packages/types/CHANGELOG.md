@@ -15,6 +15,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `AgentDeviceSchema` / `AgentDevice` (`{ id, name, kind: desktop|cli|web|unknown }`) and an optional `agent_device` beside `agent_address` on message and delivery schemas.
 - `parseCredential` classifies agent device tokens (`at_live_dv_…`, `ar_ad_…`) as kind `agent` with `agentDevice: true`; `encodeArCredential` takes `agentDevice`. `AR_AGENT_DEVICE_CODE` and `LEGACY_AGENT_DEVICE_PREFIX` name the shapes, and `redactCredentials` redacts `ar_ad_` tokens.
 
+### Fixed
+
+- `resolveEmoji` checks own properties only so inherited `Object.prototype` keys such as `constructor` or `__proto__` are returned unchanged.
+
 ## [14.1.0] - 2026-12-17
 
 ### Added
@@ -88,9 +92,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - `UpdateAgentRequestSchema` accepts `skills` and `capabilities`, matching the server.
-
-### Fixed
-
 - Realtime message payload schemas retain optional rich blocks, including explicit null and empty arrays.
 
 ## [12.8.0] - 2026-11-04
@@ -107,6 +108,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `ListDeliveriesQuerySchema.wait`: long-poll milliseconds, 0–25000. A blank value fails validation.
 
 ## [12.5.0] - 2026-11-01
+
+### Removed
 
 - Removed the `relaycast_server_request_authenticated` server telemetry event.
 
@@ -222,6 +225,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [8.11.0] - 2026-09-17
 
+### Added
+
 - Add task action capability mode, correlated execution metadata, action.accept, and fenced final/interim result validation.
 
 ## [8.9.0] - 2026-09-11
@@ -326,7 +331,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [4.0.0] - 2026-06-15
 
-### Breaking
+### Breaking Changes
 
 - `DeliveryStatus` reworked for the durable mailbox / fleet location routing.
   The enum changed from `['accepted', 'delivered', 'deferred', 'failed']` to
@@ -369,5 +374,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   snake_case throughout.
 
 ## [3.1.1]
+
+### Added
 
 - Baseline: first release tracked in this changelog.
