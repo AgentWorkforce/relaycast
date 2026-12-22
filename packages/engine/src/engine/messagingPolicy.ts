@@ -262,6 +262,19 @@ const OFF_ENTRY = (checkedAt: number): PolicyCacheEntry => ({ generation: 0, mod
 /** Per database handle, so two engines in one process never share a policy. */
 const policyCaches = new WeakMap<object, Map<string, PolicyCacheEntry>>();
 const replyWriteMemo = new WeakMap<object, Map<string, number>>();
+const policyLoads = new WeakMap<object, Map<string, Promise<PolicyCacheEntry>>>();
+/** Per workspace, a counter bumped by every invalidation (see refreshPolicy). */
+const policyInvalidations = new WeakMap<object, Map<string, number>>();
+
+function invalidationsFor(db: Db): Map<string, number> {
+  const root = rootHandleOf(db);
+  let map = policyInvalidations.get(root);
+  if (!map) {
+    map = new Map();
+    policyInvalidations.set(root, map);
+  }
+  return map;
+}
 
 function cacheFor(db: Db): Map<string, PolicyCacheEntry> {
   const root = rootHandleOf(db);
@@ -276,12 +289,19 @@ function cacheFor(db: Db): Map<string, PolicyCacheEntry> {
 /** Drops this process's cached policy for a workspace (after a push). */
 export function invalidateMessagingPolicyCache(db: Db, workspaceId: string): void {
   policyCaches.get(rootHandleOf(db))?.delete(workspaceId);
+  // A read already in flight may predate the push: it must not repopulate the
+  // cache, and the next caller starts a fresh one.
+  const invalidations = invalidationsFor(db);
+  invalidations.set(workspaceId, (invalidations.get(workspaceId) ?? 0) + 1);
+  policyLoads.get(rootHandleOf(db))?.delete(workspaceId);
 }
 
 /** Test hook: forget every cached policy and reply-grant write for a handle. */
 export function resetMessagingPolicyCache(db: Db): void {
   policyCaches.delete(rootHandleOf(db));
   replyWriteMemo.delete(rootHandleOf(db));
+  policyLoads.delete(rootHandleOf(db));
+  policyInvalidations.delete(rootHandleOf(db));
 }
 
 function isMode(value: string): value is MessagingPolicyMode {
@@ -328,7 +348,31 @@ export async function loadMessagingPolicy(db: Db, workspaceId: string, now = Dat
   const cache = cacheFor(db);
   const cached = cache.get(workspaceId);
   if (cached && now - cached.checkedAt < POLICY_RECHECK_MS) return cached;
+  // Concurrent requests at a recheck (or after a push) share one read.
+  const root = rootHandleOf(db);
+  let inflight = policyLoads.get(root);
+  if (!inflight) {
+    inflight = new Map();
+    policyLoads.set(root, inflight);
+  }
+  const pending = inflight.get(workspaceId);
+  if (pending) return pending;
+  const load: Promise<PolicyCacheEntry> = refreshPolicy(db, cache, workspaceId, cached, now).finally(() => {
+    if (inflight.get(workspaceId) === load) inflight.delete(workspaceId);
+  });
+  inflight.set(workspaceId, load);
+  return load;
+}
 
+async function refreshPolicy(
+  db: Db,
+  cache: Map<string, PolicyCacheEntry>,
+  workspaceId: string,
+  cached: PolicyCacheEntry | undefined,
+  now: number,
+): Promise<PolicyCacheEntry> {
+  const invalidations = invalidationsFor(db);
+  const inflightEpoch = invalidations.get(workspaceId);
   let entry: PolicyCacheEntry = OFF_ENTRY(now);
   // A push between the row read and the table reads would mix generations:
   // read until the generation is stable (a push is rare; bounded retries).
@@ -347,6 +391,9 @@ export async function loadMessagingPolicy(db: Db, workspaceId: string, now = Dat
     entry = { generation: row.generation, mode: row.mode, checkedAt: now, snapshot };
     if (after && after.generation === row.generation) break;
   }
+  // A push this process served while the read ran invalidated it: answer,
+  // but leave the cache to the next caller's fresh read.
+  if (inflightEpoch !== invalidations.get(workspaceId)) return entry;
   if (cache.size >= MAX_CACHED_WORKSPACES && !cache.has(workspaceId)) {
     const oldest = cache.keys().next().value;
     if (oldest !== undefined) cache.delete(oldest);
