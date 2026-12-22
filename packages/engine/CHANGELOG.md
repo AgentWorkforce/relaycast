@@ -9,6 +9,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Desktop owner recovery now accepts `name@direct` when the direct node's `machineId` is null, empty, or contains `@`, matching `formatAgentAddress`. The recovery SQL now mirrors the address fallback so no legitimate owner is wrongly 409'd. ([#770](https://github.com/AgentWorkforce/relaycast/issues/770))
+
 ## [15.0.0] - 2026-12-21
 
 ### Breaking Changes

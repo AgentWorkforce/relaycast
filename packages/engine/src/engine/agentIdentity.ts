@@ -8,6 +8,7 @@ import { runAtomicWrites } from '../ports/database.js';
 import { generateId } from './snowflake.js';
 import { AGENT_TOKEN_GRACE_MS } from './tokenRotate.js';
 import { DESKTOP_OWNER_RECOVERY_AUDIT_KEY, RELEASED_AGENT_STATUS } from './agent.js';
+import { DIRECT_MACHINE } from './address.js';
 import { issueCredential } from '../auth/credentials.js';
 import * as sqlx from '../db/sqlx.js';
 
@@ -106,7 +107,7 @@ export async function recoverDesktopAgentOwner(
       eq(nodes.id, agents.locationNodeId),
       eq(nodes.workspaceId, target.workspaceId),
       eq(nodes.role, 'direct'),
-      eq(sql`${agents.name} || '@' || ${nodes.machineId}`, proof.address),
+      eq(sql`${agents.name} || '@' || CASE WHEN ${nodes.machineId} IS NOT NULL AND ${nodes.machineId} <> '' AND ${nodes.machineId} NOT LIKE '%@%' THEN ${nodes.machineId} ELSE ${DIRECT_MACHINE} END`, proof.address),
     ))),
   );
   const results = await runAtomicWrites(db, writeDb => {
