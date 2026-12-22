@@ -343,10 +343,14 @@ export async function getThread(
   const stats = (await fetchThreadReplyStats(db, workspaceId, parent.channelId, [parentId], readerId, opts.observer)).get(parentId);
 
   // Replies live in the parent's workspace and channel.
+  const observerAgentIds = opts.observer
+    ? normalizeObserverFilters(opts.observer.filters).agent_ids
+    : undefined;
   const conditions = [
     eq(messages.threadId, parentId),
     eq(messages.workspaceId, workspaceId),
     eq(messages.channelId, parent.channelId),
+    ...(observerAgentIds ? [sqlx.inJsonArray(db, messages.agentId, observerAgentIds)] : []),
   ];
   let orderBy: SQL;
   if (parent.conversationId) {
