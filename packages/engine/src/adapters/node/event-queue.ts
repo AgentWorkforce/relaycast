@@ -1,3 +1,4 @@
+import { trackDelivery } from './deliveryDrain.js';
 import type { EventQueue, QueuedEvent } from '../../ports/event-queue.js';
 import type { EngineDb } from '../../ports/database.js';
 import { deliverEvent } from '../../engine/eventDelivery.js';
@@ -130,11 +131,17 @@ export class DurableEventQueue implements EventQueue {
    * into the in-flight pass.
    */
   async poll(): Promise<void> {
-    if (this.polling) return;
+    if (this.polling || this.stopped) return;
+    // Finish already claimed rows before the PostgreSQL pool closes.
+    await trackDelivery(this.db, this.runPoll());
+  }
+
+  private async runPoll(): Promise<void> {
     this.polling = true;
     try {
-      for (;;) {
+      while (!this.stopped) {
         await failExhaustedDueEvents(this.db);
+        if (this.stopped) break;
         const claimed = await claimDueEvents(this.db, {
           limit: this.batchSize,
           leaseMs: this.leaseMs,

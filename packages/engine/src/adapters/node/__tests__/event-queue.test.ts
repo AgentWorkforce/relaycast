@@ -99,6 +99,19 @@ describe('DurableEventQueue', () => {
       .toThrow(/SSRF-safe fetch/);
   });
 
+  it('leaves queued events for the next worker once stopped', async () => {
+    const { db } = track(openDb());
+    const workspaceId = await seedWorkspace(db);
+    const queue = makeQueue(db);
+    queue.stop();
+    await queue.send({ type: 'message.created', workspaceId, data: { text: 'later' } });
+    await queue.settle();
+    expect(await pendingRows(db)).toMatchObject([{ status: 'pending', attempts: 0 }]);
+    queue.start();
+    await queue.settle();
+    expect(await pendingRows(db)).toMatchObject([{ status: 'completed' }]);
+  });
+
   it('send persists the outbox row before delivery completes', async () => {
     const { db } = track(openDb());
     const ws = await seedWorkspace(db);
