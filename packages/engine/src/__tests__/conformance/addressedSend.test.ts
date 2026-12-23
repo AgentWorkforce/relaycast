@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { attachFakeBatch, makeNodeStack, createWorkspace, registerAgent, FakeSocket, type TestStack } from './harness.js';
-import { agents, messages, nodes } from '../../db/schema.js';
+import { agents, messages, nodes } from '../../db/tables.js';
 import { addressSplits, SENDER_ADDRESS_METADATA_KEY } from '../../engine/address.js';
 import { canonicalJson } from '../../engine/messageMetadata.js';
 import { sha256Hex } from '../../lib/crypto.js';
@@ -89,6 +89,14 @@ describe('addressed send', () => {
     });
   }
 
+  function sendName(token: string, to: string, body: Json, headers: Record<string, string> = {}) {
+    return stack.app.request(body.expected_recipient_id === undefined ? '/v1/dm' : '/v1/dm/guarded', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, ...headers },
+      body: JSON.stringify({ to, ...body }),
+    });
+  }
+
   async function errorCode(res: Response) {
     return ((await res.json()) as { error: { code: string } }).error.code;
   }
@@ -172,6 +180,60 @@ describe('addressed send', () => {
     expect(res.status).toBe(404);
     expect(await errorCode(res)).toBe('address_not_found');
     expect(await stack.runtime.deps.db.select().from(messages).where(eq(messages.body, 'raced'))).toHaveLength(0);
+  });
+
+  it('refuses a guarded DM when a name changes owners before admission', async () => {
+    const { ws, alice, bob } = await seed();
+    const other = await registerAgent(stack.app, ws.workspaceKey, 'other');
+    const sqlite = stack.runtime.handle.sqlite;
+    let changed = false;
+    attachFakeBatch(stack, stack.runtime.deps.db, async () => {
+      if (changed) return;
+      changed = true;
+      sqlite.prepare('UPDATE agents SET name = ? WHERE id = ?').run('former-bob', bob.agentId);
+      sqlite.prepare('UPDATE agents SET name = ? WHERE id = ?').run('bob', other.agentId);
+    });
+
+    const res = await sendName(alice.token, 'bob', {
+      text: 'guarded secret', expected_recipient_id: bob.agentId,
+    }, { 'Idempotency-Key': 'guarded-reassignment' });
+    expect(changed).toBe(true);
+    expect(res.status).toBe(409);
+    expect(await errorCode(res)).toBe('recipient_identity_mismatch');
+    expect(await stack.runtime.deps.db.select().from(messages).where(eq(messages.body, 'guarded secret'))).toHaveLength(0);
+  });
+
+  it('rejects a wrong expected ID and a guard on the legacy path', async () => {
+    const { alice, bob } = await seed();
+    const body = { to: 'bob', text: 'private', expected_recipient_id: alice.agentId };
+    const headers = { 'Idempotency-Key': 'guarded-wrong-id' };
+    const oldPath = await stack.app.request('/v1/dm', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}`, ...headers },
+      body: JSON.stringify(body),
+    });
+    expect(await errorCode(oldPath)).toBe('invalid_request');
+    const wrongId = await sendName(alice.token, 'bob', body, headers);
+    expect(wrongId.status).toBe(409);
+    expect(await errorCode(wrongId)).toBe('recipient_identity_mismatch');
+    expect(await stack.runtime.deps.db.select().from(messages).where(eq(messages.body, 'private'))).toHaveLength(0);
+    expect(bob.agentId).not.toBe(alice.agentId);
+  });
+
+  it('binds the expected ID to exact retries and replays after a later rename', async () => {
+    const { alice, bob } = await seed();
+    const headers = { 'Idempotency-Key': 'guarded-exact-retry' };
+    const body = { text: 'stable', expected_recipient_id: bob.agentId };
+    expect(await errorCode(await sendName(alice.token, 'bob', body))).toBe('invalid_request');
+    const first = await sendName(alice.token, 'bob', body, headers);
+    expect(first.status).toBe(201);
+    const firstData = ((await first.json()) as { data: { id: string } }).data;
+    await stack.runtime.deps.db.update(agents).set({ name: 'former-bob' }).where(eq(agents.id, bob.agentId));
+    const retry = await sendName(alice.token, 'bob', body, headers);
+    expect(retry.status).toBe(201);
+    expect(((await retry.json()) as { data: { id: string } }).data.id).toBe(firstData.id);
+    expect(await errorCode(await sendName(alice.token, 'bob', { ...body, expected_recipient_id: alice.agentId }, headers)))
+      .toBe('idempotency_key_reused');
   });
 
   it('rejects a stale direct machine address when node.register changes its machine ID before admission', async () => {

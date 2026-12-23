@@ -1,7 +1,10 @@
 import { and, asc, eq, gt, sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
-import { workspaceEvents } from '../db/schema.js';
+import { workspaceEvents } from '../db/tables.js';
 import type { EngineDb } from '../ports/database.js';
+import * as sqlx from '../db/sqlx.js';
+import { withSeqLock } from './seqLock.js';
+import type { ObserverEventMessage } from './observerToken.js';
 
 /** Default page size for {@link listWorkspaceEvents}. */
 export const WORKSPACE_EVENT_LIST_DEFAULT_LIMIT = 200;
@@ -31,6 +34,8 @@ const WORKSPACE_EVENT_APPEND_BATCH_SIZE = 24;
 export interface ScopedWorkspaceEventInput {
   workspaceId: string;
   input: WorkspaceEventInput;
+  /** Filter-only context for observer streams; not appended or published. */
+  observerMessage?: ObserverEventMessage;
 }
 
 function nextSeqSql(workspaceId: string) {
@@ -41,7 +46,19 @@ function nextSeqSql(workspaceId: string) {
   )`;
 }
 
-/** Build a strict append for callers that atomically admit the event with a mutation. */
+/**
+ * The sequence lock that serializes `nextSeqSql` for one workspace on
+ * PostgreSQL (a no-op on SQLite, whose writers are already serialized).
+ */
+function workspaceSeqLock(workspaceId: string): sqlx.SeqLockTarget {
+  return { kind: 'workspace_event', workspaceId };
+}
+
+/**
+ * Build a strict append for callers that atomically admit the event with a mutation.
+ * On PostgreSQL wrap it in `seqLockedWrite(db, { kind: 'workspace_event', workspaceId }, ...)`
+ * so the per-workspace sequence lock is taken in the same transaction.
+ */
 export function buildWorkspaceEventWrite(db: EngineDb, workspaceId: string, input: WorkspaceEventInput) {
   return db.insert(workspaceEvents).values({
     workspaceId, seq: nextSeqSql(workspaceId), type: input.type,
@@ -66,7 +83,7 @@ export async function appendWorkspaceEvent(
   input: WorkspaceEventInput,
 ): Promise<number | null> {
   try {
-    const [row] = await buildWorkspaceEventWrite(db, workspaceId, input);
+    const [row] = await withSeqLock(db, workspaceSeqLock(workspaceId), (tx) => buildWorkspaceEventWrite(tx, workspaceId, input));
     return row?.seq ?? null;
   } catch (err) {
     console.warn('[workspace.events] append failed', {
@@ -105,7 +122,8 @@ export async function appendWorkspaceEventBatch(
       // the existing (workspace_id, seq) key once per distinct workspace instead.
       // Materialize before inserting so every event uses the same base even if
       // SQLite would otherwise inline the CTE and observe this batch's inserts.
-      const rows = await db.all<{ workspace_id: string; seq: number }>(sql`
+      const locks = [...new Set(batch.map((event) => event.workspaceId))].sort().map(workspaceSeqLock);
+      const rows = await withSeqLock(db, locks, (tx) => sqlx.all<{ workspace_id: string; seq: number }>(tx, sql`
         WITH
           input_events(global_ord, workspace_id, type, channel_id, payload) AS (VALUES ${values}),
           ranked AS (
@@ -140,7 +158,7 @@ export async function appendWorkspaceEventBatch(
         INNER JOIN bases ON bases.workspace_id = ranked.workspace_id
         ORDER BY ranked.global_ord
         RETURNING workspace_id, seq
-      `);
+      `));
       if ((rows ?? []).length !== batch.length) {
         throw new Error(`expected ${batch.length} appended events, received ${(rows ?? []).length}`);
       }
@@ -230,7 +248,7 @@ export async function listWorkspaceEvents(
 }
 
 interface WorkspaceStreamPublisher {
-  publishToWorkspaceStream(args: { workspaceId: string; event: Record<string, unknown> }): Promise<void>;
+  publishToWorkspaceStream(args: { workspaceId: string; event: Record<string, unknown>; observerMessage?: ObserverEventMessage }): Promise<void>;
 }
 
 /**
@@ -270,7 +288,7 @@ export async function appendAndPublishWorkspaceEventWhen(
 ): Promise<boolean> {
   let seq: number;
   try {
-    const rows = await deps.db.all<{ seq: number }>(sql`
+    const rows = await withSeqLock(deps.db, workspaceSeqLock(workspaceId), (tx) => sqlx.all<{ seq: number }>(tx, sql`
       INSERT INTO workspace_events (workspace_id, seq, type, channel_id, payload)
       SELECT
         ${workspaceId},
@@ -280,7 +298,7 @@ export async function appendAndPublishWorkspaceEventWhen(
         ${JSON.stringify(input.payload)}
       WHERE ${predicate}
       RETURNING seq
-    `);
+    `));
     const row = rows?.[0];
     if (!row) return false;
     seq = row.seq;
@@ -326,11 +344,11 @@ export async function appendAndPublishWorkspaceEventBatch(
 ): Promise<void> {
   const seqs = await appendWorkspaceEventBatch(deps.db, events);
   for (let index = 0; index < events.length; index++) {
-    const { workspaceId, input } = events[index];
+    const { workspaceId, input, observerMessage } = events[index];
     const seq = seqs[index];
     const event = seq == null ? input.payload : { ...input.payload, seq };
     try {
-      await deps.realtime.publishToWorkspaceStream({ workspaceId, event });
+      await deps.realtime.publishToWorkspaceStream({ workspaceId, event, ...(observerMessage ? { observerMessage } : {}) });
     } catch (err) {
       onPublishError?.(err);
     }

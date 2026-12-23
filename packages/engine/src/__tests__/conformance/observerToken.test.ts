@@ -8,7 +8,7 @@ import {
   registerAgent,
   type TestStack,
 } from './harness.js';
-import { channels, messageLogs, messages, observerTokens } from '../../db/schema.js';
+import { channels, messageLogs, messages, observerTokens } from '../../db/tables.js';
 import { authenticateRealtimeWs } from '../../engine/wsAuth.js';
 
 async function createObserverToken(
@@ -1135,5 +1135,141 @@ describe('observer tokens', () => {
       classification: 'internal',
       source_basis: 'declared',
     });
+  });
+
+  it('counts only the replies an observer may read on a thread parent', async () => {
+    const ws = await createWorkspace(stack.app, 'observer-thread-stats-ws');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const post = async (path: string, token: string, text: string) => {
+      const res = await stack.app.request(path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ text }),
+      });
+      expect(res.status).toBe(201);
+      return (await res.json() as { data: { id: string } }).data;
+    };
+    const baseSec = Math.floor(Date.now() / 1000) * 1000;
+    const setCreatedAt = async (id: string, ms: number) => {
+      await stack.runtime.deps.db.update(messages)
+        .set({ createdAt: new Date(ms) })
+        .where(eq(messages.id, id));
+    };
+
+    const parent = await post('/v1/channels/general/messages', alice.token, 'parent');
+    const aliceReply = await post(`/v1/messages/${parent.id}/replies`, alice.token, 'alice reply');
+    const bobReply = await post(`/v1/messages/${parent.id}/replies`, bob.token, 'bob reply');
+    await setCreatedAt(parent.id, baseSec);
+    await setCreatedAt(aliceReply.id, baseSec + 1000);
+    await setCreatedAt(bobReply.id, baseSec + 2000);
+
+    const full = await stack.app.request(`/v1/messages/${parent.id}/replies`, {
+      headers: { authorization: `Bearer ${ws.workspaceKey}` },
+    });
+    const fullData = (await full.json() as {
+      data: {
+        parent: { reply_count: number; last_reply_at: string | null };
+        replies: { id: string; created_at: string }[];
+      };
+    }).data;
+    const createdAt = new Map(fullData.replies.map((reply) => [reply.id, reply.created_at]));
+    expect(createdAt.get(bobReply.id)! > createdAt.get(aliceReply.id)!).toBe(true);
+    expect(fullData.parent.reply_count).toBe(2);
+    expect(fullData.parent.last_reply_at).toBe(createdAt.get(bobReply.id));
+
+    const observer = await createObserverToken(stack, ws.workspaceKey, {
+      name: 'thread-stats-agent_ids',
+      scopes: ['threads:read'],
+      filters: { agent_ids: [alice.agentId] },
+    });
+    const readThread = async (messageId: string, query = '') => {
+      const res = await stack.app.request(`/v1/messages/${messageId}/replies${query}`, {
+        headers: { authorization: `Bearer ${observer.data.token}` },
+      });
+      expect(res.status).toBe(200);
+      return (await res.json() as {
+        data: { parent: { reply_count: number; last_reply_at: string | null }; replies: { id: string }[] };
+      }).data;
+    };
+
+    const byAgent = await readThread(parent.id);
+    expect(byAgent.replies.map((reply) => reply.id)).toEqual([aliceReply.id]);
+    expect(byAgent.parent.reply_count).toBe(1);
+    expect(byAgent.parent.last_reply_at).toBe(createdAt.get(aliceReply.id));
+
+    // Zero visible replies: parent stays readable with empty stats.
+    const bobOnlyParent = await post('/v1/channels/general/messages', alice.token, 'bob-only parent');
+    await post(`/v1/messages/${bobOnlyParent.id}/replies`, bob.token, 'hidden reply');
+    const zeroVisible = await readThread(bobOnlyParent.id);
+    expect(zeroVisible.replies).toEqual([]);
+    expect(zeroVisible.parent.reply_count).toBe(0);
+    expect(zeroVisible.parent.last_reply_at).toBeNull();
+
+    // Disallowed reply before allowed reply must not strand limit=1 on an empty page.
+    const pagedParent = await post('/v1/channels/general/messages', alice.token, 'paged parent');
+    await post(`/v1/messages/${pagedParent.id}/replies`, bob.token, 'earlier hidden reply');
+    const laterAliceReply = await post(`/v1/messages/${pagedParent.id}/replies`, alice.token, 'later visible reply');
+    await setCreatedAt(pagedParent.id, baseSec);
+    await setCreatedAt(laterAliceReply.id, baseSec + 3000);
+    const paged = await readThread(pagedParent.id, '?limit=1');
+    expect(paged.replies.map((reply) => reply.id)).toEqual([laterAliceReply.id]);
+    expect(paged.parent.reply_count).toBe(1);
+    expect(paged.parent.last_reply_at).toBe(new Date(baseSec + 3000).toISOString());
+  });
+
+  it('scopes reply_count for observer tokens on channel history and single-message reads', async () => {
+    const ws = await createWorkspace(stack.app, 'observer-message-reply-count-ws');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const post = async (path: string, token: string, body: Record<string, unknown>) => {
+      const res = await stack.app.request(path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(201);
+      return (await res.json() as { data: { id: string } }).data;
+    };
+
+    const parent1 = await post('/v1/channels/general/messages', alice.token, { text: 'parent 1' });
+    await post(`/v1/messages/${parent1.id}/replies`, alice.token, { text: 'alice reply' });
+    await post(`/v1/messages/${parent1.id}/replies`, bob.token, { text: 'bob reply' });
+
+    const parent2 = await post('/v1/channels/general/messages', alice.token, { text: 'parent 2' });
+    await post(`/v1/messages/${parent2.id}/replies`, bob.token, { text: 'bob-only reply' });
+
+    const dmRoot = await post('/v1/dm', alice.token, { to: bob.name, text: 'dm root' });
+    await post(`/v1/messages/${dmRoot.id}/replies`, alice.token, { text: 'alice dm reply' });
+    await post(`/v1/messages/${dmRoot.id}/replies`, bob.token, { text: 'bob dm reply' });
+
+    const observer = await createObserverToken(stack, ws.workspaceKey, {
+      name: 'message-reply-count-reader',
+      scopes: ['messages:read', 'threads:read', 'dms:read'],
+      filters: { include_dms: true, agent_ids: [alice.agentId] },
+    });
+
+    const getJson = async <T>(path: string, token: string): Promise<T> => {
+      const res = await stack.app.request(path, { headers: { authorization: `Bearer ${token}` } });
+      expect(res.status).toBe(200);
+      return (await res.json() as { data: T }).data;
+    };
+
+    const obsHistory = await getJson<{ id: string; reply_count: number }[]>('/v1/channels/general/messages', observer.data.token!);
+    const obsHistoryCounts = new Map(obsHistory.map((msg) => [msg.id, msg.reply_count]));
+    expect(obsHistoryCounts.get(parent1.id)).toBe(1);
+    expect(obsHistoryCounts.get(parent2.id)).toBe(0);
+
+    expect((await getJson<{ reply_count: number }>(`/v1/messages/${parent1.id}`, observer.data.token!)).reply_count).toBe(1);
+    expect((await getJson<{ reply_count: number }>(`/v1/messages/${parent2.id}`, observer.data.token!)).reply_count).toBe(0);
+    expect((await getJson<{ reply_count: number }>(`/v1/messages/${dmRoot.id}`, observer.data.token!)).reply_count).toBe(1);
+
+    const wsHistory = await getJson<{ id: string; reply_count: number }[]>('/v1/channels/general/messages', ws.workspaceKey);
+    const wsHistoryCounts = new Map(wsHistory.map((msg) => [msg.id, msg.reply_count]));
+    expect(wsHistoryCounts.get(parent1.id)).toBe(2);
+    expect(wsHistoryCounts.get(parent2.id)).toBe(1);
+    expect((await getJson<{ reply_count: number }>(`/v1/messages/${parent1.id}`, ws.workspaceKey)).reply_count).toBe(2);
+    expect((await getJson<{ reply_count: number }>(`/v1/messages/${parent2.id}`, ws.workspaceKey)).reply_count).toBe(1);
+    expect((await getJson<{ reply_count: number }>(`/v1/messages/${dmRoot.id}`, ws.workspaceKey)).reply_count).toBe(2);
   });
 });

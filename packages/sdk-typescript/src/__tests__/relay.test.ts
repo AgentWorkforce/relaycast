@@ -62,6 +62,19 @@ describe('RelayCast', () => {
     vi.useRealTimers();
   });
 
+  it('forwards a new harness ID unchanged and rejects malformed IDs before sending', async () => {
+    const { RelayCast } = await import('../relay.js');
+    const relay = new RelayCast({ apiKey: 'rk_live_test', baseUrl: 'https://api.test' });
+    const request = { name: 'worker', cli: 'future-harness-42', task: 'Review' };
+    mockFetch.mockReturnValueOnce(mockResponse({ invocation_id: 'inv_spawn' }, true, 201));
+    await relay.agents.spawn(request);
+    expect(mockFetch.mock.calls[0][0]).toBe('https://api.test/v1/agents/spawn');
+    expect(JSON.parse(mockFetch.mock.calls[0][1].body)).toEqual(request);
+
+    await expect(relay.agents.spawn({ ...request, cli: 'spawn:future-harness-42' })).rejects.toThrow('harness id');
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
   it('upgrades a legacy credential to the ar_ credential of the same principal', async () => {
     const { RelayCast } = await import('../relay.js');
     const relay = new RelayCast({ apiKey: 'rk_live_test', baseUrl: 'https://api.test' });
@@ -680,6 +693,50 @@ describe('RelayCast', () => {
         defaultInputModes: ['text/plain'],
         defaultOutputModes: ['text/plain'],
       });
+    });
+  });
+
+  describe('agent cards', () => {
+    it('getAgentCard() calls GET /v1/agents/:name/card and returns the camelCase card unchanged', async () => {
+      const { RelayCast } = await import('../relay.js');
+      const relay = new RelayCast({ apiKey: 'rk_live_test123' });
+      const card = {
+        protocolVersion: '0.3.0',
+        name: 'infra-ops',
+        description: 'Operates AWS infrastructure for the workspace.',
+        url: 'https://cast.agentrelay.com/a2a/rpc',
+        preferredTransport: 'JSONRPC',
+        version: '2',
+        provider: { organization: 'acme', url: 'https://agentrelay.com' },
+        documentationUrl: 'https://docs.example/infra-ops',
+        capabilities: { streaming: false, pushNotifications: false },
+        defaultInputModes: ['text/plain'],
+        defaultOutputModes: ['text/plain'],
+        skills: [{
+          id: 'cost-report',
+          name: 'Cost report',
+          description: 'Summarise AWS spend.',
+          tags: ['aws'],
+          examples: ['What did we spend on EC2 last week?'],
+        }],
+        'x-agent-relay': {
+          address: 'infra-ops@direct',
+          kind: 'agent',
+          where: 'direct',
+          status: 'live',
+          tags: ['infra'],
+          cardUpdatedAt: '2026-11-13T00:00:00.000Z',
+          hasCard: true,
+        },
+      };
+      mockFetch.mockImplementation(() => mockResponse(card));
+
+      const result = await relay.getAgentCard('a/b');
+
+      const [url, init] = mockFetch.mock.calls[0]!;
+      expect(url).toBe('https://cast.agentrelay.com/v1/agents/a%2Fb/card');
+      expect(init.method).toBe('GET');
+      expect(result).toEqual(card);
     });
   });
 
@@ -1363,6 +1420,39 @@ describe('RelayCast', () => {
       expect(url).toBe('https://cast.agentrelay.com/v1/workspace/system-prompt');
       expect(init.method).toBe('PUT');
       expect(init.body).toBe(JSON.stringify({ prompt: 'New prompt' }));
+    });
+  });
+
+  describe('workspace leaders', () => {
+    it('getLeaders() calls GET /v1/workspace/leaders and camelizes leaders', async () => {
+      const { RelayCast } = await import('../relay.js');
+      const relay = new RelayCast({ apiKey: 'rk_live_test123' });
+
+      mockFetch.mockImplementation(() =>
+        mockResponse({ leaders: [{ name: 'opsgrok', agent_id: 'a1' }], patterns: ['*grok'] }),
+      );
+      const result = await relay.workspace.getLeaders();
+
+      const [url, init] = mockFetch.mock.calls[0]!;
+      expect(url).toBe('https://cast.agentrelay.com/v1/workspace/leaders');
+      expect(init.method).toBe('GET');
+      expect(result).toEqual({ leaders: [{ name: 'opsgrok', agentId: 'a1' }], patterns: ['*grok'] });
+    });
+
+    it('setLeaders() calls PUT /v1/workspace/leaders with the patterns', async () => {
+      const { RelayCast } = await import('../relay.js');
+      const relay = new RelayCast({ apiKey: 'rk_live_test123' });
+
+      mockFetch.mockImplementation(() =>
+        mockResponse({ leaders: [], patterns: ['*grok', 'admin'] }),
+      );
+      const result = await relay.workspace.setLeaders({ patterns: ['*grok', 'admin'] });
+
+      const [url, init] = mockFetch.mock.calls[0]!;
+      expect(url).toBe('https://cast.agentrelay.com/v1/workspace/leaders');
+      expect(init.method).toBe('PUT');
+      expect(init.body).toBe(JSON.stringify({ patterns: ['*grok', 'admin'] }));
+      expect(result).toEqual({ leaders: [], patterns: ['*grok', 'admin'] });
     });
   });
 

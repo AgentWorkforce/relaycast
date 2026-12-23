@@ -1,7 +1,7 @@
 import { prepareAuthorityFanout } from './deliveryWrites.js';
 import { eq, and, isNull } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
-import { messages, channels, agents, dmConversations, dmParticipants, messageAttachments } from '../db/schema.js';
+import { messages, channels, agents, dmConversations, dmParticipants, messageAttachments } from '../db/tables.js';
 import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import { generateId } from './snowflake.js';
 import {
@@ -14,7 +14,10 @@ import type { WorkspaceDeliveryPolicy } from './workspaceDeliveryPolicy.js';
 import { codedError } from '../lib/httpError.js';
 import { resolveSendAttachments } from './attachments.js';
 import { publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
+import { senderFields, senderStampMetadata } from './address.js';
+import type { AgentDeviceStamp } from '../ports/auth.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
+import { activeConversationParticipants, assertMayMessage, assertMayMessageEach, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -35,6 +38,9 @@ export async function createGroupDm(
     if (!agent) {
       throw codedError(`Agent "${name}" not found`, 'agent_not_found', 404);
     }
+    // Messaging policy: a participant the creator may not message is reported
+    // exactly like a missing one.
+    await assertMayMessage(db, workspaceId, creatorAgentId, agent.id, { surface: 'group_dm.create', recipientName: name });
     participantAgents.push(agent);
   }
 
@@ -93,7 +99,7 @@ export async function postGroupMessage(
     mode?: 'wait' | 'steer';
     data?: Record<string, unknown> | null;
   },
-  options: { mailbox?: MailboxConfig; workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy } = {},
+  options: { mailbox?: MailboxConfig; workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy; senderDevice?: AgentDeviceStamp | null } = {},
 ) {
   // Verify sender is a participant (and hasn't left)
   const [participant] = await db
@@ -127,7 +133,7 @@ export async function postGroupMessage(
   }
 
   const [fromAgent] = await db
-    .select({ name: agents.name })
+    .select({ name: agents.name, type: agents.type })
     .from(agents)
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, agentId)));
 
@@ -135,12 +141,18 @@ export async function postGroupMessage(
     throw codedError('Sender agent not found', 'internal_error', 500);
   }
 
+  // Messaging policy: every active participant is a recipient of this post.
+  const { gate: messagingGate, recipientIds } = await assertMayMessageEach(db, workspaceId, agentId,
+    () => activeConversationParticipants(db, conversationId), { surface: 'group_dm.post', conversationId });
+
   const attachments = await resolveSendAttachments(db, workspaceId, data.attachments);
   const messageId = generateId();
   const hasAttachments = attachments.length > 0;
+  // Group DMs carry no sender address; a person's device stamp is server-owned.
   const metadata = {
     ...sanitizeUserMessageMetadata(data.data),
     injection_mode: data.mode ?? 'wait',
+    ...senderStampMetadata({ ...fromAgent, node: null }, options.senderDevice, { withAddress: false }),
   };
   const sessionRef = requireSessionRefFromMetadata(metadata);
   const createdAt = new Date();
@@ -203,9 +215,11 @@ export async function postGroupMessage(
         workspacePolicy: options.workspaceDeliveryPolicy,
       }),
     );
+    writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds, conversationId));
 
     return writes;
   }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy) });
+  noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds, conversationId);
   const [message] = results[0] as (typeof messages.$inferSelect)[];
   const deliveryOutcomes: DeliveryOutcomeRecords = await fetchGroupDeliveryOutcomes(db, {
     messageId,
@@ -223,6 +237,7 @@ export async function postGroupMessage(
       id: message.id,
       agent_id: message.agentId,
       agent_name: fromAgent.name,
+      ...senderFields(message.metadata),
       text: message.body,
       injection_mode: injectionMode,
       attachments,
@@ -276,6 +291,7 @@ export async function addParticipant(
   if (!invitee) {
     throw codedError(`Agent "${inviteeAgentName}" not found`, 'agent_not_found', 404);
   }
+  await assertMayMessage(db, workspaceId, agentId, invitee.id, { surface: 'group_dm.add_participant', recipientName: inviteeAgentName, conversationId });
 
   // Check if already a participant
   const [existing] = await db

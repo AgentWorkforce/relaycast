@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 
 export const PUBLISHED_PACKAGE_DIRS = [
@@ -21,6 +21,10 @@ const DOCKER_DEPENDENCY_TYPES = [
   "optionalDependencies",
   "peerDependencies",
 ];
+// Dockerfile.render first ships after v13.0.0. Releases from this version on
+// must carry it; older releases (e.g. the v8.8.0 repair workflow, which runs
+// the current contract against the historical tree) check it only if present.
+const RENDER_DOCKERFILE_SINCE = "13.0.1";
 const DOCKER_PACKAGE_KEY = /(?:^|\/)node_modules\/(@relaycast\/[^/]+)$/;
 
 export function parseVersion(value) {
@@ -167,6 +171,28 @@ function sameDependencyMap(actual, expected) {
   );
 }
 
+// A released Docker lock describes published tarballs. When preparing the next
+// release, take their dependency declarations from the reviewed source lock.
+export function projectDockerDependencyMaps(dockerLock, workspaceLock) {
+  const workspaces = new Map(
+    Object.entries(workspaceLock.packages)
+      .filter(([key]) => /^packages\/[^/]+$/.test(key))
+      .map(([, entry]) => [entry.name, entry]),
+  );
+  for (const [key, entry] of Object.entries(dockerLock.packages)) {
+    const match = key.match(DOCKER_PACKAGE_KEY);
+    if (!match) continue;
+    const source = workspaces.get(match[1]);
+    if (!source) throw new Error(`Missing workspace lock entry for ${match[1]}`);
+    for (const type of DOCKER_DEPENDENCY_TYPES) {
+      if (sameDependencyMap(source[type], entry[type])) continue;
+      if (source[type]) entry[type] = { ...source[type] };
+      else delete entry[type];
+    }
+  }
+  return dockerLock;
+}
+
 function assertInternalDependencies(owner, pkg, expectedVersion) {
   for (const dependencyType of [
     "dependencies",
@@ -205,16 +231,30 @@ function readVersionConstant(file, exportName) {
 // never looked at them -- so they are asserted here in lockstep with every
 // other version source.
 function assertDockerfileEngineVersion(root, expectedVersion) {
-  const file = path.join(root, "Dockerfile");
-  const source = readFileSync(file, "utf8");
-  const match = source.match(/^ARG RELAYCAST_ENGINE_VERSION=(\S+)/m);
-  if (!match) {
-    throw new Error(`${file} has no ARG RELAYCAST_ENGINE_VERSION default`);
-  }
-  if (match[1] !== expectedVersion) {
-    throw new Error(
-      `${file} ARG RELAYCAST_ENGINE_VERSION is ${match[1]}, expected ${expectedVersion}`,
-    );
+  const renderRequired =
+    compareCore(
+      parseVersion(expectedVersion),
+      parseVersion(RENDER_DOCKERFILE_SINCE),
+    ) >= 0;
+  for (const relative of ["Dockerfile", "Dockerfile.render"]) {
+    const file = path.join(root, relative);
+    if (
+      relative === "Dockerfile.render" &&
+      !renderRequired &&
+      !existsSync(file)
+    ) {
+      continue;
+    }
+    const source = readFileSync(file, "utf8");
+    const match = source.match(/^ARG RELAYCAST_ENGINE_VERSION=(\S+)/m);
+    if (!match) {
+      throw new Error(`${file} has no ARG RELAYCAST_ENGINE_VERSION default`);
+    }
+    if (match[1] !== expectedVersion) {
+      throw new Error(
+        `${file} ARG RELAYCAST_ENGINE_VERSION is ${match[1]}, expected ${expectedVersion}`,
+      );
+    }
   }
 }
 

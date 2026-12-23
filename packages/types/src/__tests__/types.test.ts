@@ -249,6 +249,10 @@ describe('Type definitions', () => {
     };
     expect(SessionMessageSchema.parse({ ...message, agent_address: 'ada@laptop' }).agent_address).toBe('ada@laptop');
     expect(SessionMessageSchema.parse(message)).not.toHaveProperty('agent_address');
+    const device = { id: 'ada-laptop-3f2a91c0', name: "Ada's Laptop", kind: 'desktop' as const };
+    expect(SessionMessageSchema.parse({ ...message, agent_device: device }).agent_device).toEqual(device);
+    expect(SessionMessageSchema.parse(message)).not.toHaveProperty('agent_device');
+    expect(() => SessionMessageSchema.parse({ ...message, agent_device: { ...device, kind: 'phone' } })).toThrow();
   });
 
   // ============================================
@@ -467,7 +471,9 @@ describe('Type definitions', () => {
       { type: 'delivery.accepted', delivery_id: 'del_1', message_id: 'm_1', channel_id: 'c_1', reason: 'message' },
       { type: 'delivery.delivered', delivery_id: 'del_1', message_id: 'm_1' },
       { type: 'delivery.delivered', delivery_id: 'del_1', message_id: 'm_1', agent_id: 'a_bob', agent_name: 'bob', status: 'delivered', at: '2026-06-01T00:00:01.000Z' },
+      { type: 'delivery.delivered', delivery_id: 'del_1', message_id: 'm_1', agent_id: 'a_bob', agent_name: 'bob', status: 'delivered', at: '2026-06-01T00:00:01.000Z', accepted: true },
       { type: 'delivery.acked', delivery_id: 'del_1', message_id: 'm_1', agent_id: 'a_bob', agent_name: 'bob', status: 'acked', at: '2026-06-01T00:00:02.000Z' },
+      { type: 'delivery.replied', delivery_id: 'del_1', message_id: 'm_1', agent_id: 'a_bob', agent_name: 'bob', status: 'replied', reply_message_id: 'm_2', at: '2026-06-01T00:00:03.000Z' },
       { type: 'delivery.deferred', delivery_id: 'del_1', message_id: 'm_1', available_at: '2026-06-01T00:01:00.000Z' },
       { type: 'delivery.failed', delivery_id: 'del_1', message_id: 'm_1', error: 'boom', retryable: true },
       { type: 'delivery.failed', delivery_id: null, message_id: 'm_1', reason: 'depth_cap', retryable: false },

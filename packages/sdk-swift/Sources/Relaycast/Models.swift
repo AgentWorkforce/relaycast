@@ -241,6 +241,7 @@ public struct ObserverTokenFilters: Codable, Equatable, Sendable {
 }
 
 public enum ObserverScope: String, Codable, Equatable, Sendable {
+    case credentialIntakeRead = "credential-intake:read"
     case streamRead = "stream:read"
     case messagesRead = "messages:read"
     case threadsRead = "threads:read"
@@ -804,6 +805,19 @@ public struct SendDMRequest: Codable, Equatable, Sendable {
         self.text = text
         self.attachments = attachments
         self.mode = mode
+    }
+}
+
+struct GuardedDMRequest: Encodable, Sendable {
+    let to: String
+    let text: String
+    let attachments: [String]?
+    let mode: MessageInjectionMode
+    let expectedRecipientId: String
+
+    enum CodingKeys: String, CodingKey {
+        case to, text, attachments, mode
+        case expectedRecipientId = "expected_recipient_id"
     }
 }
 

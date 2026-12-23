@@ -70,6 +70,36 @@ describe('AgentClient', () => {
       expect(init.body).toBe(JSON.stringify({ text: 'hello', mode: 'wait' }));
     });
 
+    it('sends ownerApproval as snake_case owner_approval on channel posts and DMs', async () => {
+      mockFetch.mockImplementation(() => mockResponse({ id: 'm_1', has_owner_approval: true }));
+      const ownerApproval = {
+        v: 1 as const,
+        ownerId: 'hum_k',
+        actions: [{ class: 'merge' as const, target: 'AgentWorkforce/relay#2250' }],
+        quote: 'yes merge 2250 when green',
+        quotedAt: '2026-11-23T07:49:00Z',
+        quoteSource: 'chat:dm',
+        expiresAt: '2026-11-23T08:49:00Z',
+        approvalRef: null,
+      };
+      const wire = {
+        v: 1,
+        owner_id: 'hum_k',
+        actions: [{ class: 'merge', target: 'AgentWorkforce/relay#2250' }],
+        quote: 'yes merge 2250 when green',
+        quoted_at: '2026-11-23T07:49:00Z',
+        quote_source: 'chat:dm',
+        expires_at: '2026-11-23T08:49:00Z',
+        approval_ref: null,
+      };
+
+      await me.send('#general', 'merge it', { ownerApproval });
+      await me.dm('bob', 'merge it', { ownerApproval });
+
+      expect(JSON.parse(mockFetch.mock.calls[0]![1].body)).toEqual({ text: 'merge it', owner_approval: wire, mode: 'wait' });
+      expect(JSON.parse(mockFetch.mock.calls[1]![1].body)).toEqual({ to: 'bob', text: 'merge it', owner_approval: wire, mode: 'wait' });
+    });
+
     it('forwards steer mode when requested', async () => {
       mockFetch.mockImplementation(() => mockResponse({ id: 'm_1' }));
 
@@ -275,6 +305,19 @@ describe('AgentClient', () => {
       expect(url).toBe('https://cast.agentrelay.com/v1/dm');
       expect(init.method).toBe('POST');
       expect(init.body).toBe(JSON.stringify({ to: 'Worker-1', text: 'hi', mode: 'wait' }));
+    });
+
+    it('uses the guarded endpoint for an expected recipient ID', async () => {
+      mockFetch.mockImplementation(() => mockResponse({ id: 'dm_1' }));
+
+      await me.dm('Worker-1', 'private', { expectedRecipientId: 'agent_123', idempotencyKey: 'guard-1' });
+
+      const [url, init] = mockFetch.mock.calls[0]!;
+      expect(url).toBe('https://cast.agentrelay.com/v1/dm/guarded');
+      expect(init.body).toBe(JSON.stringify({
+        to: 'Worker-1', text: 'private', expected_recipient_id: 'agent_123', mode: 'wait',
+      }));
+      expect((init.headers as Record<string, string>)['Idempotency-Key']).toBe('guard-1');
     });
 
     it('forwards steer mode when provided', async () => {
@@ -491,5 +534,24 @@ describe('AgentClient', () => {
       expect(init.method).toBe('DELETE');
       expect(init.body).toBeUndefined();
     });
+  });
+});
+
+
+describe('explicit sender reply intent', () => {
+  it('uses the real HTTP serializer for true/false and omits unknown', async () => {
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(() => mockResponse({ id: 'm_intent' }));
+    const client = new AgentClient(new HttpClient({ apiKey: 'at_live_fixture' }));
+    await client.send('general', 'channel', { replyRequired: false });
+    await client.dm('bob', 'dm', { replyRequired: true });
+    await client.sendTo('bob@machine', 'address', { replyRequired: false });
+    await client.dm('bob', 'unknown');
+    const bodies = mockFetch.mock.calls.map(call => JSON.parse(call[1].body));
+    expect(bodies[0]).toHaveProperty('reply_required', false);
+    expect(bodies[1]).toHaveProperty('reply_required', true);
+    expect(bodies[2]).toHaveProperty('reply_required', false);
+    expect(bodies[3]).not.toHaveProperty('reply_required');
+    expect(bodies.every(body => !Object.hasOwn(body, 'replyRequired'))).toBe(true);
   });
 });

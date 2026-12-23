@@ -1,10 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CliTypeSchema, KNOWN_CLI_TYPES } from '@relaycast/types';
 import { makeNodeStack, createWorkspace, registerAgent, FakeSocket, type TestStack } from './harness.js';
 
-// `POST /v1/agents/spawn` accepts any harness a node advertises as
-// `spawn:<id>`, not only the harnesses Relaycast has always named, and refuses
-// ids that could not be a capability name.
 describe('spawn harness ids', () => {
   let stack: TestStack;
   beforeEach(() => { stack = makeNodeStack({ ttlMs: 60_000 }); });
@@ -43,20 +39,31 @@ describe('spawn harness ids', () => {
     const ws = await createWorkspace(stack.app, 'spawn-harness-ids');
     const caller = await registerAgent(stack.app, ws.workspaceKey, 'caller');
     const claudeNode = await attachNode(ws, 'node_claude', 'claude-box', 'claude');
-    const cursorNode = await attachNode(ws, 'node_cursor', 'cursor-box', 'cursor');
+    const futureNode = await attachNode(ws, 'node_future', 'future-box', 'future-harness-42');
 
-    const cursor = await spawn(caller.token, { name: 'cursor-worker', cli: 'cursor' });
-    expect(cursor.status).toBe(201);
-    expect((await cursor.json()).data.handler_node_id).toBe('node_cursor');
+    const future = await spawn(caller.token, { name: 'future-worker', cli: 'future-harness-42' });
+    expect(future.status).toBe(201);
+    expect((await future.json()).data.handler_node_id).toBe('node_future');
     await stack.settle();
-    expect(cursorNode.ofType('action.invoke').at(-1)).toMatchObject({ input: { name: 'cursor-worker', cli: 'cursor' } });
+    expect(futureNode.ofType('action.invoke').at(-1)).toMatchObject({ action: 'spawn:future-harness-42', input: { name: 'future-worker', cli: 'future-harness-42' } });
 
     const claude = await spawn(caller.token, { name: 'claude-worker', cli: 'claude' });
     expect(claude.status).toBe(201);
     expect((await claude.json()).data.handler_node_id).toBe('node_claude');
     await stack.settle();
     expect(claudeNode.ofType('action.invoke').at(-1)).toMatchObject({ input: { name: 'claude-worker', cli: 'claude' } });
-    expect(cursorNode.ofType('action.invoke')).toHaveLength(1);
+    expect(futureNode.ofType('action.invoke')).toHaveLength(1);
+  });
+
+  it('returns handler_unavailable when no live node advertises the requested ID', async () => {
+    const ws = await createWorkspace(stack.app, 'unavailable-harness');
+    const caller = await registerAgent(stack.app, ws.workspaceKey, 'caller');
+    const node = await attachNode(ws, 'node_claude', 'claude-box', 'claude');
+    const response = await spawn(caller.token, { name: 'worker', cli: 'future-harness-42' });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ ok: false, error: { code: 'handler_unavailable' } });
+    await stack.settle();
+    expect(node.ofType('action.invoke')).toHaveLength(0);
   });
 
   it.each(['Cursor', 'cursor_ai', 'spawn:cursor', '-cursor', 'cur sor', 'cursor\n', 'codex\n', '', 'a'.repeat(33)])(
@@ -72,16 +79,4 @@ describe('spawn harness ids', () => {
       expect(node.ofType('action.invoke')).toHaveLength(0);
     },
   );
-
-  it('keeps every built-in harness id and accepts the 32-character limit', () => {
-    for (const cli of [...KNOWN_CLI_TYPES, 'cursor', 'copilot', 'devin', 'qwen', 'amp', 'claude-code', 'a'.repeat(32)]) {
-      expect(CliTypeSchema.safeParse(cli).success).toBe(true);
-    }
-  });
-
-  it('rejects a trailing newline and other trailing whitespace', () => {
-    for (const cli of ['codex\n', 'codex\r', 'codex\r\n', 'codex ', 'codex\t', 'codex\u2028', 'codex\u2029']) {
-      expect(CliTypeSchema.safeParse(cli).success).toBe(false);
-    }
-  });
 });

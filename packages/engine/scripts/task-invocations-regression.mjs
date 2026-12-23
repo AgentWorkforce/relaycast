@@ -1,19 +1,20 @@
 // Real local workerd/D1 coverage for the portable task CAS and additive migration.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { Miniflare } from 'miniflare';
+import { createD1TestWorker } from './d1-test-worker.mjs';
 import { drizzle } from 'drizzle-orm/d1';
 import { getSqliteDb, runMigrations } from '../dist/adapters/node/database.js';
 import * as schema from '../dist/db/schema.js';
+import { brandSqliteEngineDb } from '../dist/adapters/sqlite-handle.js';
 import { acceptTaskInvocation, completeTaskInvocation, createTaskState, expireTaskInvocations } from '../dist/engine/taskInvocation.js';
 import { getInvocation } from '../dist/engine/action.js';
 
 const sqlite = getSqliteDb(':memory:');
-const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("fixture") } }', compatibilityDate: '2026-05-11', d1Databases: ['DB'] });
+const mf = createD1TestWorker();
 try {
   runMigrations(sqlite);
   const d1 = await mf.getD1Database('DB');
-  const db = drizzle(d1, { schema });
+  const db = brandSqliteEngineDb(drizzle(d1, { schema }));
   const shadow = new Set(sqlite.sqlite.prepare('PRAGMA table_list').all().filter(row => row.type === 'shadow').map(row => row.name));
   const definitions = sqlite.sqlite.prepare("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END,rowid").all();
   for (const row of definitions) {

@@ -2,9 +2,10 @@ import { and, eq, ne, not, sql } from 'drizzle-orm';
 import type { EngineDb } from '../ports/database.js';
 import type { AdmissionHooks, RegistrationAdmissionAction } from '../ports/admission.js';
 import type { Workspace } from '../ports/auth.js';
-import { agents, nodes, workspaces } from '../db/schema.js';
+import { agents, nodes, workspaces } from '../db/tables.js';
 import { AdmissionDeniedError } from '../lib/admissionError.js';
-import { WEBHOOK_AGENT_NAME } from './messageMetadata.js';
+import { APPROVAL_NOTICE_AGENT_NAME, WEBHOOK_AGENT_NAME } from './messageMetadata.js';
+import * as sqlx from '../db/sqlx.js';
 
 /**
  * How many of `action`'s kind the workspace currently has registered — the
@@ -36,7 +37,7 @@ export async function countRegistrations(
         eq(nodes.workspaceId, workspaceId),
         // GLOB, not LIKE: in LIKE `_` is a wildcard, so `nodeXdirectX…` would
         // slip out of the count while passing the literal reserved-prefix check.
-        not(and(eq(nodes.role, 'direct'), sql`${nodes.id} GLOB 'node_direct_*'`)!),
+        not(and(eq(nodes.role, 'direct'), sqlx.startsWith(db, nodes.id, 'node_direct_'))!),
       ))
     : await db
       .select({ count })
@@ -47,7 +48,7 @@ export async function countRegistrations(
         ne(agents.status, 'released'),
         action === 'register_human'
           ? eq(agents.type, 'human')
-          : and(ne(agents.type, 'human'), ne(agents.name, WEBHOOK_AGENT_NAME)),
+          : and(ne(agents.type, 'human'), ne(agents.name, WEBHOOK_AGENT_NAME), ne(agents.name, APPROVAL_NOTICE_AGENT_NAME)),
       ));
   return Number(rows[0]?.count ?? 0);
 }

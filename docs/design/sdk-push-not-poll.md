@@ -33,8 +33,8 @@ Every SDK already attaches an agent as its own direct node:
 | SDK | Attach | Socket ack |
 |---|---|---|
 | TypeScript | `AgentClient.connect()` → `POST /v1/agent/node-token` → `/v1/node/ws` `node.register` (`max_agents: 1`, tags `implicit,direct,sdk`) | `autoAckDeliveries: true` |
-| Rust | `AgentClient` → `/v1/agent/node-token` → `WsClient` node mode | acks on arrival |
-| Swift | `AgentClient.connect()` → `/v1/agent/node-token` → `WsClient` node mode | acks on arrival |
+| Rust | `AgentClient` → `/v1/agent/node-token` → `WsClient` node mode | hands the event to a subscribed receiver |
+| Swift | `AgentClient.connect()` → `/v1/agent/node-token` → `WsClient` node mode | waits for matching synchronous callbacks |
 
 `ensureDirectNodeForAgent` creates that implicit node as `kind = 'ws', role = 'direct'`, one per agent. `direct_ws` is the legacy spelling of the same shape (`normalizeLegacyNodeShape` maps it to `ws` + `direct`); migration `0080_nodes_context_reachable_index.sql`, `nodeDeliver.ts` and the redrive sweeps treat `ws`, `fleet_ws` and `direct_ws` alike as `ws.node.v1` targets. A direct socket's behavior matches the HTTP queue:
 
@@ -43,13 +43,13 @@ Every SDK already attaches an agent as its own direct node:
 | Backlog on reconnect (`queued` + `delivered`, unexpired, FIFO) | `node.register` → `deliverPendingToNode`: replays `queued` + `delivered` rows above `agents.delivery_ack_seq`, ascending `seq`, unexpired, readiness-checked |
 | Ordering | `seq` per agent; a failed lower send stops the page so a higher seq never overtakes it |
 | Redelivery of an unacked row | Rows stay `delivered` until acked; every reconnect replays them; `sweepDueNodeDeliveries` redrives `queued` rows whose live send failed |
-| `ack` | `delivery.ack` frame with `up_to_seq` → `ackDeliveriesUpToSeq` (cumulative) |
+| `ack` | TypeScript, Rust and Swift send `delivery.ack { agent, delivery_id }` for one row. Cursor-aware clients can also send a cumulative `up_to_seq`. |
 | `limit` | Replay pages of 50, bounded by the high-water `seq` read at register |
 | `mode` / `reason` / `deadline` | `deliver` frame carries `mode` (`wait` / `steer`); `reason`, `deadline` and `expires_at` stay on the row and gate replay |
 | `fail` / `defer` | HTTP only (`POST /v1/deliveries/:id/fail` and `/defer`); a socket client calls them exactly like a poller |
 | Presence (`POST /v1/agents/heartbeat`) | `node.heartbeat` every ≤30 s; the correlated presence ack lets the SDK skip REST heartbeats (`confirmedPresenceRemainingMs`). NodeDO answers an unchanged direct beat with 0 D1 statements and checkpoints every 4 min |
 
-So an agent with a live socket needs no HTTP poll at all. Polling survives in two places: clients that cannot or do not hold the socket, and clients that ack only after side effects (relay-desktop acks over HTTP after the message is in the session, because the published Rust `WsClient` acks every `deliver` frame on arrival). Both are what the long-poll serves.
+Polling serves clients that cannot keep a socket open and clients that need to confirm work after side effects. Rust confirms handoff to a subscribed receiver and leaves unmatched deliveries pending. Relay Desktop needs a later boundary, so it acknowledges over HTTP after the message reaches the session.
 
 ## Long-poll: `GET /v1/deliveries?wait=<ms>`
 
@@ -169,4 +169,4 @@ Old clients keep their current cost until they update. relay-desktop auto-update
 
 - **Server-side empty answers for old clients.** The same notify signal could let `WorkspaceStreamDO` remember "agent's queue known empty since T" and answer a plain poll without `deliveries.list`, halving an unchanged old client's cost. It is a correctness-bearing cache (a lost notify hides rows until its TTL), so it is a separate decision.
 - **`reason` on `deliver` frames** (desktop item 3) is a separate engine change.
-- **Socket ack after side effects in the Rust SDK.** relay-desktop keeps its own socket because `WsClient` acks on arrival. A `WsClient` option to leave acking to the caller lets it drop `sdk_gaps`' socket and the safety read. Tracked as an SDK parity gap.
+- **Socket ack after side effects in the Rust SDK.** relay-desktop keeps its own socket because a channel handoff can precede processing. A `WsClient` option to leave acking to the caller lets it drop `sdk_gaps`' socket and the safety read. Tracked as an SDK parity gap.

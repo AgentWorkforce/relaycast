@@ -139,6 +139,36 @@ describe('workspace actor realtime', () => {
     expect(actor.sockets.violations).toEqual([]);
   });
 
+  it('records a delivery.accepted frame through onMessage and answers a wait_ms send at once', async () => {
+    const actor = new FakeWorkspaceActor(WORKSPACE_ID);
+    const { alice, bob } = await workspaceWithAgents(actor);
+    const node = await nodeGrant(actor, alice);
+    const socket = await actor.connect(node.principal);
+    await actor.message(socket, nodeRegister(node));
+
+    // No DeliveryWaiters inside an actor call: the send answers at once,
+    // whatever budget it asked for, and the client follows the status route.
+    const started = Date.now();
+    const sent = await call<{ id: string; delivery: { id: string; state: string; accepted_at: string | null } }>(
+      actor, 'POST', '/v1/dm', { to: 'alice', text: 'confirm over the actor socket', wait_ms: 2000 }, bob,
+    );
+    expect(sent.status).toBe(201);
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(sent.json.data.delivery).toMatchObject({ state: 'queued', accepted_at: null });
+    const [delivered] = socket.ofType('deliver');
+    expect(delivered.delivery_id).toBe(sent.json.data.delivery.id);
+
+    // The receiving software's acceptance lands through the engine's node control.
+    await actor.message(socket, { v: 1, type: 'delivery.accepted', agent: 'alice', delivery_id: delivered.delivery_id, up_to_seq: delivered.seq });
+    expect(rows(actor, 'SELECT status, accepted_at IS NOT NULL AS accepted FROM deliveries WHERE id = ?', delivered.delivery_id as string))
+      .toEqual([{ status: 'delivered', accepted: 1 }]);
+    const receipts = await call<{ deliveries: Array<{ state: string; accepted_at: string | null }> }>(
+      actor, 'GET', `/v1/messages/${sent.json.data.id}/deliveries`, undefined, bob,
+    );
+    expect(receipts.json.data.deliveries).toEqual([expect.objectContaining({ state: 'delivered', accepted_at: expect.any(String) })]);
+    expect(actor.sockets.violations).toEqual([]);
+  });
+
   it('publishes workspace-stream events to an observer socket and refuses a revoked token at connect', async () => {
     const actor = new FakeWorkspaceActor(WORKSPACE_ID);
     const { key, alice } = await workspaceWithAgents(actor);
@@ -452,6 +482,43 @@ describe('workspace actor realtime', () => {
     // Nothing is torn down twice.
     expect((await call(woken, 'GET', '/v1/agents', undefined, key)).status).toBe(200);
     expect(statusEvents()).toEqual(['node.status.online', 'node.status.offline']);
+    expect(actor.sockets.violations).toEqual([]);
+  });
+
+  it('projects negotiated reply intent, resets it on rehydration and recovers it by explicit poll', async () => {
+    const actor = new FakeWorkspaceActor(WORKSPACE_ID);
+    const { key, alice } = await workspaceWithAgents(actor);
+    const enrolled = await call<{ token: string }>(actor, 'POST', '/v1/nodes', { node_id: 'intent-broker', name: 'intent-broker', capabilities: ['spawn:claude'] }, key);
+    expect(enrolled.status).toBe(201);
+    const granted = await actor.handle(upgradeRequest('/v1/node/ws', enrolled.json.data.token));
+    const principal = SocketGrantSchema.parse(JSON.parse(granted.body)).data.metadata;
+    const socket = await actor.connect(principal);
+    const register = {
+      v: 1, id: 'intent-register', type: 'node.register', node_id: 'intent-broker', name: 'intent-broker',
+      capabilities: [{ name: 'spawn:claude', kind: 'capacity' }, { name: 'relay:reply-intent-v1', kind: 'capacity' }],
+      max_agents: 4, tags: [], version: 'actor-test/1', resume_cursor: null,
+    };
+    await actor.message(socket, register);
+    await actor.message(socket, { v: 1, type: 'agent.register', name: 'recipient', resumable: true });
+    const reply = socket.ofType('reply').at(-1) as { data: { token: string } };
+    expect(reply.data.token).toBeTypeOf('string');
+    expect((await call(actor, 'POST', '/v1/dm', { to: 'recipient', text: 'before sleep', reply_required: false }, alice)).status).toBe(201);
+    const first = socket.ofType('deliver').filter(frame => (frame.payload as { type: string }).type === 'dm.received');
+    expect(first).toHaveLength(1);
+    expect((first[0].payload as { data: object }).data).toHaveProperty('reply_required', false);
+    const woken = actor.restart();
+    expect((await call(woken, 'POST', '/v1/dm', { to: 'recipient', text: 'after sleep', reply_required: true }, alice)).status).toBe(201);
+    const after = socket.ofType('deliver').filter(frame => (frame.payload as { type: string }).type === 'dm.received');
+    expect(after).toHaveLength(2);
+    expect((after[1].payload as { data: object }).data).not.toHaveProperty('reply_required');
+    const polled = await call<Array<{ message: object }>>(woken, 'GET', '/v1/deliveries?include_reply_intent=true', undefined, reply.data.token);
+    expect(polled.status).toBe(200);
+    expect(polled.json.data.map(row => row.message)).toEqual([
+      expect.objectContaining({ reply_required: false }), expect.objectContaining({ reply_required: true }),
+    ]);
+    await woken.message(socket, register);
+    const replay = socket.ofType('deliver').filter(frame => (frame.payload as { type: string }).type === 'dm.received');
+    expect(replay.slice(-2).map(frame => (frame.payload as { data: { reply_required: boolean } }).data.reply_required)).toEqual([false, true]);
     expect(actor.sockets.violations).toEqual([]);
   });
 

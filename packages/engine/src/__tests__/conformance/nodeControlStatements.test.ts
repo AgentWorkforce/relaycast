@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { brandSqliteEngineDb } from '../../adapters/sqlite-handle.js';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import * as schema from '../../db/schema.js';
+import * as schema from '../../db/tables.js';
 import { makeNodeStack, createWorkspace, registerAgent, FakeSocket, type TestStack } from './harness.js';
 import { handleNodeControlMessage, type WorkspaceDeadlineHolder } from '../../node-control.js';
 import { bindAgentToNode, deregisterAgentViaNode, settleNodeOffline, unbindAgentFromNode } from '../../engine/node.js';
@@ -54,9 +55,9 @@ describe('node control D1 statements per frame', () => {
       if (!sql.startsWith('EXPLAIN')) statements.push(label(sql));
       return prepare(sql);
     }) as typeof sqlite.prepare;
-    const db = drizzle(sqlite, { schema, logger: { logQuery: (sql, params) => {
+    const db = brandSqliteEngineDb(drizzle(sqlite, { schema, logger: { logQuery: (sql, params) => {
       raw.push({ sql, params });
-    } } }) as unknown as EngineDb;
+    } } }));
     return {
       db,
       raw,
@@ -137,7 +138,8 @@ describe('node control D1 statements per frame', () => {
     const directFrame = (frame: Record<string, unknown>, extra: Partial<Parameters<typeof handleNodeControlMessage>[0]> = {}) =>
       handleNodeControlMessage({
         db, registry: stack.runtime.realtime, presence, workspaceId: ws.workspaceId, nodeId: directNodeId,
-        socket: directSock, workspaceDeadline: directDeadline, raw: JSON.stringify(frame), ...extra,
+        // A host that tracks per-socket device bindings (unbound socket): the steady state.
+        socket: directSock, workspaceDeadline: directDeadline, raw: JSON.stringify(frame), connectionDeviceTokenHash: null, ...extra,
       });
     await directFrame({ v: 1, id: 'dr', type: 'node.register', node_id: directNodeId, name: `direct-${direct.agentId}`, capabilities: [], max_agents: 1, tags: [], version: 'sdk', resume_cursor: null });
     take();
@@ -147,6 +149,13 @@ describe('node control D1 statements per frame', () => {
     await directFrame(sdkBeat('b2'), { heartbeatCheckpoint: { role: 'direct' } });
     const directCheckpoint = take();
     expect(directSock.ofType('reply').at(-1)).toMatchObject({ id: 'b2', data: { agent_presence: true, agent_id: direct.agentId } });
+    // A socket whose host does not track bindings (transitional: opened before
+    // the host passed them) pays one cached node read on its first checkpoint,
+    // and none on the next within the recheck window.
+    await directFrame(sdkBeat('b3'), { heartbeatCheckpoint: { role: 'direct' }, connectionDeviceTokenHash: undefined });
+    expect(take()).toEqual(['select from "nodes"', ...directCheckpoint]);
+    await directFrame(sdkBeat('b4'), { heartbeatCheckpoint: { role: 'direct' }, connectionDeviceTokenHash: undefined });
+    expect(take()).toEqual(directCheckpoint);
 
     await settleNodeOffline(db, stack.runtime.realtime, ws.workspaceId, directNodeId, { claimRevision: Number.MAX_SAFE_INTEGER });
     const offlineSettle = take();
@@ -199,6 +208,7 @@ describe('node control D1 statements per frame', () => {
           "select from "nodes"",
           "select from "nodes"",
           "select from "nodes"",
+          "select from "nodes"",
           "delete from "actions"",
           "update "actions"",
           "select from "actions"",
@@ -214,9 +224,10 @@ describe('node control D1 statements per frame', () => {
           "update "pending_events"",
           "update "pending_events"",
           "select from "event_subscriptions"",
-          "select from "agents"",
           "select from "pending_events"",
+          "select from "agents"",
           "update "pending_events"",
+          "update "webhook_deliveries"",
         ],
         "unchangedBeat": [
           "select from "nodes"",
