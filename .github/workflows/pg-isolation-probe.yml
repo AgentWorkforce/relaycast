@@ -11,12 +11,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        limit: [0, 12, 20]
+        pool: [10, 40]
     env:
-      RELAYCAST_DATABASE_POOL_MAX: '40'
+      RELAYCAST_DATABASE_POOL_MAX: ${{ matrix.pool }}
       BROADCASTS: '4'
       TIMING: sync
-      PULSE_LIMIT: ${{ matrix.limit }}
+
 
     steps:
       - uses: actions/checkout@v4
@@ -26,8 +26,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.23.0'
-      - run: python3 bench/pg-isolation/heartbeat-trial.py
-      - run: npm ci && npx turbo build --filter=@relaycast/engine...
+      - name: Extract approved engine distribution
+        run: |
+          set -euo pipefail
+          ref="ghcr.io/agentworkforce/relaycast-self-host@sha256:7400851bf564316599b0bf34d159eb5f61384e1be9fd37b595f8aa2d0314fb88"
+          docker pull "$ref"
+          cid=$(docker create "$ref")
+          trap 'docker rm -v "$cid" >/dev/null' EXIT
+          docker cp "$cid:/opt/relaycast/node_modules" ./node_modules
+          test -f node_modules/@relaycast/engine/dist/bin/serve.js
       - uses: actions/checkout@v4
         with:
           repository: AgentWorkforce/infra

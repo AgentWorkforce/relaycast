@@ -2,8 +2,8 @@
 set -euo pipefail
 umask 077
 test "${GITHUB_ACTIONS:-}" = true
-engine=$PWD/packages/engine/dist/bin/serve.js
-entry=$PWD/packages/engine/dist/entrypoints/node.js
+engine=$PWD/node_modules/@relaycast/engine/dist/bin/serve.js
+entry=$PWD/node_modules/@relaycast/engine/dist/entrypoints/node.js
 sed -i "s/serve({ fetch: app.fetch, port });/serve({ fetch: app.fetch, port, hostname: '127.0.0.1' });/" "$entry"
 grep -q "hostname: '127.0.0.1'" "$entry"
 cd "$(dirname "$0")"
@@ -82,9 +82,10 @@ children+=($!)
 ready 57973/ready '"connected":2'
 failed=0
 [[ "$BROADCASTS" =~ ^[04]$ ]]
-for phase in Triple Five Seven Burst; do
+for phase in Normal Triple Five Seven Burst; do
   sends=$BROADCASTS
   case "$phase" in
+    Normal) rate=82 ;;
     Triple) rate=246 ;;
     Five) rate=411 ;;
     Seven) rate=575 ;;
@@ -107,7 +108,7 @@ for phase in Triple Five Seven Burst; do
   jq -c --argjson ticks "$((after-before))" --argjson hz "$(getconf CLK_TCK)" '{stage:.run,cpu_ms:($ticks*1000/$hz),elapsed,maxActive,latency:(.latency|map_values(.p95))}' "busy$phase.json"
   node "$here/drain.mjs" "$phase"
   node "$here/count.mjs" "tiny$phase" caught
-  jq -c '{first:.samples[0],last:.samples[-1],advisory,stats}' "$phase-drain.json"
+  jq -c '{first:.samples[0],last:.samples[-1],advisory}' "$phase-drain.json"
   PGHOST=$PWD PGPORT=57863 psql -X -At -d relaycast -v ON_ERROR_STOP=1 <<'SQL'
 SELECT 'workload', sum(calls), round(sum(total_exec_time)::numeric),sum(wal_bytes)
 FROM monitor.pg_stat_statements;
