@@ -2,10 +2,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { and, eq } from 'drizzle-orm';
-import { agents, channelMembers, dmParticipants } from '../../db/tables.js';
+import { agents, channelMembers, deliveries, dmParticipants } from '../../db/tables.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   attachDirectNodeSocket,
+  attachFakeBatch,
   contextUpdatesOfType,
   createWorkspace,
   D1_MAX_BOUND_PARAMETERS,
@@ -478,6 +479,202 @@ describe('delivery confirmation', () => {
     } finally {
       await stack.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('advertises settlement only on a handle with a transaction or a native batch', () => {
+    expect(deliveryEngine.supportsDeliveryEvidence({ withTransaction: async () => undefined } as never)).toBe(true);
+    expect(deliveryEngine.supportsDeliveryEvidence({ batch: async () => [] } as never)).toBe(true);
+    expect(deliveryEngine.supportsDeliveryEvidence({} as never)).toBe(false);
+  });
+
+  it('never replays or acknowledges evidence inside an unrelated shared-memory transaction that rolls back', async (ctx) => {
+    if (conformancePgDb()) return ctx.skip('Only the shared in-memory Node SQLite connection exposes the window');
+    const db = stack.runtime.deps.db;
+    const ws = await createWorkspace(stack.app, 'settlement-shared-memory');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const send = () => sendDm(alice.token, { to: 'bob', text: 'request' });
+    type Sent = Awaited<ReturnType<typeof send>>;
+    const evidenceFor = (sent: Sent, overrides: Record<string, unknown> = {}) => ({
+      message_id: sent.data.id, evidence_id: `accept-${sent.data.id}`, kind: 'native_accepted',
+      adapter: 'codex', session_id: 'session', turn_id: 'turn',
+      source_at: null, source_authority: null, observed_at: '2026-11-30T06:15:00Z', ...overrides,
+    });
+    const consumeFor = (sent: Sent) => evidenceFor(sent, { kind: 'explicit_consume', evidence_id: `consume-${sent.data.id}` });
+    const record = (sent: Sent, body: Record<string, unknown>) =>
+      deliveryEngine.recordDeliveryEvidence(db, ws.workspaceId, bob.agentId, sent.data.delivery!.id, body as never);
+    const stored = async (sent: Sent) => (await db
+      .select({ settlement: deliveries.settlement, explicitConsume: deliveries.explicitConsume })
+      .from(deliveries).where(eq(deliveries.id, sent.data.delivery!.id)))[0]!;
+    const asStored = (sent: Sent, body: Record<string, unknown>) => JSON.stringify({
+      ...body, delivery_id: sent.data.delivery!.id, recipient_agent_id: bob.agentId, recorded_at: '2026-11-30T06:15:01.000Z',
+    });
+    // Hold an unrelated transaction open (after `inside` ran in it), start the
+    // evidence write, let every pending statement run, then roll it back.
+    const duringRolledBackTransaction = async <T>(inside: (tx: typeof db) => Promise<unknown>, call: () => Promise<T>): Promise<T> => {
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let opened!: () => void;
+      const open = new Promise<void>((resolve) => { opened = resolve; });
+      const unrelated = db.withTransaction(async (tx) => {
+        await inside(tx as typeof db);
+        opened();
+        await held;
+        throw new Error('unrelated rollback');
+      });
+      await open;
+      const pending = call();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      release();
+      await expect(unrelated).rejects.toThrow('unrelated rollback');
+      return pending;
+    };
+
+    // Consume: its write must not join, and vanish with, the open transaction.
+    const consumed = await send();
+    expect(await record(consumed, evidenceFor(consumed))).toMatchObject({ changed: true });
+    const consume = await duringRolledBackTransaction(async () => undefined, () => record(consumed, consumeFor(consumed)));
+    expect.soft(consume).toMatchObject({ changed: true });
+    expect.soft(JSON.parse((await stored(consumed)).explicitConsume!)).toEqual((consume as { evidence: unknown }).evidence);
+
+    // Settlement replay: an uncommitted identical settlement is not evidence.
+    const settled = await send();
+    const settle = await duringRolledBackTransaction(
+      (tx) => tx.update(deliveries).set({ settlement: asStored(settled, evidenceFor(settled)), status: 'acked' })
+        .where(eq(deliveries.id, settled.data.delivery!.id)),
+      () => record(settled, evidenceFor(settled)),
+    );
+    expect.soft(settle).toMatchObject({ changed: true });
+    expect.soft(JSON.parse((await stored(settled)).settlement!)).toEqual((settle as { evidence: unknown }).evidence);
+
+    // Consume replay: an uncommitted identical consume is not evidence either.
+    const replayed = await send();
+    expect(await record(replayed, evidenceFor(replayed))).toMatchObject({ changed: true });
+    const replay = await duringRolledBackTransaction(
+      (tx) => tx.update(deliveries).set({ explicitConsume: asStored(replayed, consumeFor(replayed)) })
+        .where(eq(deliveries.id, replayed.data.delivery!.id)),
+      () => record(replayed, consumeFor(replayed)),
+    );
+    expect.soft(replay).toMatchObject({ changed: true });
+    expect.soft(JSON.parse((await stored(replayed)).explicitConsume!)).toEqual((replay as { evidence: unknown }).evidence);
+  });
+
+  it('settles and consumes by compare-and-set on a D1-shaped handle, resolving lost races by re-reading', async (ctx) => {
+    if (conformancePgDb()) return ctx.skip('The D1-shaped batch wraps the Node SQLite handle');
+    const db = stack.runtime.deps.db;
+    const sqlite = stack.runtime.handle.sqlite;
+    // Runs inside the next batch call, after the caller's pre-read and before
+    // its batch executes: the window a concurrent writer can win.
+    let beforeBatch: (() => Promise<void>) | null = null;
+    const batches = attachFakeBatch(stack, db);
+    // D1 has one writer: queue batches instead of nesting SQLite transactions.
+    // Pre-reads stay outside, so concurrent callers still interleave there.
+    const fakeBatch = (db as unknown as { batch: (statements: unknown[]) => Promise<unknown[]> }).batch;
+    let writer: Promise<unknown> = Promise.resolve();
+    (db as unknown as Record<string, unknown>).batch = async (statements: unknown[]) => {
+      const hook = beforeBatch;
+      beforeBatch = null;
+      await hook?.();
+      const run = writer.then(() => fakeBatch(statements));
+      writer = run.catch(() => undefined);
+      return run;
+    };
+    const ws = await createWorkspace(stack.app, 'settlement-d1-shaped');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const stream = new FakeSocket();
+    stack.runtime.realtime.attachWorkspaceSocket(ws.workspaceId, stream);
+    const send = () => sendDm(alice.token, { to: 'bob', text: 'request' });
+    const evidenceFor = (sent: Awaited<ReturnType<typeof send>>, overrides: Record<string, unknown> = {}) => ({
+      message_id: sent.data.id, evidence_id: `accept-${sent.data.id}`, kind: 'native_accepted',
+      adapter: 'codex', session_id: 'session', turn_id: 'turn',
+      source_at: null, source_authority: null, observed_at: '2026-11-30T06:15:00Z', ...overrides,
+    });
+    const consumeFor = (sent: Awaited<ReturnType<typeof send>>, overrides: Record<string, unknown> = {}) =>
+      evidenceFor(sent, { kind: 'explicit_consume', evidence_id: `consume-${sent.data.id}`, ...overrides });
+    const write = async (sent: Awaited<ReturnType<typeof send>>, path: string, body: unknown) => {
+      const response = await stack.app.request(`/v1/deliveries/${sent.data.delivery!.id}/${path}`,
+        authed(bob.token, { method: 'POST', body: JSON.stringify(body) }));
+      return { status: response.status, body: await response.json() as { data?: { recorded_at: string }; error?: { code: string } } };
+    };
+    const record = (sent: Awaited<ReturnType<typeof send>>, body: Record<string, unknown>) =>
+      deliveryEngine.recordDeliveryEvidence(db, ws.workspaceId, bob.agentId, sent.data.delivery!.id, body as never);
+
+    const discovery = await stack.app.request('/v1/deliveries/capabilities', authed(bob.token));
+    expect(await discovery.json()).toMatchObject({ data: { capabilities: ['delivery.settle_without_read.v1'] } });
+
+    // A concurrent identical settlement wins between pre-read and write: the
+    // loser re-reads and returns the winner's canonical record unchanged.
+    const replayed = await send();
+    let inner: Awaited<ReturnType<typeof record>> | undefined;
+    beforeBatch = async () => { inner = await record(replayed, evidenceFor(replayed)); };
+    const outer = await write(replayed, 'settle', evidenceFor(replayed));
+    expect(inner).toMatchObject({ changed: true });
+    expect(outer).toMatchObject({ status: 200, body: { data: { recorded_at: (inner as { evidence: { recorded_at: string } }).evidence.recorded_at } } });
+    expect(batches.at(-1)).toHaveLength(2);
+    expect(batches.at(-1)![1]).toMatch(/^update "deliveries" set .*"settlement" is null/i);
+
+    // A different concurrent settlement wins: the loser gets a conflict.
+    const conflicting = await send();
+    beforeBatch = async () => { await record(conflicting, evidenceFor(conflicting, { session_id: 'winner' })); };
+    expect(await write(conflicting, 'settle', evidenceFor(conflicting))).toMatchObject({ status: 409, body: { error: { code: 'evidence_conflict' } } });
+    expect((await receipts(alice.token, conflicting.data.id))[0]).toMatchObject({ settlement: { session_id: 'winner' } });
+
+    // A concurrent failure wins: terminal, never resurrected or settled.
+    const failing = await send();
+    beforeBatch = async () => {
+      sqlite.prepare("UPDATE deliveries SET status = 'failed', error = 'adapter failed' WHERE id = ?").run(failing.data.delivery!.id);
+    };
+    expect(await write(failing, 'settle', evidenceFor(failing))).toMatchObject({ status: 409, body: { error: { code: 'delivery_terminal' } } });
+    expect((await receipts(alice.token, failing.data.id))[0]).toMatchObject({ state: 'failed', settlement: null, read_at: null });
+
+    // Concurrent identical settlements and consumes: one write, one record.
+    const raced = await send();
+    const settles = await Promise.all([1, 2, 3].map(() => record(raced, evidenceFor(raced))));
+    expect(settles.filter((result) => 'changed' in result! && result.changed)).toHaveLength(1);
+    expect(new Set(settles.map((result) => JSON.stringify(result && 'evidence' in result ? result.evidence : result))).size).toBe(1);
+    const batchCount = batches.length;
+    const consumes = await Promise.all([
+      record(raced, consumeFor(raced)), record(raced, consumeFor(raced)), record(raced, consumeFor(raced, { consume_turn_id: 'other' })),
+    ]);
+    expect(batches).toHaveLength(batchCount);
+    const consumeWinner = consumes.find((result) => result && 'changed' in result && result.changed);
+    expect(consumeWinner).toBeDefined();
+    for (const result of consumes) {
+      if (result && 'evidence' in result) expect(result.evidence).toEqual((consumeWinner as { evidence: unknown }).evidence);
+      else expect(result).toEqual({ error: 'evidence_conflict' });
+    }
+    expect(await write(raced, 'consume', consumeFor(raced, { turn_id: null }))).toMatchObject({ status: 409, body: { error: { code: 'evidence_conflict' } } });
+
+    // A pending reply applied by the settlement batch is reported once.
+    const replied = await send();
+    const reply = await sendDm(bob.token, { to: 'alice', text: 'reply', reply_to_message_id: replied.data.id });
+    await stack.settle();
+    const repliedBefore = stream.ofType('delivery.replied').length;
+    const settledWithReply = await write(replied, 'settle', evidenceFor(replied));
+    expect(settledWithReply.status).toBe(200);
+    expect(await write(replied, 'settle', evidenceFor(replied))).toEqual(settledWithReply);
+    await stack.settle();
+    expect(stream.ofType('delivery.replied').slice(repliedBefore)).toEqual([
+      expect.objectContaining({ delivery_id: replied.data.delivery!.id }),
+    ]);
+    expect((await receipts(alice.token, replied.data.id))[0]).toMatchObject({
+      state: 'replied', reply_message_id: reply.data.id, read_at: null, acked_at: null,
+    });
+    expect((await db.select({ seq: agents.deliveryAckSeq }).from(agents).where(eq(agents.id, bob.agentId)))[0]!.seq).toBe(0);
+
+    // Neither a transaction nor a batch: no capability, no write.
+    const batch = Object.getOwnPropertyDescriptor(db, 'batch')!;
+    Reflect.deleteProperty(db, 'batch');
+    try {
+      const bare = await stack.app.request('/v1/deliveries/capabilities', authed(bob.token));
+      expect(await bare.json()).toMatchObject({ data: { capabilities: [] } });
+      const unsettled = await send();
+      expect(await write(unsettled, 'settle', evidenceFor(unsettled))).toMatchObject({ status: 501, body: { error: { code: 'capability_unavailable' } } });
+      expect(await write(raced, 'consume', consumeFor(raced))).toMatchObject({ status: 501 });
+    } finally {
+      Object.defineProperty(db, 'batch', batch);
     }
   });
 

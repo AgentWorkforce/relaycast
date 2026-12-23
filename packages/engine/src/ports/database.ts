@@ -58,6 +58,15 @@ export function hasTransactionCapability<T extends object>(db: T): db is T & Tra
 }
 
 /**
+ * Whether {@link runAtomicWrites} can apply a statement list all-or-nothing on
+ * this handle: an interactive transaction, or a D1-style native batch (one
+ * implicit SQLite transaction on D1's single writer). A bare handle has neither.
+ */
+export function hasAtomicWriteCapability<T extends object>(db: T): boolean {
+  return hasTransactionCapability(db) || typeof (db as Partial<BatchCapability>).batch === 'function';
+}
+
+/**
  * Narrow a handle to one that carries {@link TransactionCapability}, checking
  * at runtime instead of casting. Throws when the adapter did not attach it.
  */
