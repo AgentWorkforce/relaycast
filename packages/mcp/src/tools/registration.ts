@@ -455,8 +455,9 @@ export function registerRegistrationTools(
         name: effectiveName,
         type: effectiveType,
         persona,
-        ...(skills !== undefined ? { skills } : {}),
-        metadata,
+        // Publish on the card only. Top-level HTTP skills also sync a directory
+        // slug, which can collide with a separately managed listing.
+        metadata: skills === undefined ? metadata : { ...metadata, skills },
       });
       const nextAgents = new Map(session.agents);
       nextAgents.set(effectiveName, createRegisteredAgent(effectiveName, result.token));

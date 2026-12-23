@@ -5,11 +5,25 @@ import { createWorkspace, makeNodeStack, registerAgent } from '../../../engine/s
 import { bindSchema } from '../../../engine/src/db/tables.js';
 import { createRelayMcpServer } from '../server.js';
 
-it('an agent can find a teammate by a published skill and DM the returned name', async () => {
+it.each(['manual', 'linked'])('discovers and messages an agent without claiming a %s directory listing', async kind => {
   bindSchema('sqlite');
   const stack = makeNodeStack();
   const { workspaceKey } = await createWorkspace(stack.app, 'skill-discovery');
   const worker = await registerAgent(stack.app, workspaceKey, 'worker');
+  // Both fixtures own the same slug as the new teammate. A linked listing
+  // must not block registration and a manual one must not be overwritten.
+  const headers = { authorization: `Bearer ${workspaceKey}`, 'content-type': 'application/json' };
+  const listing = await stack.app.request('/v1/directory/agents', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      name: 'Ops Team',
+      slug: 'ops',
+      ...(kind === 'linked' ? { source_agent_name: 'worker' } : {}),
+    }),
+  });
+  expect(listing.status).toBe(201);
+  const original = await listing.json();
   const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(
     (input, init) => stack.app.request(new Request(input, init)),
   );
@@ -30,6 +44,9 @@ it('an agent can find a teammate by a published skill and DM the returned name',
       arguments: { name: 'ops', skills: [{ name: 'Deploy Review' }] },
     });
     expect(registered.isError, JSON.stringify(registered.content)).toBeFalsy();
+
+    const preserved = await stack.app.request('/v1/directory/agents/ops', { headers });
+    expect(await preserved.json()).toEqual(original);
 
     const result = await client.callTool({ name: 'agent.list', arguments: { skill: 'deploy-review' } });
     expect(result.isError, JSON.stringify(result.content)).toBeFalsy();

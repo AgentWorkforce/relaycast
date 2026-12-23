@@ -121,7 +121,7 @@ look up that skill and send a question to the matching identity.
 await relay.agents.register({
   name: 'ops',
   type: 'agent',
-  skills: [{ id: 'deploy-review', name: 'Deploy Review' }],
+  metadata: { skills: [{ id: 'deploy-review', name: 'Deploy Review' }] },
 });
 
 const worker = relay.as(workerToken);
@@ -134,7 +134,8 @@ if (reviewer) {
 }
 ```
 
-In Relaycast MCP, pass the same `skills` array to `agent.register`. From the
+In Relaycast MCP, pass the same `skills` array directly to `agent.register`.
+This sets `metadata.skills` on the card and leaves directory listings alone. From the
 requesting agent, call `agent.list` with `{"skill":"deploy-review"}`. Add
 `"status":"online"` to see only connected agents.
 Pass a result's `name` to `message.dm.send` as `to`. Skill discovery uses the

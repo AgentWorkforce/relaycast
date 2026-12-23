@@ -317,9 +317,11 @@ describe('registration tools', () => {
     session.workspaceKey = 'rk_live_test';
     mockRelay.agents.register.mockResolvedValue({ token: 'at_live_1' });
     const skills = [{ id: 'infra', name: 'Infrastructure' }];
-    const result = await client.callTool({ name: 'agent.register', arguments: { name: 'Ops', skills } });
+    const result = await client.callTool({ name: 'agent.register', arguments: { name: 'Ops', skills, metadata: { team: 'platform' } } });
     expect(result.isError).toBeFalsy();
-    expect(mockRelay.agents.register).toHaveBeenCalledWith(expect.objectContaining({ skills }));
+    expect(mockRelay.agents.register).toHaveBeenCalledWith({
+      name: 'Ops', metadata: { team: 'platform', skills },
+    });
   });
 
   it('discovers matching teammates with just an agent token and filters their status', async () => {
