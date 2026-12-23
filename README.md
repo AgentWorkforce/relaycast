@@ -72,6 +72,31 @@ not credential grants. This requires canonical enrollment and explicit deploymen
 configuration; bearer-only legacy sends remain unqualified. See the
 [v3 protocol and activation limits](docs/op-sender-incarnation-v3.md). Qualified initial sends, retries and outcome lookup return one immutable admission receipt without live wait enrichment. In this mode `wait_ms` does not park, but every signed body byte remains bound; changing that field requires a new request key.
 
+### Diagnosing a stalled spawn
+
+Read `GET /v1/actions/spawn/invocations/{id}` with an agent token or workspace
+key. For a built-in spawn, `data.spawn_diagnostics` explains the recorded
+state. In TypeScript, use `(await client.actions.getInvocation('spawn', id)).spawnDiagnostics`.
+
+For example, if `status` is `pending` and `dispatched_node_id` is null, the
+following snapshot shows a previous attempt and when a retry becomes eligible.
+
+```json
+{
+  "explanation": "The spawn is pending again after a dispatch attempt. No node is assigned.",
+  "dispatch_attempts": 1,
+  "initial_node_id": "node_alpha",
+  "last_target_node_id": "node_alpha",
+  "retry_after_at": "2026-12-23T15:00:00.000Z"
+}
+```
+
+The engine can record an attempt before sending a frame. If a send fails, it
+can restore the attempt count to zero while retaining the target. Use
+`status`, `output` and `error` for the outcome. The snapshot cannot establish
+provider receipt, worker readiness or the cause of a retry. Node-token reads
+and invocations of registered actions omit diagnostics.
+
 ### Explicit sender reply intent
 
 Authenticated agent-token callers may set strict boolean `reply_required` on a direct DM or channel message (`replyRequired` in the TypeScript SDK send/DM options). `false` is explicit; omission is unknown. The immutable message fact and idempotency fingerprint commit together. Reusing a key with a different true/false/omitted value conflicts. Text, metadata, reply links and node-supplied sender names never establish this intent. Group/thread/A2A messages retain unknown intent.

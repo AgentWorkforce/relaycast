@@ -12,6 +12,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - Added `subscriptions.capabilities()`, `subscriptions.update()` and `payloadMode` on subscription creation. Signal writes use dedicated paths and require explicit confirmation. Legacy responses default to full.
+- Inspect a stalled built-in spawn through the optional `spawnDiagnostics` returned by `actions.getInvocation()`.
 
 ## [15.0.0] - 2026-12-21
 

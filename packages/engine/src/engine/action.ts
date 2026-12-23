@@ -6008,6 +6008,33 @@ async function sweepTimedOutInvocationsUnlabeled(
   return report.rescheduled;
 }
 
+// Read the same snapshot as status and output. A claim can precede socket I/O,
+// and restoring an unsent claim can rewind dispatchAttempts while retaining
+// attemptedNodeIds. Neither field proves that the provider received a frame.
+function explainSpawn(row: InvocationRow): string {
+  if (row.status === 'completed') return 'The spawn completed.';
+  if (row.status === 'failed') return 'The spawn failed. See the invocation error.';
+  if (row.status === 'dispatched') return 'A dispatch is recorded. No final result is recorded.';
+  if (row.status !== 'pending') return 'See the invocation status for the current state.';
+  if (row.dispatchedNodeId) return 'The spawn is queued for its assigned node.';
+  if (row.spawnPlacementToken) return 'The spawn is placed on its exact target and awaits dispatch.';
+  if (row.dispatchAttempts > 0) return 'The spawn is pending again after a dispatch attempt. No node is assigned.';
+  if (row.handlerUnreachableSince) return 'The spawn was marked unsent after placement.';
+  if (row.handlerNodeId) return 'A target was selected. No dispatch attempt is recorded.';
+  return 'No placement or dispatch attempt is recorded.';
+}
+
+function spawnDiagnostics(row: InvocationRow) {
+  return {
+    explanation: explainSpawn(row),
+    dispatch_attempts: row.dispatchAttempts,
+    initial_node_id: row.handlerNodeId,
+    last_target_node_id: normalizeAttemptedNodeIds(row.attemptedNodeIds).at(-1) ?? null,
+    // Dispatched rows can carry a timeout here. Only pending rows use it for retry.
+    retry_after_at: row.status === 'pending' ? row.retryAfterAt?.toJSON() ?? null : null,
+  };
+}
+
 export async function getInvocation(db: Db, workspaceId: string, actionName: string, invocationId: string) {
   const [row] = await db
     .select()
@@ -6021,5 +6048,11 @@ export async function getInvocation(db: Db, workspaceId: string, actionName: str
     );
 
   if (!row) return null;
-  return publicInvocation(await expireTaskInvocation(db, row));
+  const current = await expireTaskInvocation(db, row);
+  return {
+    ...publicInvocation(current),
+    ...(current.invocationOrigin === 'builtin' && isSpawnInvocation(current.actionName)
+      ? { spawn_diagnostics: spawnDiagnostics(current) }
+      : {}),
+  };
 }

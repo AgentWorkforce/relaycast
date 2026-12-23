@@ -407,6 +407,11 @@ actionRoutes.get('/actions/:name/invocations/:id', requireSender, rateLimit, asy
     if (!result || (node && (result.action_name !== 'spawn' || result.dispatched_node_id !== node.id))) {
       return jsonNotFound(c, 'invocation_not_found', 'Invocation not found');
     }
+    // A node can read its own dispatch, not other nodes' placement history.
+    if (node) {
+      const { spawn_diagnostics: _diagnostics, ...ownDispatch } = result;
+      return jsonOk(c, ownDispatch);
+    }
     return jsonOk(c, result);
   } catch (err: unknown) {
     return errorResponse(c, err);

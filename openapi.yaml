@@ -916,6 +916,35 @@ components:
           type: object
           additionalProperties: { type: number, minimum: 0 }
 
+    SpawnDiagnostics:
+      type: object
+      description: >-
+        Snapshot of a built-in spawn. Targets and attempts do not confirm provider
+        receipt or worker readiness. A failed send can restore the attempt count
+        while retaining a target.
+      required: [explanation, dispatch_attempts, initial_node_id, last_target_node_id, retry_after_at]
+      properties:
+        explanation:
+          type: string
+          description: Human-readable summary. Use the structured fields for program logic.
+        dispatch_attempts:
+          type: integer
+          minimum: 0
+          description: Recorded attempt count, which can include a queued dispatch.
+        initial_node_id:
+          type: string
+          nullable: true
+          description: First placement recorded for the invocation, if any.
+        last_target_node_id:
+          type: string
+          nullable: true
+          description: Last node in the stored attempt list, if any.
+        retry_after_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Recorded retry eligibility time for a pending spawn, otherwise null.
+
     LifecycleActionInvocation:
       type: object
       required:
@@ -8260,11 +8289,14 @@ paths:
         not completion. An elapsed task deadline settles unfinished work as failed
         with task_deadline_exceeded. Node tokens retain their existing own-spawn-only
         read restriction; task providers reconcile through fenced fleet action.accept.
+        Agent and workspace reads of built-in spawns include spawn_diagnostics.
+        Node-token reads, registered actions and invocations of unknown origin omit it.
       tags:
         - Actions
       security:
         - workspaceKey: []
         - agentToken: []
+        - nodeToken: []
       parameters:
         - name: name
           in: path
@@ -8285,7 +8317,15 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessResponse'
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          spawn_diagnostics:
+                            $ref: '#/components/schemas/SpawnDiagnostics'
 
   /nodes:
     post:

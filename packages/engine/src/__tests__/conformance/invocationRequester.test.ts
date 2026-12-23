@@ -83,7 +83,9 @@ describe('invocation requester identity', () => {
     expect(body).toMatchObject({ action_name: 'spawn', requester_agent_id: t.owner.agentId, requester_name: 'owner' });
     expect(t.sock.ofType('action.invoke').at(-1)).toMatchObject({ invocation_id: body.invocation_id, action: 'spawn:claude' });
     // The dispatched node reads its spawn invocation with its own credential.
-    expect(await t.read('spawn', body.invocation_id as string, t.nodeToken)).toMatchObject({
+    const ownDispatch = await t.read('spawn', body.invocation_id as string, t.nodeToken);
+    expect(ownDispatch).not.toHaveProperty('spawn_diagnostics');
+    expect(ownDispatch).toMatchObject({
       caller_id: t.launcher.agentId,
       caller_name: 'launcher',
       requester_agent_id: t.owner.agentId,
@@ -98,7 +100,9 @@ describe('invocation requester identity', () => {
     expect(plain.status).toBe(201);
     const plainBody = (await plain.json() as { data: Record<string, unknown> }).data;
     expect(plainBody).toMatchObject({ requester_agent_id: null, requester_name: null });
-    expect(await t.read('echo', plainBody.invocation_id as string)).toMatchObject({
+    const invocation = await t.read('echo', plainBody.invocation_id as string);
+    expect(invocation).not.toHaveProperty('spawn_diagnostics');
+    expect(invocation).toMatchObject({
       caller_id: t.launcher.agentId, requester_agent_id: null, requester_name: null,
     });
   });
