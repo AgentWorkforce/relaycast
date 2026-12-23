@@ -627,6 +627,15 @@ async function deliverWithoutPersistence(
   };
 }
 
+// A failed write for one subscription must not let a worker reschedule the
+// parent or release its shutdown drain before its siblings finish recording.
+async function settleSubscriptions(attempts: Promise<unknown>[]): Promise<void> {
+  const outcomes = await Promise.allSettled(attempts);
+  for (const outcome of outcomes) {
+    if (outcome.status === 'rejected') throw outcome.reason;
+  }
+}
+
 /**
  * Delivers one event to the workspace's active subscriptions for its type,
  * filtered with {@link deliveryMatchesFilter}; message events get a per-target
@@ -713,7 +722,7 @@ export async function deliverEvent(
     // are still pending and due afterwards, and are settled below, in this
     // pass. Without a fetch the full path keeps today's order of failing
     // stale rows before refusing to deliver.
-    await Promise.all(targets.map((target, index) => deliver(target, deliveryIds[index], fetchImpl)));
+    await settleSubscriptions(targets.map((target, index) => deliver(target, deliveryIds[index], fetchImpl)));
   } else {
     await deadLetterExpiredFinalAttempts(db, eventId, now);
     const rows = await selectRows();
@@ -722,14 +731,14 @@ export async function deliverEvent(
     const dueRows = rows.filter(
       (row) => row.status === 'pending' && row.nextAttemptAt.getTime() <= now.getTime(),
     );
-    await Promise.all(dueRows
+    await settleSubscriptions(dueRows
       .filter((row) => !targetById.has(row.subscriptionId))
       .map((row) => failUnavailableDelivery(db, row.id, now)));
     const safeFetch = dueRows.some((row) => targetById.has(row.subscriptionId))
       ? requireSafeFetch(fetchImpl)
       : undefined;
 
-    await Promise.all(rows.map(async (row) => {
+    await settleSubscriptions(rows.map(async (row) => {
       if (row.status !== 'pending' || row.nextAttemptAt.getTime() > now.getTime()) return;
       const target = targetById.get(row.subscriptionId);
       if (!target) return;
@@ -750,7 +759,7 @@ export async function deliverEvent(
     );
     if (due.length > 0) {
       await deadLetterExpiredFinalAttempts(db, eventId, now);
-      await Promise.all(due
+      await settleSubscriptions(due
         .filter((row) => !targetById.has(row.subscriptionId))
         .map((row) => failUnavailableDelivery(db, row.id, now)));
       settled = await selectRows();

@@ -99,6 +99,35 @@ describe('DurableEventQueue', () => {
       .toThrow(/SSRF-safe fetch/);
   });
 
+  it('waits for the other subscription when a webhook status write fails', async () => {
+    const { db, sqlite } = track(openDb());
+    const workspace = await seedWorkspace(db);
+    const broken = await seedSubscription(db, workspace);
+    const slow = await seedSubscription(db, workspace, { url: HOOK_URL + '/slow' });
+    sqlite.exec(`CREATE TRIGGER reject_status BEFORE UPDATE ON webhook_deliveries
+      WHEN NEW.subscription_id = '${broken}' AND NEW.status = 'succeeded'
+      BEGIN SELECT RAISE(ABORT, 'status write failed'); END;`);
+    const eventId = await enqueueEvent(db, workspace, 'message.created', {});
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const fetch = vi.fn(async (url: RequestInfo | URL) => {
+      if (String(url).endsWith('/slow')) await gate;
+      return new Response('ok');
+    });
+    const failed = vi.fn();
+    const attempt = deliverEvent(db, workspace, 'message.created', {}, { eventId, fetch }).catch(failed);
+    try {
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+      expect(failed).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await attempt;
+    }
+    expect(failed).toHaveBeenCalledOnce();
+    const rows = await db.select().from(webhookDeliveries).where(eq(webhookDeliveries.subscriptionId, slow));
+    expect(rows).toMatchObject([{ status: 'succeeded' }]);
+  });
+
   it('waits for a claimed sibling after a status write fails during shutdown', async () => {
     const { db } = track(openDb());
     const workspace = await seedWorkspace(db);

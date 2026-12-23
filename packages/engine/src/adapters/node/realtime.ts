@@ -344,6 +344,9 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     }
     let owner: string | undefined;
     return trackDelivery(this.db, sendDurableDeliveryBatch(this.db, workspaceId, nodeId, providerName, frames, async ({ frame, projection }) => {
+      // The ownership query may have yielded while stop() closed the socket.
+      // ws.send during the closing handshake can silently discard the frame.
+      if (deliveriesClosing(this.db)) return false;
       const current = this.providerConnectionId(workspaceId, nodeId, providerName);
       if (!current || (owner !== undefined && owner !== current)) return false;
       owner = current;

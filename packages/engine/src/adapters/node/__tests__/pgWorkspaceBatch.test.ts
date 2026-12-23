@@ -1,8 +1,8 @@
-import { InProcessRealtime } from '../../adapters/node/realtime.js';
+import { InProcessRealtime } from '../realtime.js';
 import { describe, expect, it, vi } from 'vitest';
-import { deliveriesClosing, drainDeliveries, trackDelivery } from '../../adapters/node/deliveryDrain.js';
-import type { EngineDb } from '../../ports/database.js';
-import { workspaceBatch } from '../pgWorkspaceBatch.js';
+import { deliveriesClosing, drainDeliveries, trackDelivery } from '../deliveryDrain.js';
+import type { EngineDb } from '../../../ports/database.js';
+import { workspaceBatch } from '../../../engine/pgWorkspaceBatch.js';
 
 const handle = () => ({ engineDialect: 'pg' }) as EngineDb;
 
@@ -47,6 +47,26 @@ describe('PostgreSQL delivery groups', () => {
     expect(socket.send).not.toHaveBeenCalled();
     expect(await registry.sendDurableDeliveryBatchToProvider('a', 'node', 'default', []))
       .toEqual({ sent: [], delivered: [], replied: [], interrupted: true });
+  });
+
+  it('does not write a delivery when shutdown starts during the ownership query', async () => {
+    let resume!: (rows: { id: string }[]) => void;
+    const rows = new Promise<{ id: string }[]>(resolve => { resume = resolve; });
+    const query = {
+      from: () => query, innerJoin: () => query, where: () => query, limit: vi.fn(() => rows),
+    };
+    const db = Object.assign(handle(), { select: () => query });
+    const registry = new InProcessRealtime(db);
+    const lookup = vi.spyOn(registry, 'providerConnectionId').mockReturnValue('still-attached');
+    const batch = registry.sendDurableDeliveryBatchToProvider('w', 'node', 'default', [{
+      frame: { type: 'deliver', agent: 'bob', agent_id: 'b', delivery_id: 'd', msg_id: 'm', seq: 1 },
+    } as import('../../../ports/realtime.js').DurableDeliveryFrame]);
+    await vi.waitFor(() => expect(query.limit).toHaveBeenCalledOnce());
+    const drain = drainDeliveries(db, 1000);
+    resume([{ id: 'd' }]);
+    expect(await batch).toEqual({ sent: [], delivered: [], replied: [], interrupted: true });
+    await drain;
+    expect(lookup).not.toHaveBeenCalled();
   });
 
   it('drains socket work through delayed receipt publication, even on failure', async () => {
