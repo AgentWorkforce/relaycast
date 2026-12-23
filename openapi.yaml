@@ -8152,6 +8152,7 @@ paths:
       security:
         - workspaceKey: []
         - agentToken: []
+        - nodeToken: []
       parameters:
         - name: name
           in: path

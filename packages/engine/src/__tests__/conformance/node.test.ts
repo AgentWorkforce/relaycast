@@ -2304,7 +2304,7 @@ describe('node adapter conformance', () => {
       });
     });
 
-    it('keeps the last target visible after a spawn times out without an alternative node', async () => {
+    it('keeps the original target through a timeout and records the new target on retry', async () => {
       const ws = await createWorkspace(stack.app, 'spawn-retry-diagnostics');
       const caller = await registerAgent(stack.app, ws.workspaceKey, 'caller');
       const alpha = await enrollAndAttachNode(ws, {
@@ -2341,6 +2341,23 @@ describe('node adapter conformance', () => {
       expect(await readSpawn(caller.token, id)).toEqual(pending);
       expect(await db.select().from(actionInvocations).where(eq(actionInvocations.id, id))).toEqual([snapshot]);
       expect(alpha.sock.ofType('action.invoke')).toHaveLength(1);
+
+      // Advance to the recorded retry time and bring a second target online.
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(snapshot.retryAfterAt!);
+      const beta = await enrollAndAttachNode(ws, {
+        id: 'node_beta', name: 'beta', load: 0,
+        capabilities: [capability('spawn:claude', 'spawn', { agent: 'claude' })],
+      });
+      await sweepTimedOutInvocations(db, stack.runtime.realtime);
+      expect(beta.sock.ofType('action.invoke')).toEqual([expect.objectContaining({ invocation_id: id })]);
+      expect(await readSpawn(caller.token, id)).toMatchObject({
+        status: 'dispatched', dispatched_node_id: 'node_beta',
+        spawn_diagnostics: {
+          dispatch_attempts: 2, initial_node_id: 'node_alpha', last_target_node_id: 'node_beta',
+          retry_after_at: null,
+        },
+      });
     });
 
     it('keeps diagnostics out of completion delivery and reports the settled state on GET', async () => {
