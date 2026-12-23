@@ -4729,7 +4729,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '503':
-          description: No live node offers the requested harness (handler_unavailable)
+          description: >-
+            `handler_unavailable` means the active workspace-global `spawn` action
+            has a missing or unbound handler, or its handler is offline with
+            queuing disabled. Without a global action, no live node offers
+            `spawn:<cli>`.
           content:
             application/json:
               schema:

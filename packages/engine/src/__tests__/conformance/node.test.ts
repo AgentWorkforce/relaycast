@@ -544,7 +544,10 @@ describe('node adapter conformance', () => {
       expect(response.status).toBe(400);
       expect(await response.json()).toMatchObject({
         ok: false,
-        error: { message: 'cli must be a harness id (1–32 lowercase letters, digits or hyphens, starting with a letter or digit)' },
+        error: {
+          code: 'invalid_request',
+          message: 'cli must be a harness id (1–32 lowercase letters, digits or hyphens, starting with a letter or digit)',
+        },
       });
     });
 

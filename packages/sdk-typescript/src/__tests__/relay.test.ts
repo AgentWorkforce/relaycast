@@ -62,7 +62,7 @@ describe('RelayCast', () => {
     vi.useRealTimers();
   });
 
-  it('forwards a new harness ID unchanged and rejects malformed IDs before sending', async () => {
+  it('forwards a new harness ID unchanged', async () => {
     const { RelayCast } = await import('../relay.js');
     const relay = new RelayCast({ apiKey: 'rk_live_test', baseUrl: 'https://api.test' });
     const request = { name: 'worker', cli: 'future-harness-42', task: 'Review' };
@@ -70,9 +70,23 @@ describe('RelayCast', () => {
     await relay.agents.spawn(request);
     expect(mockFetch.mock.calls[0][0]).toBe('https://api.test/v1/agents/spawn');
     expect(JSON.parse(mockFetch.mock.calls[0][1].body)).toEqual(request);
+  });
 
-    await expect(relay.agents.spawn({ ...request, cli: 'spawn:future-harness-42' })).rejects.toThrow('harness id');
-    expect(mockFetch).toHaveBeenCalledTimes(1);
+  it.each(['Muse', 'codex\n', 'spawn:future-harness-42'])('rejects malformed harness %j with the API error before sending', async (cli) => {
+    const { RelayCast, RelayError } = await import('../index.js');
+    const { HARNESS_ID_ERROR } = await import('@relaycast/types');
+    const relay = new RelayCast({ apiKey: 'rk_live_test', baseUrl: 'https://api.test' });
+    const spawn = relay.agents.spawn({ name: 'worker', cli, task: 'Review' });
+    await expect(spawn).rejects.toBeInstanceOf(RelayError);
+    await expect(spawn).rejects.toMatchObject({
+      message: HARNESS_ID_ERROR,
+      statusCode: 400,
+      status: 400,
+      code: 'transport_error',
+      rawCode: 'invalid_request',
+      retryable: false,
+    });
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 
   it('upgrades a legacy credential to the ar_ credential of the same principal', async () => {

@@ -139,6 +139,7 @@ import type {
 import {
   ApiResponseSchema,
   CreateWorkspaceResponseSchema,
+  HARNESS_ID_ERROR,
   HarnessIdSchema,
   SessionMessagesResultSchema,
   WorkspaceDmConversationSchema,
@@ -967,7 +968,9 @@ export class RelayCast {
     resolveIdentity: (): Promise<ResolvedIdentity> =>
       this.resolveIdentity(),
     spawn: async (data: SpawnAgentRequest): Promise<SpawnAgentResponse> => {
-      HarnessIdSchema.parse(data.cli);
+      if (!HarnessIdSchema.safeParse(data.cli).success) {
+        throw relayErrorFromApi('invalid_request', HARNESS_ID_ERROR, 400);
+      }
       return this.client.post('/v1/agents/spawn', data);
     },
     release: (data: ReleaseAgentRequest): Promise<ReleaseAgentResponse> =>
