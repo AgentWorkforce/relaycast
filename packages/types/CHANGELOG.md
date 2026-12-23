@@ -12,6 +12,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - `AgentPresenceInfoSchema` accepts an optional `matched_skill` with the matching skill ID and name.
+- Added subscription payload modes and strict `WebhookSignalSchema` for content-free webhook bodies.
 
 ## [15.0.0] - 2026-12-21
 

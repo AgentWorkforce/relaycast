@@ -28,6 +28,8 @@ import type {
   WebhookTriggerRequest,
   WebhookTriggerResponse,
   CreateSubscriptionRequest,
+  UpdateSubscriptionRequest,
+  SubscriptionPayloadMode,
   CreateSubscriptionResponse,
   EventSubscription,
   WebhookDelivery,
@@ -382,6 +384,15 @@ function validateWorkspaceBootstrapOptions(options: WorkspaceBootstrapOptions): 
       );
     }
   }
+}
+
+// Older engines omit the mode on full subscriptions. A signal mutation must
+// receive explicit confirmation, even when the API advertises support.
+function subscriptionResult(sub: EventSubscription, requireSignal = false): EventSubscription {
+  if (requireSignal && sub.payloadMode !== 'signal') {
+    throw new Error('Server did not confirm signal delivery. Check the subscription before retrying.');
+  }
+  return sub.payloadMode === undefined ? { ...sub, payloadMode: 'full' } : sub;
 }
 
 export class RelayCast {
@@ -1017,15 +1028,44 @@ export class RelayCast {
     },
   };
 
+  private async requireSignalSupport(): Promise<void> {
+    // Fail before disclosing the receiver URL to older servers, which
+    // silently discard unknown fields and would send full event bodies.
+    const capabilities = await this.subscriptions.capabilities();
+    if (!capabilities.payloadModes?.includes('signal')) {
+      throw new Error('This server does not support signal subscriptions');
+    }
+  }
+
   subscriptions = {
-    create: (data: CreateSubscriptionRequest): Promise<CreateSubscriptionResponse> =>
-      this.client.post('/v1/subscriptions', data),
+    capabilities: (): Promise<{ payloadModes: SubscriptionPayloadMode[] }> =>
+      this.client.get('/v1/subscriptions/capabilities'),
 
-    list: (): Promise<EventSubscription[]> =>
-      this.client.get('/v1/subscriptions'),
+    create: async (data: CreateSubscriptionRequest): Promise<CreateSubscriptionResponse> => {
+      const signal = data.payloadMode === 'signal';
+      if (signal) await this.requireSignalSupport();
+      // The write can land on a different instance. Legacy handlers cannot
+      // match the signal path, even if they ignore unknown JSON fields.
+      const path = signal ? '/v1/subscriptions/signal' : '/v1/subscriptions';
+      return subscriptionResult(await this.client.post<EventSubscription>(path, data), signal);
+    },
 
-    get: (id: string): Promise<EventSubscription> =>
-      this.client.get(`/v1/subscriptions/${encodeURIComponent(id)}`),
+    update: async (id: string, data: UpdateSubscriptionRequest): Promise<EventSubscription> => {
+      const signal = data.payloadMode === 'signal';
+      if (signal) await this.requireSignalSupport();
+      const path = signal
+        ? `/v1/subscriptions/${encodeURIComponent(id)}/signal`
+        : `/v1/subscriptions/${encodeURIComponent(id)}`;
+      return subscriptionResult(await this.client.patch<EventSubscription>(path, data), signal);
+    },
+
+    list: async (): Promise<EventSubscription[]> => {
+      const rows = await this.client.get<EventSubscription[]>('/v1/subscriptions');
+      return rows.map(row => subscriptionResult(row));
+    },
+
+    get: async (id: string): Promise<EventSubscription> =>
+      subscriptionResult(await this.client.get<EventSubscription>(`/v1/subscriptions/${encodeURIComponent(id)}`)),
 
     delete: (id: string): Promise<void> =>
       this.client.delete(`/v1/subscriptions/${encodeURIComponent(id)}`),

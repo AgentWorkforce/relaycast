@@ -972,6 +972,13 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
       "CREATE TABLE messaging_reply_grants (\n  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,\n  from_agent_id TEXT NOT NULL,\n  to_agent_id TEXT NOT NULL,\n  conversation_id TEXT NOT NULL,\n  granted_at INTEGER NOT NULL,\n  PRIMARY KEY (workspace_id, from_agent_id, to_agent_id, conversation_id)\n)",
       "CREATE INDEX idx_messaging_reply_grants_granted ON messaging_reply_grants(workspace_id, granted_at)"
     ]
+  ],
+  [
+    "0097_subscription_payload_mode.sql",
+    [
+      "ALTER TABLE event_subscriptions ADD COLUMN payload_mode TEXT NOT NULL DEFAULT 'full'",
+      "ALTER TABLE event_subscriptions ADD COLUMN signal_agent_id TEXT"
+    ]
   ]
 ];
 
