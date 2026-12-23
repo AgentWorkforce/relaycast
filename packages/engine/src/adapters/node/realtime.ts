@@ -1,3 +1,4 @@
+import { withCheckoutWorkspace } from '../../lib/workspaceAdmission.js';
 import { withReplyIntentPayload } from '../../engine/replyIntent.js';
 import type {
   RealtimeBus,
@@ -1082,7 +1083,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
           return;
         }
         const attachesBefore = conn.attaches;
-        await trackDelivery(this.db, handleNodeControlMessage({
+        await trackDelivery(this.db, withCheckoutWorkspace(workspaceId, () => handleNodeControlMessage({
           db: this.db,
           registry: this,
           completionDeps: this.nodeCompletionDeps,
@@ -1098,7 +1099,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
           supersededProviderName: conn.supersededProviderName,
           admitRegistration: createRegistrationAdmission({ db: this.db, admission: this.admission, workspace: workspaceId }),
           raw,
-        }));
+        })));
         // An accepted `node.register` on an implicit direct node certifies its
         // bound agent's presence the way the node's heartbeat does: the
         // teardown of the previous socket marked the agent offline with the

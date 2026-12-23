@@ -1,4 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { conformancePgDb } from './pgMode.js';
+import * as dispatch from '../../engine/eventDispatch.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   attachDirectNodeSocket,
   contextUpdatesOfType,
@@ -115,6 +117,36 @@ describe('sender-side delivery receipts', () => {
     })();
     return ids;
   }
+
+  it.skipIf(!conformancePgDb())('groups singleton ACK notifications only for a shared workspace and publisher', async () => {
+    const ws = await createWorkspace(stack.app, 'receipt-batch');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const ids = [];
+    for (let i = 0; i < 3; i++) ids.push((await sendDm(alice.token, 'bob', 'receipt ' + i)).delivery!.id);
+    await stack.settle();
+    const engine = stack.runtime.deps;
+    const alternate = { ...engine };
+    const db = engine.db;
+    const publish = vi.spyOn(dispatch, 'publishEventsToAgents').mockResolvedValue(undefined);
+    try {
+      await Promise.all([
+        notifySenderDeliveryReceipts({ db, engine }, ws.workspaceId, [ids[0]!], 'acked'),
+        notifySenderDeliveryReceipts({ db, engine }, ws.workspaceId, [ids[1]!], 'acked'),
+        notifySenderDeliveryReceipts({ db, engine: alternate }, ws.workspaceId, [ids[2]!], 'acked'),
+        notifySenderDeliveryReceipts({ db, engine }, 'other-workspace', [ids[0]!], 'acked'),
+      ]);
+      expect(publish).toHaveBeenCalledTimes(2);
+      for (const [deps, events] of publish.mock.calls) {
+        expect(events.map(e => e.data.delivery_id).sort()).toEqual(
+          deps.engine === engine ? ids.slice(0, 2).sort() : [ids[2]],
+        );
+        expect(events.every(e => e.workspaceId === ws.workspaceId && e.type === 'delivery.acked')).toBe(true);
+      }
+    } finally {
+      publish.mockRestore();
+    }
+  });
 
   it('tells the DM sender when its delivery is queued, delivered, then acked, and lists the receipts', async () => {
     const ws = await createWorkspace(stack.app, 'receipts-dm');

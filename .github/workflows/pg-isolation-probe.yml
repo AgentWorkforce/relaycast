@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [baseline, grouped]
+        variant: [fifo, roundrobin]
     env:
       RELAYCAST_DATABASE_POOL_MAX: '20'
 
@@ -20,8 +20,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 3
-      - if: matrix.variant == 'baseline'
-        run: git restore --source=eda610919279fe94a13700e0da1b6e15e083d98f -- packages/engine/src/engine/deliveryReceipts.ts
+      - if: matrix.variant == 'fifo'
+        run: git restore --source=95cff45bf8e851daf930515d481b9280ed574fab -- packages/engine/src/adapters/postgres/pool.ts packages/engine/src/adapters/node/realtime.ts packages/engine/src/middleware/auth.ts
       - uses: actions/setup-node@v4
         with:
           node-version: '24.23.0'

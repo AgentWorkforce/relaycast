@@ -1,3 +1,4 @@
+import { CheckoutQueue } from './checkoutQueue.js';
 import { isIP } from "node:net";
 import { checkServerIdentity, type PeerCertificate } from "node:tls";
 import pg from "pg";
@@ -189,11 +190,40 @@ export function openPostgresPool(
   // pool.connect() without a callback is how callers (drizzle transactions)
   // check a client out; pool.query() uses the callback form and releases with
   // the error itself.
-  const connect = pool.connect.bind(pool) as (...args: unknown[]) => unknown;
-  (pool as unknown as { connect: (...args: unknown[]) => unknown }).connect = (...args: unknown[]) => {
-    if (args.length > 0) return connect(...args);
-    return (connect() as Promise<pg.PoolClient>).then(guardCheckout);
+  const connect = pool.connect.bind(pool);
+  const queue = config.mode === 'runtime'
+    ? new CheckoutQueue(config.poolMax ?? 10, config.connectTimeoutMs)
+    : undefined;
+  const acquired = new WeakSet<pg.PoolClient>();
+  if (queue) {
+    pool.on('release', (_err, client) => {
+      if (acquired.delete(client)) queue.release();
+    });
+    queues.set(pool, queue);
+  }
+  type Callback = (error: Error | undefined, client?: pg.PoolClient, release?: () => void) => void;
+  const acquire = (cb: Callback) => {
+    const begin = () => connect((error, client, release) => {
+      if (error || !client) {
+        queue?.release();
+        cb(error ?? new Error("Missing PostgreSQL client"));
+        return;
+      }
+      if (queue) acquired.add(client);
+      cb(undefined, client, release);
+    });
+    if (queue) queue.submit(begin, cb);
+    else begin();
   };
+  pool.connect = ((cb?: Callback) => {
+    if (cb) return acquire(cb);
+    return new Promise<pg.PoolClient>((resolve, reject) => {
+      acquire((error, client) => {
+        if (error) reject(error);
+        else resolve(guardCheckout(client!));
+      });
+    });
+  }) as pg.Pool['connect'];
   // An idle client erroring (server restart, network) must not crash the
   // process; the pool discards that client. Report it, without config.
   pool.on("error", (err: Error) => {
@@ -204,6 +234,9 @@ export function openPostgresPool(
   return pool;
 }
 
+const queues = new WeakMap<pg.Pool, CheckoutQueue>();
+
 export async function closePostgresPool(pool: pg.Pool): Promise<void> {
+  queues.get(pool)?.close();
   await pool.end();
 }

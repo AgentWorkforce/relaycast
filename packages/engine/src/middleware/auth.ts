@@ -1,3 +1,4 @@
+import { withCheckoutWorkspace } from '../lib/workspaceAdmission.js';
 import type { Context } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
@@ -93,7 +94,7 @@ function makeAuthMiddleware(require: AuthRequire) {
       touchLastSeen(db, result.agent.id).catch(() => {});
     }
 
-    await next();
+    await withCheckoutWorkspace(result.workspace.id, next);
   });
 }
 
@@ -145,7 +146,7 @@ export function requireWorkspaceRead(
       if (!hasAnyObserverScope(result.observerToken, requiredScopes)) {
         return jsonError(c, 'insufficient_scope', 'Observer token lacks the required scope', 403);
       }
-      await next();
+      await withCheckoutWorkspace(result.workspace.id, next);
       return;
     }
 
@@ -159,7 +160,7 @@ export function requireWorkspaceRead(
       touchLastSeen(db, result.agent.id).catch(() => {});
     }
 
-    await next();
+    await withCheckoutWorkspace(result.workspace.id, next);
   });
 }
 
