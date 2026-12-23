@@ -124,6 +124,7 @@ export function registerMessagingTools(
     description: 'Send a private direct message to another agent in the workspace. DMs are visible only to the sender and recipient, unlike channel messages which are visible to all members. The recipient agent must be registered in the same workspace.',
     inputSchema: {
       to: z.string().describe('Name of the registered agent to send the direct message to'),
+      expected_recipient_id: z.string().trim().min(1).optional().describe('For a local teammate from agent.list, pass its id to prevent delivery if the name has changed hands.'),
       text: z.string().describe('The direct message body text'),
       attachments: z.array(z.string()).optional().describe('File IDs to attach: from message.file.upload with a path or bytes, or from message.file.complete after a manual upload'),
       data: z.record(z.string(), z.unknown()).optional().describe('Structured DM metadata, including session_ref for replay correlation'),
@@ -132,9 +133,12 @@ export function registerMessagingTools(
     },
     outputSchema: jsonResult,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-  }, async ({ to, text, attachments, data, workspace_id, workspace_alias, as: asIdentity }) => {
+  }, async ({ to, expected_recipient_id, text, attachments, data, workspace_id, workspace_alias, as: asIdentity }) => {
     const client = getAgentClient(workspaceRefFromArgs({ workspace_id, workspace_alias }), asIdentity);
-    const options = sendOptions(attachments, data);
+    const payload = sendOptions(attachments, data);
+    const options = expected_recipient_id === undefined
+      ? payload
+      : { ...payload, expectedRecipientId: expected_recipient_id };
     const result = options === undefined
       ? await client.dm(to, text)
       : await client.dm(to, text, options);

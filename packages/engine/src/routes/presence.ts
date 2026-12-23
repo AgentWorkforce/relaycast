@@ -12,9 +12,13 @@ import {
 import { emitServerEvent } from '../lib/serverTelemetry.js';
 import { filterMessageableAgents } from '../engine/messagingPolicy.js';
 import { errorResponse } from '../lib/httpError.js';
-import { jsonOk, jsonSuccess, parseOptionalJsonBody } from '../lib/httpResponse.js';
+import { jsonOk, jsonSuccess, parseOptionalJsonBody, parseQueryParams } from '../lib/httpResponse.js';
 
 export const presenceRoutes = new Hono<AppEnv>();
+
+const presenceQuerySchema = z.object({
+  skill: z.string().trim().min(1).optional(),
+});
 
 const disconnectBodySchema = z.object({
   deregister: z.boolean().optional().default(false),
@@ -24,8 +28,10 @@ presenceRoutes.get('/agents/presence', requireWorkspaceRead('agents:read'), rate
   try {
     const db = c.get('db');
     const workspace = c.get('workspace');
+    const query = parseQueryParams(c, presenceQuerySchema, 'Invalid agent presence query');
+    if (!query.ok) return query.response;
     const observer = getObserverTokenFromContext(c);
-    const presence = (await presenceEngine.getPresence(db, c.get('engine').presence, workspace.id))
+    const presence = (await presenceEngine.getPresence(db, c.get('engine').presence, workspace.id, Date.now(), query.data.skill))
       .filter((entry) => observerAllowsAgent(observer, entry.agent_id));
     // Messaging policy: an agent caller sees only agents it may message.
     const caller = c.get('agent');

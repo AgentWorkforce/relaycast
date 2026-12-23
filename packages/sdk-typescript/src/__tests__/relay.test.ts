@@ -1488,6 +1488,42 @@ describe('RelayCast', () => {
       expect(init.method).toBe('GET');
       expect(result).toEqual([{ agentId: 'a_1', agentName: 'Bot', status: 'online' }]);
     });
+
+    it('queries exact skills by name or ID with the appropriate credential', async () => {
+      const { RelayCast } = await import('../relay.js');
+      const relay = new RelayCast({ apiKey: 'rk_live_test123' });
+      const matchedSkill = { id: 'infra', name: 'Infra & Ops' };
+      mockFetch.mockImplementation(() => mockResponse([
+        { agent_id: 'a_1', agent_name: 'Bot', status: 'online', matched_skill: matchedSkill },
+      ]));
+      const result = await relay.as('at_live_bot').presence.list({ skill: ' infra & ops ' });
+      expect(result).toEqual([{ agentId: 'a_1', agentName: 'Bot', status: 'online', matchedSkill }]);
+      const [url, init] = mockFetch.mock.calls[0]!;
+      expect(new URL(url).pathname).toBe('/v1/agents/presence');
+      expect(new URL(url).searchParams.get('skill')).toBe('infra & ops');
+      expect(new Headers(init.headers).get('authorization')).toBe('Bearer at_live_bot');
+
+      expect(await relay.agents.presence({ skill: 'INFRA' })).toEqual(result);
+      const [workspaceUrl, workspaceInit] = mockFetch.mock.calls[1]!;
+      expect(new URL(workspaceUrl).searchParams.get('skill')).toBe('INFRA');
+      expect(new Headers(workspaceInit.headers).get('authorization')).toBe('Bearer rk_live_test123');
+    });
+
+    it('rejects blank or ignored skill filters and preserves empty results', async () => {
+      const { RelayCast } = await import('../relay.js');
+      const relay = new RelayCast({ apiKey: 'rk_live_test123' });
+      await expect(relay.agents.presence({ skill: ' ' })).rejects.toThrow('blank');
+      expect(mockFetch).not.toHaveBeenCalled();
+
+      const agent = { agent_id: 'a_1', agent_name: 'Bot', status: 'online' };
+      mockFetch.mockReturnValueOnce(mockResponse([agent]))
+        .mockReturnValueOnce(mockResponse([{ ...agent, matched_skill: { id: 'other', name: 'Other' } }]))
+        .mockReturnValueOnce(mockResponse([]));
+      const query = { skill: 'infra' };
+      await expect(relay.agents.presence(query)).rejects.toThrow('did not apply');
+      await expect(relay.agents.presence(query)).rejects.toThrow('did not apply');
+      await expect(relay.agents.presence(query)).resolves.toEqual([]);
+    });
   });
 
   describe('RelayCast.createWorkspace', () => {

@@ -672,6 +672,10 @@ export type AgentStatusEvent = Camelize<Raw.AgentStatusEvent>;
 export type AgentStatusIdleEvent = Camelize<Raw.AgentStatusIdleEvent>;
 export type AgentStatusOfflineEvent = Camelize<Raw.AgentStatusOfflineEvent>;
 export type AgentStatusWaitingEvent = Camelize<Raw.AgentStatusWaitingEvent>;
+export interface AgentPresenceQuery {
+  /** Exact declared skill ID or name, ignoring case and surrounding whitespace. */
+  skill?: string;
+}
 export type AgentPresenceInfo = Camelize<Raw.AgentPresenceInfo>;
 export type Channel = Camelize<Raw.Channel>;
 export type ChannelArchivedEvent = Camelize<Raw.ChannelArchivedEvent>;
