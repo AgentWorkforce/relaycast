@@ -20,6 +20,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `GET /v1/inbox` sorts unread channels by name and unread DMs by newest unread message. Group DMs show the other active participant with the lowest agent ID in `from`. Same-second reactions appear in descending reaction ID order.
+- `GET /v1/dm/conversations` and `GET /v1/dm/conversations/all` list participants by ascending agent ID.
+- Inbox and workspace DM previews now show the latest message across changes in message ID length.
+- `GET /v1/agents` lists agents oldest first, breaking ties by ascending agent ID.
 - PostgreSQL groups concurrent socket delivery updates and consecutive single-message acknowledgments within each workspace to reduce contention during channel fanout.
 - PostgreSQL now commits the last page of a cumulative delivery acknowledgment and its replay cursor together. A failed final commit leaves that page available for retry.
 - PostgreSQL now groups concurrent sender delivery receipts per workspace to reduce connection pool contention during channel fanout.

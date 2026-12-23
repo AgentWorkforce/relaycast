@@ -60,6 +60,8 @@ import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } fro
 import { APPROVAL_NOTICE_AGENT_NAME, APPROVAL_NOTICE_ORIGIN, canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
 import { newestSnowflakePage } from './snowflakePage.js';
+import { latestDmMessageIds } from './dmPreview.js';
+import { snowflakeAsc } from './retention.js';
 import { queryInChunks } from '../lib/queryChunks.js';
 import { assertMayMessage, messagingPolicyActive, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 
@@ -1210,7 +1212,8 @@ export async function listConversations(
     })
     .from(dmParticipants)
     .innerJoin(agents, eq(dmParticipants.agentId, agents.id))
-    .where(inArray(dmParticipants.conversationId, ids)));
+    .where(inArray(dmParticipants.conversationId, ids))
+    .orderBy(snowflakeAsc(dmParticipants.agentId, db)));
 
   const counts = await queryInChunks(channelIds, (ids) => db
     .select({ channelId: messages.channelId, count: sql<number>`count(*)` })
@@ -1218,19 +1221,7 @@ export async function listConversations(
     .where(inArray(messages.channelId, ids))
     .groupBy(messages.channelId));
 
-  // Newest by numeric snowflake order (length, then text): one
-  // idx_messages_channel_length_id seek per conversation.
-  const latestMessageIds = await queryInChunks(conversationIds, (ids) => db
-    .select({
-      lastId: sql<string | null>`(
-        SELECT m.id FROM messages m WHERE m.channel_id = dm_conversations.channel_id
-        ORDER BY length(m.id) DESC, ${sqlx.binaryText(db, sql`m.id`)} DESC LIMIT 1
-      )`,
-    })
-    .from(dmConversations)
-    .where(inArray(dmConversations.id, ids)));
-
-  const lastIds = latestMessageIds.flatMap((row) => row.lastId ?? []);
+  const lastIds = await latestDmMessageIds(db, conversationIds);
   const lastMessages = await queryInChunks(lastIds, (ids) => db
     .select({
       id: messages.id,
