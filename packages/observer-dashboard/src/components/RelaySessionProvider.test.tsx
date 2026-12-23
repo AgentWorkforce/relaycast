@@ -61,6 +61,21 @@ describe('RelaySessionProvider (Connect)', () => {
     expect(screen.getByText('Observer link unavailable')).toBeTruthy();
   });
 
+  it.each([
+    { query: '&key=ot_live_query', status: 401, expected: 'Observer link unavailable' },
+    { query: '', status: 200, expected: 'room' },
+  ])('restarts a cookie session check after Strict Mode cleanup ($status)', async ({ query, status, expected }) => {
+    search = new URLSearchParams(`observer_id=ot_1${query}`);
+    window.history.replaceState({}, '', `/observer/connect?${search}`);
+    fetchMock.mockImplementation(async () => json(status, status === 200 ? session : { authenticated: false }));
+
+    render(<StrictMode><RelaySessionProvider mode="connect"><p>room</p></RelaySessionProvider></StrictMode>);
+    await flush();
+    expect(window.location.search).toBe('?observer_id=ot_1');
+    expect(logins()).toHaveLength(0);
+    expect(screen.getByText(expected)).toBeTruthy();
+  });
+
   it('scrubs query keys on same-room navigation without restarting authentication', async () => {
     search = new URLSearchParams('observer_id=ot_1');
     window.history.replaceState({}, '', `/observer/connect?${search}`);

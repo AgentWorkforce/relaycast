@@ -38,6 +38,11 @@ describe('Relay Connect observer presentation', () => {
     );
   });
 
+  it('redacts the API join URL returned by Relay Connect', () => {
+    expect(sanitizeConnectObserverText('Join https://api.agentrelay.com/cloud/connect/opaque_room/join now.'))
+      .toBe('Join [Relay Connect invite redacted] now.');
+  });
+
   it('redacts ar_ credentials too', () => {
     expect(sanitizeConnectObserverText(`Use ${arCredential('observer', 1)}now.`)).toBe('Use [credential redacted]now.');
     expect(sanitizeConnectObserverText('token=ot_live_secret,next')).toBe('token=[credential redacted],next');

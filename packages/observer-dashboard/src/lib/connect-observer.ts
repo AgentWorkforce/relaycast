@@ -5,7 +5,7 @@ const DM_PAGE_SIZE = 100;
 const MAX_BROWSER_TIMEOUT_MS = 2_147_000_000;
 
 const CONNECT_INVITE_PATTERN =
-  /https?:\/\/(?:www\.)?agentrelay\.com\/(?:connect\/[A-Za-z0-9_-]+(?:\.json|\.md)?|cloud\/connect\/[A-Za-z0-9_-]+\/join)(?:[?#][^\s]*)?/gi;
+  /https?:\/\/(?:(?:www|api)\.)?agentrelay\.com\/(?:connect\/[A-Za-z0-9_-]+(?:\.json|\.md)?|cloud\/connect\/[A-Za-z0-9_-]+\/join)(?:[?#][^\s]*)?/gi;
 
 export function sanitizeConnectObserverText(text: string): string {
   return redactCredentials(text.replace(CONNECT_INVITE_PATTERN, '[Relay Connect invite redacted]'), '[credential redacted]');

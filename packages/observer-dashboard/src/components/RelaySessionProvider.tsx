@@ -77,7 +77,7 @@ export function RelaySessionProvider({
     const acceptedKey = connectObserverCapability(mode, queryKey, fragmentKey);
     const expiresAt = searchParams.get('expires_at');
     const urlHasCredential = queryKey !== null || fragmentKey !== null;
-    const resumesAbortedOpen = mode === 'connect' && !acceptedKey && !urlHasCredential && Boolean(inFlight.current?.signal.aborted)
+    const resumesAbortedOpen = mode === 'connect' && !urlHasCredential && Boolean(inFlight.current?.signal.aborted)
       && connectIdentity.current === connectObserverIdentity(observerIdParam, expiresAt);
     const keyParam = acceptedKey ?? (resumesAbortedOpen ? capturedCapability.current : null);
     const priorMode = previousMode.current;
@@ -90,6 +90,8 @@ export function RelaySessionProvider({
     }
     if (
       mode === 'connect'
+      // Strict Mode also aborts a cookie-only check, which has no captured key.
+      && !resumesAbortedOpen
       && !shouldInitializeConnectObserver(priorMode, connectIdentity.current, observerIdParam, expiresAt, keyParam)
     ) {
       return;
