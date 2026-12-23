@@ -27,6 +27,7 @@ import { handleNodeControlMessage, handleProviderDisconnect, IMPLICIT_DIRECT_NOD
 import { deviceTokenLive } from '../../engine/agentDevice.js';
 import { agentLivenessRefresh, RELEASED_AGENT_STATUS } from '../../engine/agent.js';
 import { serializeNodeOp } from '../../engine/nodeLock.js';
+import { trackDelivery } from './deliveryDrain.js';
 import { sendDurableDeliveryBatch } from '../../engine/deliverySocket.js';
 import { DEFAULT_PROVIDER_NAME } from '../../engine/nodeProvider.js';
 import { providerAttachDecision } from '../../engine/placement.js';
@@ -339,12 +340,12 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     frames: readonly DurableDeliveryFrame[],
   ): Promise<DurableDeliveryBatchResult> {
     let owner: string | undefined;
-    return sendDurableDeliveryBatch(this.db, workspaceId, nodeId, providerName, frames, async ({ frame, projection }) => {
+    return trackDelivery(this.db, sendDurableDeliveryBatch(this.db, workspaceId, nodeId, providerName, frames, async ({ frame, projection }) => {
       const current = this.providerConnectionId(workspaceId, nodeId, providerName);
       if (!current || (owner !== undefined && owner !== current)) return false;
       owner = current;
       return this.sendToProviderUnchecked(workspaceId, nodeId, providerName, frame, projection);
-    });
+    }));
   }
 
   async sendAuthorizedActionToProvider(
@@ -1071,7 +1072,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
         if (deviceVerified && !(await deviceVerified)) return;
         conn.lastSeen = Date.now();
         const attachesBefore = conn.attaches;
-        await handleNodeControlMessage({
+        await trackDelivery(this.db, handleNodeControlMessage({
           db: this.db,
           registry: this,
           completionDeps: this.nodeCompletionDeps,
@@ -1087,7 +1088,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
           supersededProviderName: conn.supersededProviderName,
           admitRegistration: createRegistrationAdmission({ db: this.db, admission: this.admission, workspace: workspaceId }),
           raw,
-        });
+        }));
         // An accepted `node.register` on an implicit direct node certifies its
         // bound agent's presence the way the node's heartbeat does: the
         // teardown of the previous socket marked the agent offline with the

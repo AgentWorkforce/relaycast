@@ -1,3 +1,4 @@
+import { tryNextAck } from './pgAckBatch.js';
 import { replyIntentField } from './replyIntent.js';
 import { nodeLivenessAuthority } from './nodeLiveness.js';
 import { parseMessageMentions } from './mentions.js';
@@ -811,6 +812,17 @@ async function ackDeliveriesUpToSeqOwned(
   currentConnection?: () => boolean,
 ): Promise<{ agent_id: string; agent_name: string; up_to_seq: number; acked: number; acked_delivery_ids: string[]; replied_delivery_ids: string[] } | null> {
   if (currentConnection && !currentConnection()) return null;
+  if (db.engineDialect === 'pg' && !sqlx.inPgTransaction(db) && Number.isSafeInteger(upToSeq) && upToSeq > 0) {
+    const result = await tryNextAck(db, workspaceId, {
+      agentId, agentName, nodeId, providerName, seq: upToSeq, current: currentConnection,
+    });
+    if (result) return {
+      agent_id: agentId, agent_name: agentName, up_to_seq: upToSeq, acked: 1,
+      acked_delivery_ids: [result.id], replied_delivery_ids: result.replied ? [result.id] : [],
+    };
+    if (currentConnection && !currentConnection()) return null;
+    // Re-plan stale candidates, retired rows and wider prefixes normally.
+  }
   const [agent] = await db
     .select()
     .from(agents)

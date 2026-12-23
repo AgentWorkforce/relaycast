@@ -161,12 +161,18 @@ export async function startPostgresServer(options: StartPostgresServerOptions): 
   // Refuse to serve with an S3 store that cannot work (SDK missing: exit 64;
   // bucket unreachable or access denied: exit 1) instead of failing uploads.
   if ('verifyAccess' in fileBlobs && typeof fileBlobs.verifyAccess === 'function') await fileBlobs.verifyAccess();
+  const { drainDeliveries } = await import('../adapters/node/deliveryDrain.js');
   const { drainReceiptAppends } = await import('../engine/workspaceEvents.js');
   const handle = await openPostgresEngineDb(config, { log });
   let closing: Promise<void> | undefined;
   // Wait for the bounded receipt drain. Preserve the existing asynchronous
   // pool teardown: a checked-out client can keep pool.end pending.
-  const closePool = () => closing ??= drainReceiptAppends(handle.db)
+  const drainPending = async () => {
+    const deadline = Date.now() + 5000;
+    await drainDeliveries(handle.db, 5000);
+    await drainReceiptAppends(handle.db, Math.max(0, deadline - Date.now()));
+  };
+  const closePool = () => closing ??= drainPending()
     .catch(() => { log('postgres receipt drain failed'); })
     .then(() => { void handle.close().catch(() => { log('postgres pool close failed'); }); });
   let runtime: NodeRuntimeWithDb;

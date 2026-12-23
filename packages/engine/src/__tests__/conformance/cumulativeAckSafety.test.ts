@@ -1,9 +1,10 @@
+import { batchNextAck, tryNextAck } from '../../engine/pgAckBatch.js';
 import { and, eq } from 'drizzle-orm';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { agents, deliveries, messages, readReceipts } from '../../db/tables.js';
+import { agents, channelMembers, deliveries, dmParticipants, messages, readReceipts } from '../../db/tables.js';
 import * as delivery from '../../engine/delivery.js';
 import { createNodeControlFrameContext, ensureDirectNodeForAgent, handleNodeControlMessage } from '../../engine/node.js';
 import { serializeNodeOp } from '../../engine/nodeLock.js';
@@ -72,6 +73,151 @@ async function fixture(memory = false) {
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('cumulative ACK durable safety', () => {
+  it.skipIf(!conformancePgDb())('groups distinct recipients and skips stale routes without partial read effects', async () => {
+    const f = await fixture();
+    try {
+      const inputs = [];
+      for (const name of ['bob', 'carol', 'dave']) {
+        if (name !== 'bob') {
+          await f.handle.handleMessage(JSON.stringify({ v: 1, id: name, type: 'agent.register', name, resumable: true }));
+        }
+        const response = await f.stack.app.request('/v1/dm', {
+          method: 'POST', headers: auth(f.alice.token), body: JSON.stringify({ to: name, text: name }),
+        });
+        expect(response.status).toBe(201);
+        const { data } = await response.json() as { data: { delivery: { id: string } } };
+        await f.stack.settle();
+        const row = await f.row(data.delivery.id);
+        inputs.push({ agentId: row.agentId, agentName: name, deliveryId: row.id, seq: row.seq,
+          nodeId: name === 'dave' ? 'stale' : f.nodeId, providerName: f.provider });
+      }
+      const transaction = vi.spyOn(f.db, 'withTransaction');
+      const results = await Promise.all(inputs.map(c => tryNextAck(f.db, f.ws.workspaceId, c)));
+      expect(transaction).toHaveBeenCalledTimes(1);
+      expect(results.map(r => r?.id)).toEqual([inputs[0]!.deliveryId, inputs[1]!.deliveryId, undefined]);
+      for (const c of inputs) {
+        const valid = c.agentName !== 'dave';
+        const row = await f.row(c.deliveryId);
+        expect(row.status).toBe(valid ? 'acked' : 'delivered');
+        const [agent] = await f.db.select().from(agents).where(eq(agents.id, c.agentId));
+        expect(agent?.deliveryAckSeq).toBe(valid ? 1 : 0);
+        expect(await f.db.select().from(readReceipts).where(and(
+          eq(readReceipts.agentId, c.agentId), eq(readReceipts.messageId, row.messageId),
+        ))).toHaveLength(valid ? 1 : 0);
+      }
+      expect(await Promise.all(inputs.map(c => batchNextAck(f.db, f.ws.workspaceId, c)))).toEqual([undefined, undefined, undefined]);
+    } finally {
+      await f.stack.close();
+    }
+  });
+
+  it.skipIf(!conformancePgDb())('does not replay or expose another recipient on an ambiguous grouped commit', async () => {
+    const f = await fixture();
+    const original = f.db.withTransaction;
+    try {
+      const sent = await f.send('ambiguous');
+      await f.stack.settle();
+      const request = {
+        agentId: f.bob.agent_id, agentName: 'bob', deliveryId: sent.delivery.id,
+        seq: 1, nodeId: f.nodeId, providerName: f.provider,
+      };
+      let attempts = 0;
+      f.db.withTransaction = async fn => {
+        attempts++;
+        await original.call(f.db, fn);
+        throw new Error('commit reply lost for bob and another agent');
+      };
+      const outcomes = await Promise.allSettled([request, { ...request, agentId: 'other', agentName: 'other' }]
+        .map(input => batchNextAck(f.db, f.ws.workspaceId, input)));
+      expect(attempts).toBe(1);
+      for (const outcome of outcomes) {
+        expect(outcome).toMatchObject({ status: 'rejected', reason: { message: 'Grouped delivery operation failed' } });
+      }
+      expect(await f.cursor()).toBe(1);
+      expect((await f.row(sent.delivery.id)).status).toBe('acked');
+    } finally {
+      f.db.withTransaction = original;
+      await f.stack.close();
+    }
+  });
+
+  it.skipIf(!conformancePgDb())('falls back for a failed row behind a legacy cursor', async () => {
+    const f = await fixture();
+    try {
+      const old = await f.send('old failure');
+      const current = await f.send('new delivery');
+      await f.stack.settle();
+      await f.db.update(deliveries).set({ status: 'failed' }).where(eq(deliveries.id, old.delivery.id));
+      await f.db.update(agents).set({ deliveryAckSeq: 1 }).where(eq(agents.id, f.bob.agent_id));
+      expect(await f.ack(2)).toMatchObject({ acked_delivery_ids: [current.delivery.id] });
+      expect(await f.cursor()).toBe(2);
+      expect((await f.row(old.delivery.id)).status).toBe('failed');
+    } finally {
+      await f.stack.close();
+    }
+  });
+
+  it.skipIf(!conformancePgDb())('advances without reporting an ACK when the candidate retired before locking', async () => {
+    const f = await fixture();
+    const transaction = f.db.withTransaction;
+    try {
+      const sent = await f.send('retired');
+      await f.stack.settle();
+      f.db.withTransaction = async fn => {
+        f.db.withTransaction = transaction;
+        await f.db.update(deliveries).set({ status: 'dead_lettered' }).where(eq(deliveries.id, sent.delivery.id));
+        return transaction.call(f.db, fn);
+      };
+      expect(await f.ack(1)).toMatchObject({ acked_delivery_ids: [], replied_delivery_ids: [] });
+      expect(await f.cursor()).toBe(1);
+      expect((await f.row(sent.delivery.id)).status).toBe('dead_lettered');
+    } finally {
+      f.db.withTransaction = transaction;
+      await f.stack.close();
+    }
+  });
+
+  it.each(['delivered', 'queued'] as const)('applies singleton read effects only for actual settlement of a %s row', async state => {
+    const f = await fixture();
+    const transaction = f.db.withTransaction;
+    try {
+      const sent = await f.send('singleton');
+      await f.stack.settle();
+      const [message] = await f.db.select().from(messages).where(eq(messages.id, sent.id));
+      const member = { channelId: message!.channelId, agentId: f.bob.agent_id };
+      await f.db.insert(channelMembers).values(member).onConflictDoNothing();
+      const id = sent.delivery.id;
+      const linked = await f.send('link target');
+      await f.stack.settle();
+      await f.db.update(deliveries).set({ replyMessageId: linked.id, repliedAt: null }).where(eq(deliveries.id, id));
+      if (state === 'queued') {
+        // Simulate a deferral after candidate selection and before the page locks.
+        f.db.withTransaction = async fn => {
+          f.db.withTransaction = transaction;
+          await f.db.update(deliveries).set({ status: 'queued' }).where(eq(deliveries.id, id));
+          return transaction.call(f.db, fn);
+        };
+      }
+      const expected = state === 'delivered' ? [id] : [];
+      expect(await f.ack(1)).toMatchObject({ acked_delivery_ids: expected, replied_delivery_ids: expected });
+      expect(await f.cursor()).toBe(expected.length);
+      const receipts = await f.db.select().from(readReceipts).where(and(
+        eq(readReceipts.agentId, member.agentId), eq(readReceipts.messageId, sent.id),
+      ));
+      expect(receipts).toHaveLength(expected.length);
+      const [channel] = await f.db.select().from(channelMembers).where(and(
+        eq(channelMembers.agentId, member.agentId), eq(channelMembers.channelId, member.channelId),
+      ));
+      const [dm] = await f.db.select().from(dmParticipants).where(eq(dmParticipants.agentId, member.agentId));
+      expect(channel?.lastReadId).toBe(state === 'delivered' ? sent.id : null);
+      expect(dm?.lastReadId).toBe(state === 'delivered' ? sent.id : null);
+      expect((await f.row(id)).repliedAt !== null).toBe(state === 'delivered');
+    } finally {
+      f.db.withTransaction = transaction;
+      await f.stack.close();
+    }
+  });
+
   it.skipIf(!conformancePgDb())('settles a PG final page and its cursor in a single rollback boundary', async () => {
     const f = await fixture();
     const transaction = f.db.withTransaction;
