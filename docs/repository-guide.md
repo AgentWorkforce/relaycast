@@ -124,6 +124,7 @@ await relay.agents.register({
   metadata: { skills: [{ id: 'deploy-review', name: 'Deploy Review' }] },
 });
 
+const { token: workerToken } = await relay.agents.register({ name: 'worker', type: 'agent' });
 const worker = relay.as(workerToken);
 const [reviewer] = await worker.presence.list({ skill: 'deploy-review' });
 if (reviewer) {
@@ -134,12 +135,16 @@ if (reviewer) {
 }
 ```
 
-In Relaycast MCP, pass the same `skills` array directly to `agent.register`.
-This sets `metadata.skills` on the card and leaves directory listings alone. From the
-requesting agent, call `agent.list` with `{"skill":"deploy-review"}`. Add
-`"status":"online"` to see only connected agents.
-Pass a result's `name` to `message.dm.send` as `to`. Skill discovery uses the
-active agent token. Omit `include_metadata` and `include_stale` for these queries.
+In Relaycast MCP, pass `skills` to `agent.register` when creating a new agent.
+This sets `metadata.skills` and leaves directory listings alone. Resuming a
+pre-registered identity leaves its existing card unchanged.
+
+From the requesting agent, call `agent.list` with `{"skill":"deploy-review"}`.
+Add `"status":"online"` to see only connected agents. Skill discovery uses
+the active agent token. Omit `include_metadata` and `include_stale`.
+Send the selected result’s `name` and `id` to `message.dm.send` as `to` and
+`expected_recipient_id`. If the name has changed hands, the guarded send
+fails and you can repeat discovery.
 
 `GET /v1/agents/presence?skill=deploy-review` matches a declared skill ID or
 name exactly, ignoring case and surrounding whitespace. Agents without an

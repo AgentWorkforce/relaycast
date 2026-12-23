@@ -494,7 +494,7 @@ export function registerRegistrationTools(
     {
       title: 'List Agents',
       description:
-        'Find teammates by skill using the active agent token. Use a returned name with message.dm.send. Without skill, list the workspace roster using a workspace key (last seven days by default).',
+        'Find teammates by skill using the active agent token. Pass the returned name and id to message.dm.send as to and expected_recipient_id. Without skill, list the workspace roster using a workspace key (last seven days by default).',
       inputSchema: {
         skill: z.string().trim().min(1).optional().describe('Exact declared skill ID or name, case-insensitive. Returns id, name, status and matchedSkill. Supports status only, without roster options.'),
         status: z

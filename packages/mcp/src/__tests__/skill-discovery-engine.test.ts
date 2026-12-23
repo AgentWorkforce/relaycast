@@ -50,18 +50,29 @@ it.each(['manual', 'linked'])('discovers and messages an agent without claiming 
 
     const result = await client.callTool({ name: 'agent.list', arguments: { skill: 'deploy-review' } });
     expect(result.isError, JSON.stringify(result.content)).toBeFalsy();
-    const { agents } = result.structuredContent as { agents: { name: string }[] };
+    const { agents } = result.structuredContent as { agents: { id: string; name: string }[] };
     expect(agents).toMatchObject([{ name: 'ops', matchedSkill: { id: 'deploy-review', name: 'Deploy Review' } }]);
 
     const text = 'Can you review the staging rollout?';
-    const sent = await client.callTool({ name: 'message.dm.send', arguments: { to: agents[0].name, text } });
+    const [reviewer] = agents;
+    const mismatch = await client.callTool({
+      name: 'message.dm.send',
+      arguments: { to: reviewer.name, expected_recipient_id: worker.agentId, text: 'Wrong identity' },
+    });
+    expect(mismatch.isError).toBe(true);
+    expect(JSON.stringify(mismatch.content)).toContain('Recipient identity changed');
+
+    const sent = await client.callTool({
+      name: 'message.dm.send',
+      arguments: { to: reviewer.name, expected_recipient_id: reviewer.id, text },
+    });
     expect(sent.isError, JSON.stringify(sent.content)).toBeFalsy();
     const history = await admin.callTool({
       name: 'message.dm.history',
       arguments: { conversation_id: sent.structuredContent?.conversationId },
     });
     expect(history.isError, JSON.stringify(history.content)).toBeFalsy();
-    expect(history.structuredContent?.messages).toContainEqual(expect.objectContaining({ text }));
+    expect(history.structuredContent?.messages).toEqual([expect.objectContaining({ text })]);
   } finally {
     await Promise.all([client.close(), admin.close(), publisher.close(), caller.close()]);
     fetch.mockRestore();
