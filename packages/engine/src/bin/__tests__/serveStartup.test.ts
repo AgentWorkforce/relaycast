@@ -225,6 +225,30 @@ describe('relaycast-engine serve startup (spawned process)', { timeout: 90_000 }
     expect(await tryConnect(port)).toBe('ECONNREFUSED');
   });
 
+  // Windows child.kill() terminates the process without delivering a POSIX signal.
+  it.skipIf(process.platform === 'win32').each(['SIGINT', 'SIGTERM'] as const)(
+    'lets a second %s force exit while shutdown is stalled',
+    async (signal) => {
+      const preload = join(dir, 'stalled-close.cjs');
+      writeFileSync(preload, `
+        // Leave the listener open and its close callback pending.
+        require('node:http').Server.prototype.close = function () {
+          process.stdout.write('close pending\\n');
+          return this;
+        };
+      `);
+      const port = await freePort();
+      const child = startServe(['--db', ':memory:', '--host', '127.0.0.1', '--port', String(port)], cleanEnv(), preload);
+      children.push(child);
+      await expect.poll(child.stdout, { timeout: 15_000 }).toContain('curl -XPOST');
+      child.kill(signal);
+      await expect.poll(child.stdout, { timeout: 5_000 }).toContain('close pending');
+      child.kill(signal);
+      const exit = await within(child.exited, 5_000, 'second signal');
+      expect(exit, child.stderr()).toEqual({ code: null, signal });
+    },
+  );
+
   it('reports a bind error without claiming to be listening', async () => {
     const busy = createServer().listen(0, '127.0.0.1');
     await once(busy, 'listening');

@@ -215,8 +215,9 @@ async function main(): Promise<void> {
   const shutdown = new AbortController();
   const requested = once(shutdown.signal, 'abort').then(() => undefined);
   const requestShutdown = () => shutdown.abort();
-  process.on('SIGINT', requestShutdown);
-  process.on('SIGTERM', requestShutdown);
+  // Let a repeated signal force exit if running.stop() stalls.
+  process.once('SIGINT', requestShutdown);
+  process.once('SIGTERM', requestShutdown);
   try {
     if (!running.server.listening) {
       await once(running.server, 'listening', { signal: shutdown.signal });
