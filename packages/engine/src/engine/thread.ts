@@ -1,7 +1,9 @@
 import { prepareAuthorityFanout } from './deliveryWrites.js';
-import { eq, and, sql, lt, gt } from 'drizzle-orm';
+import { eq, and, sql, lt, gt, count, max, type SQL } from 'drizzle-orm';
+import { toIso } from '../lib/serialize.js';
 import type { getDb } from '../db/index.js';
-import { messages, channels, agents, dmConversations, nodes } from '../db/schema.js';
+import { messages, channels, agents, dmConversations, dmThreadReads, nodes } from '../db/tables.js';
+import { activeConversationParticipants, assertMayMessageEach, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import { generateId } from './snowflake.js';
 import {
@@ -18,12 +20,117 @@ import { codedError } from '../lib/httpError.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
 import {
   addressNodeSelection,
-  formatAgentAddress,
-  SENDER_ADDRESS_METADATA_KEY,
-  senderAddressField,
+  senderFields,
+  senderStampMetadata,
 } from './address.js';
+import type { AgentDeviceStamp } from '../ports/auth.js';
+import * as sqlx from '../db/sqlx.js';
+import { buildReplyLinkWrite, repliedByReplyLinkWrite } from './delivery.js';
+import { afterSnowflake, beforeSnowflake, snowflakeAsc } from './retention.js';
+import { normalizeObserverFilters, type ObserverToken } from './observerToken.js';
 
 type Db = ReturnType<typeof getDb>;
+
+export type ThreadReplyStats = {
+  replyCount: number;
+  lastReplyAt: string | null;
+  /** The reader's thread cursor; null without a reader or before its first mark-read. */
+  lastReadReplyId: string | null;
+  /** Replies by others after that cursor (all of them without one); 0 without a reader. */
+  unreadReplyCount: number;
+};
+
+/** The reader's unread state, as DM history and DM thread reads send it. */
+export function threadUnreadFields(stats: ThreadReplyStats | undefined) {
+  return {
+    unread_reply_count: stats?.unreadReplyCount ?? 0,
+    last_read_reply_id: stats?.lastReadReplyId ?? null,
+  };
+}
+
+/**
+ * Reply count and newest reply time for each candidate thread root in one
+ * channel, in one grouped query seeking idx_messages_thread by thread_id. The
+ * ids bind as one JSON array (`sqlx.inJsonArray`), so a full 100-message
+ * history page stays within D1's 100-parameter limit. SQLite cannot estimate a
+ * json_each list and would otherwise scan the workspace's messages, hence
+ * INDEXED BY. Ids with no replies and no cursor are absent. With `readerId`, the
+ * same scan also counts that agent's unread replies. With `observer`, only the
+ * replies its agent filter allows count, as the replies route filters them, so a
+ * scoped observer learns nothing about replies it cannot read. (Its created_after
+ * filter needs no clause: a parent it can read is newer than the cutoff, and so
+ * is every reply.)
+ */
+export async function fetchThreadReplyStats(
+  db: Db,
+  workspaceId: string,
+  channelId: string,
+  rootIds: readonly string[],
+  readerId?: string,
+  observer?: Pick<ObserverToken, 'filters'>,
+): Promise<Map<string, ThreadReplyStats>> {
+  const stats = new Map<string, ThreadReplyStats>();
+  if (rootIds.length === 0) return stats;
+  const query = db
+    .select({
+      threadId: sql<string | null>`${messages.threadId}`,
+      replyCount: count(),
+      lastReplyAt: max(messages.createdAt),
+      ...(readerId ? {
+        // One cursor row per (thread, reader), so max() only unwraps the group.
+        // Same statement as the count, so a concurrent mark-read moves both.
+        lastReadReplyId: sql<string | null>`max(${dmThreadReads.lastReadId})`,
+        unreadReplyCount: sql<number>`count(CASE WHEN ${messages.agentId} <> ${readerId}
+          AND (${dmThreadReads.lastReadId} IS NULL
+            OR ${sqlx.castNumeric(db, sql`${messages.id}`)} > ${sqlx.castNumeric(db, sql`${dmThreadReads.lastReadId}`)})
+          THEN 1 END)`,
+      } : {}),
+    })
+    .from(sql`${messages} ${sqlx.indexedBy(db, 'idx_messages_thread')}`);
+  const observerAgentIds = observer ? normalizeObserverFilters(observer.filters).agent_ids : undefined;
+  const where = and(
+    sqlx.inJsonArray(db, messages.threadId, [...new Set(rootIds)]),
+    eq(messages.workspaceId, workspaceId),
+    eq(messages.channelId, channelId),
+    observerAgentIds ? sqlx.inJsonArray(db, messages.agentId, observerAgentIds) : undefined,
+  );
+  const rows: {
+    threadId: string | null;
+    replyCount: number;
+    lastReplyAt: Date | null;
+    lastReadReplyId?: string | null;
+    unreadReplyCount?: number;
+  }[] = readerId
+    ? await query
+      .leftJoin(dmThreadReads, and(eq(dmThreadReads.threadId, messages.threadId), eq(dmThreadReads.agentId, readerId)))
+      .where(where)
+      .groupBy(messages.threadId)
+    : await query.where(where).groupBy(messages.threadId);
+  for (const row of rows) {
+    if (!row.threadId) continue;
+    stats.set(row.threadId, {
+      replyCount: Number(row.replyCount),
+      lastReplyAt: toIso(row.lastReplyAt),
+      lastReadReplyId: row.lastReadReplyId ?? null,
+      unreadReplyCount: Number(row.unreadReplyCount ?? 0),
+    });
+  }
+  const withoutReplies = readerId ? [...new Set(rootIds)].filter((id) => !stats.has(id)) : [];
+  if (readerId && withoutReplies.length > 0) {
+    // A cursor outlives its pruned replies.
+    const cursors = await db
+      .select({ threadId: dmThreadReads.threadId, lastReadId: dmThreadReads.lastReadId })
+      .from(dmThreadReads)
+      .where(and(
+        sqlx.inJsonArray(db, dmThreadReads.threadId, withoutReplies),
+        eq(dmThreadReads.agentId, readerId),
+      ));
+    for (const cursor of cursors) {
+      stats.set(cursor.threadId, { replyCount: 0, lastReplyAt: null, lastReadReplyId: cursor.lastReadId, unreadReplyCount: 0 });
+    }
+  }
+  return stats;
+}
 
 export async function postReply(
   db: Db,
@@ -31,7 +138,7 @@ export async function postReply(
   parentId: string,
   agentId: string,
   data: { text: string; blocks?: unknown[] | null; data?: Record<string, unknown> | null },
-  options: { mailbox?: MailboxConfig; workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy } = {},
+  options: { mailbox?: MailboxConfig; workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy; senderDevice?: AgentDeviceStamp | null } = {},
 ) {
   // Get the parent message
   const [parent] = await db
@@ -53,16 +160,24 @@ export async function postReply(
     .where(eq(dmConversations.channelId, parent.channelId));
 
   const [agent] = await db
-    .select({ name: agents.name, node: addressNodeSelection })
+    .select({ name: agents.name, type: agents.type, node: addressNodeSelection() })
     .from(agents)
     .leftJoin(nodes, eq(nodes.id, agents.locationNodeId))
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, agentId)));
-  const senderAddress = agent?.name ? formatAgentAddress(agent.name, agent.node) : null;
+
+  // Messaging policy, DM-backed parents only (channels are out of scope):
+  // every other active participant receives this reply. Answering a message
+  // the recipient sent this replier is the reply exception.
+  const { gate: messagingGate, recipientIds } = dmConversation
+    ? await assertMayMessageEach(db, workspaceId, agentId, () => activeConversationParticipants(db, dmConversation.id),
+      { surface: 'thread.reply', conversationId: dmConversation.id, replyToMessageId: parent.id })
+    : { gate: null, recipientIds: [] as string[] };
 
   const replyId = generateId();
+  // Server-owned sender keys after the caller's sanitized metadata.
   const metadata = {
     ...sanitizeUserMessageMetadata(data.data),
-    ...(senderAddress ? { [SENDER_ADDRESS_METADATA_KEY]: senderAddress } : {}),
+    ...(agent?.name ? senderStampMetadata(agent, options.senderDevice) : {}),
   };
   const sessionRef = requireSessionRefFromMetadata(metadata);
   const createdAt = new Date();
@@ -93,6 +208,9 @@ export async function postReply(
           channelId: parent.channelId,
           agentId,
           threadId,
+          // The message this reply answers (the thread root when the parent
+          // is itself a reply): the sender's `replied` correlation.
+          replyToMessageId: parent.id,
           body: data.text,
           blocks: data.blocks || null,
           metadata,
@@ -142,9 +260,20 @@ export async function postReply(
         }),
     );
 
+    writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds, dmConversation?.id));
+
+    // A thread reply answers its parent: that message's delivery to the
+    // replier is marked with the reply itself, so a crash after commit cannot
+    // lose it and a replayed retry has nothing left to mark. Last statement.
+    writes.push(buildReplyLinkWrite(writeDb, workspaceId, {
+      messageId: parent.id, recipientAgentId: agentId, replyMessageId: replyId,
+    }));
+
     return writes;
   }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy) });
+  noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds, dmConversation?.id);
   const [reply] = results[0] as (typeof messages.$inferSelect)[];
+  const repliedDeliveryIds = repliedByReplyLinkWrite(results[results.length - 1] as { id: string; repliedAt: Date | null }[]);
   const deliveryOutcomes: DeliveryOutcomeRecords = dmConversation
     ? await fetchGroupDeliveryOutcomes(db, {
       messageId: replyId,
@@ -170,8 +299,9 @@ export async function postReply(
     ...(dmConversation ? { conversation_id: dmConversation.id } : {}),
     agent_id: reply.agentId,
     agent_name: agent?.name || 'unknown',
-    ...senderAddressField(reply.metadata),
+    ...senderFields(reply.metadata),
     thread_id: reply.threadId,
+    reply_to_message_id: reply.replyToMessageId,
     text: reply.body,
     blocks: (reply.blocks as unknown[] | null) || null,
     metadata: publicMessageMetadata(reply.metadata),
@@ -180,6 +310,8 @@ export async function postReply(
     // Internal: delivery records for recipients — stripped by route before response
     _deliveries: deliveryOutcomes.deliveries,
     _delivery_rejections: deliveryOutcomes.rejections,
+    // Internal: deliveries this reply marked `replied`; the route tells their senders.
+    _replied_delivery_ids: repliedDeliveryIds,
   };
 }
 
@@ -187,7 +319,7 @@ export async function getThread(
   db: Db,
   workspaceId: string,
   parentId: string,
-  opts: { limit?: number; before?: string; after?: string } = {},
+  opts: { limit?: number; before?: string; after?: string; readerId?: string; observer?: Pick<ObserverToken, 'filters'> } = {},
 ) {
   const limit = Math.min(Math.max(opts.limit || 50, 1), 100);
 
@@ -199,37 +331,52 @@ export async function getThread(
       agentId: messages.agentId,
       agentName: agents.name,
       threadId: messages.threadId,
+      replyToMessageId: messages.replyToMessageId,
       body: messages.body,
       blocks: messages.blocks,
       metadata: messages.metadata,
       hasAttachments: messages.hasAttachments,
       createdAt: messages.createdAt,
+      conversationId: dmConversations.id,
     })
     .from(messages)
     .leftJoin(agents, eq(messages.agentId, agents.id))
+    .leftJoin(dmConversations, eq(dmConversations.channelId, messages.channelId))
     .where(and(eq(messages.id, parentId), eq(messages.workspaceId, workspaceId)));
 
   if (!parent) {
     throw codedError('Parent message not found', 'message_not_found', 404);
   }
+  // Replies share the parent's channel, so they share its DM conversation.
+  const conversationField = parent.conversationId ? { conversation_id: parent.conversationId } : {};
 
-  // Get reply count
-  const [replyCount] = await db
-    .select({ count: sql<number>`count(*)` })
-    .from(messages)
-    .where(eq(messages.threadId, parentId));
+  // Read cursors exist for DM threads only.
+  const readerId = parent.conversationId ? opts.readerId : undefined;
+  const stats = (await fetchThreadReplyStats(db, workspaceId, parent.channelId, [parentId], readerId, opts.observer)).get(parentId);
 
-  // Get replies with pagination
+  // Replies live in the parent's workspace and channel.
+  const observerAgentIds = opts.observer
+    ? normalizeObserverFilters(opts.observer.filters).agent_ids
+    : undefined;
   const conditions = [
     eq(messages.threadId, parentId),
     eq(messages.workspaceId, workspaceId),
+    eq(messages.channelId, parent.channelId),
+    ...(observerAgentIds ? [sqlx.inJsonArray(db, messages.agentId, observerAgentIds)] : []),
   ];
-
-  if (opts.before) {
-    conditions.push(lt(messages.id, opts.before));
-  }
-  if (opts.after) {
-    conditions.push(gt(messages.id, opts.after));
+  let orderBy: SQL;
+  if (parent.conversationId) {
+    // DM threads page oldest-first in numeric snowflake order (length(id), id):
+    // ids widened from 17 to 18 digits in 2025-10, so text order misorders a
+    // thread spanning that change. idx_messages_thread still seeks only this
+    // thread; the numeric order is a sort of that one thread's replies.
+    if (opts.before) conditions.push(beforeSnowflake(messages.id, opts.before, db));
+    if (opts.after) conditions.push(afterSnowflake(messages.id, opts.after, db));
+    orderBy = snowflakeAsc(messages.id, db);
+  } else {
+    if (opts.before) conditions.push(lt(messages.id, opts.before));
+    if (opts.after) conditions.push(gt(messages.id, opts.after));
+    orderBy = sql`${messages.id} ASC`;
   }
 
   const replies = await db
@@ -239,6 +386,7 @@ export async function getThread(
       agentId: sql`${messages.agentId}`.mapWith(messages.agentId),
       agentName: agents.name,
       threadId: sql`${messages.threadId}`.mapWith(messages.threadId),
+      replyToMessageId: sql`${messages.replyToMessageId}`.mapWith(messages.replyToMessageId),
       body: sql`${messages.body}`.mapWith(messages.body),
       blocks: sql`${messages.blocks}`.mapWith(messages.blocks),
       metadata: sql`${messages.metadata}`.mapWith(messages.metadata),
@@ -247,34 +395,40 @@ export async function getThread(
     })
     // SQLite can otherwise prefer the workspace/id index and scan unrelated
     // history. This existing index seeks the thread and supports id pagination.
-    .from(sql`${messages} INDEXED BY idx_messages_thread`)
+    .from(sql`${messages} ${sqlx.indexedBy(db, 'idx_messages_thread')}`)
     .leftJoin(agents, eq(messages.agentId, agents.id))
     .where(and(...conditions))
-    .orderBy(sql`${messages.id} ASC`)
+    .orderBy(orderBy)
     .limit(limit);
 
   return {
     parent: {
       id: parent.id,
       channel_id: parent.channelId,
+      ...conversationField,
       agent_id: parent.agentId,
       agent_name: displayAgentName(parent.metadata, parent.agentName),
-      ...senderAddressField(parent.metadata),
+      ...senderFields(parent.metadata),
       text: parent.body,
       blocks: (parent.blocks as unknown[] | null) || null,
       metadata: publicMessageMetadata(parent.metadata),
       has_attachments: parent.hasAttachments,
       thread_id: parent.threadId,
+      reply_to_message_id: parent.replyToMessageId,
       created_at: parent.createdAt.toISOString(),
-      reply_count: replyCount?.count ?? 0,
+      reply_count: stats?.replyCount ?? 0,
+      last_reply_at: stats?.lastReplyAt ?? null,
+      ...(readerId ? threadUnreadFields(stats) : {}),
     },
     replies: replies.map((r) => ({
       id: r.id,
       channel_id: r.channelId,
+      ...conversationField,
       agent_id: r.agentId,
       agent_name: displayAgentName(r.metadata, r.agentName),
-      ...senderAddressField(r.metadata),
+      ...senderFields(r.metadata),
       thread_id: r.threadId,
+      reply_to_message_id: r.replyToMessageId,
       text: r.body,
       blocks: (r.blocks as unknown[] | null) || null,
       metadata: publicMessageMetadata(r.metadata),

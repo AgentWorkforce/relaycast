@@ -5,6 +5,13 @@ import FoundationNetworking
 @testable import Relaycast
 
 final class RelaycastTests: XCTestCase {
+    func testCredentialIntakeObserverScopeRoundTrips() throws {
+        let wire = Data("\"credential-intake:read\"".utf8)
+        let scope = try JSONDecoder().decode(ObserverScope.self, from: wire)
+        XCTAssertEqual(scope, .credentialIntakeRead)
+        XCTAssertEqual(try JSONEncoder().encode(scope), wire)
+    }
+
     override func tearDown() {
         MockURLProtocol.handler = nil
         super.tearDown()

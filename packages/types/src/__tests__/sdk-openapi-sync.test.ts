@@ -25,6 +25,9 @@ const IGNORED_SEGMENTS = new Set([
 
 const NON_SDK_OPENAPI_PATHS = new Set([
   '/v1/health',
+  // Orchestrator readiness/liveness probes, not an agent-SDK surface.
+  '/v1/health/ready',
+  '/v1/health/live',
   '/v1/.well-known/agent-card.json',
   // Path-scoped form of the same unauthenticated A2A discovery endpoint. Served
   // for counterparties that name the workspace explicitly; like the bare form
@@ -39,11 +42,28 @@ const NON_SDK_OPENAPI_PATHS = new Set([
   // Observer-plane backfill: consumed by observer clients (agent-relay SDK
   // observer mode, pear) with observer tokens, not by the agent SDKs.
   '/v1/workspace/events',
+  // Caller-only leader membership is consumed by hosted Relay MCP clients
+  // with the caller's agent token, rather than by the public agent SDKs.
+  '/v1/workspace/leaders/self',
+  // Opt-in credential runtime proof transport: Core/Gate consume enrollment
+  // and recovery, and the purpose-scoped Control verifier reads provenance.
+  // These protected adapters are not the general agent SDK surface.
+  '/v1/agent/sender-incarnation/challenge',
+  '/v1/agent/sender-incarnation/enroll',
+  '/v1/agent/sender-incarnation/outcome',
+  '/v1/agent/sender-incarnations/{param}',
+  '/v1/messages/{param}/sender-incarnation',
+  // Desktop uses the workspace key to restore a verified historical owner.
+  '/v1/agents/{param}/desktop-owner-recovery',
   // Node provider control: node-addressed invoke and provider removal. The
   // node-provider client that consumes these lands with the SDK step of the
   // node-providers work; the engine surface ships first.
   '/v1/nodes/{param}/actions/{param}/invoke',
   '/v1/nodes/{param}/providers/{param}',
+  // Service-caller spawn transport: consumed by Relay's node/core bridge for
+  // exact-node invocation and receipt recovery, not by the public agent SDKs.
+  '/v1/actions/spawn/strict-invoke',
+  '/v1/actions/spawn/replay',
   // Operator-only, one-time recovery for legacy registrations. Agent SDKs do
   // not expose it because normal registration establishes the verifier.
   '/v1/agents/{param}/legacy-identity',
@@ -55,12 +75,24 @@ const NON_SDK_OPENAPI_PATHS = new Set([
   // Node-token self lookup: a service handed a node token (Cloud's node claim)
   // proves which node it is for. Agents never call it.
   '/v1/node/me',
+  // Pending-delivery proof: Cloud's owner-authority check calls it with the
+  // receiving agent's token (relayed by Agent Relay Desktop) to learn who
+  // really sent a message. Agent SDKs never need it.
+  '/v1/deliveries/by-message/{param}',
   // Self-host control-plane admin API (root /internal/*, internal-secret
   // bearer), called by a control plane, never by the agent SDKs.
   '/v1/internal/capabilities',
   '/v1/internal/workspaces',
   '/v1/internal/workspaces/{param}',
   '/v1/internal/workspaces/{param}/api-key',
+  '/v1/internal/workspaces/{param}/owner-approval-decisions',
+  '/v1/internal/workspaces/{param}/expiry',
+  '/v1/internal/workspaces/{param}/import',
+  '/v1/internal/workspaces/{param}/messaging-policy',
+  '/v1/internal/workspaces/{param}/agents',
+  // Per-device person tokens: minted and revoked by the host that owns the person's sign-ins (Cloud).
+  '/v1/agents/{param}/device-tokens',
+  '/v1/agents/{param}/device-tokens/{param}',
 ]);
 
 const CORE_SDK_PATHS = new Set([

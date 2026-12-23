@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { FLEET_DELIVERY_CURSOR_CAPABILITY } from '@relaycast/types';
 import {
   makeNodeStack,
@@ -11,7 +11,7 @@ import {
   contextUpdatesOfType,
   type TestStack,
 } from './harness.js';
-import { agents, deliveries, messages, nodeProviders } from '../../db/schema.js';
+import { agents, deliveries, messages, nodeProviders } from '../../db/tables.js';
 import * as messageEngine from '../../engine/message.js';
 import * as deliveryEngine from '../../engine/delivery.js';
 import { ensureDirectNodeForAgent } from '../../engine/node.js';
@@ -21,6 +21,12 @@ import type { NodeConnectionRegistry } from '../../ports/realtime.js';
 import { pruneExpired } from '../../engine/retention.js';
 import { routeDeliveryOutcomes, sweepDueNodeDeliveries, sweepExpiredDeliveries } from '../../routes/deliveryRouting.js';
 import { deliverPendingToNode, handleNodeReconnect } from '../../index.js';
+
+/**
+ * A never-attempted row the sweep may redrive: older than the grace window
+ * during which its live dispatch still owns it (routes/deliveryRouting.ts NODE_REDRIVE_INITIAL_GRACE_SECONDS).
+ */
+const strandedAt = () => new Date(Date.now() - 2 * 60_000);
 
 /**
  * Durable delivery API conformance: listing the queued inbox, and the
@@ -75,6 +81,82 @@ describe('durable delivery api', () => {
     expect(res.status).toBe(200);
     return ((await res.json()) as { data: Array<Record<string, unknown>> }).data;
   }
+
+  async function pendingByMessage(token: string, messageId: string) {
+    return stack.app.request(`/v1/deliveries/by-message/${encodeURIComponent(messageId)}`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+  }
+
+  it('proves only the recipient token has a pending delivery for a message', async () => {
+    const { ws, alice, bob, messageId } = await seed();
+    const [seedMessage] = await stack.runtime.deps.db.select({ channelId: messages.channelId })
+      .from(messages).where(eq(messages.id, messageId));
+    const own = await pendingByMessage(bob.token, messageId);
+    expect(own.status).toBe(200);
+    expect((await own.json()).data).toMatchObject({ message_id: messageId,
+      sender_agent_id: alice.agentId, workspace_id: ws.workspaceId,
+      channel_id: seedMessage.channelId });
+    for (const [token, id] of [[alice.token, messageId], [bob.token, 'unknown-message']]) {
+      const denied = await pendingByMessage(token, id);
+      expect(denied.status).toBe(404);
+      expect((await denied.json()).error.code).toBe('delivery_not_found');
+    }
+    const [item] = await listDeliveries(bob.token);
+    await stack.app.request(`/v1/deliveries/${item.id}/ack`, {
+      method: 'POST', headers: { authorization: `Bearer ${bob.token}` },
+    });
+    const acked = await pendingByMessage(bob.token, messageId);
+    expect(acked.status).toBe(404);
+    expect((await acked.json()).error.code).toBe('delivery_not_found');
+  });
+
+  it('returns the same 404 for an expired and cross-workspace delivery', async () => {
+    const { ws, bob, messageId } = await seed();
+    const other = await createWorkspace(stack.app, 'other-delivery-ws');
+    const remote = await registerAgent(stack.app, other.workspaceKey, 'remote');
+    const foreign = await pendingByMessage(remote.token, messageId);
+    expect(foreign.status).toBe(404);
+    expect((await foreign.json()).error.code).toBe('delivery_not_found');
+    const stillPending = await pendingByMessage(bob.token, messageId);
+    expect(stillPending.status).toBe(200);
+
+    await stack.runtime.deps.db.update(deliveries).set({ expiresAt: new Date(1) })
+      .where(and(eq(deliveries.workspaceId, ws.workspaceId), eq(deliveries.messageId, messageId)));
+    const expired = await pendingByMessage(bob.token, messageId);
+    expect(expired.status).toBe(404);
+    expect((await expired.json()).error.code).toBe('delivery_not_found');
+  });
+
+  it('finds a pending message beyond the first 200 queue entries', async () => {
+    const { ws, alice, bob, messageId } = await seed();
+    const [seedMessage] = await stack.runtime.deps.db.select({ channelId: messages.channelId })
+      .from(messages).where(eq(messages.id, messageId));
+    // Seed the backlog straight into the tables: the route is what this test
+    // exercises, and posting 201 times would hit send rate limits. This harness
+    // runs on better-sqlite3 or Postgres, never D1, so the 40-row batches are
+    // not a D1 parameter bound; the route's own read is one single-row lookup.
+    for (let start = 0; start < 201; start += 40) {
+      const indexes = Array.from({ length: Math.min(40, 201 - start) }, (_, offset) => start + offset);
+      await stack.runtime.deps.db.insert(messages).values(indexes.map(i => ({
+        id: `page-message-${String(i).padStart(3, '0')}`, workspaceId: ws.workspaceId,
+        channelId: seedMessage.channelId, agentId: alice.agentId, body: `queue message ${i}`,
+      })));
+      await stack.runtime.deps.db.insert(deliveries).values(indexes.map(i => ({
+        id: `zz-page-delivery-${String(i).padStart(3, '0')}`, workspaceId: ws.workspaceId,
+        messageId: `page-message-${String(i).padStart(3, '0')}`, agentId: bob.agentId,
+        status: 'queued', seq: i + 2,
+      })));
+    }
+    const lastId = 'page-message-200';
+    expect((await listDeliveries(bob.token, '?limit=200')).some(item =>
+      (item.message as { id?: string } | undefined)?.id === lastId)).toBe(false);
+    const found = await pendingByMessage(bob.token, lastId);
+    expect(found.status).toBe(200);
+    expect((await found.json()).data).toMatchObject({ message_id: lastId,
+      sender_agent_id: alice.agentId, workspace_id: ws.workspaceId,
+      channel_id: seedMessage.channelId });
+  });
 
   async function waitForAssertion(assertion: () => void | Promise<void>) {
     await stack.settle();
@@ -171,6 +253,35 @@ describe('durable delivery api', () => {
     return match as { msg_id: string; seq: number; payload: Record<string, unknown> };
   }
 
+  it('pages by recipient sequence past a retained full page without changing any delivery state', async () => {
+    const { bob, alice } = await seed();
+    for (let i = 0; i < 100; i++) {
+      const response = await stack.app.request('/v1/dm', { method: 'POST', headers: { authorization: `Bearer ${alice.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ to: 'bob', text: `queued ${i}` }) });
+      expect(response.status).toBeLessThan(300);
+    }
+    const first = await listDeliveries(bob.token, '?limit=100&after_seq=0');
+    expect(first).toHaveLength(100);
+    const cursor = first.at(-1)!.seq as number;
+    const second = await listDeliveries(bob.token, `?limit=100&after_seq=${cursor}`);
+    expect(second).toHaveLength(1); expect(second[0]!.seq).toBeGreaterThan(cursor);
+    expect(second[0]!.agent_id).toBe(bob.agentId);
+    expect((await listDeliveries(bob.token, '?limit=100&after_seq=0')).map(row => row.id)).toEqual(first.map(row => row.id));
+    const foreign = await listDeliveries(alice.token, `?after_seq=${cursor}`);
+    expect(foreign.every(row => row.agent_id === alice.agentId)).toBe(true);
+  });
+  it('orders cursor pages by sequence even when creation timestamps are out of order', async () => {
+    const { bob, alice } = await seed();
+    await stack.app.request('/v1/dm', { method: 'POST', headers: { authorization: `Bearer ${alice.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ to: 'bob', text: 'second' }) });
+    await stack.runtime.deps.db.update(deliveries).set({ createdAt: new Date(Date.now() + 60_000) }).where(and(eq(deliveries.agentId, bob.agentId), eq(deliveries.seq, 1)));
+    const first = await listDeliveries(bob.token, '?limit=1&after_seq=0'); expect(first[0]!.seq).toBe(1);
+    const second = await listDeliveries(bob.token, '?limit=1&after_seq=1'); expect(second[0]!.seq).toBe(2);
+    expect((await listDeliveries(bob.token, '?limit=1'))[0]!.seq).toBe(2);
+  });
+  it.each(['', '-1', '1.5', 'nope', '9007199254740992'])('refuses invalid after_seq cursor %j', async cursor => {
+    const { bob } = await seed();
+    expect((await stack.app.request(`/v1/deliveries?after_seq=${cursor}`, { headers: { authorization: `Bearer ${bob.token}` } })).status).toBe(400);
+  });
   it('lists the queued delivery for a recipient with the message payload', async () => {
     const { bob, messageId } = await seed();
 
@@ -1322,7 +1433,7 @@ describe('durable delivery api', () => {
     const db = stack.runtime.deps.db;
     await db
       .update(deliveries)
-      .set({ status: 'queued', nextAttemptAt: null, dispatchAttempts: 0, deliveredAt: null, lastDispatchError: null })
+      .set({ status: 'queued', nextAttemptAt: null, createdAt: strandedAt(), dispatchAttempts: 0, deliveredAt: null, lastDispatchError: null })
       .where(and(eq(deliveries.workspaceId, ws.workspaceId), eq(deliveries.agentId, bob.agentId)));
     const beforeDeliver = node.sock.ofType('deliver').length;
 
@@ -1368,7 +1479,7 @@ describe('durable delivery api', () => {
     const strandedRow = and(eq(deliveries.workspaceId, ws.workspaceId), eq(deliveries.agentId, bob.agentId), eq(deliveries.seq, 2));
     await db
       .update(deliveries)
-      .set({ nextAttemptAt: null, dispatchAttempts: 0, lastDispatchError: null })
+      .set({ nextAttemptAt: null, createdAt: strandedAt(), dispatchAttempts: 0, lastDispatchError: null })
       .where(strandedRow);
     const deliverCount = node.sock.ofType('deliver').length;
 
@@ -1453,7 +1564,7 @@ describe('durable delivery api', () => {
     const strandedRow = and(eq(deliveries.workspaceId, ws.workspaceId), eq(deliveries.agentId, bob.agentId), eq(deliveries.seq, 1));
     await db
       .update(deliveries)
-      .set({ status: 'queued', nextAttemptAt: null, dispatchAttempts: 0, deliveredAt: null, lastDispatchError: null })
+      .set({ status: 'queued', nextAttemptAt: null, createdAt: strandedAt(), dispatchAttempts: 0, deliveredAt: null, lastDispatchError: null })
       .where(strandedRow);
 
     // bob is delivery-ready, but the underlying socket send throws — sendToProvider
@@ -1470,73 +1581,112 @@ describe('durable delivery api', () => {
     expect(row.dispatchAttempts).toBe(1);
   });
 
-  it('routes Relay Connect participants through probe pull when a machine node claims the agent', async () => {
-    const ws = await createWorkspace(stack.app, 'connect-probe-pull');
-    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+  const connectMetadata = {
+    source: 'cloud-relay-connect', connect_id: 'abc_DEF-0123456789'.repeat(2), role: 'host', owner_hash: 'a'.repeat(64),
+  };
+
+  async function registerHosted(workspaceKey: string, name: string, metadata: Record<string, unknown>) {
     const registration = await stack.app.request('/v1/agents', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${ws.workspaceKey}` },
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${workspaceKey}` },
       body: JSON.stringify({
-        name: 'connect-host',
-        auto_join_general: false,
-        direct_machine_prefix: 'cloud',
-        metadata: { source: 'cloud-relay-connect', connect_id: 'connect-test', role: 'host' },
+        name, type: 'agent', auto_join_general: false, direct_machine_prefix: 'cloud', metadata,
+        recovery_proof_hash: 'a'.repeat(64),
       }),
     });
     expect(registration.status).toBe(201);
-    const registered = (await registration.json()) as { data: { id: string; token: string; name: string } };
-    const host = { agentId: registered.data.id, token: registered.data.token, name: registered.data.name };
-    const node = await attachDirectNodeSocket(stack, ws.workspaceId, host);
+    const { data } = (await registration.json()) as { data: { id: string; token: string; name: string } };
+    return { agentId: data.id, token: data.token, name: data.name };
+  }
+
+  it.each(['host', 'guest'])('keeps Relay Connect %s DMs and mixed fanout on probe pull with a live node', async role => {
+    const ws = await createWorkspace(stack.app, 'connect-probe-' + role);
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const peer = await registerAgent(stack.app, ws.workspaceKey, 'peer');
+    const peerNode = await attachDirectNodeSocket(stack, ws.workspaceId, peer);
+    const participant = await registerHosted(ws.workspaceKey, 'connect-' + role, { ...connectMetadata, role });
+    const node = await attachDirectNodeSocket(stack, ws.workspaceId, participant);
     const joined = await stack.app.request('/v1/channels/general/join', {
       method: 'POST',
-      headers: { authorization: `Bearer ${host.token}` },
+      headers: { authorization: `Bearer ${participant.token}` },
     });
     expect(joined.status).toBe(200);
 
-    // The standard registration path creates an implicit node and the socket
-    // above claims it. The Connect source marker still makes probe pull the
-    // exclusive delivery path.
-    const post = await stack.app.request('/v1/channels/general/messages', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}` },
-      body: JSON.stringify({ text: 'probe owns this delivery' }),
-    });
-    expect(post.status).toBe(201);
-    await stack.settle();
+    async function post(path: string, body: Record<string, unknown>) {
+      const result = await stack.app.request(path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}` },
+        body: JSON.stringify(body),
+      });
+      expect(result.status).toBe(201);
+      await stack.settle();
+      return ((await result.json()) as { data: { id: string } }).data.id;
+    }
 
+    await post('/v1/channels/general/messages', { text: 'channel' });
+    await post('/v1/dm', { to: participant.name, text: 'direct' });
+    const group = await post('/v1/dm/group', { participants: [participant.name, peer.name] });
+    await post('/v1/dm/' + group + '/messages', { text: 'group' });
+
+    expect(peerNode.sock.ofType('deliver')).toHaveLength(2);
     expect(node.sock.ofType('deliver')).toHaveLength(0);
     expect(await deliverPendingToNode(
-      stack.runtime.deps.db,
-      stack.runtime.realtime,
-      ws.workspaceId,
-      node.nodeId,
+      stack.runtime.deps.db, stack.runtime.realtime, ws.workspaceId, node.nodeId,
     )).toBe(0);
     expect(node.sock.ofType('deliver')).toHaveLength(0);
-    const [row] = await stack.runtime.deps.db
-      .select()
-      .from(deliveries)
-      .where(and(eq(deliveries.workspaceId, ws.workspaceId), eq(deliveries.agentId, host.agentId)));
-    expect(row).toMatchObject({
-      status: 'queued',
-      locationType: 'self_connected',
-      locationNodeId: null,
-      routeNodeId: null,
-      routeNodeKind: null,
-      routeNodeRole: null,
-      deliveryAdapter: null,
-      dispatchAttempts: 0,
-      lastDispatchError: null,
+    const rows = await stack.runtime.deps.db.select().from(deliveries)
+      .where(and(eq(deliveries.workspaceId, ws.workspaceId), eq(deliveries.agentId, participant.agentId)));
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      expect(row).toMatchObject({
+        status: 'queued', locationType: 'self_connected', locationNodeId: null, routeNodeId: null,
+        routeNodeKind: null, routeNodeRole: null, deliveryAdapter: null, dispatchAttempts: 0,
+        nextAttemptAt: null, lastDispatchError: null, updatedAt: null,
+      });
+    }
+    const pulled = await listDeliveries(participant.token);
+    expect(pulled).toHaveLength(3);
+    expect(pulled).toEqual(expect.arrayContaining(rows.map(row => expect.objectContaining({
+      id: row.id, status: 'queued', location_type: 'self_connected', delivery_adapter: null,
+    }))));
+  });
+
+  it.each([
+    { source: 'cloud-relay-connect' },
+    { ...connectMetadata, source: 'cloud-hosted-mcp' },
+    { ...connectMetadata, role: 'observer' },
+    { ...connectMetadata, connect_id: 'malformed' },
+    { ...connectMetadata, connect_id: '!'.repeat(43) },
+    { ...connectMetadata, connect_id: ['a'.repeat(43)] },
+  ])('keeps incidental metadata on the normal node route: %j', async metadata => {
+    const ws = await createWorkspace(stack.app, 'connect-control');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const peer = await registerHosted(ws.workspaceKey, 'peer', metadata);
+    const node = await attachDirectNodeSocket(stack, ws.workspaceId, peer);
+    const patch = await stack.app.request('/v1/agents/peer', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${peer.token}` },
+      body: JSON.stringify({ metadata: connectMetadata }),
     });
-    expect(await listDeliveries(host.token)).toMatchObject([
-      { id: row.id, status: 'queued', location_type: 'self_connected', delivery_adapter: null },
+    expect(patch.status).toBe(401);
+    const dm = await stack.app.request('/v1/dm', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}` },
+      body: JSON.stringify({ to: peer.name, text: 'ordinary delivery' }),
+    });
+    expect(dm.status).toBe(201);
+    await stack.settle();
+    expect(node.sock.ofType('deliver')).toHaveLength(1);
+    expect(await listDeliveries(peer.token)).toMatchObject([
+      { status: 'delivered', location_type: 'via_node', delivery_adapter: 'ws.node.v1' },
     ]);
   });
 
   it('moves a previously failed Connect node backlog onto the probe pull path', async () => {
     const ws = await createWorkspace(stack.app, 'connect-probe-fallback');
     const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
-    const node = await enrollAndAttachNode(ws, { cursorHandshake: true });
-    const host = await registerViaNode(node, 'connect-host');
+    const host = await registerAgent(stack.app, ws.workspaceKey, 'connect-host');
+    const node = await attachDirectNodeSocket(stack, ws.workspaceId, host);
 
     const post = await stack.app.request('/v1/channels/general/messages', {
       method: 'POST',
@@ -1553,6 +1703,7 @@ describe('durable delivery api', () => {
     expect(secondPost.status).toBe(201);
     await waitForAssertion(() => expect(node.sock.ofType('deliver')).toHaveLength(2));
 
+    await stack.settle();
     const db = stack.runtime.deps.db;
     const rowFilter = and(
       eq(deliveries.workspaceId, ws.workspaceId),
@@ -1564,13 +1715,13 @@ describe('durable delivery api', () => {
         status: 'queued',
         deliveredAt: null,
         dispatchAttempts: 1,
-        nextAttemptAt: null,
+        nextAttemptAt: new Date(Date.now() - 10_000),
         lastDispatchError: 'node socket send failed',
       })
       .where(rowFilter);
     await db
       .update(agents)
-      .set({ metadata: { source: 'cloud-relay-connect', connect_id: 'connect-test', role: 'host' } })
+      .set({ metadata: connectMetadata })
       .where(and(eq(agents.workspaceId, ws.workspaceId), eq(agents.id, host.agentId)));
     const beforeDeliver = node.sock.ofType('deliver').length;
 
@@ -1578,12 +1729,13 @@ describe('durable delivery api', () => {
       stack.runtime.deps.db,
       stack.runtime.realtime,
       ws.workspaceId,
-      node.id,
+      node.nodeId,
     )).toBe(0);
     expect(node.sock.ofType('deliver')).toHaveLength(beforeDeliver);
     expect(await sweepDueNodeDeliveries(stack.runtime.deps, { now: new Date() })).toBe(2);
     expect(node.sock.ofType('deliver')).toHaveLength(beforeDeliver);
 
+    expect(await sweepDueNodeDeliveries(stack.runtime.deps, { now: new Date() })).toBe(0);
     const rows = await db.select().from(deliveries).where(rowFilter);
     expect(rows).toHaveLength(2);
     for (const row of rows) {
@@ -1636,7 +1788,7 @@ describe('durable delivery api', () => {
     const db = stack.runtime.deps.db;
     await db
       .update(deliveries)
-      .set({ status: 'queued', nextAttemptAt: null, dispatchAttempts: 0, deliveredAt: null, lastDispatchError: null })
+      .set({ status: 'queued', nextAttemptAt: null, createdAt: strandedAt(), dispatchAttempts: 0, deliveredAt: null, lastDispatchError: null })
       .where(and(eq(deliveries.workspaceId, ws.workspaceId), eq(deliveries.agentId, bob.agentId)));
     const beforeDeliver = node.sock.ofType('deliver').length;
 
@@ -1654,6 +1806,45 @@ describe('durable delivery api', () => {
       .from(deliveries)
       .where(and(eq(deliveries.workspaceId, ws.workspaceId), eq(deliveries.agentId, bob.agentId)));
     expect(rows.every((row) => row.status === 'delivered')).toBe(true);
+  });
+
+  it('sweep leaves a just-created row to its live dispatch instead of sending it twice', async () => {
+    // Regression for the same-socket duplicates in relaycast#659: a live send
+    // can reach the socket before its `delivered` mark commits. A sweep in
+    // that window must not treat the still-queued, never-attempted row as
+    // lost. Rows younger than the grace window wait; the redrive stops at the
+    // first one (in order) rather than skipping past it.
+    const ws = await createWorkspace(stack.app, 'mailbox-ws-sweep-grace');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const node = await enrollAndAttachNode(ws, { cursorHandshake: true });
+    const bob = await registerViaNode(node, 'bob');
+
+    for (const text of ['first', 'second', 'third']) {
+      const post = await stack.app.request('/v1/channels/general/messages', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}` },
+        body: JSON.stringify({ text }),
+      });
+      expect(post.status).toBe(201);
+    }
+    await waitForAssertion(() => expect(node.sock.ofType('deliver')).toHaveLength(3));
+
+    // seq 1 is a genuinely lost dispatch (old); seq 2 and 3 look like live
+    // sends whose `delivered` mark has not committed yet (just created).
+    const db = stack.runtime.deps.db;
+    const reset = { status: 'queued', nextAttemptAt: null, dispatchAttempts: 0, deliveredAt: null, lastDispatchError: null };
+    await db.update(deliveries).set({ ...reset, createdAt: strandedAt() })
+      .where(and(eq(deliveries.workspaceId, ws.workspaceId), eq(deliveries.agentId, bob.agentId), eq(deliveries.seq, 1)));
+    await db.update(deliveries).set({ ...reset, createdAt: new Date() })
+      .where(and(eq(deliveries.workspaceId, ws.workspaceId), eq(deliveries.agentId, bob.agentId), inArray(deliveries.seq, [2, 3])));
+    const beforeDeliver = node.sock.ofType('deliver').length;
+
+    await sweepDueNodeDeliveries(stack.runtime.deps, { now: new Date() });
+    expect(node.sock.ofType('deliver').slice(beforeDeliver).map((frame) => frame.seq)).toEqual([1]);
+
+    // Past the grace window the same rows are fair game, in order.
+    await sweepDueNodeDeliveries(stack.runtime.deps, { now: new Date(Date.now() + 2 * 60_000) });
+    expect(node.sock.ofType('deliver').slice(beforeDeliver).map((frame) => frame.seq)).toEqual([1, 2, 3]);
   });
 
   it('sweep redrives the whole ws backlog in seq order when only the later seq is due', async () => {
@@ -1687,7 +1878,7 @@ describe('durable delivery api', () => {
     // seq 2: queued and due (its inline dispatch was lost — no next_attempt_at).
     await db
       .update(deliveries)
-      .set({ status: 'queued', nextAttemptAt: null, dispatchAttempts: 0, deliveredAt: null, lastDispatchError: null })
+      .set({ status: 'queued', nextAttemptAt: null, createdAt: strandedAt(), dispatchAttempts: 0, deliveredAt: null, lastDispatchError: null })
       .where(seq2);
     const beforeDeliver = node.sock.ofType('deliver').length;
 
@@ -1721,7 +1912,7 @@ describe('durable delivery api', () => {
     const db = stack.runtime.deps.db;
     const rowsForBob = and(eq(deliveries.workspaceId, ws.workspaceId), eq(deliveries.agentId, bob.agentId));
     await db.update(deliveries).set({
-      status: 'queued', nextAttemptAt: null, dispatchAttempts: 0, deliveredAt: null, lastDispatchError: null,
+      status: 'queued', nextAttemptAt: null, createdAt: strandedAt(), dispatchAttempts: 0, deliveredAt: null, lastDispatchError: null,
     }).where(rowsForBob);
     const before = node.sock.ofType('deliver').length;
 
@@ -1757,7 +1948,7 @@ describe('durable delivery api', () => {
     const db = stack.runtime.deps.db;
     const rowsForBob = and(eq(deliveries.workspaceId, ws.workspaceId), eq(deliveries.agentId, bob.agentId));
     await db.update(deliveries).set({
-      status: 'queued', nextAttemptAt: null, dispatchAttempts: 0, deliveredAt: null, lastDispatchError: null,
+      status: 'queued', nextAttemptAt: null, createdAt: strandedAt(), dispatchAttempts: 0, deliveredAt: null, lastDispatchError: null,
     }).where(rowsForBob);
     const before = node.sock.ofType('deliver').length;
 
@@ -1810,7 +2001,7 @@ describe('durable delivery api', () => {
     // Both queued with no next_attempt_at so the sweep (not the inline post) drives them.
     await db
       .update(deliveries)
-      .set({ nextAttemptAt: null, dispatchAttempts: 0, lastDispatchError: null })
+      .set({ nextAttemptAt: null, createdAt: strandedAt(), dispatchAttempts: 0, lastDispatchError: null })
       .where(and(eq(deliveries.workspaceId, ws.workspaceId), eq(deliveries.agentId, bob.agentId)));
     const beforeDeliver = resumed.sock.ofType('deliver').length;
 
@@ -2535,7 +2726,7 @@ describe('durable delivery api', () => {
     const ws = await createWorkspace(stack.app, 'mailbox-dm-thread-reply');
     const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
     const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
-    const { sock: bobSock } = await attachDirectNodeSocket(stack, ws.workspaceId, bob);
+    const { sock: bobSock, handle } = await attachDirectNodeSocket(stack, ws.workspaceId, bob);
 
     const root = await stack.app.request('/v1/dm', {
       method: 'POST',
@@ -2565,10 +2756,19 @@ describe('durable delivery api', () => {
               id: replyId,
               from_name: 'alice',
               text: 'dm thread reply',
+              conversation_id: expect.any(String),
             }),
           }),
         }),
       ]);
+    });
+
+    const live = latestDeliverOfType(bobSock, 'thread.reply');
+    await handle.handleClose();
+    const { sock } = await attachDirectNodeSocket(stack, ws.workspaceId, bob);
+    await stack.settle();
+    expect(latestDeliverOfType(sock, 'thread.reply').payload).toMatchObject({
+      data: { conversation_id: (live.payload.data as { conversation_id: string }).conversation_id },
     });
   });
 

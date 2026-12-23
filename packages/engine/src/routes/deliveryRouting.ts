@@ -1,5 +1,6 @@
+import { replyIntentField } from '../engine/replyIntent.js';
 import type { Context } from 'hono';
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, eq, exists, inArray, isNull, sql } from 'drizzle-orm';
 import type { AppEnv, EngineRuntime } from '../env.js';
 import * as deliveryEngine from '../engine/delivery.js';
 import { backfillMessageMentionFts } from '../engine/inbox.js';
@@ -8,7 +9,7 @@ import type {
   DeliveryFanoutRecord,
   DeliveryRejectionRecord,
 } from '../engine/deliveryWrites.js';
-import { agents, agentNodeBindings, deliveries as deliveryRows, nodes } from '../db/schema.js';
+import { agents, agentNodeBindings, deliveries as deliveryRows, nodes, messages } from '../db/tables.js';
 import { buildHttpPushHeaders, postHttpPush, resolveHttpPushProxy } from '../engine/httpPushDispatch.js';
 import { isSafeExternalUrl } from '../lib/ssrf.js';
 import { settlePool } from '../lib/settlePool.js';
@@ -17,7 +18,8 @@ import { isProviderAgentDeliveryReady, type EngineDb, type EngineDeps } from '..
 import { fanoutToAgents } from './fanout.js';
 import { publishEvent, publishEventsToAgents } from '../engine/eventDispatch.js';
 import { notifySenderDeliveryReceipts, type SenderDeliveryReceiptStatus } from '../engine/deliveryReceipts.js';
-import { isRelayConnectProbePullMetadata } from '../engine/connectDelivery.js';
+import { isRelayConnectProbePullSql } from '../engine/connectDelivery.js';
+import { isApprovalDecisionNotice } from '../engine/messageMetadata.js';
 type HonoContext = Context<AppEnv>;
 type RoutingEngine = EngineRuntime | EngineDeps;
 type RoutingContext = {
@@ -25,6 +27,8 @@ type RoutingContext = {
   workspaceId: string;
   engine: RoutingEngine;
 };
+
+type LiveTarget = DeliveryTarget | 'probe_pull';
 
 type DeliveryTarget = {
   locationType: string;
@@ -34,10 +38,16 @@ type DeliveryTarget = {
   deliveryAdapter: string | null;
   deliveryConfig: Record<string, unknown> | null;
   providerName?: string;
-  probePull?: boolean;
 };
 
 const DISPATCH_RETRY_DELAY_MS = 30_000;
+/**
+ * A never-attempted ws row is left to its live dispatch for this long before
+ * the ordered redrive re-sends it. Without it, a sweep could re-send a row whose
+ * live send already reached the socket but whose `delivered` mark had not
+ * committed yet, a same-socket duplicate (seen under load in relaycast#659).
+ */
+export const NODE_REDRIVE_INITIAL_GRACE_SECONDS = 60;
 // Fifty 50-row statements expire at most 2,500 deliveries per invocation.
 // On a */5 schedule that is 720,000/day: above the measured 519,000/day peak
 // while each UPDATE remains well below D1's 100-bound-parameter ceiling.
@@ -80,7 +90,7 @@ async function fanoutToAgentsForContext(
 async function resolveLiveLocations(
   ctx: RoutingContext,
   deliveries: DeliveryFanoutRecord[],
-): Promise<Map<string, DeliveryTarget>> {
+): Promise<Map<string, LiveTarget>> {
   const uniqueAgentIds = [...new Set(deliveries.map((delivery) => delivery.agentId))];
   if (uniqueAgentIds.length === 0) return new Map();
 
@@ -93,7 +103,6 @@ async function resolveLiveLocations(
       deliveryAdapter: nodes.deliveryAdapter,
       deliveryConfig: nodes.deliveryConfig,
       providerName: agents.providerName,
-      metadata: agents.metadata,
     })
     .from(agentNodeBindings)
     .innerJoin(agents, and(
@@ -109,22 +118,9 @@ async function resolveLiveLocations(
     ))
     .orderBy(sql`${agentNodeBindings.priority} DESC`, agentNodeBindings.createdAt));
 
-  const byAgent = new Map<string, DeliveryTarget>();
+  const byAgent = new Map<string, LiveTarget>();
   for (const binding of bindings) {
     if (byAgent.has(binding.agentId)) continue;
-    if (isRelayConnectProbePullMetadata(binding.metadata)) {
-      byAgent.set(binding.agentId, {
-        locationType: 'self_connected',
-        locationNodeId: null,
-        nodeKind: null,
-        nodeRole: null,
-        deliveryAdapter: null,
-        deliveryConfig: null,
-        providerName: binding.providerName,
-        probePull: true,
-      });
-      continue;
-    }
     byAgent.set(binding.agentId, {
       locationType: 'via_node',
       locationNodeId: binding.nodeId,
@@ -146,27 +142,19 @@ async function resolveLiveLocations(
       deliveryAdapter: nodes.deliveryAdapter,
       deliveryConfig: nodes.deliveryConfig,
       providerName: agents.providerName,
-      metadata: agents.metadata,
+      probePull: isRelayConnectProbePullSql(ctx.db),
     })
     .from(agents)
     .leftJoin(nodes, eq(agents.locationNodeId, nodes.id))
     .where(and(eq(agents.workspaceId, ctx.workspaceId), inArray(agents.id, chunk))));
 
   for (const row of fallbackRows) {
-    if (byAgent.has(row.id)) continue;
-    if (isRelayConnectProbePullMetadata(row.metadata)) {
-      byAgent.set(row.id, {
-        locationType: 'self_connected',
-        locationNodeId: null,
-        nodeKind: null,
-        nodeRole: null,
-        deliveryAdapter: null,
-        deliveryConfig: null,
-        providerName: row.providerName,
-        probePull: true,
-      });
+    // This read covers every recipient, including those with active bindings.
+    if (row.probePull) {
+      byAgent.set(row.id, 'probe_pull');
       continue;
     }
+    if (byAgent.has(row.id)) continue;
     byAgent.set(row.id, {
       locationType: row.locationType,
       locationNodeId: row.locationNodeId,
@@ -272,6 +260,12 @@ async function normalizeProbePullDelivery(
       eq(deliveryRows.workspaceId, ctx.workspaceId),
       eq(deliveryRows.id, deliveryId),
       eq(deliveryRows.status, 'queued'),
+      // A handoff back to node delivery can race an ordered backlog sweep.
+      exists(ctx.db.select({ id: agents.id }).from(agents).where(and(
+        eq(agents.workspaceId, ctx.workspaceId),
+        eq(agents.id, deliveryRows.agentId),
+        isRelayConnectProbePullSql(ctx.db),
+      ))),
     ));
 }
 
@@ -281,6 +275,10 @@ async function dispatchHttpPush(args: {
   target: DeliveryTarget;
   eventType: string;
   eventData: Record<string, unknown>;
+  /** Collects rows whose pending reply link a receiver ack applied. */
+  repliedIds: string[];
+  replyRequired?: boolean | null;
+  approvalNotice: boolean;
 }): Promise<'delivered' | 'acked' | 'resent' | 'failed'> {
   const config = args.target.deliveryConfig ?? {};
   const url = typeof config.url === 'string' ? config.url : null;
@@ -312,6 +310,7 @@ async function dispatchHttpPush(args: {
     ? config.ack_mode
     : 'manual';
   const timestamp = new Date().toISOString();
+  const { reply_required: _legacy, ...baselineData } = args.eventData;
   const body = JSON.stringify({
     type: args.eventType,
     workspace_id: args.ctx.workspaceId,
@@ -322,7 +321,7 @@ async function dispatchHttpPush(args: {
     seq: args.delivery.seq,
     mode: wireMode(args.delivery.mode),
     timestamp,
-    data: args.eventData,
+    data: { ...baselineData, ...replyIntentField(args.replyRequired, config.reply_intent_v1 === true) },
   });
 
   try {
@@ -386,8 +385,9 @@ async function dispatchHttpPush(args: {
         args.delivery.agentId,
         args.delivery.id,
       );
+      args.repliedIds.push(...(acked?.repliedDeliveryIds ?? []));
       if (!acked?.changed) return 'resent';
-      await fanoutToAgentsForContext(args.ctx, [args.delivery.agentId], 'delivery.delivered', {
+      if (!args.approvalNotice) await fanoutToAgentsForContext(args.ctx, [args.delivery.agentId], 'delivery.delivered', {
         delivery_id: args.delivery.id,
         message_id: args.delivery.messageId,
       });
@@ -405,8 +405,9 @@ async function dispatchHttpPush(args: {
             args.delivery.agentId,
             args.delivery.id,
           );
+          args.repliedIds.push(...(acked?.repliedDeliveryIds ?? []));
           if (!acked?.changed) return 'resent';
-          await fanoutToAgentsForContext(args.ctx, [args.delivery.agentId], 'delivery.delivered', {
+          if (!args.approvalNotice) await fanoutToAgentsForContext(args.ctx, [args.delivery.agentId], 'delivery.delivered', {
             delivery_id: args.delivery.id,
             message_id: args.delivery.messageId,
           });
@@ -426,7 +427,12 @@ async function dispatchHttpPush(args: {
 
 /**
  * Result of routing a single delivery row.
- * - `delivered`: the row was sent and this call moved it `queued` -> `delivered`.
+ * - `delivered`: the row was sent and this call moved it `queued` -> `delivered`
+ *   (a ws socket write: `accepted_at` stays unset).
+ * - `accepted`: an `http_push` receiver answered 2xx without an ack signal
+ *   (`manual` ack mode), so this call moved the row `queued` -> `delivered`
+ *   and stamped `accepted_at`: the receiving software's own answer, the
+ *   sender's authoritative `delivered` (`accepted: true`).
  * - `resent`: the row was sent but had already left `queued` (a concurrent
  *   replay or ack settled it first), so there is no new transition to report
  *   to the sender. An ordered ws redrive keeps draining past it.
@@ -444,24 +450,41 @@ async function dispatchHttpPush(args: {
  *   continues so the rest of that backlog is normalized in the same sweep.
  * - `noop`: no realtime target remained (legacy/unbound row); nothing to do.
  */
-type DeliveryDispatchOutcome = 'delivered' | 'resent' | 'acked' | 'deferred' | 'probe_pull' | 'noop';
+type DeliveryDispatchOutcome = 'delivered' | 'accepted' | 'resent' | 'acked' | 'deferred' | 'probe_pull' | 'noop';
 
 /**
  * Tell senders about the rows a routing pass transitioned, one read per
- * status for the whole pass. Best-effort: routing already committed.
+ * status for the whole pass, then `replied` for the rows whose pending reply
+ * link those transitions applied (`repliedIds`), so a sender sees the
+ * `delivered` / `acked` first. Best-effort: routing already committed.
  */
 async function notifySendersForOutcomes(
   ctx: RoutingContext,
   outcomes: ReadonlyArray<{ deliveryId: string; outcome: DeliveryDispatchOutcome }>,
+  repliedIds: readonly string[],
 ): Promise<void> {
-  const byStatus: Record<SenderDeliveryReceiptStatus, string[]> = { delivered: [], acked: [] };
-  for (const { deliveryId, outcome } of outcomes) {
-    if (outcome === 'delivered' || outcome === 'acked') byStatus[outcome].push(deliveryId);
-  }
-  for (const status of ['delivered', 'acked'] as const) {
-    if (byStatus[status].length === 0) continue;
+  // A ws `delivered` is a socket write (`accepted: false`, and dropped if the
+  // row was accepted or acked meanwhile); an `http_push` 2xx stamped
+  // `accepted_at` in the same transition and is reported as `accepted: true`.
+  const idsFor = (outcome: DeliveryDispatchOutcome) => outcomes.filter((entry) => entry.outcome === outcome).map((entry) => entry.deliveryId);
+  const batches: Array<{ ids: readonly string[]; status: SenderDeliveryReceiptStatus; accepted?: boolean }> = [
+    { ids: idsFor('delivered'), status: 'delivered' },
+    { ids: idsFor('accepted'), status: 'delivered', accepted: true },
+    { ids: idsFor('acked'), status: 'acked' },
+    { ids: repliedIds, status: 'replied' },
+  ];
+  for (const batch of batches) {
+    const ids = batch.ids;
+    if (ids.length === 0) continue;
+    const status = batch.status;
     try {
-      await notifySenderDeliveryReceipts({ db: ctx.db, engine: ctx.engine }, ctx.workspaceId, byStatus[status], status);
+      await notifySenderDeliveryReceipts(
+        { db: ctx.db, engine: ctx.engine },
+        ctx.workspaceId,
+        ids,
+        status,
+        batch.accepted ? { accepted: true } : {},
+      );
     } catch (err) {
       console.warn(`[delivery.route] sender delivery.${status} notify failed`, {
         workspace_id: ctx.workspaceId,
@@ -482,15 +505,19 @@ function isCleanProbePullSnapshot(delivery: DeliveryFanoutRecord): boolean {
 
 async function routeOneDeliveryOutcome(
   ctx: RoutingContext,
-  liveLocations: Map<string, DeliveryTarget>,
+  liveLocations: Map<string, LiveTarget>,
   recordedTargets: Map<string, DeliveryTarget>,
   delivery: DeliveryFanoutRecord,
   eventType: string,
   eventData: Record<string, unknown>,
+  /** Collects rows whose pending reply link this transition applied. */
+  repliedIds: string[],
+  replyRequired?: boolean | null,
+  approvalNotice = false,
 ): Promise<DeliveryDispatchOutcome> {
   const recordedTarget = recordedTargets.get(delivery.id);
   const liveLocation = liveLocations.get(delivery.agentId);
-  if (liveLocation?.probePull) {
+  if (liveLocation === 'probe_pull') {
     // New rows are inserted as self_connected with null route fields. Rewriting
     // every one of them on the inline pass is unnecessary; legacy via_node rows
     // still need the snapshot removed.
@@ -529,7 +556,7 @@ async function routeOneDeliveryOutcome(
       });
       return 'deferred';
     }
-    const sent = await ctx.engine.nodeConnections.sendToProvider(ctx.workspaceId, locationNodeId, providerName, buildDeliverFrame({
+    const result = await ctx.engine.nodeConnections.sendDurableDeliveryBatchToProvider?.(ctx.workspaceId, locationNodeId, providerName, [{ frame: buildDeliverFrame({
       delivery_id: delivery.id,
       agent_id: delivery.agentId,
       agent: delivery.agentName,
@@ -537,10 +564,10 @@ async function routeOneDeliveryOutcome(
       seq: delivery.seq,
       mode: wireMode(delivery.mode),
       payload: buildDeliverPayload(eventType, eventData),
-    }));
-    if (sent) {
-      const transitioned = await deliveryEngine.markDeliveriesDelivered(ctx.db, ctx.workspaceId, [delivery.id]);
-      return transitioned.length > 0 ? 'delivered' : 'resent';
+    }), projection: { replyRequired }, ...(delivery.routeNodeId ? { route: 'recorded' as const } : {}) }]);
+    if (result?.sent.includes(delivery.id)) {
+      repliedIds.push(...result.replied);
+      return result.delivered.includes(delivery.id) ? 'delivered' : 'resent';
     }
     // The provider was delivery-ready but the live send did not land (no open
     // socket, the provider detached mid-send, or `socket.send` threw). Leave the
@@ -560,10 +587,14 @@ async function routeOneDeliveryOutcome(
   }
 
   if (locationType === 'via_node' && locationNodeId && nodeKind === 'http_push' && target) {
-    const result = await dispatchHttpPush({ ctx, delivery, target, eventType, eventData });
+    const result = await dispatchHttpPush({ ctx, delivery, target, eventType, eventData, repliedIds, replyRequired, approvalNotice });
     if (result === 'delivered') {
-      const transitioned = await deliveryEngine.markDeliveriesDelivered(ctx.db, ctx.workspaceId, [delivery.id]);
-      return transitioned.length > 0 ? 'delivered' : 'resent';
+      // A 2xx is the receiving software's own answer, not a socket write: it
+      // counts as acceptance (`accepted_at`), so a parked send is answered
+      // and the sender hears `delivered` with `accepted: true`.
+      const transitioned = await deliveryEngine.markDeliveriesDelivered(ctx.db, ctx.workspaceId, [delivery.id], { accepted: true });
+      repliedIds.push(...transitioned.replied);
+      return transitioned.delivered.length > 0 ? 'accepted' : 'resent';
     }
     if (result === 'acked' || result === 'resent') return result;
     return 'deferred';
@@ -583,14 +614,26 @@ async function routeDeliveryOutcomesForContext(
 ): Promise<void> {
   if (deliveries.length === 0) return;
 
+  // Read the immutable message fact, scoped by the already-authorized delivery.
+  // Do not infer it from event data, body, sender name or reply correlation.
+  const messageIds = [...new Set(deliveries.map(delivery => delivery.messageId))];
+  const messageFacts = new Map<string, { intent: boolean | null; approvalNotice: boolean }>();
+  for (let offset = 0; offset < messageIds.length; offset += 50) {
+    const rows = await ctx.db.select({ id: messages.id, intent: messages.replyRequired, metadata: messages.metadata }).from(messages)
+      .where(and(eq(messages.workspaceId, ctx.workspaceId), inArray(messages.id, messageIds.slice(offset, offset + 50))));
+    for (const row of rows) messageFacts.set(row.id, { intent: row.intent, approvalNotice: isApprovalDecisionNotice(row.metadata) });
+  }
   const liveLocations = await resolveLiveLocations(ctx, deliveries);
   const recordedTargets = await resolveRecordedTargets(ctx, deliveries);
-  const settled = await Promise.allSettled(deliveries.map((delivery) => (
-    routeOneDeliveryOutcome(ctx, liveLocations, recordedTargets, delivery, eventType, eventData)
-  )));
+  const repliedIds: string[] = [];
+  const settled = await Promise.allSettled(deliveries.map((delivery) => {
+    const facts = messageFacts.get(delivery.messageId);
+    return routeOneDeliveryOutcome(ctx, liveLocations, recordedTargets, delivery, eventType, eventData, repliedIds,
+      facts?.intent, facts?.approvalNotice);
+  }));
   await notifySendersForOutcomes(ctx, settled.flatMap((result, index) => (
     result.status === 'fulfilled' ? [{ deliveryId: deliveries[index]!.id, outcome: result.value }] : []
-  )));
+  )), repliedIds);
 }
 
 export async function routeDeliveryOutcomes(
@@ -680,8 +723,15 @@ async function redriveWsBacklogForAgent(
   const recordedTargets = await resolveRecordedTargets(ctx, backlogDeliveries);
 
   const outcomes: Array<{ deliveryId: string; outcome: DeliveryDispatchOutcome }> = [];
+  const repliedIds: string[] = [];
+  const freshSince = Math.floor(now.getTime() / 1000) - NODE_REDRIVE_INITIAL_GRACE_SECONDS;
   try {
     for (const event of backlog) {
+      // A never-attempted row this young still belongs to its live dispatch,
+      // which may already have sent it; stop here (in order) rather than send
+      // it twice. A later sweep picks it up if that dispatch was lost.
+      const createdAt = event.delivery.createdAt;
+      if (event.delivery.nextAttemptAt == null && createdAt && Math.floor(createdAt.getTime() / 1000) > freshSince) break;
       const outcome = await routeOneDeliveryOutcome(
         ctx,
         liveLocations,
@@ -689,12 +739,14 @@ async function redriveWsBacklogForAgent(
         event.delivery,
         event.eventType,
         event.eventData,
+        repliedIds,
+        event.replyRequired,
       );
       outcomes.push({ deliveryId: event.delivery.id, outcome });
-      if (outcome !== 'delivered' && outcome !== 'resent' && outcome !== 'probe_pull') break;
+      if (outcome !== 'delivered' && outcome !== 'accepted' && outcome !== 'resent' && outcome !== 'probe_pull') break;
     }
   } finally {
-    await notifySendersForOutcomes(ctx, outcomes);
+    await notifySendersForOutcomes(ctx, outcomes, repliedIds);
   }
 }
 
@@ -873,6 +925,21 @@ export async function sweepUnreachableDeliveries(
     if (batch.expiredCount < deliveryEngine.DELIVERY_EXPIRY_BATCH_SIZE) break;
   }
   return expiredCount;
+}
+
+/**
+ * Tell the senders of `deliveryIds` that the recipient explicitly answered
+ * (`delivery.replied` with the reply's id). The send that carried the reply
+ * (a DM's `reply_to_message_id`, a thread reply's parent) already marked the
+ * rows in its own atomic unit (`buildReplyLinkWrite`), so only this
+ * notification is best-effort. A row still `queued` kept the reply as a
+ * pending link and is not among the ids; its transition out of `queued`
+ * applies and reports it.
+ */
+export async function notifyRepliedDeliveries(c: HonoContext, deliveryIds: readonly string[] | undefined): Promise<void> {
+  if (!deliveryIds || deliveryIds.length === 0) return;
+  const ctx = routingContextFromHono(c);
+  await notifySenderDeliveryReceipts({ db: ctx.db, engine: ctx.engine }, ctx.workspaceId, [...deliveryIds], 'replied');
 }
 
 export async function notifyDeliveryRejections(

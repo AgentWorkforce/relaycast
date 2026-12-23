@@ -1,7 +1,8 @@
+import { assertMayPostToChannel } from './messagingPolicy.js';
 import { prepareAuthorityFanout } from './deliveryWrites.js';
 import { eq, and } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
-import { webhooks, channels, messages, agents, workspaces } from '../db/schema.js';
+import { webhooks, channels, messages, agents, workspaces } from '../db/tables.js';
 import { isWorkspaceExpired } from '../auth/workspaceExpiry.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
@@ -248,6 +249,12 @@ export async function triggerWebhook(
     throw codedError('Webhook has no associated agent and cannot post messages', 'webhook_no_agent', 422);
   }
   const postingAgentId = webhook.createdBy;
+  // Messaging policy: a hook bound to a DM-backed channel posts into that
+  // conversation; a denial is the 404 of a missing hook.
+  await assertMayPostToChannel(db, webhook.workspaceId, webhook.channelId, postingAgentId, {
+    surface: 'webhook.dm_post',
+    notFound: () => codedError('Webhook not found or inactive', 'webhook_not_found', 404),
+  });
 
   // Create message in the bound channel using the webhook creator's identity
   const messageId = generateId();
@@ -352,6 +359,11 @@ export async function triggerIntegrationMessage(
   options: { mailbox?: MailboxConfig; workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy } = {},
 ) {
   const postingAgentId = await ensureWebhookAgent(db, workspaceId);
+  // Messaging policy, as for a webhook: a denial is a missing channel.
+  await assertMayPostToChannel(db, workspaceId, channelId, postingAgentId, {
+    surface: 'integration.dm_post',
+    notFound: () => codedError('Channel not found', 'channel_not_found', 404),
+  });
   const messageId = generateId();
   const webhookId = data.webhookId ?? `relayfile:${data.source}`;
   const webhookName = data.webhookName ?? data.source;
