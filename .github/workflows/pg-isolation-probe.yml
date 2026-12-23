@@ -11,17 +11,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [original, resolved]
+        pool: [10, 20, 40]
     env:
-      RELAYCAST_DATABASE_POOL_MAX: '20'
+      RELAYCAST_DATABASE_POOL_MAX: ${{ matrix.pool }}
 
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 5
-      - if: matrix.variant == 'original'
-        run: git restore --source=e6a787521635382e64f025b2a3e19e8c7de9c702 -- packages/engine
       - uses: actions/setup-node@v4
         with:
           node-version: '24.23.0'

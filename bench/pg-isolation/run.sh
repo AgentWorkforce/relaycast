@@ -68,6 +68,7 @@ for phase in Reads Hot Triple Repeat Burst; do
   if test "$phase" = Triple || test "$phase" = Repeat; then rate=246; fi
   if test "$phase" = Burst; then rate=822; fi
   echo "Running $phase"
+  PGHOST=$PWD PGPORT=57863 psql -X -d relaycast -v ON_ERROR_STOP=1 -c 'select monitor.pg_stat_statements_reset()' >/dev/null
   export BEGIN_MS=$(node -p 'Date.now()+800')
   node "$here/cold.mjs" "tiny$phase" >cold.log 2>&1 &
   quiet=$!
@@ -78,6 +79,12 @@ for phase in Reads Hot Triple Repeat Burst; do
   node "$here/drain.mjs" "$phase"
   node "$here/count.mjs" "tiny$phase" caught
   jq -c '{first:.samples[0],last:.samples[-1],advisory}' "$phase-drain.json"
+  PGHOST=$PWD PGPORT=57863 psql -X -At -d relaycast -v ON_ERROR_STOP=1 <<'SQL'
+SELECT 'workload', sum(calls), round(sum(total_exec_time)::numeric),sum(wal_bytes)
+FROM monitor.pg_stat_statements;
+SELECT 'profile', case when query ilike '%advisory%' then 'lock' when query ilike '%workspace_events%' then 'event' when query ilike '%deliveries%' then 'delivery' when query ilike '%agents%' then 'agent' else 'other' end, sum(calls),round(sum(total_exec_time)::numeric),sum(wal_bytes)
+FROM monitor.pg_stat_statements GROUP BY 2 ORDER BY 3 DESC;
+SQL
   if ! jq -e '.halt=="" and .err==0' "busy$phase.json" >/dev/null; then exit 1; fi
   sleep 2
 done
