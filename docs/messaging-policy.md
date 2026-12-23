@@ -161,7 +161,8 @@ Authorization: Bearer <RELAYCAST_INTERNAL_SECRET>
   or PostgreSQL transaction). Concurrent pushes cannot interleave: the transaction is
   fenced on the stored generation **and** body fingerprint, so of two pushes at the same
   generation with different bodies exactly one is applied whole and the other is
-  `409 stale_generation`.
+  `409 stale_generation`. Of identical concurrent pushes one is applied and the rest are
+  replays.
 - **Any change to the body needs a new generation**, a change to `agents` (an agent's
   owner) included: the same generation with a different body is `409 stale_generation`
   (`error.details` carries the stored `{ generation, mode }`), as is any lower generation.
@@ -196,8 +197,10 @@ written:
   pre-read only answers early; a write landing between it and the transaction is caught
   inside the transaction (SQLite, D1 batch and PostgreSQL alike).
   Of concurrent pushes expecting the same generation, exactly one applies and the others
-  are `generation_mismatch`, whatever their generations (an identical copy of the winning
-  push answers `200` too: it stores the same policy).
+  are `generation_mismatch`, whatever their generations. An identical copy of the winning
+  push is a replay (`200`, `replayed: true`) and writes nothing: the fence admits only the
+  transaction whose own upsert wrote the row (it carries a per-push mark until the same
+  transaction restores the body's fingerprint).
 - **Validation.** An integer from 0 to 2^53 - 1, and below `generation` (a push expecting
   its own generation or a higher one could never apply). Anything else, `null` included,
   is `400 invalid_request`.

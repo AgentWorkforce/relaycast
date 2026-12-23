@@ -14,7 +14,7 @@ import {
   messagingReplyGrants,
   workspaces,
 } from '../db/tables.js';
-import { sha256Hex } from '../lib/crypto.js';
+import { randomHex, sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
 import { rootHandleOf, runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import { canonicalJson } from './messageMetadata.js';
@@ -938,6 +938,10 @@ export async function putMessagingPolicy(
 
   const updatedAt = new Date();
   const expiredBefore = new Date(updatedAt.getTime() - REPLY_GRANT_TTL_MS);
+  // This push's own mark on the row, inside its transaction only: the fence
+  // passes only for the write this transaction made, never for an identical
+  // push another request committed (that one is a replay).
+  const written = `${fingerprint}:${randomHex(16)}`;
   try {
     await runAtomicWrites(db, (writeDb) => {
       const writes: AtomicWrite[] = [
@@ -949,12 +953,12 @@ export async function putMessagingPolicy(
             defaultScope: snapshot.defaultScope,
             // Expecting a stored row (expectedGeneration > 0): a fresh insert
             // means it is gone, and the fence below rolls this back.
-            fingerprint: expectedGeneration ? ROW_EXPECTED_FINGERPRINT : fingerprint,
+            fingerprint: expectedGeneration ? ROW_EXPECTED_FINGERPRINT : written,
             updatedAt,
           })
           .onConflictDoUpdate({
             target: messagingPolicies.workspaceId,
-            set: { generation, mode: snapshot.mode, defaultScope: snapshot.defaultScope, fingerprint, updatedAt },
+            set: { generation, mode: snapshot.mode, defaultScope: snapshot.defaultScope, fingerprint: written, updatedAt },
             // Compare-and-set in the same statement: an existing row is
             // replaced only while it holds the expected generation. With 0
             // (nothing stored) only the insert can apply; with more, only
@@ -964,17 +968,22 @@ export async function putMessagingPolicy(
               expectedGeneration === undefined ? undefined : eq(messagingPolicies.generation, expectedGeneration),
             ),
           }),
-        // Fence: unless the row now holds exactly this push (generation and
-        // fingerprint), a concurrent push won (a newer generation, the same
-        // generation with another body, or any write that moved the stored
-        // generation off `expectedGeneration`), and this NOT NULL violation
-        // rolls the whole replacement back (a D1 batch cannot branch).
+        // Fence: unless this transaction's upsert wrote the row (this
+        // generation, this push's mark), a concurrent push won (a newer
+        // generation, the same generation with another body or the same body,
+        // or any write that moved the stored generation off
+        // `expectedGeneration`), and this NOT NULL violation rolls the whole
+        // replacement back (a D1 batch cannot branch).
         writeDb.update(messagingPolicies)
           .set({ mode: sql`NULL` })
           .where(and(
             eq(messagingPolicies.workspaceId, workspaceId),
-            or(ne(messagingPolicies.generation, generation), ne(messagingPolicies.fingerprint, fingerprint)),
+            or(ne(messagingPolicies.generation, generation), ne(messagingPolicies.fingerprint, written)),
           )),
+        // The stored fingerprint is the body's alone, before anything commits.
+        writeDb.update(messagingPolicies)
+          .set({ fingerprint })
+          .where(and(eq(messagingPolicies.workspaceId, workspaceId), eq(messagingPolicies.fingerprint, written))),
         writeDb.delete(messagingPolicyPeople).where(eq(messagingPolicyPeople.workspaceId, workspaceId)),
         writeDb.delete(messagingPolicyGuestGrants).where(eq(messagingPolicyGuestGrants.workspaceId, workspaceId)),
         writeDb.delete(messagingPolicyAgents).where(eq(messagingPolicyAgents.workspaceId, workspaceId)),
@@ -1005,7 +1014,7 @@ export async function putMessagingPolicy(
   } catch (error) {
     // Lost a race to a concurrent push: answer from what it stored
     // (replayed when it stored this very body, else a generation mismatch
-    // or stale). Nothing is written through.
+    // or stale). Nothing is written, nor written through.
     // With expectedGeneration > 0 and no row left, that is a mismatch at 0.
     const raced = storedOutcome(await storedPolicy(db, workspaceId), generation, fingerprint, expectedGeneration);
     if (raced) return raced;

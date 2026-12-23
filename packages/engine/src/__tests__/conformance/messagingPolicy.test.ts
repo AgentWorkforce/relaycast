@@ -971,6 +971,28 @@ describe('messaging policy push races', () => {
     expect(await bobScope(w)).toBe(winner.people.find((person) => person.personId === 'bob')!.scope);
   });
 
+  it('of identical concurrent pushes one applies and the others are replays that write nothing', async () => {
+    w = await world(null);
+    const db = w.stack.runtime.deps.db;
+    const count = async () => (await db.select().from(messagingPolicyPeople).where(eq(messagingPolicyPeople.workspaceId, w.workspaceId))).length;
+    // Nothing stored, expecting 0; then a stored policy, expecting it; then no precondition.
+    for (const body of [
+      { ...withBob(w, 1, 'only'), expectedGeneration: 0 },
+      { ...withBob(w, 2, 'teams'), expectedGeneration: 1 },
+      withBob(w, 3, 'everyone'),
+    ]) {
+      holdPreReads(db, 2);
+      const results = await Promise.all([putMessagingPolicy(db, w.workspaceId, body), putMessagingPolicy(db, w.workspaceId, body)]);
+      vi.restoreAllMocks();
+      expect(results.map((result) => result.status).sort()).toEqual(['applied', 'replayed']);
+      expect(await getMessagingPolicyStatus(db, w.workspaceId)).toEqual({ generation: body.generation, mode: 'enforce' });
+      expect(await bobScope(w)).toBe(body.people.find((person) => person.personId === 'bob')!.scope);
+      expect(await count()).toBe(3);
+      // The stored fingerprint is the body's own (no per-push mark left), so a later replay still matches.
+      expect((await putMessagingPolicy(db, w.workspaceId, body)).status).toBe('replayed');
+    }
+  });
+
   it('a compare-and-set never recreates a policy row removed after its pre-read', async () => {
     w = await world(null);
     const db = w.stack.runtime.deps.db;
