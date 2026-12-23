@@ -109,7 +109,7 @@ export interface BatchCapability {
 /** Actor sqlite-proxy has a batch method without a callback. Prefer
  * interactive transactions on that handle, Node and PostgreSQL. */
 export function supportsReadBatch(db: EngineDb): db is EngineDb & BatchCapability {
-  return !hasTransactionCapability(db) && typeof (db as Partial<BatchCapability>).batch === 'function';
+  return db.engineDialect === 'sqlite' && !hasTransactionCapability(db) && typeof (db as Partial<BatchCapability>).batch === 'function';
 }
 
 /**

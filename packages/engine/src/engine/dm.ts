@@ -269,7 +269,7 @@ type ConversationKeys = Awaited<ReturnType<typeof conversationKeys>>;
 // channel, conversation and active roster already exist. The unique pair
 // index prevents another id for this pair. A miss still uses the atomic
 // reservation below, preserving both collision errors and roster repair.
-function steadyConversationQuery(db: Db, keys: ConversationKeys) {
+function sqliteConversationQuery(db: Db, keys: ConversationKeys) {
   const { workspaceId, conversationId, channelId } = keys;
   const [participantOneId, participantTwoId] = keys.sortedPair;
   const activeParticipant = (agentId: string) => exists(
@@ -295,6 +295,7 @@ function steadyConversationQuery(db: Db, keys: ConversationKeys) {
     .innerJoin(channels, and(
       eq(channels.id, channelId),
       eq(channels.workspaceId, workspaceId),
+      eq(channels.channelType, 1),
     ))
     .where(and(
       eq(dmConversationReservations.conversationId, conversationId),
@@ -310,11 +311,33 @@ function steadyConversationQuery(db: Db, keys: ConversationKeys) {
 async function resolveConversation(
   db: Db,
   keys: ConversationKeys,
-  prefetched?: Awaited<ReturnType<typeof steadyConversationQuery>>,
+  prefetched?: Awaited<ReturnType<typeof sqliteConversationQuery>>,
 ) {
-  const [steady] = prefetched ?? await steadyConversationQuery(db, keys);
-  if (steady) return steady;
   const { workspaceId, fromAgentId, toAgentId, sortedPair, pairKey, conversationId, channelId } = keys;
+  if (db.engineDialect === 'sqlite') {
+    const [steady] = prefetched ?? await sqliteConversationQuery(db, keys);
+    if (steady) return steady;
+  }
+
+  // PostgreSQL autocommit pays a synchronous commit for each no-op upsert.
+  // Resolve a complete, exactly reserved pair in one snapshot. Never infer the
+  // participants from the digest, or reuse a stale, partial or legacy roster.
+  // Explicit transactions retain the original row-locking behavior.
+  if (db.engineDialect === 'pg' && !sqlx.inPgTransaction(db)) {
+    const [existing] = await sqlx.all<{ id: string }>(db, sql`
+      SELECT c.id FROM dm_conversation_reservations r
+      JOIN dm_conversations c ON c.id = r.conversation_id AND c.workspace_id = r.workspace_id
+      JOIN channels ch ON ch.id = c.channel_id AND ch.workspace_id = r.workspace_id
+      JOIN dm_participants p ON p.conversation_id = c.id AND p.agent_id = r.participant_one_id
+      JOIN dm_participants q ON q.conversation_id = c.id AND q.agent_id = r.participant_two_id
+      WHERE r.workspace_id = ${workspaceId} AND r.conversation_id = ${conversationId}
+        AND r.participant_one_id = ${sortedPair[0]} AND r.participant_two_id = ${sortedPair[1]}
+        AND c.dm_type = '1:1' AND c.channel_id = ${channelId} AND ch.channel_type = 1
+        AND p.left_at IS NULL AND q.left_at IS NULL
+      LIMIT 1
+    `);
+    if (existing) return { id: existing.id, channelId };
+  }
 
   // This is the mandatory resolution seam. It must happen before any metadata
   // creation so exactly one tuple can win a digest collision.
@@ -844,7 +867,7 @@ export async function sendDm(
     ? await batchReads(db, [
       senderRead,
       a2aEngine.a2aAgentByRelayNameQuery(db, workspaceId, toAgent.name),
-      steadyConversationQuery(db, keys),
+      sqliteConversationQuery(db, keys),
     ])
     : undefined;
   const [fromAgent] = lookups?.[0] ?? await senderRead;

@@ -802,6 +802,15 @@ describe('1:1 DM resolution fast path', () => {
     expect(resolutionWrites(healed)).toEqual([]);
   });
 
+  it('does not take the fast path for a non-DM channel', async () => {
+    const { db, sqlite, ws, alice } = seed();
+    await sendDm(db, ws, alice, { to: 'bob', text: 'one' });
+    db.update(channels).set({ channelType: 0 }).where(eq(channels.workspaceId, ws)).run();
+
+    const statements = await captureStatements(sqlite, () => sendDm(db, ws, alice, { to: 'bob', text: 'again' }));
+    expect(resolutionWrites(statements).some((s) => /"dm_conversation_reservations"/.test(s))).toBe(true);
+  });
+
   it('falls back to the write path and recreates a missing channel row', async () => {
     const { db, sqlite, ws, alice } = seed();
     const first = await sendDm(db, ws, alice, { to: 'bob', text: 'hello' });
