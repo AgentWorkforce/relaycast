@@ -37,10 +37,13 @@ console.log(sub.id, sub.payloadMode);
 For HTTP clients, first call `GET /v1/subscriptions/capabilities` with the same
 credentials. Proceed only if the response includes `signal` in
 `data.payload_modes`. Older servers can silently ignore unknown fields and
-register the URL for full delivery. A 404 means stop. Do not retry in full mode.
+register the URL for full delivery. A load balancer may send the write to a
+different instance. **Always use the signal-specific paths below**, even after
+a successful capability check. Legacy servers have no matching handler. A 404
+or an unconfirmed mode means stop. Never retry on the ordinary path.
 
 ```http
-POST /v1/subscriptions HTTP/1.1
+POST /v1/subscriptions/signal HTTP/1.1
 Authorization: Bearer <workspace-key-or-agent-token>
 Content-Type: application/json
 
@@ -118,9 +121,11 @@ target and filters. The original message ID is unnecessary for wake deduplicatio
 ## Change an existing subscription
 
 A workspace key can narrow a full subscription with
-`PATCH /v1/subscriptions/{id}` and `{"payload_mode":"signal"}`, or
+`PATCH /v1/subscriptions/{id}/signal` and `{"payload_mode":"signal"}`, or
 `await relay.subscriptions.update(id, { payloadMode: 'signal' })`.
-Omitting the field preserves the mode. A send already in progress may finish
+Use the same signal path and explicit mode when changing a signal receiver.
+For ordinary partial updates, `PATCH /v1/subscriptions/{id}` without
+`payload_mode` preserves the mode on a supported server. A send already in progress may finish
 with the previous configuration. When moving to a less trusted endpoint,
 create a fresh signal subscription, verify it and retire the old one.
 To prevent a retry or replay from exposing content, switching back to full
@@ -130,9 +135,25 @@ re-read the subscription and retry the intended change.
 
 ## Self-hosted rollout
 
-Apply SQLite migration 0097 or PostgreSQL migration 0024 first. The actor
-bundle includes the SQLite migration. Upgrade **every webhook delivery worker**
-before exposing signal creation on the API. Old workers can send full
-payloads because they do not understand the mode. The capabilities endpoint
-reports the API version's support, not the fleet rollout state. Pause signal
-subscriptions and drain in-flight sends before rolling workers back.
+Block signal creation and conversion at ingress during rollout. Apply SQLite
+migration 0097 (included in the actor bundle) or PostgreSQL migration 0025.
+Upgrade **all API servers and webhook delivery workers** before enabling the two
+signal routes. Old APIs allow workspace-wide management of signal rows, and old
+workers can deliver full bodies. The capabilities endpoint describes only the
+instance that answered. It cannot certify the rest of the fleet.
+
+### Rollback
+
+Keep the upgraded API and workers in place while blocking subscription changes
+and replay at ingress. Stop dispatch and drain in-flight requests and sends.
+Pausing signal subscriptions alone is unsafe. An older API can reactivate,
+modify or delete them, even when the API and worker run in the same process.
+
+Keep every legacy process away from a database containing signal subscriptions.
+Prefer rolling forward with a compatible build. If rollback is required, use a
+compatible pre-signal backup or isolate the signal rows and their delivery
+history in a protected backup through your approved database procedure. Verify
+that **no** signal rows remain accessible before starting any legacy API or
+worker. PostgreSQL migration 0025 also requires engine generation 26 or later.
+Do not bypass the migration compatibility check. Restore signal state only
+after every process is upgraded, then reconcile inboxes from durable cursors.

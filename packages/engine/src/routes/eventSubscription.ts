@@ -45,8 +45,12 @@ function isSafeSubscriptionUrl(c: Context<AppEnv>, url: string): boolean {
   return isSafeExternalUrl(url, { strict, requireHttps: strict });
 }
 
-// POST /v1/subscriptions - create an outbound event subscription
-eventSubscriptionRoutes.post('/subscriptions', requireAuth, rateLimit, async (c) => {
+// Old servers ignore payload_mode on the original paths. Bind signal writes
+// to routes they cannot handle, and reject mode/path mismatches before writing.
+eventSubscriptionRoutes.post('/subscriptions', requireAuth, rateLimit, c => create(c, false));
+eventSubscriptionRoutes.post('/subscriptions/signal', requireAuth, rateLimit, c => create(c, true));
+
+async function create(c: Context<AppEnv>, signal: boolean) {
   try {
     const db = c.get('db');
     const workspace = c.get('workspace');
@@ -64,6 +68,9 @@ eventSubscriptionRoutes.post('/subscriptions', requireAuth, rateLimit, async (c)
       return parsed.response;
     }
     const { events, filter, url, headers, secret, signature_scheme, payload_mode } = parsed.data;
+    if (signal !== (payload_mode === 'signal')) {
+      return jsonInvalidRequest(c, 'Use /subscriptions/signal only with payload_mode: signal');
+    }
     if (!isSafeSubscriptionUrl(c, url)) {
       return jsonError(c, 'unsafe_subscription_url', 'Subscription URL must use HTTPS and resolve publicly', 400);
     }
@@ -82,7 +89,7 @@ eventSubscriptionRoutes.post('/subscriptions', requireAuth, rateLimit, async (c)
   } catch (err: unknown) {
     return errorResponse(c, err);
   }
-});
+}
 
 // GET /v1/subscriptions - list subscriptions
 eventSubscriptionRoutes.get('/subscriptions', requireAuth, rateLimit, async (c) => {
@@ -122,8 +129,10 @@ eventSubscriptionRoutes.get('/subscriptions/:id', requireAuth, rateLimit, async 
   }
 });
 
-// PATCH /v1/subscriptions/:id - partially update a subscription
-eventSubscriptionRoutes.patch('/subscriptions/:id', requireAuth, rateLimit, async (c) => {
+eventSubscriptionRoutes.patch('/subscriptions/:id', requireAuth, rateLimit, c => updateById(c, c.req.param('id'), false));
+eventSubscriptionRoutes.patch('/subscriptions/:id/signal', requireAuth, rateLimit, c => updateById(c, c.req.param('id'), true));
+
+async function updateById(c: Context<AppEnv>, id: string, signal: boolean) {
   try {
     const db = c.get('db');
     const workspace = c.get('workspace');
@@ -137,11 +146,14 @@ eventSubscriptionRoutes.patch('/subscriptions/:id', requireAuth, rateLimit, asyn
       return parsed.response;
     }
     const update = parsed.data;
+    if (signal !== (update.payload_mode === 'signal')) {
+      return jsonInvalidRequest(c, 'Use /subscriptions/:id/signal only with payload_mode: signal');
+    }
     if (update.url !== undefined && !isSafeSubscriptionUrl(c, update.url)) {
       return jsonError(c, 'unsafe_subscription_url', 'Subscription URL must use HTTPS and resolve publicly', 400);
     }
 
-    const current = await eventSubscriptionEngine.getSubscriptionRow(db, workspace.id, c.req.param('id'), c.get('agent')?.id);
+    const current = await eventSubscriptionEngine.getSubscriptionRow(db, workspace.id, id, c.get('agent')?.id);
     if (!current) {
       return jsonNotFound(c, 'subscription_not_found', 'Subscription not found');
     }
@@ -191,7 +203,7 @@ eventSubscriptionRoutes.patch('/subscriptions/:id', requireAuth, rateLimit, asyn
   } catch (err: unknown) {
     return errorResponse(c, err);
   }
-});
+}
 
 // GET /v1/subscriptions/:id/deliveries - inspect delivery health / dead letters
 eventSubscriptionRoutes.get('/subscriptions/:id/deliveries', requireAuth, rateLimit, async (c) => {

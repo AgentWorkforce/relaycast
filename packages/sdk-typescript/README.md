@@ -80,7 +80,7 @@ me.on.permanentlyDisconnected(() => console.log('gave up reconnecting'));
 
 ## Outbound notifications
 
-Use `relay.subscriptions.create({ events: ['dm.received'], filter: { recipients: [agentId] }, url, payloadMode: 'signal', signatureScheme: 'standard-webhooks', secret })` to wake a worker without forwarding message content. The SDK checks server support before sending a signal URL. Omit `payloadMode` for full events. See [signal subscriptions](../../docs/subscription-signals.md) for signing, recovery and `subscriptions.update()`.
+Use `relay.subscriptions.create({ events: ['dm.received'], filter: { recipients: [agentId] }, url, payloadMode: 'signal', signatureScheme: 'standard-webhooks', secret })` to wake a worker without forwarding message content. The SDK checks server support, uses dedicated signal paths and requires explicit signal confirmation. Omit `payloadMode` for full events. See [signal subscriptions](../../docs/subscription-signals.md) for signing, recovery and `subscriptions.update()`.
 
 ## Self-hosting
 

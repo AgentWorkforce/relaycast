@@ -385,6 +385,15 @@ function validateWorkspaceBootstrapOptions(options: WorkspaceBootstrapOptions): 
   }
 }
 
+// Older engines omit the mode on full subscriptions. A signal mutation must
+// receive explicit confirmation, even when the API advertises support.
+function subscriptionResult(sub: EventSubscription, requireSignal = false): EventSubscription {
+  if (requireSignal && sub.payloadMode !== 'signal') {
+    throw new Error('Server did not confirm signal delivery. Check the subscription before retrying.');
+  }
+  return sub.payloadMode === undefined ? { ...sub, payloadMode: 'full' } : sub;
+}
+
 export class RelayCast {
   private client: HttpClient;
   private ws: WsClient;
@@ -1033,20 +1042,30 @@ export class RelayCast {
       this.client.get('/v1/subscriptions/capabilities'),
 
     create: async (data: CreateSubscriptionRequest): Promise<CreateSubscriptionResponse> => {
-      if (data.payloadMode === 'signal') await this.requireSignalSupport();
-      return this.client.post('/v1/subscriptions', data);
+      const signal = data.payloadMode === 'signal';
+      if (signal) await this.requireSignalSupport();
+      // The write can land on a different instance. Legacy handlers cannot
+      // match the signal path, even if they ignore unknown JSON fields.
+      const path = signal ? '/v1/subscriptions/signal' : '/v1/subscriptions';
+      return subscriptionResult(await this.client.post<EventSubscription>(path, data), signal);
     },
 
     update: async (id: string, data: UpdateSubscriptionRequest): Promise<EventSubscription> => {
-      if (data.payloadMode === 'signal') await this.requireSignalSupport();
-      return this.client.patch(`/v1/subscriptions/${encodeURIComponent(id)}`, data);
+      const signal = data.payloadMode === 'signal';
+      if (signal) await this.requireSignalSupport();
+      const path = signal
+        ? `/v1/subscriptions/${encodeURIComponent(id)}/signal`
+        : `/v1/subscriptions/${encodeURIComponent(id)}`;
+      return subscriptionResult(await this.client.patch<EventSubscription>(path, data), signal);
     },
 
-    list: (): Promise<EventSubscription[]> =>
-      this.client.get('/v1/subscriptions'),
+    list: async (): Promise<EventSubscription[]> => {
+      const rows = await this.client.get<EventSubscription[]>('/v1/subscriptions');
+      return rows.map(row => subscriptionResult(row));
+    },
 
-    get: (id: string): Promise<EventSubscription> =>
-      this.client.get(`/v1/subscriptions/${encodeURIComponent(id)}`),
+    get: async (id: string): Promise<EventSubscription> =>
+      subscriptionResult(await this.client.get<EventSubscription>(`/v1/subscriptions/${encodeURIComponent(id)}`)),
 
     delete: (id: string): Promise<void> =>
       this.client.delete(`/v1/subscriptions/${encodeURIComponent(id)}`),

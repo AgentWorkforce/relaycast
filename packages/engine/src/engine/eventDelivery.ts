@@ -912,51 +912,71 @@ export async function replayWebhookDelivery(
   // concurrent replay cannot resurrect the parent after another replay wins.
   // Atomicity also prevents a queue poll from claiming the parent between the
   // two statements and settling it before the child becomes pending.
-  const [, replayedRows] = await runAtomicWrites(db, tx => [
-    tx
-      .update(pendingEvents)
-      .set({
-        status: 'pending',
-        attempts: 0,
-        maxAttempts: 32,
-        processAfter: now,
-        lastError: null,
-        completedAt: null,
-      })
+  const [, replayedRows] = await runAtomicWrites(db, tx => {
+    // Conversion to a workspace-owned signal can revoke the caller between
+    // the initial read and this transaction. Lock the visible subscription
+    // through both resets on PostgreSQL. SQLite serializes the batch writes.
+    const authorized = exists(sqlx.lockSelectedRows(tx, tx
+      .select({ id: eventSubscriptions.id })
+      .from(eventSubscriptions)
       .where(and(
-        eq(pendingEvents.id, row.eventId),
-        exists(
-          tx
-            .select({ id: webhookDeliveries.id })
-            .from(webhookDeliveries)
-            .where(and(
-              eq(webhookDeliveries.id, row.id),
-              inArray(webhookDeliveries.status, ['failed', 'dead_letter']),
-            )),
-        ),
-      )),
-    tx
-      .update(webhookDeliveries)
-      .set({
-        status: 'pending',
-        attempts: 0,
-        nextAttemptAt: now,
-        lastError: null,
-        lastStatus: null,
-        completedAt: null,
-      })
-      .where(and(
-        eq(webhookDeliveries.id, row.id),
-        inArray(webhookDeliveries.status, ['failed', 'dead_letter']),
-      ))
-      .returning({ id: webhookDeliveries.id }),
-  ], { requireAtomic: true });
+        eq(eventSubscriptions.id, subscriptionId),
+        eq(eventSubscriptions.workspaceId, workspaceId),
+        visibleSubscription(agentId),
+      ))));
+    return [
+      tx
+        .update(pendingEvents)
+        .set({
+          status: 'pending',
+          attempts: 0,
+          maxAttempts: 32,
+          processAfter: now,
+          lastError: null,
+          completedAt: null,
+        })
+        .where(and(
+          authorized,
+          eq(pendingEvents.id, row.eventId),
+          exists(
+            tx
+              .select({ id: webhookDeliveries.id })
+              .from(webhookDeliveries)
+              .where(and(
+                eq(webhookDeliveries.id, row.id),
+                inArray(webhookDeliveries.status, ['failed', 'dead_letter']),
+              )),
+          ),
+        )),
+      tx
+        .update(webhookDeliveries)
+        .set({
+          status: 'pending',
+          attempts: 0,
+          nextAttemptAt: now,
+          lastError: null,
+          lastStatus: null,
+          completedAt: null,
+        })
+        .where(and(
+          authorized,
+          eq(webhookDeliveries.id, row.id),
+          inArray(webhookDeliveries.status, ['failed', 'dead_letter']),
+        ))
+        .returning({ id: webhookDeliveries.id }),
+    ];
+  }, { requireAtomic: true });
   const [replayed] = replayedRows as Array<{ id: string }>;
   if (!replayed) {
     const [current] = await db
       .select({ status: webhookDeliveries.status })
       .from(webhookDeliveries)
-      .where(eq(webhookDeliveries.id, row.id));
+      .innerJoin(eventSubscriptions, eq(eventSubscriptions.id, webhookDeliveries.subscriptionId))
+      .where(and(
+        eq(webhookDeliveries.id, row.id),
+        eq(eventSubscriptions.workspaceId, workspaceId),
+        visibleSubscription(agentId),
+      ));
     return current
       ? { kind: 'not_replayable', status: current.status }
       : { kind: 'not_found' };

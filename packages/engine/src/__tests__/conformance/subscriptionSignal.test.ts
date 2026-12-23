@@ -1,6 +1,7 @@
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { pendingEvents } from '../../db/tables.js';
+import { requireTransactionCapability } from '../../ports/database.js';
+import { pendingEvents, webhookDeliveries } from '../../db/tables.js';
 import { deliverEvent, replayWebhookDelivery, signPayload } from '../../engine/eventDelivery.js';
 import { verifyStandardWebhook } from '../../lib/standardWebhook.js';
 import { createWorkspace, makeNodeStack, registerAgent, type TestStack } from './harness.js';
@@ -22,7 +23,7 @@ describe('subscription payload modes', () => {
     });
   const base = { events: ['*'], url: 'https://example.com/wake' };
   async function create(fields: Record<string, unknown>, token = key) {
-    const res = await request('POST', '', { ...base, ...fields }, token);
+    const res = await request('POST', fields.payload_mode === 'signal' ? '/signal' : '', { ...base, ...fields }, token);
     expect(res.status).toBe(201);
     return (await res.json() as { data: { id: string; payload_mode: string } }).data;
   }
@@ -53,7 +54,13 @@ describe('subscription payload modes', () => {
       expect((await request('POST', '', { ...base, ...bad })).status).toBe(400);
       expect((await request('PATCH', path, bad)).status).toBe(400);
     }
-    expect((await request('PATCH', path, { payload_mode: 'signal' })).status).toBe(200);
+    const signal = { payload_mode: 'signal' };
+    expect((await request('POST', '', { ...base, ...signal })).status).toBe(400);
+    expect((await request('POST', '/signal', base)).status).toBe(400);
+    expect((await request('PATCH', path, { ...signal, is_active: false })).status).toBe(400);
+    expect((await request('PATCH', path + '/signal', { payload_mode: 'full' })).status).toBe(400);
+    expect(await (await request('GET', path)).json()).toMatchObject({ data: { payload_mode: 'full', is_active: true } });
+    expect((await request('PATCH', path + '/signal', signal)).status).toBe(200);
     expect((await request('PATCH', path, { payload_mode: 'full' })).status).toBe(409);
     await request('PATCH', path, { is_active: false });
     expect(await (await request('GET', path)).json()).toMatchObject({ data: { payload_mode: 'signal', is_active: false } });
@@ -97,7 +104,7 @@ describe('subscription payload modes', () => {
     const b = await registerAgent(stack.app, key, 'two');
     const signal = { ...base, payload_mode: 'signal' };
     for (const recipients of [undefined, ['one'], [b.agentId], [a.agentId, b.agentId]]) {
-      expect((await request('POST', '', { ...signal, filter: { recipients } }, a.token)).status).toBe(403);
+      expect((await request('POST', '/signal', { ...signal, filter: { recipients } }, a.token)).status).toBe(403);
     }
     const own = await create({ ...signal, filter: { recipients: [a.agentId] } }, a.token);
     const path = '/' + own.id;
@@ -151,6 +158,34 @@ describe('subscription payload modes', () => {
     expect(posts.map(p => p.url).sort()).toEqual(['https://example.com/desktop', 'https://example.com/worker']);
     for (const post of posts) expect(JSON.parse(post.body)).toEqual({ type: 'inbox.changed', sequence: data[0]!.seq });
     expect(posts[0]!.headers.get('webhook-id')).not.toBe(posts[1]!.headers.get('webhook-id'));
+  });
+
+  it('does not reset either row if conversion revokes replay access after preflight', async () => {
+    const agent = await registerAgent(stack.app, key, 'former-manager');
+    const sub = await create({});
+    const db = requireTransactionCapability(stack.runtime.deps.db);
+    await db.insert(pendingEvents).values({
+      id: 'evt', workspaceId, eventType: 'custom.event', payload: {}, status: 'completed', attempts: 3,
+    });
+    await db.insert(webhookDeliveries).values({
+      id: 'whd', eventId: 'evt', subscriptionId: sub.id, status: 'failed', attempts: 3, lastStatus: 400,
+    });
+    const original = db.withTransaction.bind(db);
+    const hook = vi.spyOn(db, 'withTransaction').mockImplementationOnce(async fn => {
+      const converted = await request('PATCH', '/' + sub.id + '/signal', { payload_mode: 'signal' });
+      expect(converted.status).toBe(200);
+      return original(fn);
+    });
+    try {
+      const result = await replayWebhookDelivery(db, workspaceId, sub.id, 'whd', agent.agentId);
+      expect(result.kind).toBe('not_found');
+      expect(hook).toHaveBeenCalled();
+    } finally { hook.mockRestore(); }
+    const [parent] = await db.select().from(pendingEvents).where(eq(pendingEvents.id, 'evt'));
+    const [delivery] = await db.select().from(webhookDeliveries).where(eq(webhookDeliveries.id, 'whd'));
+    expect(parent).toMatchObject({ status: 'completed', attempts: 3 });
+    expect(delivery).toMatchObject({ status: 'failed', attempts: 3, lastStatus: 400 });
+    expect((await replayWebhookDelivery(db, workspaceId, sub.id, 'whd')).kind).toBe('replayed');
   });
 
   it('keeps the stable webhook ID and signed signal on retry and manual replay', async () => {
