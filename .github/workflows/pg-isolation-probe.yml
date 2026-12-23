@@ -8,10 +8,20 @@ jobs:
   probe:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, grouped]
+    env:
+      RELAYCAST_DATABASE_POOL_MAX: '20'
+
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 3
+      - if: matrix.variant == 'baseline'
+        run: git restore --source=eda610919279fe94a13700e0da1b6e15e083d98f -- packages/engine/src/engine/deliveryReceipts.ts
       - uses: actions/setup-node@v4
         with:
           node-version: '24.23.0'
