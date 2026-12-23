@@ -4,7 +4,7 @@ async def link(src,dst):
  try:
   while data:=await src.read(65536):
    t=time.monotonic()
-   await asyncio.sleep(.001)
+   await asyncio.sleep(.002)
    ms=(time.monotonic()-t)*1000
    totals[0]+=1;totals[1]+=ms;totals[2]+=int(ms>2);totals[3]=max(totals[3],ms)
    dst.write(data)

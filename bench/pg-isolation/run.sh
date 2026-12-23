@@ -62,10 +62,11 @@ ready 57972/ready '"connected":168'
 children+=($!)
 ready 57973/ready '"connected":2'
 failed=0
-for phase in Reads Hot Repeat Triple; do
+for phase in Reads Hot Triple Repeat Burst; do
   sends=4; rate=82
   if test "$phase" = Reads; then sends=0; fi
-  if test "$phase" = Triple; then rate=246; fi
+  if test "$phase" = Triple || test "$phase" = Repeat; then rate=246; fi
+  if test "$phase" = Burst; then rate=822; fi
   echo "Running $phase"
   export BEGIN_MS=$(node -p 'Date.now()+800')
   node "$here/cold.mjs" "tiny$phase" >cold.log 2>&1 &
