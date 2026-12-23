@@ -58,8 +58,13 @@ export const ACTOR_IMPORT_CHUNKS_TABLE = {
   )`,
 } as const;
 
-/** Triggers the import keeps: search indexes, and checks that only validate. */
-const KEPT_TRIGGER = /(_fts_(insert|update|delete)$)|(^agent_node_bindings_workspace_)/;
+/**
+ * Triggers the import keeps: search indexes, and checks that only validate.
+ * `messages_owner_approval_immutable` guards updates only, so it never blocks
+ * import inserts or abort deletes, and suspending it would let an abort that
+ * straddles migration 0087 restore a list without it.
+ */
+const KEPT_TRIGGER = /(_fts_(insert|update|delete)$)|(^agent_node_bindings_workspace_)|(^messages_owner_approval_immutable$)/;
 
 interface ImportState {
   run_id: string;
@@ -272,9 +277,10 @@ export class ActorImport {
     if ('refused' in running) return running.refused;
     // After `finish` the derived triggers are back: drop them again, or deleting
     // the copied files would queue deletions of the copied blobs.
-    for (const trigger of this.derivedTriggers()) this.sql.exec(`DROP TRIGGER ${quote(trigger.name)}`);
+    const currentTriggers = this.derivedTriggers();
+    for (const trigger of currentTriggers) this.sql.exec(`DROP TRIGGER ${quote(trigger.name)}`);
     for (const table of [...migrationPlan()].reverse()) this.sql.exec(`DELETE FROM ${quote(table.name)}`);
-    this.restoreTriggers(running.state);
+    this.restoreTriggers(running.state, currentTriggers.map((trigger) => trigger.sql));
     this.sql.exec(`DELETE FROM ${CHUNKS}`);
     this.sql.exec(`DELETE FROM ${STATE}`);
     return ok({ run_id: request.run_id, status: 'aborted' });
@@ -286,8 +292,13 @@ export class ActorImport {
       .filter((trigger) => !KEPT_TRIGGER.test(trigger.name));
   }
 
-  private restoreTriggers(state: ImportState): void {
-    for (const ddl of JSON.parse(state.triggers) as string[]) this.sql.exec(ddl);
+  private restoreTriggers(state: ImportState, current: readonly string[] = []): void {
+    // An activation can apply migrations during an unfinished import. Preserve
+    // new or upgraded definitions before filling gaps from the begin snapshot.
+    // SQLite deduplicates by name, so an old body never replaces the current one.
+    for (const ddl of [...current, ...JSON.parse(state.triggers) as string[]]) {
+      this.sql.exec(ddl.replace(/^CREATE TRIGGER\b(?!\s+IF\s+NOT\s+EXISTS\b)/i, 'CREATE TRIGGER IF NOT EXISTS'));
+    }
   }
 }
 

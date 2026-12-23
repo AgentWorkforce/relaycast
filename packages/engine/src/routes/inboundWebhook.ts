@@ -15,6 +15,7 @@ import { routeDeliveryOutcomes } from './deliveryRouting.js';
 import { runInBackground } from './background.js';
 import { sendWebhookEvent } from './webhookOutbox.js';
 import { emitServerEvent } from '../lib/serverTelemetry.js';
+import { inboundWebhookEventMetadata } from '../engine/messageMetadata.js';
 import { noteAuthenticatedCredential } from '../lib/credentialNotice.js';
 import { acceptsOnlyAr } from '../auth/credentials.js';
 import { constantTimeEqual } from '../lib/crypto.js';
@@ -48,24 +49,15 @@ function extractBearerToken(authHeader: string | undefined): string | null {
   return authHeader.slice(7);
 }
 
-/**
- * Header Cloudflare Notifications webhook destinations put their configured
- * secret in. Cloudflare cannot send an Authorization header, so a hook token
- * configured as that secret is accepted from here.
- */
-export const CLOUDFLARE_WEBHOOK_AUTH_HEADER = 'cf-webhook-auth';
+const CLOUDFLARE_WEBHOOK_AUTH_HEADER = 'cf-webhook-auth';
 
-/**
- * The hook token presented by the caller. `Authorization: Bearer` wins; the
- * Cloudflare header is read only when no Authorization header is sent. When
- * both are sent they must carry the same token. The token itself is verified
- * against the hook exactly as before.
- */
+// Cloudflare sends its destination secret in a dedicated header. Only use it
+// without Authorization, and reject conflicting credentials before posting.
 async function presentedHookToken(
   authHeader: string | undefined,
   cloudflareHeader: string | undefined,
 ): Promise<{ ok: true; token: string | null } | { ok: false }> {
-  const cloudflareToken = cloudflareHeader ? cloudflareHeader : null;
+  const cloudflareToken = cloudflareHeader || null;
   if (authHeader === undefined) return { ok: true, token: cloudflareToken };
   const bearer = extractBearerToken(authHeader);
   if (bearer !== null && cloudflareToken !== null && !(await constantTimeEqual(bearer, cloudflareToken))) {
@@ -257,9 +249,9 @@ inboundWebhookRoutes.post('/hooks/:webhookId', async (c) => {
           text: result.text,
           created_at: result.created_at,
           from_name: result.author,
-          metadata: result.metadata,
+          metadata: inboundWebhookEventMetadata(result.metadata),
         },
-      });
+      }, _deliveries);
     }
     runInBackground(
       c,

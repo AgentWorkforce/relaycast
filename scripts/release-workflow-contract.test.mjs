@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { PUBLISHED_PACKAGE_DIRS } from "./release-contract.mjs";
+import { projectDockerDependencyMaps, PUBLISHED_PACKAGE_DIRS } from "./release-contract.mjs";
 import {
   assertPublishedIntegrity,
   assertReleaseMetadata,
@@ -167,11 +167,15 @@ function bumpFixtureVersion(root, version, dockerIntegrities) {
   writeFileSync(path.join(root, "packages/sdk-typescript/src/version.ts"), `export const SDK_VERSION = ${JSON.stringify(version)} as const;\n`);
   writeFileSync(path.join(root, "packages/cli/src/version.ts"), `export const CLI_VERSION = ${JSON.stringify(version)} as const;\n`);
 
-  const dockerfilePath = path.join(root, "Dockerfile");
-  writeFileSync(
-    dockerfilePath,
-    readFileSync(dockerfilePath, "utf8").replace(/^ARG RELAYCAST_ENGINE_VERSION=\S+/m, `ARG RELAYCAST_ENGINE_VERSION=${version}`),
-  );
+  for (const name of ["Dockerfile", "Dockerfile.render"]) {
+    const dockerfilePath = path.join(root, name);
+    const source = readFileSync(dockerfilePath, "utf8");
+    const updated = source.replace(/^ARG RELAYCAST_ENGINE_VERSION=\S+/m, `ARG RELAYCAST_ENGINE_VERSION=${version}`);
+    if (updated === source) {
+      throw new Error(`${name} ARG RELAYCAST_ENGINE_VERSION default not found to bump`);
+    }
+    writeFileSync(dockerfilePath, updated);
+  }
   const dockerManifestPath = path.join(root, "docker/package.json");
   const dockerManifest = JSON.parse(readFileSync(dockerManifestPath, "utf8"));
   dockerManifest.version = version;
@@ -180,6 +184,7 @@ function bumpFixtureVersion(root, version, dockerIntegrities) {
 
   const dockerLockPath = path.join(root, "docker/package-lock.json");
   const dockerLock = JSON.parse(readFileSync(dockerLockPath, "utf8"));
+  projectDockerDependencyMaps(dockerLock, rootLock);
   dockerLock.version = version;
   dockerLock.packages[""].version = version;
   dockerLock.packages[""].dependencies["@relaycast/engine"] = version;
@@ -191,11 +196,7 @@ function bumpFixtureVersion(root, version, dockerIntegrities) {
     entry.version = version;
     entry.resolved = `https://registry.npmjs.org/${name}/-/${shortName}-${version}.tgz`;
     entry.integrity = dockerIntegrities[name];
-    for (const type of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
-      for (const dependency of Object.keys(entry[type] ?? {})) {
-        if (dependency.startsWith("@relaycast/")) entry[type][dependency] = version;
-      }
-    }
+
   }
   writeFileSync(dockerLockPath, `${JSON.stringify(dockerLock, null, 2)}\n`);
   const runbookPath = path.join(root, "RUNBOOK.md");
@@ -913,6 +914,7 @@ describe("release tag reuse execution", () => {
     "package-lock.json",
     "docker/package-lock.json",
     "Dockerfile",
+    "Dockerfile.render",
     "RUNBOOK.md",
     "CHANGELOG.md",
   ]) {

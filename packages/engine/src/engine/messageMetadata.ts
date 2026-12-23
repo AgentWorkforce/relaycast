@@ -1,7 +1,21 @@
+import { canonicalizeAgentName } from '@relaycast/types';
+
 const INTERNAL_METADATA_PREFIX = '__relaycast_';
 const WEBHOOK_ORIGIN = 'inbound_webhook';
 /** The engine-provisioned identity that posts inbound webhook messages; reserved at registration. */
 export const WEBHOOK_AGENT_NAME = '__relay_webhook__';
+export const APPROVAL_NOTICE_AGENT_NAME = '__relay_approval_notice__';
+export const APPROVAL_NOTICE_ORIGIN = 'owner_approval_decision';
+
+export function isApprovalDecisionNotice(metadata: Record<string, unknown> | null | undefined): boolean {
+  return metadata?.__relaycast_origin === APPROVAL_NOTICE_ORIGIN;
+}
+
+/** Names only the engine may send as. External tokens and rotations never own them. */
+export function isEngineOwnedSenderName(name: string): boolean {
+  const canonical = canonicalizeAgentName(name);
+  return canonical === WEBHOOK_AGENT_NAME || canonical === APPROVAL_NOTICE_AGENT_NAME;
+}
 
 export function sanitizeUserMessageMetadata(
   metadata: Record<string, unknown> | null | undefined,
@@ -42,6 +56,25 @@ export function publicMessageMetadata(
   metadata: Record<string, unknown> | null | undefined,
 ): Record<string, unknown> {
   return sanitizeUserMessageMetadata(metadata);
+}
+
+/**
+ * Whether a message was posted by an inbound webhook (`POST /v1/hooks/:id`).
+ * Its text comes from whoever holds the webhook URL; only the engine writes
+ * this origin (`sanitizeUserMessageMetadata` strips it from agent posts).
+ */
+export function isInboundWebhookMessage(metadata: unknown): boolean {
+  return !!metadata && typeof metadata === 'object'
+    && (metadata as Record<string, unknown>).__relaycast_origin === WEBHOOK_ORIGIN;
+}
+
+/**
+ * The metadata of a webhook-posted message's `message.created` event: the
+ * poster's own (sanitized) metadata plus the engine's origin marker, so event
+ * filters can tell it was posted by an inbound webhook.
+ */
+export function inboundWebhookEventMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
+  return { ...metadata, __relaycast_origin: WEBHOOK_ORIGIN };
 }
 
 export function inboundWebhookMessageMetadata(data: {

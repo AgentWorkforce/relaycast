@@ -342,6 +342,9 @@ both.
 | `DELETE /internal/workspaces/:id` | — | `204`, including when the workspace is already gone; current/previous workspace keys and agent tokens stop authenticating |
 | `POST /internal/workspaces/:id/api-key` | `{ api_key?, key_generation?, grace_ms?, plan? }` | `{ workspace_id, api_key_generation }` (`201` when the push created the workspace); plus `api_key` when the engine minted it |
 | `POST /internal/workspaces/:id/expiry` | `{ expires_in_seconds: 60..7776000 \| null }` | `{ workspace_id, expires_at }`: moves a live workspace's deadline to that many seconds from now, or clears it (`null`). A workspace already past its deadline (expired, or being deleted) is never revived: `409 workspace_expired`; unknown id `404` |
+| `PUT /internal/workspaces/:id/messaging-policy` | Control's messaging policy snapshot `{ generation, mode, defaultScope, people, guestGrants, agents? }` | `{ workspace_id, generation, mode, replayed }`; a generation at or below the stored one is `409 stale_generation` (an identical replay is `200`, `replayed: true`). See [`docs/messaging-policy.md`](messaging-policy.md) |
+| `GET /internal/workspaces/:id/messaging-policy` | — | `{ generation, mode }`; `{ 0, "off" }` with no policy |
+| `GET /internal/workspaces/:id/agents?visible_to=<agentName>` | — | The roster; with `visible_to`, only the agents that agent may message (`enforce` mode) |
 
 `POST /internal/workspaces/:id/api-key` semantics:
 
@@ -598,11 +601,11 @@ applies.
 - **Upgrade**: for a global install, run
   `npm install -g @relaycast/engine@<tested-version>`. For the repository image,
   update the exact dependency and package version in `docker/package.json`, its
-  lockfile, the `RELAYCAST_ENGINE_VERSION` default in `Dockerfile`, and the
-  expected version in `RUNBOOK.md` only after confirming federation peers use
-  the same version. The image build fails if the Docker version and package pin
-  differ. Rebuild after changing all pins. New migrations apply automatically
-  on boot; already-applied ones are skipped.
+  lockfile, the `RELAYCAST_ENGINE_VERSION` default in `Dockerfile` and
+  `Dockerfile.render`, and the expected version in `RUNBOOK.md` only after
+  confirming federation peers use the same version. The image build fails if
+  the Docker version and package pin differ. Rebuild after changing all pins.
+  New migrations apply automatically on boot; already-applied ones are skipped.
 - Versioning is lockstep across `@relaycast/*`, so a single version bump covers the
   engine, CLI, and SDKs.
 
@@ -613,10 +616,9 @@ applies.
 Be honest with yourself about what self-host is and isn't:
 
 - **Single process only — no horizontal scale-out.** Sequence counters, the
-  WebSocket connection set, presence, the workspace-stream override, the resync
-  ring, and rate-limit buckets all live in this process's memory. Two
-  `relaycast-engine` processes would each have independent state and disjoint
-  sockets. A multi-node deployment needs a shared realtime/persistence backend
+  WebSocket connection set, presence, the resync ring, and rate-limit buckets
+  all live in this process's memory. Two `relaycast-engine` processes would
+  each have independent state and disjoint sockets. A multi-node deployment needs a shared realtime/persistence backend
   (Redis pub/sub for fanout, Postgres for storage) plugged in behind the same
   engine ports — **that adapter is a future extension, not shipped today.**
 - **In-process background work.** Webhook deliveries run fire-and-forget in the
@@ -624,8 +626,6 @@ Be honest with yourself about what self-host is and isn't:
   survive a restart mid-flight.
 - **Idempotency windows reset on restart.** They are in-memory (best-effort),
   so they reset when the process restarts.
-- **Workspace-stream overrides reset on restart.** If you enable the workspace-key
-  WebSocket stream with `PUT /v1/workspace/stream`, repeat that call after restart.
 - **Restart resets live realtime sequences.** A restart loses in-memory
   `agent_seq`/socket state; reconnecting clients resync from the database.
 - **Need more than one process?** See [Self-hosting on TerseAI durable-actors](self-hosting-durable-actors.md): one actor per workspace behind stateless gateway replicas. That path is experimental and not yet release-grade.

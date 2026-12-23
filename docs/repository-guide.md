@@ -593,6 +593,8 @@ Local stdio config:
 }
 ```
 
+Use `message.dm.list` to find a conversation ID, then call `message.dm.history` with that `conversation_id` to read the newest messages without marking them as read. Pass the same `workspace_id`, `workspace_alias` or `as` you used with `message.dm.list`; that agent must be a participant. The default page size is 20 messages and the maximum is 100. Pass `next_before` as `before` to fetch the next older page. To read messages newer than a known ID, set `after` and keep it fixed across pages. A null cursor means the requested range is exhausted.
+
 ## CLI
 
 Use the same command surface as the MCP tools from a terminal:
@@ -725,6 +727,7 @@ GET    /sessions/:session_ref/messages?limit=<1-500>&after=<message-id>
 POST   /messages/:id/replies
 POST   /dm
 GET    /dm/conversations?limit=<1-100>  List the agent's newest DM conversations (limit optional)
+POST   /dm/:conversation_id/threads/:thread_id/read  Move the agent's read cursor in one DM thread
 GET    /dm/conversations/all?limit=<1-500>&cursor=<conversation-id>  Page workspace-wide DMs
 GET    /inbox
 GET    /search
@@ -781,6 +784,7 @@ Durable delivery (server-backed, per-recipient delivery contract):
 
 ```text
 GET    /deliveries                   List queued deliveries for the agent (accepted + deferred)
+GET    /deliveries/by-message/:messageId  Read this agent's queued or delivered delivery of one message
 POST   /deliveries/:id/ack           Acknowledge a delivery (-> delivered)
 POST   /deliveries/:id/fail          Record a failed delivery (error + retryable)
 POST   /deliveries/:id/defer         Defer a delivery until available_at
@@ -795,6 +799,32 @@ as `deliver` frames on its node socket and needs no polling; a client without a 
 `wait=<ms>` (up to 25000) so an empty answer waits for the next delivery instead of returning at once.
 The self-hosted server (`createNodeRuntime`) supports `wait`; an engine embedded without a
 `DeliveryWaiters` provider, including the workspace actor, answers at once.
+The by-message read returns only the calling agent's own queued or delivered row, with the
+server-derived sender agent id. Unknown message ids, messages addressed to another agent, and
+acknowledged or expired deliveries all return the same `404 delivery_not_found`; it does not
+reveal other recipients.
+
+A trusted delegate can attach an owner approval to a channel post or DM with `owner_approval`
+(`{ v: 1, owner_id, actions: [{ class, target, conditions?, note? }], quote?, quoted_at?,
+quote_source?, expires_at?, approval_ref? }`; classes `merge`, `pr_ops`, `deploy`, `release`,
+`secret_change`, `destructive`, `spend`, `external_comms`, `prompt_approval`, `config_change`, `push`). A
+`prompt_approval` target is `<agent id>:<request ref>:approve` or `:deny` and takes no conditions;
+a `pr_ops` target is `owner/repo#N:<op>` (a non-empty op without spaces); a `config_change`
+target is exactly `<agent id>:<setting>=<value>` (non-empty setting and value, no `*`); a `push` target is `owner/repo:<branch>@<40-hex sha>` or `owner/repo:pr-open:<head>[-><base>]`. Each action takes up to 5 conditions for Cloud to check at
+redeem: `ci_green`, `head_sha` (`sha`: 40 lowercase hex), `reviews_approved` (`min`: 1-10) and
+`mergeable` on pull request targets only (`owner/repo#N`, or a `pr_ops` target), and
+`not_before` (`at`: RFC 3339) on any other target; `config_change` and `push` accept only `not_before`. Approval strings may not contain
+U+0000. Any other shape is `400 invalid_owner_approval`, as is an approval on a DM or group DM
+channel posted through `POST /channels/:name/messages` (use `POST /dm`) or on a DM to an external
+A2A agent, which has no node to have it attested. A node token may attach one only for a `from`
+agent hosted on that node (`403 owner_approval_not_allowed` otherwise).
+Relaycast stores it immutably in its own column (SQLite and Postgres), never in `metadata`; the
+one allowed change is Cloud's quote redaction (`quote` becomes `null`, `quote_redacted_at` is
+recorded) through the internal route below.
+Recipients see only `has_owner_approval: true` on websocket events, `deliver` frames and
+`GET /deliveries`; the content is returned only as `owner_approval` by the recipient's by-message
+read, for the recipient node to have Cloud attest it. Relaycast never treats it as an approval
+itself.
 
 The sender can follow what happened to its message. `POST /dm` answers with
 `delivery: { id, status, state, accepted_at, error, expires_at } | null`;
@@ -1138,7 +1168,13 @@ it; older engines omit the field. `delivery.ack.delivery_id` is the named
 acknowledgement: `delivery.ack { agent, delivery_id }` consumes exactly that
 one delivery and leaves the agent's `delivery_ack_seq` cursor untouched, so
 lower unacknowledged rows are still replayed. The cumulative
-`delivery.ack { agent, up_to_seq }` settles every lower unsettled row. Send the
+`delivery.ack { agent, up_to_seq }` settles eligible rows with
+`seq <= up_to_seq` already written to the socket (`delivered`). A `queued` or
+unknown row blocks later consumption. A retained `failed` row stays failed and
+pins `delivery_ack_seq`, while higher eligible delivered rows may still be
+consumed. The cursor crosses rows already `acked` or `dead_lettered` and
+allocated sequences removed by retention, but never unallocated future
+sequences or a retained failed row. Send the
 named form only when the reply lists `delivery.ack.delivery_id`; older engines
 accept only `up_to_seq` and reject the named frame.
 
@@ -1332,6 +1368,10 @@ Inspect delivery health with `GET /subscriptions/:id/deliveries`; settled histor
 for 24 hours from completion. Replay a failed or dead-lettered attempt with
 `POST /subscriptions/:id/deliveries/:delivery_id/replay`.
 Stored custom header values are redacted from subscription create/list/get responses.
+`PATCH /subscriptions/:id` updates only the fields sent (`headers: null` or `{}` clears the
+headers). Changing `url` on a subscription with stored headers requires `headers` in the same
+request; otherwise it fails with 400 `subscription_headers_required`, so headers meant for the old
+endpoint are never sent to the new one.
 
 Realtime-first usage with the TypeScript SDK — react to delivery events live, and replay the
 durable queue on reconnect instead of polling:
@@ -1462,7 +1502,9 @@ accepted; a wrong secret is `401`).
 | `POST /internal/workspaces` | `{ name, metadata? }` → `201` with `workspace_id`, `api_key` (shown once), `api_key_generation: 0` |
 | `DELETE /internal/workspaces/:id` | Idempotently delete by ID with the internal secret (`204`, including when already gone) |
 | `POST /internal/workspaces/:id/api-key` | Push a control-plane-minted key (`{ api_key, key_generation?, grace_ms? }`, upserts a missing workspace with `201`) or omit `api_key` to have the engine mint and return one. Generation-fenced: stale pushes are `409 stale_key_generation`, generationless key changes on a fenced workspace are `409 key_generation_required`, and a key that is live in another workspace (current, or previous within its grace window) is `409 api_key_conflict`. After an internal delete claims this ID, same-process pushes are `410 workspace_deleted`; deleted IDs are not reusable without restarting the engine. |
+| `POST /internal/workspaces/:id/messages/:messageId/owner-approval/redact-quote` | Cloud's quote redaction: sets the stored `owner_approval.quote` to `null` and records `quote_redacted_at`, the only change the immutability trigger allows → `{ message_id, quote_redacted_at, already_redacted }`. Idempotent (a repeat returns the first redaction); no approval or unknown ID is `404 owner_approval_not_found`. Served by the hosted gateway too. |
 | `POST /internal/workspaces/:id/expiry` | Move a live workspace's deadline (`{ expires_in_seconds: 60..7776000 }`, counted from now) or clear it (`{ expires_in_seconds: null }`) → `{ workspace_id, expires_at }`. A workspace already past its deadline, or being deleted, is never revived (`409 workspace_expired`); unknown IDs are `404`. Served by the hosted gateway too. |
+| `PUT /internal/workspaces/:id/messaging-policy` | Control's full snapshot of who may message whose agents; `GET` returns `{ generation, mode }`. Dark until a push sets mode `audit` or `enforce`. See [messaging policy](messaging-policy.md). |
 
 Workspace IDs match `^[A-Za-z0-9_-]{1,128}$`. A deployment that mints `ar_` credentials
 (`RELAYCAST_CREDENTIAL_FORMAT=ar`) carries the workspace in every credential as a 64-bit snowflake,
@@ -1618,9 +1660,14 @@ configured. No key is bundled. Disable capture with `DO_NOT_TRACK=1` or
 
 - **Server** (`packages/engine`, `docker`, `packages/actors-gateway`,
   `packages/actors-workspace`, `packages/observer-dashboard`,
-  `packages/observer-router`): [FSL-1.1-ALv2](https://fsl.software) from the
-  first release after this change. Self-host and modify it freely; you can't
-  offer it as a competing hosted service. Each release becomes Apache-2.0 two
+  `packages/observer-router`): [BUSL-1.1](https://mariadb.com/bsl11/) from the
+  first release after this change. Free for non-production use at any scale and
+  internal production use up to 5 active human seats and 10 active agents across
+  your organization and its affiliates (whichever limit is reached first).
+  Production use exceeding either limit, any other production use outside
+  internal business purposes, or offering it as a competing commercial, managed,
+  or hosted service in production requires a commercial license
+  (`founders@agentrelay.com`). Each release becomes Apache-2.0 four
   years after it ships.
 - **Everything else** (SDKs, CLI, MCP server, types, React, A2A, OpenClaw):
   Apache-2.0.
@@ -1663,7 +1710,7 @@ Explicit `target_node` on built-in spawn honors fleet placement even when a
 legacy workspace-global node action named `spawn` exists; its caller allowlist
 continues to apply. A dispatch acknowledgement does not establish harness readiness.
 
-Verified spawn (`verify_ready: true`) fails with `spawn_target_unavailable` when the selected provider lacks a live handler heartbeat or connected socket. Unverified legacy requests retain queue behavior. Relayfile ingress preserves authenticated `providerEventType` and `resourceRef` as `provider_event_type` and `resource_ref` in message metadata, alongside the provider record. Generic file events do not imply PR, CI, or review semantics. Cloud sync envelopes are unwrapped to expose their provider payload in message metadata and formatting; this does not promote payload fields into authenticated event semantics.
+Verified spawn (`verify_ready: true`) fails with `spawn_target_unavailable` when the selected provider lacks a live handler heartbeat or connected socket. Unverified legacy requests retain queue behavior. Relayfile ingress preserves authenticated `providerEventType` and `resourceRef` as `provider_event_type` and `resource_ref` in message metadata, alongside the provider record. A provider record whose JSON exceeds 8 KiB (UTF-8; engine config `relayfileRecordMetadataMaxBytes`) is stored as `record: null` with `record_omitted: { reason: 'too_large', bytes, limit }`; fetch it from relayfile by `relayfile.path` and `relayfile.revision`. Generic file events do not imply PR, CI, or review semantics. Cloud sync envelopes are unwrapped to expose their provider payload in message metadata and formatting; this does not promote payload fields into authenticated event semantics.
 
 Readiness requests do not reroute registered global spawn handlers. Only a nonempty explicit `target_node` selects fleet placement around a legacy node alias; handlers that receive `verify_ready` must honor its completion contract. A deleted recipient leaves its old route memberless so a replacement cannot inherit delivery. Retire or replace the inventoried producer binding and webhook when deleting a subscriber; channel history remains for audit.
 

@@ -28,9 +28,11 @@ const DASHBOARD_OBSERVER_TOKEN_PREFIX = 'observer-dashboard';
 const DASHBOARD_OBSERVER_TOKEN_TTL_MS = 60 * 60 * 24 * 30 * 1000;
 
 /**
- * Full read scope set, mirroring the engine's `OBSERVER_SCOPES`
+ * General dashboard read scopes, drawn from the engine's `OBSERVER_SCOPES`
  * (`packages/engine/src/engine/observerToken.ts`). The dashboard is a firehose
- * observer, so it needs every read scope plus `stream:read` for the stream to
+ * observer. The purpose-specific credential-intake:read scope is deliberately
+ * excluded: it is reserved for the protected credential verifier. These scopes
+ * include stream:read so the stream can
  * deliver all event types the operator could already see with the workspace
  * key. Kept as a local constant to avoid coupling this edge route to the
  * `@relaycast/types` build.

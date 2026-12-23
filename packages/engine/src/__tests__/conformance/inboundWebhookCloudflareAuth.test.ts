@@ -87,7 +87,7 @@ describe('POST /v1/hooks/:webhookId cf-webhook-auth', () => {
       expect(res.status).toBe(401);
       expect((await res.json() as Failed).error.code).toBe('webhook_token_invalid');
     }
-    const rows = await stack.runtime.handle.db
+    const rows = await stack.runtime.deps.db
       .select({ id: messages.id })
       .from(messages)
       .where(eq(messages.workspaceId, hook.ws.workspaceId));
@@ -123,7 +123,7 @@ describe('POST /v1/hooks/:webhookId cf-webhook-auth', () => {
     const body = await res.json() as Triggered;
     expect(body.data.text).toBe(alert.text);
 
-    const [row] = await stack.runtime.handle.db
+    const [row] = await stack.runtime.deps.db
       .select({ body: messages.body })
       .from(messages)
       .where(eq(messages.id, body.data.message_id));

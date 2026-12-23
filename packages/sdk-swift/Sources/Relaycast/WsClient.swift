@@ -154,18 +154,19 @@ public final class WsClient: @unchecked Sendable {
     private let encoder = makeRelaycastEncoder()
     private let lock = NSLock()
 
+    private var ready = false
     private var socket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
-    private var handlers: [String: [UUID: @Sendable (WsEvent) -> Void]] = [:]
+    private var handlers: [String: [UUID: @Sendable (WsEvent) -> Bool]] = [:]
     private var lifecycleHandlers: [String: [UUID: @Sendable (WsLifecycleEvent) -> Void]] = [:]
     private var desiredChannels = Set<String>()
     private var closed = true
     private var reconnectAttempt = 0
 
     public var connected: Bool {
-        lock.withLock { socket != nil && !closed }
+        lock.withLock { ready }
     }
 
     public init(options: WsClientOptions, session: URLSession = .shared) {
@@ -202,9 +203,14 @@ public final class WsClient: @unchecked Sendable {
     public func disconnect() {
         let socketToCancel: URLSessionWebSocketTask?
         lock.lock()
+        guard !closed else {
+            lock.unlock()
+            return
+        }
         closed = true
         socketToCancel = socket
         socket = nil
+        ready = false
         receiveTask?.cancel()
         receiveTask = nil
         pingTask?.cancel()
@@ -253,69 +259,76 @@ public final class WsClient: @unchecked Sendable {
     }
 
     private func openSocket() {
-        guard let url = websocketURL() else {
+        guard let url = lock.withLock({ websocketURL() }) else {
             emitLifecycle(.error("Invalid WebSocket URL"))
             return
         }
 
         let task = session.webSocketTask(with: url)
         lock.withLock {
+            guard !closed, socket == nil else { return }
             socket = task
-        }
-        task.resume()
-        reconnectAttempt = 0
-        sendNodeRegisterIfNeeded()
-        emitLifecycle(.open)
-        startReceiveLoop(task: task)
-        startPingLoop()
-
-        let channels = lock.withLock { Array(desiredChannels) }
-        if options.nodeRegistration == nil && !channels.isEmpty {
-            send(command: ClientWsCommand(type: "subscribe", channels: channels))
-        }
-    }
-
-    private func startReceiveLoop(task: URLSessionWebSocketTask) {
-        receiveTask?.cancel()
-        receiveTask = Task { [weak self] in
-            while !Task.isCancelled {
+            task.resume()
+            let registration = options.nodeRegistration
+            receiveTask = Task { [weak self] in
                 do {
-                    let message = try await task.receive()
-                    self?.handle(message)
+                    if let registration {
+                        let pending = try await Self.registerNode(registration, on: task)
+                        self?.didOpen(task)
+                        for data in pending { self?.handle(data, from: task) }
+                    } else {
+                        self?.didOpen(task)
+                    }
+                    while !Task.isCancelled {
+                        if let data = try await task.receive().bytes {
+                            self?.handle(data, from: task)
+                        }
+                    }
                 } catch {
-                    self?.handleSocketFailure(error)
-                    break
+                    self?.handleSocketFailure(error, from: task)
                 }
             }
         }
+    }
+
+    private func didOpen(_ task: URLSessionWebSocketTask) {
+        let channels: [String]? = lock.withLock {
+            guard socket === task, !closed else { return nil }
+            ready = true
+            reconnectAttempt = 0
+            startPingLoop()
+            return options.nodeRegistration == nil ? Array(desiredChannels) : []
+        }
+        guard let channels else { return }
+        if !channels.isEmpty {
+            send(command: ClientWsCommand(type: "subscribe", channels: channels))
+        }
+        emitLifecycle(.open)
     }
 
     private func startPingLoop() {
         pingTask?.cancel()
         pingTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
                 self?.sendPing()
             }
         }
     }
 
-    private func handle(_ message: URLSessionWebSocketTask.Message) {
-        let data: Data?
-        switch message {
-        case .data(let value):
-            data = value
-        case .string(let value):
-            data = value.data(using: .utf8)
-        @unknown default:
-            data = nil
-        }
-
-        guard let data else { return }
+    private func handle(_ data: Data, from task: URLSessionWebSocketTask) {
+        guard lock.withLock({ socket === task && ready }) else { return }
         do {
-            if let deliver = try? decoder.decode(NodeDeliverFrame.self, from: data), deliver.type == "deliver" {
-                sendNodeDeliveryAck(deliver)
-                emit(Self.event(from: deliver))
+            if let delivery = try? decoder.decode(NodeDeliverFrame.self, from: data), delivery.type == "deliver" {
+                let ack = delivery.acknowledgement
+                guard delivery.seq == 0 || ack != nil else { return }
+                if emit(Self.event(from: delivery)), let ack,
+                   lock.withLock({ socket === task && options.nodeRegistration != nil }) {
+                    let encoded = try encoder.encode(ack)
+                    task.send(.string(String(decoding: encoded, as: UTF8.self))) { [weak self] error in
+                        if let error { self?.emitLifecycle(.error(error.localizedDescription)) }
+                    }
+                }
                 return
             }
             if let action = try? decoder.decode(NodeActionInvokeFrame.self, from: data), action.type == "action.invoke" {
@@ -327,7 +340,7 @@ public final class WsClient: @unchecked Sendable {
                 return
             }
             let event = try decoder.decode(WsEvent.self, from: data)
-            emit(event)
+            if event.type != "deliver" { emit(event) }
         } catch {
             if options.debug {
                 emitLifecycle(.error("Dropped malformed WebSocket message"))
@@ -335,24 +348,32 @@ public final class WsClient: @unchecked Sendable {
         }
     }
 
-    private func handleSocketFailure(_ error: Error) {
-        let shouldReconnect = lock.withLock { !closed }
-        guard shouldReconnect else { return }
-
-        lock.withLock {
+    private func handleSocketFailure(_ error: Error, from task: URLSessionWebSocketTask) {
+        let terminal = (error as? RelayError)?.retryable == false
+        let attempt: Int? = lock.withLock {
+            guard !closed, socket === task else { return nil }
+            closed = terminal
             socket = nil
+            ready = false
             receiveTask = nil
             pingTask?.cancel()
             pingTask = nil
+            return reconnectAttempt
         }
-
+        guard let attempt else { return }
+        task.cancel(with: .goingAway, reason: nil)
         emitLifecycle(.close)
-        scheduleReconnect(error: error)
+        if terminal {
+            emitLifecycle(.error(error.localizedDescription))
+            emitLifecycle(.permanentlyDisconnected(attempt: attempt))
+        } else {
+            scheduleReconnect(error: error)
+        }
     }
 
     private func scheduleReconnect(error: Error) {
         lock.lock()
-        guard reconnectTask == nil else {
+        guard !closed, socket == nil, reconnectTask == nil else {
             lock.unlock()
             return
         }
@@ -373,7 +394,7 @@ public final class WsClient: @unchecked Sendable {
         emitLifecycle(.reconnecting(attempt: attempt))
         reconnectTask = Task { [weak self] in
             let delay = self?.reconnectDelayMilliseconds(attempt: attempt) ?? 1_000
-            try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
+            do { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) } catch { return }
             guard let self else { return }
             self.lock.withLock {
                 self.reconnectTask = nil
@@ -409,31 +430,29 @@ public final class WsClient: @unchecked Sendable {
         send(raw: #"{"type":"ping"}"#)
     }
 
-    private func sendNodeRegisterIfNeeded() {
-        guard let registration = options.nodeRegistration else { return }
+    // The queue and reply belong to this socket alone, even if a new socket
+    // reuses the same registration ID. Unconfirmed work can replay on failure.
+    private static func registerNode(_ node: DirectNodeRegistration, on task: URLSessionWebSocketTask) async throws -> [Data] {
+        let id = "register-\(node.nodeId)"
         let frame: [String: JSONValue] = [
-            "v": 1,
-            "id": .string("register-\(registration.nodeId)"),
-            "type": "node.register",
-            "node_id": .string(registration.nodeId),
-            "name": .string(registration.name),
-            "capabilities": [],
-            "max_agents": 1,
-            "tags": ["implicit", "direct", "sdk"],
-            "version": .string(relaycastSDKVersion),
-            "resume_cursor": .null
+            "v": 1, "id": .string(id), "type": "node.register",
+            "node_id": .string(node.nodeId), "name": .string(node.name),
+            "capabilities": [], "max_agents": 1, "tags": ["implicit", "direct", "sdk"],
+            "version": .string(relaycastSDKVersion), "resume_cursor": .null
         ]
-        send(json: frame)
-    }
-
-    private func sendNodeDeliveryAck(_ deliver: NodeDeliverFrame) {
-        let frame: [String: JSONValue] = [
-            "v": 1,
-            "type": "delivery.ack",
-            "agent": .string(deliver.agent),
-            "up_to_seq": .int(deliver.seq)
-        ]
-        send(json: frame)
+        let deadline = Task {
+            try await Task.sleep(nanoseconds: 10_000_000_000)
+            task.cancel(with: .goingAway, reason: nil)
+        }
+        defer { deadline.cancel() }
+        try await task.send(.string(String(decoding: try makeRelaycastEncoder().encode(frame), as: UTF8.self)))
+        var pending: [Data] = []
+        while true {
+            guard let data = try await task.receive().bytes else { continue }
+            if try acceptsNodeRegistration(data, id: id) { return pending }
+            guard pending.count < 64 else { throw URLError(.dataLengthExceedsMaximum) }
+            pending.append(data)
+        }
     }
 
     private func send(command: ClientWsCommand) {
@@ -491,10 +510,18 @@ public final class WsClient: @unchecked Sendable {
         return components.url
     }
 
-    private func register(event: String, handler: @escaping @Sendable (WsEvent) -> Void) -> () -> Void {
+    func register(
+        event: String,
+        matching: @escaping @Sendable (WsEvent) -> Bool = { _ in true },
+        handler: @escaping @Sendable (WsEvent) -> Void
+    ) -> () -> Void {
         let id = UUID()
         lock.withLock {
-            handlers[event, default: [:]][id] = handler
+            handlers[event, default: [:]][id] = { value in
+                guard matching(value) else { return false }
+                handler(value)
+                return true
+            }
         }
         return { [weak self] in
             self?.lock.withLock {
@@ -515,13 +542,16 @@ public final class WsClient: @unchecked Sendable {
         }
     }
 
-    private func emit(_ event: WsEvent) {
+    @discardableResult
+    func emit(_ event: WsEvent) -> Bool {
         let callbacks = lock.withLock {
             Array((handlers[event.type] ?? [:]).values) + Array((handlers["*"] ?? [:]).values)
         }
+        var handled = false
         for callback in callbacks {
-            callback(event)
+            if callback(event) { handled = true }
         }
+        return handled
     }
 
     private func emitLifecycle(_ event: WsLifecycleEvent) {
@@ -546,16 +576,57 @@ public final class WsClient: @unchecked Sendable {
     }
 }
 
-private struct NodeDeliverFrame: Codable {
+private extension URLSessionWebSocketTask.Message {
+    var bytes: Data? {
+        switch self {
+        case .data(let data): return data
+        case .string(let text): return Data(text.utf8)
+        @unknown default: return nil
+        }
+    }
+}
+
+func acceptsNodeRegistration(_ data: Data, id: String) throws -> Bool {
+    guard let reply = try? JSONDecoder().decode(WsEvent.self, from: data),
+          reply.payload["id"] == .string(id) else { return false }
+    guard reply.type == "reply", reply.payload["ok"] == .bool(true) else {
+        let message: String
+        if case .string(let reason)? = reply.payload["message"], !reason.isEmpty {
+            message = reason
+        } else {
+            message = "node.register rejected"
+        }
+        if case .string(let code)? = reply.payload["code"] {
+            throw RelayError.api(code: code, message: message, statusCode: nil,
+                                 retryable: code == "node_control_failed" || reply.payload["retryable"] == .bool(true))
+        }
+        throw RelayError.invalidResponse(message, statusCode: nil)
+    }
+    let capability = "delivery.ack.delivery_id"
+    guard case .object(let body) = reply.payload["data"],
+          case .array(let capabilities) = body["capabilities"],
+          capabilities.contains(.string(capability)) else {
+        throw RelayError.api(code: "unsupported_engine_capability",
+                             message: "node.register requires \(capability). Upgrade the engine to 12.10.0 or later.",
+                             statusCode: nil, retryable: false)
+    }
+    return true
+}
+
+struct NodeDeliverFrame: Decodable {
     let type: String
     let deliveryId: String
     let agent: String
-    let msgId: String
     let seq: Int
     let payload: NodeDeliverPayload
+
+    var acknowledgement: [String: JSONValue]? {
+        guard seq > 0, !agent.isEmpty, !deliveryId.isEmpty else { return nil }
+        return ["v": 1, "type": "delivery.ack", "agent": .string(agent), "delivery_id": .string(deliveryId)]
+    }
 }
 
-private struct NodeDeliverPayload: Codable {
+struct NodeDeliverPayload: Decodable {
     let type: String
     let data: [String: JSONValue]
 }
@@ -575,7 +646,7 @@ private struct NodeContextUpdateFrame: Codable {
     let data: [String: JSONValue]
 }
 
-private extension WsClient {
+extension WsClient {
     static func event(from deliver: NodeDeliverFrame) -> WsEvent {
         let type = deliver.payload.type
         let data = deliver.payload.data
@@ -593,7 +664,7 @@ private extension WsClient {
                 ])
             ])
         case "thread.reply":
-            return WsEvent(type: type, payload: [
+            var payload: [String: JSONValue] = [
                 "channel": stringValue(data["channel_name"]).map(JSONValue.string) ?? .string(""),
                 "parent_id": data["thread_id"] ?? .null,
                 "message": .object([
@@ -602,13 +673,17 @@ private extension WsClient {
                     "agent_name": data["agent_name"] ?? data["from_name"] ?? .string("unknown"),
                     "text": data["text"] ?? .string("")
                 ])
-            ])
+            ]
+            if case .string(let id)? = data["conversation_id"], !id.isEmpty {
+                payload["conversation_id"] = .string(id)
+            }
+            return WsEvent(type: type, payload: payload)
         default:
             return WsEvent(type: type, payload: data)
         }
     }
 
-    static func event(from action: NodeActionInvokeFrame) -> WsEvent {
+    private static func event(from action: NodeActionInvokeFrame) -> WsEvent {
         WsEvent(type: "action.invoked", payload: [
             "invocation_id": .string(action.invocationId),
             "action_name": .string(action.action),
@@ -619,11 +694,11 @@ private extension WsClient {
         ])
     }
 
-    static func event(from context: NodeContextUpdateFrame) -> WsEvent {
+    private static func event(from context: NodeContextUpdateFrame) -> WsEvent {
         WsEvent(type: context.event, payload: context.data)
     }
 
-    static func stringValue(_ value: JSONValue?) -> String? {
+    private static func stringValue(_ value: JSONValue?) -> String? {
         if case .string(let raw)? = value {
             return raw
         }

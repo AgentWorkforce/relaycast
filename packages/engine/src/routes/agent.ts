@@ -1,3 +1,4 @@
+import { visibleToAgent } from '../engine/messagingPolicy.js';
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import { and, eq } from 'drizzle-orm';
@@ -6,10 +7,11 @@ import {
   AgentMetadataInputSchema,
   AgentSkillsInputSchema,
   AgentTypeSchema,
+  canonicalizeAgentName,
   CliTypeSchema,
 } from '@relaycast/types';
 import type { AppEnv } from '../env.js';
-import { requireWorkspaceKey, requireAuth, requireAgentToken, requireSender, requireWorkspaceRead } from '../middleware/auth.js';
+import { refuseAgentDeviceToken, requireWorkspaceKey, requireAuth, requireAgentToken, requireSender, requireWorkspaceRead } from '../middleware/auth.js';
 import {
   authenticateUnexpired,
   isWorkspaceExpired,
@@ -22,6 +24,7 @@ import { registrationAdmission } from '../middleware/admission.js';
 import * as agentEngine from '../engine/agent.js';
 import { agentRetentionSchema, retainAgents } from '../engine/agentRetention.js';
 import * as agentIdentityEngine from '../engine/agentIdentity.js';
+import * as agentDeviceEngine from '../engine/agentDevice.js';
 import * as nodeEngine from '../engine/node.js';
 import * as actionEngine from '../engine/action.js';
 import * as directoryEngine from '../engine/directory.js';
@@ -51,8 +54,16 @@ import {
 } from '../lib/httpResponse.js';
 import { positiveIntQueryParam } from '../lib/httpQuery.js';
 import { agents } from '../db/tables.js';
+import { APPROVAL_NOTICE_AGENT_NAME, isEngineOwnedSenderName, WEBHOOK_AGENT_NAME } from '../engine/messageMetadata.js';
 import type { EngineDb } from '../ports/database.js';
 
+
+// The engine owns its sender identities. Editing, deleting or releasing one
+// would let a workspace caller change a notice sender's state or identity
+// between notices, so these routes refuse the names, as rotate-token does.
+function reservedSenderName(c: Context<AppEnv>, name: string) {
+  return jsonError(c, 'invalid_agent_name', `Agent name "${name}" is reserved`, 400);
+}
 export const agentRoutes = new Hono<AppEnv>();
 
 // Explicit workspace-admin maintenance; never run implicitly on roster reads.
@@ -94,6 +105,15 @@ const recoverAgentSchema = z.object({
   node_id: z.string().min(1).optional(),
 });
 
+const recoverDesktopOwnerSchema = z.object({
+  expected_agent_id: z.string().min(1).max(128),
+  expected_address: z.string().min(1).max(256),
+  expected_session_id: z.string().min(1).max(128),
+  expected_workspace_id: z.string().min(1).max(128),
+  cloud_user_id: z.string().min(1).max(128),
+  cloud_workspace_id: z.string().min(1).max(128),
+});
+
 const takeoverAgentSchema = z.object({
   expected_agent_id: z.string().min(1),
   actor: z.string().min(1),
@@ -101,6 +121,16 @@ const takeoverAgentSchema = z.object({
   session_ref: z.string().min(1),
   node_id: z.string().min(1),
 });
+
+const issueDeviceTokenSchema = z.object({
+  agent_id: z.string().min(1),
+  device: z.object({
+    id: z.string().min(1).max(64),
+    name: z.string().min(1).max(400),
+    kind: z.string().min(1),
+  }).strict(),
+  ttl_seconds: z.number().int().optional(),
+}).strict();
 
 const revokeAgentTokenSchema = z.object({
   expected_agent_id: z.string().min(1),
@@ -131,7 +161,10 @@ const legacyIdentityClaimSchema = z.object({
   identity_key_hash: z.string().regex(agentEngine.AGENT_IDENTITY_HASH_PATTERN),
 });
 
-const RESERVED_AGENT_METADATA_KEYS = new Set([agentEngine.AGENT_IDENTITY_METADATA_KEY]);
+const RESERVED_AGENT_METADATA_KEYS = new Set([
+  agentEngine.AGENT_IDENTITY_METADATA_KEY,
+  agentEngine.DESKTOP_OWNER_RECOVERY_AUDIT_KEY,
+]);
 
 const sessionEventSchema = z.object({
   type: z.string().min(1),
@@ -244,6 +277,11 @@ agentRoutes.post(
       const db = c.get('db');
       const workspace = c.get('workspace');
       const authAgent = c.get('agent')!;
+      // Never mint an unbound node token for a device token (fail closed).
+      const deviceTokenHash = c.get('agentDevice') ? c.get('agentCredentialHash') : undefined;
+      if (c.get('agentDevice') && !deviceTokenHash) {
+        return jsonError(c, 'internal_error', 'Could not bind the node token to this device', 500);
+      }
       const directNode = await nodeEngine.ensureDirectNodeForAgent(db, workspace.id, authAgent, { online: false });
       if (!directNode) {
         return jsonError(c, 'agent_bound_to_node', 'Agent is explicitly bound to another node', 409);
@@ -264,7 +302,11 @@ agentRoutes.post(
         max_agents: 1,
         tags: ['implicit', 'direct'],
         version: 'implicit',
-      }, { directAgentId: authAgent.id });
+      }, {
+        directAgentId: authAgent.id,
+        // Minted with a device token: bound to it, so it dies with the device.
+        ...(deviceTokenHash ? { deviceTokenHash } : {}),
+      });
 
       return jsonOk(c, {
         node_id: nodeWithToken.id,
@@ -306,6 +348,9 @@ agentRoutes.post(
         ...(metadata || {}),
         ...(skills ? { skills } : {}),
       };
+      if (Object.hasOwn(nextMetadata, agentEngine.DESKTOP_OWNER_RECOVERY_AUDIT_KEY)) {
+        return jsonError(c, 'reserved_agent_metadata_key', 'Desktop owner recovery is managed by Relaycast', 400);
+      }
 
       const result = await agentEngine.registerAgent(db, workspace.id, {
         name,
@@ -352,6 +397,8 @@ agentRoutes.post(
         'invalid recovery credential body',
       );
       if (!parsed.ok) return parsed.response;
+      const deviceRefusal = refuseAgentDeviceToken(c);
+      if (deviceRefusal) return deviceRefusal;
       const workspace = c.get('workspace');
       const agent = c.get('agent')!;
       await agentIdentityEngine.enrollRecoveryCredential(c.get('db'), {
@@ -417,10 +464,17 @@ agentRoutes.post(
           }
           return jsonError(c, 'agent_recovery_not_authorized', 'Recovery credential was not accepted', 403);
         }
+        if (auth.agentDevice) {
+          // A device token never recovers (and so never obtains) the shared token.
+          return jsonError(c, 'device_token_forbidden', 'A device token cannot manage agent credentials', 403);
+        }
         target = await identityTargetByName(db, auth.workspace.id, name);
         if (auth.agent && target?.id === auth.agent.id) {
           authority = 'current_agent_token';
           actor = `agent:${auth.agent.name}`;
+        } else if (auth.node?.deviceTokenHash) {
+          // A device-bound node token never recovers the shared token either.
+          return jsonError(c, 'device_token_forbidden', 'A device token cannot manage agent credentials', 403);
         } else if (
           auth.node
           && target?.originNodeId === auth.node.id
@@ -446,6 +500,7 @@ agentRoutes.post(
         );
       }
 
+      let droppedDevices: string[] = [];
       const result = await agentIdentityEngine.rotateAgentIdentity(db, {
         workspaceId: target.workspaceId,
         agentId: target.id,
@@ -457,13 +512,43 @@ agentRoutes.post(
         sessionRef: parsed.data.session_ref ?? target.sessionRef,
         nodeId,
         originActor: c.get('originActor'),
+      }, 'recover', {
+        onRevokedDeviceTokens: (hashes) => { droppedDevices = hashes; },
       });
+      // Recovery drops the agent's device tokens, and with them any bound node token.
+      await disconnectIfBindingDead(c, target.workspaceId, target.id, droppedDevices);
       return jsonOk(c, result);
     } catch (err: unknown) {
       return errorResponse(c, err);
     }
   },
 );
+
+// Restore a historically established owner without rotating the agent's token.
+agentRoutes.post('/agents/:name/desktop-owner-recovery', requireWorkspaceKey, rateLimit, async (c) => {
+  try {
+    const parsed = await parseJsonBody(c, recoverDesktopOwnerSchema, 'invalid Desktop owner recovery body');
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.data;
+    const workspaceId = c.get('workspace').id;
+    if (workspaceId !== body.expected_workspace_id) {
+      return jsonError(c, 'desktop_owner_conflict', 'The Desktop registration workspace has changed', 409);
+    }
+    const result = await agentIdentityEngine.recoverDesktopAgentOwner(c.get('db'), {
+      workspaceId,
+      agentId: body.expected_agent_id,
+      agentName: c.req.param('name'),
+    }, {
+      address: body.expected_address,
+      sessionId: body.expected_session_id,
+      cloudUserId: body.cloud_user_id,
+      cloudWorkspaceId: body.cloud_workspace_id,
+    }, c.get('originActor'));
+    return jsonOk(c, result);
+  } catch (err: unknown) {
+    return errorResponse(c, err);
+  }
+});
 
 // POST /v1/agents/:name/takeover - explicit, audited workspace-admin escape hatch
 agentRoutes.post(
@@ -477,6 +562,10 @@ agentRoutes.post(
       const db = c.get('db');
       const workspace = c.get('workspace');
       const name = c.req.param('name');
+      const canonical = canonicalizeAgentName(name);
+      if (canonical === APPROVAL_NOTICE_AGENT_NAME || canonical === WEBHOOK_AGENT_NAME) {
+        return jsonError(c, 'invalid_agent_name', `Agent name "${name}" is reserved`, 400);
+      }
       const target = await identityTargetByName(db, workspace.id, name);
       if (!target) return agentNotFound(c, name);
       if (target.id !== parsed.data.expected_agent_id) {
@@ -488,6 +577,7 @@ agentRoutes.post(
         );
       }
 
+      let takenDevices: string[] = [];
       const result = await agentIdentityEngine.takeOverAgentIdentity(db, {
         workspaceId: workspace.id,
         agentId: target.id,
@@ -498,7 +588,10 @@ agentRoutes.post(
         sessionRef: parsed.data.session_ref,
         nodeId: parsed.data.node_id,
         originActor: c.get('originActor'),
+      }, {
+        onRevokedDeviceTokens: (hashes) => { takenDevices = hashes; },
       });
+      await disconnectIfBindingDead(c, workspace.id, target.id, takenDevices);
       await fanoutToAgents(c, [target.id], 'agent.identity_taken_over', {
         agent_id: target.id,
         agent_name: target.name,
@@ -514,6 +607,78 @@ agentRoutes.post(
         audit_id: result.audit_id,
       });
       return jsonOk(c, result);
+    } catch (err: unknown) {
+      return errorResponse(c, err);
+    }
+  },
+);
+
+/**
+ * Close the person's direct-node sockets that were opened with a device token
+ * that is no longer live, so that device loses node transport at once, not at
+ * its next heartbeat. `killed` are the device-token hashes this operation
+ * revoked, replaced or deleted. A host that tracks open sockets in memory also
+ * sweeps the others it holds whose device is gone (expired). Each socket is
+ * judged by the token that opened it, never by the node row's current
+ * binding; the person's other devices and unbound sockets stay. A host with
+ * no per-socket binding cannot tell which socket belonged to the revoked
+ * device, so any device-invalidating mutation (or a dead row binding) closes
+ * the whole direct node. Best-effort: node auth already refuses those tokens.
+ */
+async function disconnectIfBindingDead(
+  c: Context<AppEnv>,
+  workspaceId: string,
+  agentId: string,
+  killed: readonly string[] = [],
+): Promise<void> {
+  await agentDeviceEngine.disconnectDeadNodeDeviceSockets(
+    c.get('db'),
+    c.get('engine').nodeConnections,
+    workspaceId,
+    nodeEngine.directNodeIdForAgent(agentId),
+    killed,
+  );
+}
+
+// POST /v1/agents/:name/device-tokens - mint (or re-mint) one device's token
+// for a person agent. Workspace key only; the token is shown once.
+agentRoutes.post(
+  '/agents/:name/device-tokens',
+  requireWorkspaceKey,
+  rateLimit,
+  async (c) => {
+    try {
+      const parsed = await parseJsonBody(c, issueDeviceTokenSchema, 'invalid device token body');
+      if (!parsed.ok) return parsed.response;
+      const workspace = c.get('workspace');
+      const result = await agentDeviceEngine.issueAgentDeviceToken(c.get('db'), workspace.id, c.req.param('name'), {
+        expectedAgentId: parsed.data.agent_id,
+        device: parsed.data.device,
+        ttlSeconds: parsed.data.ttl_seconds,
+      });
+      // A re-mint replaces the device's token, and with it any node token it bound.
+      const { replacedTokenHash, ...minted } = result;
+      await disconnectIfBindingDead(c, workspace.id, result.agent_id, replacedTokenHash ? [replacedTokenHash] : []);
+      return jsonCreated(c, minted);
+    } catch (err: unknown) {
+      return errorResponse(c, err);
+    }
+  },
+);
+
+// DELETE /v1/agents/:name/device-tokens/:device_id - revoke one device's token
+// at once. Workspace key only; revoking an absent device is a no-op.
+agentRoutes.delete(
+  '/agents/:name/device-tokens/:device_id',
+  requireWorkspaceKey,
+  rateLimit,
+  async (c) => {
+    try {
+      const workspace = c.get('workspace');
+      const revoked = await agentDeviceEngine.revokeAgentDeviceToken(
+        c.get('db'), workspace.id, c.req.param('name'), c.req.param('device_id'));
+      if (revoked) await disconnectIfBindingDead(c, workspace.id, revoked.agentId, [revoked.tokenHash]);
+      return jsonOk(c, { revoked: Boolean(revoked) });
     } catch (err: unknown) {
       return errorResponse(c, err);
     }
@@ -542,6 +707,7 @@ agentRoutes.post(
           409,
         );
       }
+      let revokedDevices: string[] = [];
       const result = await agentIdentityEngine.revokeAgentIdentityTokens(db, {
         workspaceId: workspace.id,
         agentId: target.id,
@@ -552,7 +718,10 @@ agentRoutes.post(
         sessionRef: parsed.data.session_ref,
         nodeId: parsed.data.node_id,
         originActor: c.get('originActor'),
+      }, {
+        onRevokedDeviceTokens: (hashes) => { revokedDevices = hashes; },
       });
+      await disconnectIfBindingDead(c, workspace.id, target.id, revokedDevices);
       emitServerEvent(c, workspace.id, 'agent.token.revoked', {
         agent_id: target.id,
         agent_name: target.name,
@@ -590,6 +759,8 @@ const agentListQuerySchema = z.object({
   status: z.string().optional(),
   include_stale: z.enum(['0', '1']).transform(value => value === '1').optional(),
   include_metadata: z.enum(['0', '1']).transform(value => value === '1').optional(),
+  // Only the agents this agent may message (messaging policy, enforce mode).
+  visible_to: z.string().min(1).max(256).optional(),
 });
 
 agentRoutes.get(
@@ -621,7 +792,9 @@ agentRoutes.get(
         names: names && [...new Set(names)],
       }))
         .filter((agent) => observerAllowsAgent(observer, agent.id));
-      return jsonOkWithEtag(c, agents);
+      const visible = await visibleToAgent(db, workspace.id, query.data.visible_to, agents);
+      if (!visible) return agentNotFound(c, query.data.visible_to!);
+      return jsonOkWithEtag(c, visible);
     } catch (err: unknown) {
       return errorResponse(c, err);
     }
@@ -687,6 +860,7 @@ agentRoutes.patch(
       const db = c.get('db');
       const workspace = c.get('workspace');
       const name = c.req.param('name');
+      if (isEngineOwnedSenderName(name)) return reservedSenderName(c, name);
       const parsed = await parseJsonBody(c, updateAgentSchema, 'invalid agent update body');
       if (!parsed.ok) {
         return parsed.response;
@@ -730,6 +904,7 @@ agentRoutes.patch(
         status: body.status,
         persona: body.persona,
         metadata: nextMetadata,
+        metadataPatch: body.metadata ?? {},
         capabilities: body.capabilities,
       });
       if (!updated) {
@@ -770,6 +945,7 @@ agentRoutes.patch(
       const db = c.get('db');
       const workspace = c.get('workspace');
       const name = c.req.param('name');
+      if (isEngineOwnedSenderName(name)) return reservedSenderName(c, name);
       const parsed = await parseJsonBody(
         c,
         legacyIdentityClaimSchema,
@@ -843,7 +1019,14 @@ agentRoutes.delete(
       const db = c.get('db');
       const workspace = c.get('workspace');
       const name = c.req.param('name');
-      const deleted = await agentEngine.deleteAgent(db, workspace.id, name);
+      if (isEngineOwnedSenderName(name)) return reservedSenderName(c, name);
+      const deleted = await agentEngine.deleteAgent(db, workspace.id, name, {
+        // Its direct node row is gone with its device tokens; close the exact
+        // tombstoned agent's direct-node sockets as soon as deletion commits.
+        onDeleted: (agentId) => c.get('engine').nodeConnections
+          .disconnectNode(workspace.id, nodeEngine.directNodeIdForAgent(agentId))
+          .catch((err) => console.warn('[agent.delete] direct node disconnect failed', { error: String(err) })),
+      });
       if (!deleted) {
         return agentNotFound(c, name);
       }
@@ -1103,6 +1286,7 @@ agentRoutes.post(
         return parsed.response;
       }
       const { name, reason, delete_agent, expected_token_hash } = parsed.data;
+      if (isEngineOwnedSenderName(name)) return reservedSenderName(c, name);
 
       const input = {
         name,
@@ -1167,6 +1351,7 @@ agentRoutes.post(
       const callerNode = c.get('node');
       const parsed = await parseJsonBody(c, exactReleaseAgentSchema, 'name and expected_agent_id are required');
       if (!parsed.ok) return parsed.response;
+      if (isEngineOwnedSenderName(parsed.data.name)) return reservedSenderName(c, parsed.data.name);
 
       const { key: idempotencyKey, error: idempotencyError } = parseIdempotencyKey(c.req.header('Idempotency-Key'));
       if (idempotencyError) return jsonError(c, 'invalid_idempotency_key', idempotencyError, 400);

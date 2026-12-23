@@ -1,0 +1,62 @@
+{
+  "id": "traj_fh1vsq1o0nvy",
+  "version": 1,
+  "task": {
+    "title": "Preserve signed qualified DM reply intent through storage and opt-in projection",
+    "source": {
+      "system": "github",
+      "id": "740"
+    }
+  },
+  "status": "completed",
+  "startedAt": "2026-12-01T20:09:30.262Z",
+  "completedAt": "2026-12-01T20:14:45.397Z",
+  "agents": [
+    {
+      "name": "layered_liveness_coordinator",
+      "role": "lead",
+      "joinedAt": "2026-12-01T20:09:30.292Z"
+    }
+  ],
+  "chapters": [
+    {
+      "id": "chap_azmbqdot70q5",
+      "title": "Initial work",
+      "agentName": "layered_liveness_coordinator",
+      "startedAt": "2026-12-01T20:09:30.292Z",
+      "endedAt": "2026-12-01T20:14:45.397Z",
+      "events": [
+        {
+          "ts": 1796155770408,
+          "type": "decision",
+          "content": "Pass explicit reply_required through the qualified sendDm payload without changing signed bytes or replay fences: Pass explicit reply_required through the qualified sendDm payload without changing signed bytes or replay fences",
+          "raw": {
+            "question": "Pass explicit reply_required through the qualified sendDm payload without changing signed bytes or replay fences",
+            "chosen": "Pass explicit reply_required through the qualified sendDm payload without changing signed bytes or replay fences",
+            "alternatives": [],
+            "reasoning": ""
+          },
+          "significance": "high"
+        }
+      ]
+    }
+  ],
+  "retrospective": {
+    "summary": "Preserved explicit qualified DM reply_required without changing signed bytes; red true/false storage failures become green, omission remains unknown, and opt-in projection/exact retry/conflict behavior is covered.",
+    "approach": "Added true/false/omission source-composition regression first, then matched the existing ordinary payload spread; SQLite57/57, isolated strict-role TLS PostgreSQL3/3 and typecheck passed. No live runtime, publication or authority changes.",
+    "confidence": 0.98
+  },
+  "commits": [
+    "c61c1d207ef783303f74f7cba9440b7d4dc0fd00"
+  ],
+  "filesChanged": [
+    "packages/engine/src/routes/dm.ts",
+    "packages/engine/src/__tests__/conformance/senderIncarnation.test.ts"
+  ],
+  "projectId": "AgentWorkforce/relaycast",
+  "tags": [],
+  "_trace": {
+    "startRef": "4c1324fc2c025c835f94e16d9ce5748e6080e0c3",
+    "endRef": "c61c1d207ef783303f74f7cba9440b7d4dc0fd00"
+  }
+}

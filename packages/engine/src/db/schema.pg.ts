@@ -19,6 +19,8 @@
  *   which maps `Date` <-> seconds exactly like drizzle's SQLite timestamp mode,
  *   so the stored values and engine semantics are unchanged. The SQLite default
  *   `(unixepoch())` becomes `floor(extract(epoch from statement_timestamp()))`.
+ *   Sender authority observation endpoints alone use timestamp_ms/epochMilliseconds;
+ *   their SQL integer/bigint values preserve the canonical millisecond ordering.
  * - Plain integers: `integer` (int4) only for small, bounded values (enums,
  *   levels, priorities, positions, retry/attempt counters, agent counts, test
  *   counts, HTTP statuses, minute/second intervals). Everything that can grow
@@ -83,6 +85,7 @@ import type { FleetCapability } from '@relaycast/types';
 import type {
   ObserverTokenFilters,
   TaskInvocationState,
+  WorkspaceLeadersSettings,
   WorkspaceProvenanceRecord,
   WorkspaceRetentionSettings,
 } from './schema.js';
@@ -90,6 +93,7 @@ import type {
 export type {
   ObserverTokenFilters,
   TaskInvocationState,
+  WorkspaceLeadersSettings,
   WorkspaceProvenanceRecord,
   WorkspaceRetentionSettings,
 } from './schema.js';
@@ -106,6 +110,13 @@ export const epochSeconds = customType<{ data: Date; driverData: number | string
   fromDriver(value: number | string): Date {
     return new Date(Number(value) * 1000);
   },
+});
+
+/** Exact millisecond authority observations; no SQL arithmetic uses these fields. */
+export const epochMilliseconds = customType<{ data: Date; driverData: number | string }>({
+  dataType() { return 'bigint'; },
+  toDriver(value: Date): number { return value.getTime(); },
+  fromDriver(value: number | string): Date { return new Date(Number(value)); },
 });
 
 /** SQL default equivalent to SQLite `(unixepoch())`. */
@@ -150,6 +161,7 @@ export const workspaces = pgTable(
     createdAt: epochSeconds('created_at').notNull().default(epochNow),
     metadata: jsonb('metadata').$type<Record<string, unknown>>().default({}),
     retention: jsonb('retention').$type<WorkspaceRetentionSettings>(),
+    leaders: jsonb('leaders').$type<WorkspaceLeadersSettings>(),
     // A non-null deadline is an explicit, immutable opt-in to whole-workspace
     // deletion. Persistent workspaces always leave this null.
     expiresAt: epochSeconds('expires_at'),
@@ -242,6 +254,10 @@ export const agents = pgTable(
       .notNull()
       .references(() => workspaces.id, { onDelete: 'cascade' }),
     name: text('name').notNull(),
+    // Lowercased canonical name for case-insensitive active uniqueness. NULL on
+    // released tombstones and on any pre-migration legacy case-collision row
+    // beyond the earliest active identity.
+    canonicalName: text('canonical_name'),
     type: text('type').notNull().default('agent'),
     tokenHash: text('token_hash').notNull().unique(),
     // Superseded credential retained during the rotation grace window. See
@@ -283,6 +299,9 @@ export const agents = pgTable(
   (table) => [
     uniqueIndex('agents_rowid_unique').on(table.rowid),
     uniqueIndex('agents_workspace_name_unique').on(table.workspaceId, table.name),
+    uniqueIndex('agents_workspace_canonical_name_unique')
+      .on(table.workspaceId, table.canonicalName)
+      .where(sql`${table.canonicalName} IS NOT NULL AND ${table.status} <> 'released'`),
     // A UNIQUE constraint (not just an index) so it exists before the composite
     // foreign keys drizzle-kit emits ahead of CREATE INDEX statements.
     unique('agents_workspace_id_unique').on(table.workspaceId, table.id),
@@ -343,6 +362,37 @@ export const agentRecoveryCredentials = pgTable(
   ],
 );
 
+/** Per-device tokens of a person agent; see schema.ts. */
+export const agentDeviceTokens = pgTable(
+  'agent_device_tokens',
+  {
+    rowid: rowid(),
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id').notNull(),
+    deviceId: text('device_id').notNull(),
+    deviceName: text('device_name').notNull(),
+    deviceKind: text('device_kind').notNull(),
+    tokenHash: text('token_hash').notNull(),
+    expiresAt: epochSeconds('expires_at'),
+    createdAt: epochSeconds('created_at').notNull().default(epochNow),
+    updatedAt: epochSeconds('updated_at').notNull().default(epochNow),
+  },
+  (table) => [
+    uniqueIndex('agent_device_tokens_rowid_unique').on(table.rowid),
+    uniqueIndex('agent_device_tokens_agent_device_unique').on(table.workspaceId, table.agentId, table.deviceId),
+    uniqueIndex('agent_device_tokens_token_hash_unique').on(table.tokenHash),
+    foreignKey({
+      columns: [table.workspaceId, table.agentId],
+      foreignColumns: [agents.workspaceId, agents.id],
+      name: 'agent_device_tokens_agent_fk',
+    }).onDelete('cascade'),
+  ],
+);
+
+
 /**
  * Append-only security record. There is intentionally no agent foreign key:
  * an identity audit must survive release/deletion and retention pruning.
@@ -386,6 +436,11 @@ export const nodes = pgTable(
       .references(() => workspaces.id, { onDelete: 'cascade' }),
     name: text('name').notNull(),
     tokenHash: text('token_hash').notNull().unique(),
+    // Set when the node token was minted with a person's per-device token
+    // (engine/agentDevice.ts): the hash of that device token. The node token
+    // authenticates only while that exact device token is live, so revoking,
+    // re-minting or expiring the device (or a takeover) also ends it.
+    deviceTokenHash: text('device_token_hash'),
     // A successful idempotent rotation retains only the superseded token hash
     // and request binding for a bounded recovery window. This lets a caller
     // recover the replacement after a lost 201 without making the workspace
@@ -866,6 +921,8 @@ export const messages = pgTable(
     // The message this one explicitly answers (DM `reply_to_message_id`, or a
     // thread reply's parent); drives the sender's `replied` delivery state.
     replyToMessageId: text('reply_to_message_id'),
+    /** Authenticated sender's immutable intent; null means unknown/legacy. */
+    replyRequired: boolean('reply_required'),
     body: text('body').notNull(),
     blocks: jsonb('blocks'),
     metadata: jsonb('metadata').$type<Record<string, unknown>>().default({}),
@@ -874,17 +931,22 @@ export const messages = pgTable(
     // callers must never scan JSON metadata across workspace history.
     sessionRef: text('session_ref'),
     hasAttachments: boolean('has_attachments').notNull().default(false),
+    // A delegate's owner approval claim (validated at send). Server-side and
+    // immutable: never merged into caller-editable `metadata`, and a trigger
+    // refuses any UPDATE that changes it. Only the recipient's by-message
+    // proof route returns the content; payloads carry `has_owner_approval`.
+    ownerApproval: jsonb('owner_approval').$type<Record<string, unknown>>(),
     createdAt: epochSeconds('created_at').notNull().default(epochNow),
     updatedAt: epochSeconds('updated_at'),
     // FTS5 search handled via separate virtual table + triggers
   },
   (table) => [
     uniqueIndex('messages_rowid_unique').on(table.rowid),
-    index('idx_messages_channel_time').on(table.channelId, table.id),
     // (length(id), id) orderings: `id` is indexed COLLATE "C" so the index
     // order is SQLite's binary text order. Queries must order/compare with
     // the same expression - `length(id), id COLLATE "C"` - to use it.
     index('idx_messages_retention').on(sql`length(${table.id})`, idCollateC(table.id)),
+    index('idx_messages_channel_length_id').on(table.channelId, sql`length(${table.id})`, idCollateC(table.id)),
     index('idx_messages_thread').on(table.threadId, table.id),
     index('idx_messages_workspace').on(table.workspaceId, table.id),
     index('idx_messages_workspace_length_id').on(
@@ -917,6 +979,7 @@ export const directDmIdempotency = pgTable(
     workspaceId: text('workspace_id')
       .notNull()
       .references(() => workspaces.id, { onDelete: 'cascade' }),
+    senderBinding: jsonb('sender_binding').$type<Record<string, unknown>>(),
     messageId: text('message_id').notNull(),
     fingerprint: text('fingerprint').notNull(),
     response: jsonb('response').$type<Record<string, unknown>>().notNull(),
@@ -925,7 +988,9 @@ export const directDmIdempotency = pgTable(
   (table) => [
     uniqueIndex('direct_dm_idempotency_rowid_unique').on(table.rowid),
     index('idx_direct_dm_idempotency_workspace_created').on(table.workspaceId, table.createdAt),
+    index('idx_direct_dm_sender_message').on(table.workspaceId, table.messageId).where(sql`${table.senderBinding} IS NOT NULL`),
     index('idx_direct_dm_idempotency_retention').on(table.createdAt, table.id),
+    index('idx_direct_dm_unbound_retention').on(table.createdAt, table.id).where(sql`${table.senderBinding} IS NULL`),
   ],
 );
 
@@ -1206,6 +1271,30 @@ export const readReceipts = pgTable(
 );
 
 // ============================================
+// DM Thread Reads
+// ============================================
+// See schema.ts.
+export const dmThreadReads = pgTable(
+  'dm_thread_reads',
+  {
+    rowid: rowid(),
+    threadId: text('thread_id')
+      .notNull()
+      .references(() => messages.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id')
+      .notNull()
+      .references(() => agents.id, { onDelete: 'cascade' }),
+    lastReadId: text('last_read_id').notNull(),
+    updatedAt: epochSeconds('updated_at').notNull().default(epochNow),
+  },
+  (table) => [
+    uniqueIndex('dm_thread_reads_rowid_unique').on(table.rowid),
+    primaryKey({ columns: [table.threadId, table.agentId] }),
+    index('idx_dm_thread_reads_agent').on(table.agentId),
+  ],
+);
+
+// ============================================
 // Usage Records
 // ============================================
 export const usageRecords = pgTable(
@@ -1272,7 +1361,7 @@ export const eventSubscriptions = pgTable(
       .notNull()
       .references(() => workspaces.id, { onDelete: 'cascade' }),
     events: jsonb('events').notNull().$type<string[]>(),
-    filter: jsonb('filter').$type<{ channel?: string; mentions?: string }>(),
+    filter: jsonb('filter').$type<{ channel?: string; mentions?: string; recipients?: string[] }>(),
     url: text('url').notNull(),
     headers: jsonb('headers').$type<Record<string, string>>(),
     secret: text('secret'),
@@ -1360,6 +1449,11 @@ export const actionInvocations = pgTable(
       .default('legacy_unknown'),
     callerId: text('caller_id').references(() => agents.id, { onDelete: 'set null' }),
     callerName: text('caller_name'),
+    // Agent on whose behalf the caller issued the invocation (for example a
+    // hosted launcher spawning for another agent). Null when the caller is
+    // the requester. Distinct from caller_id, which is always authenticated.
+    requesterAgentId: text('requester_agent_id').references(() => agents.id, { onDelete: 'set null' }),
+    requesterName: text('requester_name'),
     // Immutable response snapshots for idempotent replay. Deliberately not
     // foreign keys: a later handler release/deletion or routing move must not
     // rewrite the 201 acknowledgement for the invocation already dispatched.
@@ -1550,6 +1644,8 @@ export const deliveries = pgTable(
     deliveredAt: epochSeconds('delivered_at'),
     // The receiving software's acceptance (`delivery.accepted` / http_push 2xx).
     acceptedAt: epochSeconds('accepted_at'),
+    settlement: text('settlement'),
+    explicitConsume: text('explicit_consume'),
     ackedAt: epochSeconds('acked_at'),
     // The recipient's DM reply in the same conversation (DMs only).
     repliedAt: epochSeconds('replied_at'),
@@ -1755,3 +1851,118 @@ export const a2aInbound = pgTable('a2a_inbound', {
   response: json('response').$type<import('../engine/dm.js').AcceptedDmResult>(),
   createdAt: epochSeconds('created_at').notNull().default(epochNow),
 }, table => [uniqueIndex('a2a_inbound_rowid_unique').on(table.rowid), index('idx_a2a_inbound_workspace').on(table.workspaceId), index('idx_a2a_inbound_message').on(table.messageId), index('idx_a2a_inbound_retention').on(table.createdAt, table.id)]);
+
+// OP sender lifecycle facts only. Control retains canonical enrollment/grants.
+// No agent FK: historical epochs and request tombstones survive hard deletion.
+// An agent DELETE trigger terminally retires its remaining epochs.
+export const senderIncarnations = pgTable('sender_incarnations', {
+    rowid: rowid(),
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id').notNull(),
+    publicKey: text('public_key').notNull(),
+    enrollmentRef: text('enrollment_ref').notNull(),
+    enrollmentRevision: text('enrollment_revision').notNull(),
+    logicalRuntimeId: text('logical_runtime_id').notNull(),
+    allowedTranslatorId: text('allowed_translator_id'),
+    previousId: text('previous_id'),
+    issuedAt: epochSeconds('issued_at').notNull(),
+    observedAt: epochMilliseconds('observed_at').notNull(),
+    validUntil: epochMilliseconds('valid_until').notNull(),
+    retiredAt: epochSeconds('retired_at'),
+    fence: bigint('fence', { mode: 'number' }).notNull().default(0),
+  }, (table) => [
+    uniqueIndex('sender_incarnations_rowid_unique').on(table.rowid),
+    uniqueIndex('sender_incarnations_key_unique').on(table.workspaceId, table.agentId, table.publicKey),
+    uniqueIndex('sender_incarnations_active_unique').on(table.workspaceId, table.agentId).where(sql`${table.retiredAt} IS NULL`),
+  ]);
+export const senderChallenges = pgTable('sender_challenges', {
+    rowid: rowid(),
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id').notNull(),
+    fingerprint: text('fingerprint').notNull(),
+    challenge: text('challenge').notNull(),
+    expiresAt: epochSeconds('expires_at').notNull(),
+    consumedAt: epochSeconds('consumed_at'),
+  }, (table) => [
+    uniqueIndex('sender_challenges_rowid_unique').on(table.rowid),
+    index('sender_challenges_expiry').on(table.expiresAt),
+    index('sender_challenges_workspace').on(table.workspaceId),
+    index('sender_challenges_unused_expiry').on(table.expiresAt, table.id).where(sql`${table.consumedAt} IS NULL`),
+  ]);
+export const senderEnrollmentOperations = pgTable('sender_enrollment_operations', {
+    rowid: rowid(),
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id').notNull(),
+    fingerprint: text('fingerprint').notNull(),
+    response: jsonb('response').$type<Record<string, unknown>>().notNull(),
+  }, (table) => [
+    uniqueIndex('sender_enrollment_operations_rowid_unique').on(table.rowid),
+    index('sender_enrollment_operations_actor').on(table.workspaceId, table.agentId),
+  ]);
+
+// ============================================
+// Messaging policy
+// ============================================
+// See schema.ts.
+export const messagingPolicies = pgTable('messaging_policies', {
+  rowid: rowid(),
+  workspaceId: text('workspace_id').primaryKey().references(() => workspaces.id, { onDelete: 'cascade' }),
+  generation: bigint('generation', { mode: 'number' }).notNull(),
+  mode: text('mode').notNull(),
+  defaultScope: text('default_scope').notNull(),
+  fingerprint: text('fingerprint').notNull(),
+  updatedAt: epochSeconds('updated_at').notNull().default(epochNow),
+}, (table) => [
+  uniqueIndex('messaging_policies_rowid_unique').on(table.rowid),
+]);
+
+export const messagingPolicyPeople = pgTable('messaging_policy_people', {
+  rowid: rowid(),
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  personId: text('person_id').notNull(),
+  scope: text('scope').notNull(),
+  allow: jsonb('allow').$type<string[]>().notNull(),
+  teams: jsonb('teams').$type<string[]>().notNull(),
+  admin: boolean('admin').notNull(),
+  guest: boolean('guest').notNull(),
+}, (table) => [
+  uniqueIndex('messaging_policy_people_rowid_unique').on(table.rowid),
+  primaryKey({ columns: [table.workspaceId, table.personId] }),
+]);
+
+export const messagingPolicyGuestGrants = pgTable('messaging_policy_guest_grants', {
+  rowid: rowid(),
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  guestId: text('guest_id').notNull(),
+  personId: text('person_id').notNull(),
+}, (table) => [
+  uniqueIndex('messaging_policy_guest_grants_rowid_unique').on(table.rowid),
+  primaryKey({ name: 'messaging_policy_guest_grants_pk', columns: [table.workspaceId, table.guestId, table.personId] }),
+]);
+
+export const messagingPolicyAgents = pgTable('messaging_policy_agents', {
+  rowid: rowid(),
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  agentId: text('agent_id').notNull(),
+  personId: text('person_id').notNull(),
+}, (table) => [
+  uniqueIndex('messaging_policy_agents_rowid_unique').on(table.rowid),
+  primaryKey({ columns: [table.workspaceId, table.agentId] }),
+]);
+
+export const messagingReplyGrants = pgTable('messaging_reply_grants', {
+  rowid: rowid(),
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  fromAgentId: text('from_agent_id').notNull(),
+  toAgentId: text('to_agent_id').notNull(),
+  /** The DM or group DM (dm_conversations.id) the grant answers in; it admits replies there only. */
+  conversationId: text('conversation_id').notNull(),
+  grantedAt: epochSeconds('granted_at').notNull(),
+}, (table) => [
+  uniqueIndex('messaging_reply_grants_rowid_unique').on(table.rowid),
+  primaryKey({ name: 'messaging_reply_grants_pk', columns: [table.workspaceId, table.fromAgentId, table.toAgentId, table.conversationId] }),
+  index('idx_messaging_reply_grants_granted').on(table.workspaceId, table.grantedAt),
+]);

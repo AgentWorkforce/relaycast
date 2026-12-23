@@ -1,5 +1,7 @@
+import { DeliveryCapabilitiesSchema, RecordedDeliveryEvidenceSchema } from '@relaycast/types';
 import type {
   PostMessageRequest,
+  OwnerApproval,
   MessageListQuery,
   MessageWithMeta,
   SearchMessageResult,
@@ -8,6 +10,7 @@ import type {
   SendDmRequest,
   SendDmResponse,
   DmMessage,
+  DmThreadReadState,
   CreateGroupDmRequest,
   CreateGroupDmResponse,
   GroupDmMessageResponse,
@@ -32,6 +35,7 @@ import type {
   Agent,
   TokenRotateResponse,
   InvokeActionResult,
+  InvokeActionOptions,
   CompleteInvocationRequest,
   ActionInvocation,
   WsClientEvent,
@@ -63,6 +67,11 @@ import type {
   Delivery,
   DeliveryItem,
   DeliveryStatus,
+  DeliveryCapabilities,
+  SettleDeliveryEvidence,
+  ConsumeDeliveryEvidence,
+  RecordedSettlement,
+  RecordedConsume,
   FailDeliveryRequest,
   DeferDeliveryRequest,
   DeliveryAcceptedEvent,
@@ -79,7 +88,7 @@ import type {
   WsResyncedEvent,
 } from './types.js';
 import { HttpClient, type RequestOptions } from './client.js';
-import { WsClient, type WsClientOptions, withInternalWsOrigin } from './ws.js';
+import { SKIP_DELIVERY, WsClient, type WsClientOptions, withInternalWsOrigin } from './ws.js';
 import type { Subscription } from './subscription.js';
 import { stableRelaycastEventId } from './event-id.js';
 import { SDK_VERSION } from './version.js';
@@ -105,6 +114,10 @@ interface DeliveryConfirmationOption {
 }
 
 export interface SendDmOptions extends IdempotencyOption, DeliveryConfirmationOption {
+  /** Refuse delivery if the name or address no longer resolves to this agent ID. Requires idempotencyKey. */
+  expectedRecipientId?: string;
+  /** Explicit sender intent; omitted means unknown, not false. */
+  replyRequired?: boolean;
   mode?: 'wait' | 'steer';
   attachments?: string[];
   data?: Record<string, unknown> | null;
@@ -113,13 +126,19 @@ export interface SendDmOptions extends IdempotencyOption, DeliveryConfirmationOp
    * conversation). Marks that message's delivery `replied` for its sender.
    */
   replyTo?: string;
+  /** Attach a delegate's owner approval claim; stored immutably, attested by Cloud. */
+  ownerApproval?: OwnerApproval;
 }
 
 export interface SendMessageOptions extends IdempotencyOption, DeliveryConfirmationOption {
+  /** Explicit sender intent; omitted means unknown, not false. */
+  replyRequired?: boolean;
   attachments?: string[];
   blocks?: MessageBlock[];
   data?: Record<string, unknown> | null;
   mode?: 'wait' | 'steer';
+  /** Attach a delegate's owner approval claim; stored immutably, attested by Cloud. */
+  ownerApproval?: OwnerApproval;
 }
 
 interface ChannelListOptions {
@@ -130,6 +149,16 @@ interface FileListOptions {
   uploadedBy?: string;
   limit?: number;
 }
+
+const recordedSettlementSchema = RecordedDeliveryEvidenceSchema.refine((record) => record.kind === 'native_accepted');
+const recordedConsumeSchema = RecordedDeliveryEvidenceSchema.refine((record) => record.kind === 'explicit_consume');
+
+/**
+ * Bound on the SDK's own background presence requests (auto heartbeat and the
+ * `disconnect()` POST), so a request that never gets a response cannot wedge
+ * `disconnect()`. Matches the setup client's default `requestTimeoutMs`.
+ */
+const PRESENCE_REQUEST_TIMEOUT_MS = 30_000;
 
 function normalizeAutoHeartbeatMs(value?: number | false): number | false {
   if (value === false) return false;
@@ -285,7 +314,9 @@ export class AgentClient {
           return;
         }
         if (!this.pendingHeartbeat) {
-          this.pendingHeartbeat = this.presence.heartbeat()
+          this.pendingHeartbeat = this.client
+            .post<void>('/v1/agents/heartbeat', {}, { timeoutMs: PRESENCE_REQUEST_TIMEOUT_MS })
+            .then(() => {})
             .catch(() => {})
             .finally(() => { this.pendingHeartbeat = null; });
         }
@@ -441,7 +472,9 @@ export class AgentClient {
     // Always send the HTTP disconnect — it works even without a WS and
     // serves as the authoritative presence update.
     await this.client
-      .post('/v1/agents/disconnect', options?.deregister ? { deregister: true } : {})
+      .post('/v1/agents/disconnect', options?.deregister ? { deregister: true } : {}, {
+        timeoutMs: PRESENCE_REQUEST_TIMEOUT_MS,
+      })
       .catch(() => {});
   }
 
@@ -472,9 +505,9 @@ export class AgentClient {
     // leaves the delivery unacked for re-delivery; on the workspace stream
     // the transport logs it. Swallowing it here would ack while the
     // application is still working, or after it failed.
-    const invoke = (event: RelaycastMessageEvent): Promise<void> | undefined => {
+    const invoke = (event: RelaycastMessageEvent): Promise<void> | typeof SKIP_DELIVERY => {
       if (!this.matchesSubscription(channelSet, event)) {
-        return undefined;
+        return SKIP_DELIVERY;
       }
       return Promise.resolve().then(() => onMessage(ensureRelaycastMessageEventId(event)));
     };
@@ -567,7 +600,8 @@ export class AgentClient {
       this.ensureWs().on('permanently_disconnected', (e: WsClientEvent) =>
         handler((e as WsPermanentlyDisconnectedEvent).attempt)),
     /**
-     * The engine refused this client's direct-node registration. For
+     * Direct-node registration failed. A missing required capability gives
+     * `unsupported_engine_capability` and stops automatic retries. For
      * `provider_instance_conflict` (another live client holds this agent's
      * direct node) `retryAfterMs` is the wait before the next attach (>= 30 s);
      * no `connected` event fires for a refused attach.
@@ -611,6 +645,8 @@ export class AgentClient {
       ...(opts?.attachments ? { attachments: opts.attachments } : {}),
       ...(opts?.blocks ? { blocks: opts.blocks } : {}),
       ...(opts?.data !== undefined ? { data: opts.data } : {}),
+      ...(opts?.ownerApproval ? { ownerApproval: opts.ownerApproval } : {}),
+      ...(opts?.replyRequired !== undefined ? { replyRequired: opts.replyRequired } : {}),
       mode: opts?.mode ?? 'wait',
       ...(opts?.waitMs != null ? { waitMs: opts.waitMs } : {}),
     };
@@ -699,13 +735,16 @@ export class AgentClient {
     const body: SendDmRequest = {
       to: agent,
       text,
+      ...(opts?.expectedRecipientId !== undefined ? { expectedRecipientId: opts.expectedRecipientId } : {}),
       ...(opts?.attachments ? { attachments: opts.attachments } : {}),
       ...(opts?.data !== undefined ? { data: opts.data } : {}),
+      ...(opts?.ownerApproval ? { ownerApproval: opts.ownerApproval } : {}),
+      ...(opts?.replyRequired !== undefined ? { replyRequired: opts.replyRequired } : {}),
       mode: opts?.mode ?? 'wait',
       ...(opts?.replyTo ? { replyToMessageId: opts.replyTo } : {}),
       ...(opts?.waitMs != null ? { waitMs: opts.waitMs } : {}),
     };
-    return this.client.post('/v1/dm', body, idempotencyHeaders(opts));
+    return this.client.post(opts?.expectedRecipientId === undefined ? '/v1/dm' : '/v1/dm/guarded', body, idempotencyHeaders(opts));
   }
 
   /** DM an `agent@machine` address; fails if the agent is no longer on that machine. */
@@ -717,13 +756,16 @@ export class AgentClient {
     const body: SendDmRequest = {
       address,
       text,
+      ...(opts?.expectedRecipientId !== undefined ? { expectedRecipientId: opts.expectedRecipientId } : {}),
       ...(opts?.attachments ? { attachments: opts.attachments } : {}),
       ...(opts?.data !== undefined ? { data: opts.data } : {}),
+      ...(opts?.ownerApproval ? { ownerApproval: opts.ownerApproval } : {}),
+      ...(opts?.replyRequired !== undefined ? { replyRequired: opts.replyRequired } : {}),
       mode: opts?.mode ?? 'wait',
       ...(opts?.replyTo ? { replyToMessageId: opts.replyTo } : {}),
       ...(opts?.waitMs != null ? { waitMs: opts.waitMs } : {}),
     };
-    return this.client.post('/v1/dm', body, idempotencyHeaders(opts));
+    return this.client.post(opts?.expectedRecipientId === undefined ? '/v1/dm' : '/v1/dm/guarded', body, idempotencyHeaders(opts));
   }
 
   dms = {
@@ -746,6 +788,20 @@ export class AgentClient {
         query,
       );
     },
+
+    /**
+     * Move this agent's cursor in one DM thread forward to `messageId`, the
+     * newest reply it has read. Acknowledges nothing and sends no receipt.
+     */
+    markThreadRead: (
+      conversationId: string,
+      threadId: string,
+      messageId: string,
+    ): Promise<DmThreadReadState> =>
+      this.client.post(
+        `/v1/dm/${encodeURIComponent(conversationId)}/threads/${encodeURIComponent(threadId)}/read`,
+        { messageId },
+      ),
 
     createGroup: (
       opts: CreateGroupDmRequest,
@@ -796,8 +852,10 @@ export class AgentClient {
       case 'dm.received':
       case 'group_dm.received':
         return channels.has('@self');
-      case 'message.created':
       case 'thread.reply':
+        if (event.conversationId) return channels.has('@self');
+        return channels.has(stripHash(event.channel));
+      case 'message.created':
         return channels.has(stripHash(event.channel));
       default:
         return false;
@@ -993,12 +1051,37 @@ export class AgentClient {
    * arrives or the wait expires. A connected agent (`connect()`) receives
    * deliveries over its socket and needs no polling at all.
    */
-  async deliveries(options?: { status?: DeliveryStatus; limit?: number; waitMs?: number }): Promise<DeliveryItem[]> {
+  async deliveries(options?: { status?: DeliveryStatus; limit?: number; waitMs?: number; afterSeq?: number; includeReplyIntent?: boolean }): Promise<DeliveryItem[]> {
     const params: Record<string, string> = {};
     if (options?.status) params.status = options.status;
     if (options?.limit != null) params.limit = String(options.limit);
     if (options?.waitMs != null) params.wait = String(options.waitMs);
+    if (options?.afterSeq != null) params.after_seq = String(options.afterSeq);
+    if (options?.includeReplyIntent !== undefined) params.include_reply_intent = String(options.includeReplyIntent);
     return this.client.get('/v1/deliveries', params);
+  }
+
+  /** Discover settlement support for this origin and recipient credential. */
+  async deliveryCapabilities(): Promise<DeliveryCapabilities> {
+    return this.client.get('/v1/deliveries/capabilities', undefined, { schema: DeliveryCapabilitiesSchema });
+  }
+
+  /** Record native acceptance and settle this exact delivery without writing read evidence. */
+  async settleDelivery(deliveryId: string, evidence: SettleDeliveryEvidence): Promise<RecordedSettlement> {
+    return this.client.post(
+      `/v1/deliveries/${encodeURIComponent(deliveryId)}/settle`,
+      { ...evidence, kind: 'native_accepted' },
+      { schema: recordedSettlementSchema },
+    );
+  }
+
+  /** Record separately attested consumption in the original settlement adapter and session. */
+  async consumeDelivery(deliveryId: string, evidence: ConsumeDeliveryEvidence): Promise<RecordedConsume> {
+    return this.client.post(
+      `/v1/deliveries/${encodeURIComponent(deliveryId)}/consume`,
+      { ...evidence, kind: 'explicit_consume' },
+      { schema: recordedConsumeSchema },
+    );
   }
 
   /** Idempotently acknowledge a delivery, transitioning it to `acked`. */
@@ -1030,11 +1113,15 @@ export class AgentClient {
     invoke: (
       name: string,
       input?: Record<string, unknown>,
-      opts?: IdempotencyOption,
+      opts?: InvokeActionOptions,
     ): Promise<InvokeActionResult> =>
       this.client.post(
         `/v1/actions/${encodeURIComponent(name)}/invoke`,
-        { input },
+        {
+          input,
+          ...(opts?.requesterAgentId !== undefined ? { requesterAgentId: opts.requesterAgentId } : {}),
+          ...(opts?.requesterName !== undefined ? { requesterName: opts.requesterName } : {}),
+        },
         idempotencyHeaders(opts),
       ),
 

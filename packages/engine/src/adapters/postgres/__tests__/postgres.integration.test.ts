@@ -52,7 +52,8 @@ const RUNTIME_URL = process.env.RELAYCAST_PG_TEST_URL_RUNTIME;
 const CA_FILE = process.env.RELAYCAST_PG_TEST_CA_FILE;
 const enabled = Boolean(OWNER_URL && RUNTIME_URL && CA_FILE);
 
-const TRIGGER_FUNCTIONS = 28;
+// The 28 ported in 0001_triggers.sql, plus messages_owner_approval_immutable (0009).
+const TRIGGER_FUNCTIONS = 29;
 
 /** Dev fixture credentials (not secrets) for the refusal roles. */
 function roleUrl(
@@ -300,6 +301,9 @@ describe.skipIf(!enabled)(
           EXIT_IDENTITY,
         );
         expect(io.lines.join("\n")).toMatch(/FAIL session_user/);
+        expect(io.lines.join("\n")).toMatch(
+          /^AR_DB_LOGIN: logged in as ".+" but relaycast runtime expects login ".+"/m,
+        );
         expect(io.lines.join("\n")).not.toContain(new URL(OWNER_URL!).password);
       });
 
@@ -309,6 +313,7 @@ describe.skipIf(!enabled)(
           EXIT_IDENTITY,
         );
         expect(io.lines.join("\n")).toMatch(/FAIL owns_schema/);
+        expect(io.lines.join("\n")).toMatch(/^AR_DB_LOGIN: .*relaycast owner/m);
       });
 
       describe("a real LOGIN role that can SET ROLE to a privileged role", () => {

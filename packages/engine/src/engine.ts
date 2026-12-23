@@ -38,6 +38,7 @@ import { agentRoutes } from './routes/agent.js';
 import { channelRoutes } from './routes/channel.js';
 import { messageRoutes } from './routes/message.js';
 import { threadRoutes } from './routes/thread.js';
+import { senderIncarnationRoutes } from './routes/senderIncarnation.js';
 import { dmRoutes } from './routes/dm.js';
 import { groupDmRoutes } from './routes/groupDm.js';
 import { reactionRoutes } from './routes/reaction.js';
@@ -48,6 +49,7 @@ import { deliveryRoutes } from './routes/delivery.js';
 import { fileRoutes } from './routes/file.js';
 import { presenceRoutes } from './routes/presence.js';
 import { systemPromptRoutes } from './routes/systemPrompt.js';
+import { leadersRoutes } from './routes/leaders.js';
 import { inboundWebhookRoutes } from './routes/inboundWebhook.js';
 import { credentialRoutes } from './routes/credential.js';
 import { relayfileInboundRoutes } from './routes/relayfileInbound.js';
@@ -214,6 +216,7 @@ export function createEngine(deps: EngineDeps): Hono<AppEnv> {
       workspaceId: authResult.node.workspaceId,
       nodeId: authResult.node.id,
       nodeName: authResult.node.name,
+      deviceTokenHash: authResult.node.deviceTokenHash ?? null,
       origin,
       originActor,
     });
@@ -237,11 +240,13 @@ export function createEngine(deps: EngineDeps): Hono<AppEnv> {
   const v1 = new Hono<AppEnv>();
   v1.route('/', presenceRoutes);
   v1.route('/', systemPromptRoutes);
+  v1.route('/', leadersRoutes);
   v1.route('/', workspaceRoutes);
   v1.route('/', observerTokenRoutes);
   v1.route('/', agentRoutes);
   v1.route('/', channelRoutes);
   v1.route('/', messageRoutes);
+  v1.route('/', senderIncarnationRoutes);
   v1.route('/', threadRoutes);
   v1.route('/', dmRoutes);
   v1.route('/', groupDmRoutes);

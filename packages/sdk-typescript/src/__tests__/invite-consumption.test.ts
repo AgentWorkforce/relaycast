@@ -18,7 +18,15 @@ class MockWebSocket {
   onclose: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
-  send = vi.fn();
+  send = vi.fn((payload: string) => {
+    const frame = JSON.parse(payload);
+    if (frame.type === 'node.register') {
+      queueMicrotask(() => this.deliver({
+        v: 1, type: 'reply', id: frame.id, ok: true,
+        data: { provider: frame.provider, accepted_capabilities: [], capabilities: ['delivery.ack.delivery_id'] },
+      }));
+    }
+  });
   close = vi.fn(() => {
     this.readyState = MockWebSocket.CLOSED;
     MockWebSocket.server?.detachSocket(this);
@@ -390,7 +398,7 @@ describe('relayfile invite consumption', () => {
     MockWebSocket.server = null;
   });
 
-  it('joins from invite fields and lets lead/review agents exchange ready messages with relayfile paths', async () => {
+  it('joins from invite fields and lets lead/review agents exchange ready messages with relayfile paths', async ({ onTestFinished }) => {
     const server = new MockRelaycastServer();
     MockWebSocket.server = server;
     mockFetch.mockImplementation(server.handleFetch);
@@ -418,6 +426,9 @@ describe('relayfile invite consumption', () => {
 
     const leadRelay = leadWorkspace.relay('lead-agent');
     const reviewRelay = new Relay(reviewWorkspace.as(reviewIdentity.token));
+    onTestFinished(async () => {
+      await Promise.all([leadRelay.agents.disconnect(), reviewRelay.agents.disconnect()]);
+    });
     const leadMessages: Array<{ sender: string; text: string }> = [];
     const reviewMessages: Array<{ sender: string; text: string }> = [];
 

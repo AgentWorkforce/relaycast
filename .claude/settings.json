@@ -26,7 +26,12 @@
   },
   "permissions": {
     "allow": [
-      "mcp__relaycast__*"
+      "mcp__relaycast__*",
+      "mcp__agent_relay__join_relay",
+      "mcp__agent_relay__ask_owner_question",
+      "mcp__agent_relay__get_owner_question",
+      "mcp__agent_relay__request_owner_approval",
+      "mcp__agent_relay__get_owner_approval_request"
     ]
   }
 }

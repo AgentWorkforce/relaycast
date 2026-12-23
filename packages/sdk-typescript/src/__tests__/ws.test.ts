@@ -52,6 +52,79 @@ describe('WsClient', () => {
     vi.useRealTimers();
   });
 
+  it('does not open a stale socket when reconnect supersedes an async token lookup', async () => {
+    const resolveTokens: Array<(token: string) => void> = [];
+    const client = new WsClient({
+      token: () => new Promise<string>((resolve) => resolveTokens.push(resolve)),
+    });
+
+    client.connect();
+    client.reconnect();
+    expect(resolveTokens).toHaveLength(2);
+
+    resolveTokens[1]!('new-token');
+    await Promise.resolve();
+    resolveTokens[0]!('stale-token');
+    await Promise.resolve();
+
+    const sockets = [...MockWebSocket.instances];
+    client.disconnect();
+    expect(sockets).toHaveLength(1);
+    expect(new URL(sockets[0]!.url).searchParams.get('token')).toBe('new-token');
+  });
+
+  it('ignores a stale token rejection after reconnect succeeds', async () => {
+    const rejectTokens: Array<(error: Error) => void> = [];
+    const resolveTokens: Array<(token: string) => void> = [];
+    const client = new WsClient({
+      token: () => new Promise<string>((resolve, reject) => {
+        resolveTokens.push(resolve);
+        rejectTokens.push(reject);
+      }),
+    });
+    const onError = vi.fn();
+    const onReconnecting = vi.fn();
+    client.on('error', onError);
+    client.on('reconnecting', onReconnecting);
+
+    client.connect();
+    client.reconnect();
+    resolveTokens[1]!('new-token');
+    await Promise.resolve();
+    MockWebSocket.instances[0]!.simulateOpen();
+
+    rejectTokens[0]!(new Error('old token lookup failed'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(onError).not.toHaveBeenCalled();
+    expect(onReconnecting).not.toHaveBeenCalled();
+    client.disconnect();
+  });
+
+  it('invalidates a pending token lookup on disconnect before a later connect', async () => {
+    const resolveTokens: Array<(token: string) => void> = [];
+    const client = new WsClient({
+      token: () => new Promise<string>((resolve) => resolveTokens.push(resolve)),
+    });
+
+    client.connect();
+    client.disconnect();
+    expect(MockWebSocket.instances).toHaveLength(0);
+
+    client.connect();
+    resolveTokens[1]!('new-token');
+    await Promise.resolve();
+    resolveTokens[0]!('stale-token');
+    await Promise.resolve();
+
+    const sockets = [...MockWebSocket.instances];
+    client.disconnect();
+    expect(sockets).toHaveLength(1);
+    expect(new URL(sockets[0]!.url).searchParams.get('token')).toBe('new-token');
+  });
+
   it('connects to correct URL with token and sdk origin', () => {
     const client = new WsClient({ token: 'at_live_test' });
     client.connect();
@@ -250,6 +323,75 @@ describe('WsClient', () => {
     expect(MockWebSocket.instances).toHaveLength(2);
     vi.advanceTimersByTime(1);
     expect(MockWebSocket.instances).toHaveLength(3);
+  });
+
+  describe('a listener that throws', () => {
+    // A wildcard logger written for message events (`e.message.text`) throws
+    // on lifecycle events such as 'reconnecting', 'open' and 'error'.
+    const messageLogger = (e: unknown) => {
+      void (e as { message: { text: string } }).message.text;
+    };
+
+    it('does not stop the reconnect after a close', () => {
+      const client = new WsClient({ token: 'at_live_test', reconnectJitter: false });
+      client.on('*', messageLogger);
+      client.connect();
+      const ws1 = MockWebSocket.instances[0]!;
+      ws1.simulateOpen();
+
+      expect(() => ws1.simulateClose()).not.toThrow();
+      vi.advanceTimersByTime(1000);
+      expect(MockWebSocket.instances).toHaveLength(2);
+    });
+
+    it('does not stop the reconnect after a connect timeout', () => {
+      const client = new WsClient({ token: 'at_live_test', reconnectJitter: false });
+      client.on('error', () => {
+        throw new Error('error listener bug');
+      });
+      client.connect();
+
+      expect(() => vi.advanceTimersByTime(10_000)).not.toThrow();
+      vi.advanceTimersByTime(1000);
+      expect(MockWebSocket.instances).toHaveLength(2);
+    });
+
+    it('does not skip later listeners or the reconnect resync', () => {
+      const client = new WsClient({ token: 'at_live_test', reconnectJitter: false });
+      client.on('open', () => {
+        throw new Error('open listener bug');
+      });
+      const resubscribe = vi.fn(() => client.subscribe(['general']));
+      client.on('open', resubscribe);
+      const second = vi.fn();
+      client.on('message.created', () => {
+        throw new Error('message listener bug');
+      });
+      client.on('message.created', second);
+      client.connect();
+      const ws1 = MockWebSocket.instances[0]!;
+      ws1.simulateOpen();
+      ws1.simulateMessage({
+        type: 'message.created',
+        channel: 'general',
+        message: { id: 'm_1', agent_name: 'Bot', text: 'hi', attachments: [] },
+        agent_seq: 3,
+      });
+      expect(second).toHaveBeenCalledTimes(1);
+
+      ws1.simulateClose();
+      vi.advanceTimersByTime(1000);
+      const ws2 = MockWebSocket.instances[1]!;
+      ws2.simulateOpen();
+
+      expect(resubscribe).toHaveBeenCalledTimes(2);
+      const frames = ws2.send.mock.calls.map(([data]) => JSON.parse(data as string));
+      expect(frames).toEqual([
+        { type: 'subscribe', channels: ['general'] },
+        expect.objectContaining({ type: 'resync', last_seen_seq: 3 }),
+      ]);
+      expect(ws2.close).not.toHaveBeenCalled();
+    });
   });
 
   it('reconnects when connect fails with error before close', () => {

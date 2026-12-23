@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { FileAttachmentSchema } from './file.js';
+import { AgentDeviceSchema } from './agent.js';
 
 // Durable delivery status lifecycle:
 //   queued    -> durable row accepted, not yet sent to the current location
@@ -27,17 +28,27 @@ export type DeliveryState = z.infer<typeof DeliveryStateSchema>;
 // The message payload carried alongside a queued delivery item so an offline
 // consumer can recover what it missed without a second round-trip.
 export const DeliveryMessageSchema = z.object({
+  /** Only present after explicit recipient transport negotiation. */
+  reply_required: z.boolean().optional(),
   id: z.string(),
   channel_id: z.string(),
   agent_id: z.string().nullable(),
   agent_name: z.string().nullable(),
   /** Sender's `agent@machine` address at send time when the server recorded one, on direct messages and thread replies. Omitted when the sender has no location node. */
   agent_address: z.string().optional(),
+  /** Person senders only: the device it was sent from, stamped by the server. */
+  agent_device: AgentDeviceSchema.optional(),
   text: z.string(),
   thread_id: z.string().nullable(),
+  /** The message this one explicitly answers: a DM's `reply_to_message_id`, or a thread reply's immediate parent. */
+  reply_to_message_id: z.string().nullable().optional(),
+  /** DM conversation id when the message belongs to a direct or group DM. Omitted for channel messages. */
+  conversation_id: z.string().optional(),
   created_at: z.string(),
   /** Stored files attached to the message; `GET /v1/files/{file_id}` returns a `download_url` for the bytes. */
   attachments: z.array(FileAttachmentSchema).optional(),
+  /** `true` when the sender attached an owner approval; ask Cloud to attest it. Never the approval itself. */
+  has_owner_approval: z.literal(true).optional(),
 });
 export type DeliveryMessage = z.infer<typeof DeliveryMessageSchema>;
 
@@ -80,9 +91,15 @@ export const DeliveryItemSchema = DeliverySchema.extend({
 export type DeliveryItem = z.infer<typeof DeliveryItemSchema>;
 
 export const ListDeliveriesQuerySchema = z.object({
+  include_reply_intent: z.preprocess(value => value === 'true' ? true : value === 'false' ? false : value, z.boolean()).optional(),
   status: DeliveryStatusSchema.optional(),
   // Coerce so the same schema validates both typed callers and raw HTTP query strings.
   limit: z.coerce.number().int().positive().max(200).optional(),
+  /** Exclusive per-recipient sequence cursor; zero starts an ordered scan. */
+  after_seq: z.preprocess(
+    value => typeof value === 'string' && value.trim() === '' ? Number.NaN : value,
+    z.coerce.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  ).optional(),
   // Long-poll: milliseconds to hold an empty answer open until a delivery arrives.
   // A blank value is rejected rather than coerced to 0.
   wait: z.preprocess(
@@ -124,6 +141,49 @@ export const SentDeliverySchema = z.object({
 });
 export type SentDelivery = z.infer<typeof SentDeliverySchema>;
 
+export const DELIVERY_SETTLEMENT_CAPABILITY = 'delivery.settle_without_read.v1';
+export const DeliveryCapabilitiesSchema = z.object({ capabilities: z.array(z.string()) });
+export type DeliveryCapabilities = z.infer<typeof DeliveryCapabilitiesSchema>;
+
+const evidenceId = z.string().min(1).refine((id) => new TextEncoder().encode(id).length <= 256);
+const evidenceFields = {
+  message_id: evidenceId,
+  evidence_id: evidenceId,
+  adapter: evidenceId,
+  session_id: evidenceId,
+  turn_id: evidenceId.nullable(),
+  source_at: z.iso.datetime().nullable(),
+  source_authority: evidenceId.nullable(),
+  observed_at: z.iso.datetime(),
+};
+const settlementEvidence = z.strictObject({
+  ...evidenceFields,
+  kind: z.literal('native_accepted'),
+});
+const consumeEvidence = z.strictObject({
+  ...evidenceFields,
+  kind: z.literal('explicit_consume'),
+  consume_turn_id: evidenceId.optional(),
+});
+function hasConsistentSource(evidence: { source_at: string | null; source_authority: string | null }) {
+  return (evidence.source_at === null) === (evidence.source_authority === null);
+}
+export const DeliverySettlementRequestSchema = settlementEvidence.refine(hasConsistentSource);
+export const DeliveryConsumeRequestSchema = consumeEvidence.refine(hasConsistentSource);
+export type DeliveryEvidenceRequest = z.infer<typeof DeliverySettlementRequestSchema>
+  | z.infer<typeof DeliveryConsumeRequestSchema>;
+
+const recordedEvidenceFields = {
+  delivery_id: evidenceId,
+  recipient_agent_id: evidenceId,
+  recorded_at: z.iso.datetime(),
+};
+export const RecordedDeliveryEvidenceSchema = z.discriminatedUnion('kind', [
+  settlementEvidence.extend(recordedEvidenceFields),
+  consumeEvidence.extend(recordedEvidenceFields),
+]).refine(hasConsistentSource);
+export type RecordedDeliveryEvidence = z.infer<typeof RecordedDeliveryEvidenceSchema>;
+
 // One recipient's delivery and read state for a message, as the sender sees it
 // through `GET /v1/messages/:id/deliveries`.
 export const MessageDeliveryReceiptSchema = z.object({
@@ -146,6 +206,8 @@ export const MessageDeliveryReceiptSchema = z.object({
   error: z.string().nullable(),
   /** When the recipient marked the message read (or acked it, which also reads it); `null` until then. */
   read_at: z.string().nullable(),
+  settlement: RecordedDeliveryEvidenceSchema.nullable().optional(),
+  explicit_consume: RecordedDeliveryEvidenceSchema.nullable().optional(),
 });
 export type MessageDeliveryReceipt = z.infer<typeof MessageDeliveryReceiptSchema>;
 
