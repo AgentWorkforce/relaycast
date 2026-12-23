@@ -222,15 +222,18 @@ enforcing, and never loosens one this process already holds in `enforce`:
 - **A cached policy**, in any mode: it is used, `enforce` included, and the read is
   retried after one second. A process holds the policy once it has read it once, or
   served the push that stored it (write-through), so a failed read right after a push
-  still enforces it; it keeps it across rechecks and lost push races, and loses it only
-  to eviction (mode `off` workspaces go first).
+  still enforces it; it keeps it across rechecks, lost push races and a read that was
+  in flight when the push landed and then failed, and loses it only to eviction (mode
+  `off` workspaces go first).
 - **No cached policy**: the send is allowed as in mode `off`, and
   `messaging_policy.read_failed` is logged (`"using":"off"`). Nothing is cached, so the
   next send reads again. **This is the remaining fail-open case:** a process that has
   never read the workspace's policy (a cold start, or one that never served its push),
   or that evicted it with more than 1,000 workspaces not in mode `off` cached, admits
   sends in an `enforce` workspace while the policy tables are unreadable to it. It
-  enforces again on the first read that succeeds.
+  enforces again on the first read that succeeds. The same holds for a process that
+  cached a looser policy (for example `off`, or `audit`) before another process served
+  an `enforce` push: it keeps using the looser policy while its reads fail.
 - **`audit`**: a failed reply-grant or recipient read admits the send and logs
   `messaging_policy.check_failed`.
 - **`enforce`**: a failed reply-grant or recipient read fails the send (the engine cannot

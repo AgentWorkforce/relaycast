@@ -1298,6 +1298,105 @@ describe('messaging policy cache write-through and eviction', () => {
     expect((await loadMessagingPolicy(db, w.workspaceId)).mode).toBe('enforce');
   });
 
+  it('a read in flight across a push that then fails keeps the pushed policy', async () => {
+    w = await world(null);
+    const db = w.stack.runtime.deps.db;
+    expect((await putMessagingPolicy(db, w.workspaceId, policyBody(w, 'off', 1))).status).toBe('applied');
+    resetMessagingPolicyCache(db);
+    const start = Date.now();
+    expect(await loadMessagingPolicy(db, w.workspaceId, start)).toMatchObject({ generation: 1, mode: 'off' });
+    // Hold the recheck's policy row read open, then fail it.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const select = db.select.bind(db);
+    let armed = true;
+    vi.spyOn(db, 'select').mockImplementation(((...args: Parameters<typeof db.select>) => {
+      const builder = select(...args) as unknown as { from: (table: unknown, ...rest: unknown[]) => unknown };
+      const from = builder.from.bind(builder);
+      builder.from = (table: unknown, ...rest: unknown[]) => {
+        if (!armed || table !== messagingPolicies) return from(table, ...rest);
+        armed = false;
+        const held = {
+          where: () => held,
+          then: (_ok: unknown, fail: (error: unknown) => void) => gate.then(() => fail(new Error('statement timeout'))),
+        };
+        return held;
+      };
+      return builder;
+    }) as unknown as typeof db.select);
+    const inflight = loadMessagingPolicy(db, w.workspaceId, start + POLICY_RECHECK_MS + 1);
+    expect((await putMessagingPolicy(db, w.workspaceId, policyBody(w, 'enforce', 2))).status).toBe('applied');
+    release();
+    const lines = await policyLines(async () => {
+      expect(await inflight).toMatchObject({ generation: 2, mode: 'enforce' });
+    });
+    expect(lines).toEqual([expect.objectContaining({ event: 'messaging_policy.read_failed', using: 'cached_enforce' })]);
+    expect(peekMessagingPolicyCache(db, w.workspaceId)).toMatchObject({ generation: 2, mode: 'enforce' });
+    vi.restoreAllMocks();
+    failEverySelectFrom(db, [messagingPolicies, messagingPolicyPeople, messagingPolicyAgents]);
+    expect((await dm(w, w.alice, 'bob-agent')).status).toBe(404);
+  });
+
+  it('an older push finishing after a newer one does not overwrite it in the cache', async () => {
+    w = await world(null);
+    const db = w.stack.runtime.deps.db as typeof w.stack.runtime.deps.db & { withTransaction: <T>(fn: (tx: unknown) => Promise<T>) => Promise<T> };
+    resetMessagingPolicyCache(db);
+    // The first push commits, then is held before it writes through.
+    const withTransaction = db.withTransaction.bind(db);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let committed!: () => void;
+    const firstCommitted = new Promise<void>((resolve) => { committed = resolve; });
+    let calls = 0;
+    vi.spyOn(db, 'withTransaction').mockImplementation(async (fn) => {
+      const result = await withTransaction(fn);
+      calls += 1;
+      if (calls === 1) {
+        committed();
+        await gate;
+      }
+      return result;
+    });
+    const older = putMessagingPolicy(db, w.workspaceId, policyBody(w, 'off', 2));
+    await firstCommitted;
+    expect((await putMessagingPolicy(db, w.workspaceId, policyBody(w, 'enforce', 3))).status).toBe('applied');
+    expect(peekMessagingPolicyCache(db, w.workspaceId)).toMatchObject({ generation: 3, mode: 'enforce' });
+    release();
+    expect((await older).status).toBe('applied');
+    vi.restoreAllMocks();
+    expect(peekMessagingPolicyCache(db, w.workspaceId)).toMatchObject({ generation: 3, mode: 'enforce' });
+    failEverySelect(db);
+    expect((await loadMessagingPolicy(db, w.workspaceId)).mode).toBe('enforce');
+  });
+
+  it('marks the written-through entry fresh, so no read follows within the recheck', async () => {
+    w = await world(null);
+    const db = w.stack.runtime.deps.db;
+    resetMessagingPolicyCache(db);
+    const before = Date.now();
+    await push(w, policyBody(w, 'enforce'));
+    expect(peekMessagingPolicyCache(db, w.workspaceId)?.checkedAt).toBeGreaterThanOrEqual(before);
+    const reads = vi.spyOn(db, 'select');
+    expect((await loadMessagingPolicy(db, w.workspaceId)).mode).toBe('enforce');
+    expect(reads).not.toHaveBeenCalled();
+  });
+
+  it('a cache hit counts as use, so eviction takes the least recently used', async () => {
+    w = await world(null);
+    const db = w.stack.runtime.deps.db;
+    resetMessagingPolicyCache(db);
+    const now = Date.now();
+    for (let index = 0; index < MAX_CACHED_WORKSPACES; index += 1) {
+      await loadMessagingPolicy(db, `ws_cold_${index}`, now);
+    }
+    // ws_cold_0 was stored first, but is read again (a hit) before the cache overflows.
+    await loadMessagingPolicy(db, 'ws_cold_0', now);
+    await loadMessagingPolicy(db, 'ws_cold_new', now);
+    expect(peekMessagingPolicyCache(db, 'ws_cold_0')).toBeDefined();
+    expect(peekMessagingPolicyCache(db, 'ws_cold_1')).toBeUndefined();
+    expect(peekMessagingPolicyCache(db, 'ws_cold_new')).toBeDefined();
+  });
+
   /** Fails every read of the given tables, leaving the rest of the database usable. */
   function failEverySelectFrom(db: TestStack['runtime']['deps']['db'], tables: unknown[]) {
     const select = db.select.bind(db);

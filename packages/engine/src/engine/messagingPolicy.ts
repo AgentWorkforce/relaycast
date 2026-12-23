@@ -419,6 +419,10 @@ export async function loadMessagingPolicy(db: Db, workspaceId: string, now = Dat
  * policy, keep using it (in `enforce` too) and retry after
  * {@link POLICY_READ_RETRY_MS}; with none, answer `off` without caching it, so
  * the dark rollout cannot break messaging.
+ *
+ * `cached` is the entry the read started from. A push this process served
+ * while the read ran may have written a newer one through: use whichever is
+ * newer, so a failed read never puts an older policy back.
  */
 function policyReadFailed(
   cache: Map<string, PolicyCacheEntry>,
@@ -427,13 +431,15 @@ function policyReadFailed(
   now: number,
   error: unknown,
 ): PolicyCacheEntry {
+  const current = cache.get(workspaceId);
+  const fallback = current && (!cached || current.generation >= cached.generation) ? current : cached;
   logPolicyLine('messaging_policy.read_failed', {
     workspace_id: workspaceId,
-    using: cached ? `cached_${cached.mode}` : 'off',
+    using: fallback ? `cached_${fallback.mode}` : 'off',
     error: errorName(error),
   });
-  if (!cached) return OFF_ENTRY(now);
-  const retained = { ...cached, checkedAt: now - POLICY_RECHECK_MS + POLICY_READ_RETRY_MS };
+  if (!fallback) return OFF_ENTRY(now);
+  const retained = { ...fallback, checkedAt: now - POLICY_RECHECK_MS + POLICY_READ_RETRY_MS };
   cacheStore(cache, workspaceId, retained);
   return retained;
 }
