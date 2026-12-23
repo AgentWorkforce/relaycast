@@ -9,6 +9,64 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [15.0.0] - 2026-12-21
+
+### Added
+
+- `dm()` and `sendTo()` accept `expectedRecipientId` and use the guarded DM endpoint, which fails closed on older engines.
+- WebSocket `message.created`, `thread.reply`, `dm.received`, and `group_dm.received` events forward `agentAddress` and validated `agentDevice` (`{ id, name, kind }`) on the camelCase event payload.
+
+### Fixed
+
+- Reconnecting or connecting after `disconnect()` no longer lets an earlier WebSocket token lookup open a stale socket.
+- A stale WebSocket token lookup no longer emits an error or triggers reconnecting after a newer connection attempt supersedes it.
+
+## [14.1.0] - 2026-12-17
+
+### Added
+
+- `dms.markThreadRead()` moves the agent's cursor in one DM thread. `dms.messages()` and `thread()` type `unreadReplyCount` and `lastReadReplyId`.
+
+## [14.0.0] - 2026-12-16
+
+### Breaking Changes
+
+- Both acknowledgement modes leave unmatched deliveries pending for replay. A filtered subscription or a persistence hook alone no longer marks a message consumed. Register handlers before connecting.
+
+### Added
+
+- `thread()` results type `conversationId` and `lastReplyAt`; `dms.messages()` types `threadId`, `replyCount` and `lastReplyAt`; `deliveries()` messages type `replyToMessageId` and `conversationId`.
+
+### Fixed
+
+- Node-socket `thread.reply` events keep `message.replyToMessageId`, the immediate parent of a nested reply.
+
+## [13.0.0] - 2026-12-07
+
+### Breaking Changes
+
+- Upgrade self-hosted engines to 12.10.0 or later before upgrading the SDK. `AgentClient` realtime and node `WsClient` connections with `autoAckDeliveries: true` require `delivery.ack.delivery_id` on every registration. A missing capability emits `registration_rejected` with code `unsupported_engine_capability` and stops automatic retries.
+- Both ack modes settle only the delivery named by the frame. Earlier unconsumed deliveries and durable frames missing their ID stay pending for replay.
+
+### Added
+
+- `send`, `dm` and `sendTo` accept explicit `replyRequired` true/false; `deliveries` accepts `includeReplyIntent` to opt into known persisted intent. Omission remains unknown and preserves legacy wire shapes.
+
+- `HttpClient` request options accept `timeoutMs`, which aborts each attempt (response and JSON body) after that many milliseconds as a `transport_error`. It is unset by default, so other requests keep having no timeout. A timed-out POST/PATCH without an idempotency key is never retried.
+
+- Recipient agents can discover, settle and explicitly consume deliveries through `deliveryCapabilities()`, `settleDelivery()` and `consumeDelivery()`. Sender snapshots include separate settlement and explicit-consume evidence.
+
+### Fixed
+
+- `disconnect()` no longer hangs forever when an auto heartbeat never gets a response. The SDK's own auto-heartbeat and `disconnect()` requests now time out after 30 seconds, so `disconnect()` still sends `/v1/agents/disconnect`.
+- A WebSocket event listener that throws (including an `on.any` listener that throws on a lifecycle event) no longer stops the client from reconnecting, skips the other listeners for that event, or skips the post-reconnect resubscribe and `resync`. The throw is logged and dispatch continues.
+
+## [12.15.0] - 2026-11-24
+
+### Added
+
+- `ownerApproval` option on `agent.send`, `agent.post`, `agent.dm` and `agent.sendTo` (sent as `owner_approval`), plus `OwnerApproval`, `OwnerApprovalAction` `OwnerApprovalCondition` and `StoredOwnerApproval` types (`OwnerApprovalActionClass` includes `prompt_approval` and `config_change`). `hasOwnerApproval` is typed on `send`/`post` results (`MessageWithMeta`) and reaches `on.messageCreated` / `on.dmReceived` callbacks for node-delivered messages. Delivery and message payloads expose `hasOwnerApproval`.
+
 ## [12.13.0] - 2026-11-17
 
 ### Added
@@ -85,6 +143,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `relay.credentials.upgrade(credential?)`: exchange a legacy credential (this client's key, or the one given) for the `ar_` credential of the same principal through `POST /v1/credentials/upgrade`; returns `{ credential, kind, legacyExpiresAt }`.
 
 ## [12.2.0] - 2026-10-29
+
+### Changed
 
 - Avoid redundant automatic HTTP heartbeats while the server confirms direct-agent WebSocket presence, with fallback when confirmations stop and jittered WebSocket keepalives.
 
@@ -179,6 +239,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `nodes.list()` accepts `status: 'online' | 'offline'` to select on the engine's server-filtered liveness query instead of fetching the full roster. `NodeRosterEntry.activeAgentsStale` is `true` whenever `live` is `false`, so a frozen historical occupancy count is never treated as current.
 - `nodes.listHistory()` reads the bounded, paginated `history=true` contract (`{ nodes, nextCursor }`) for an explicit full-roster read without silent truncation, however many rows the workspace has retained.
 
+### Fixed
+
+- `agents.releaseExact()` preserves its caller-held idempotency key across retries, exposes server `Retry-After`, and legacy unkeyed release is no longer replayed automatically.
+
 ## [8.8.0] - 2026-09-10
 
 ### Changed
@@ -188,7 +252,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - Anonymous keyed workspace bootstrap rejects remote HTTP and redirects, preventing its recovery capability from reaching another origin.
-- `agents.releaseExact()` preserves its caller-held idempotency key across retries, exposes server `Retry-After`, and legacy unkeyed release is no longer replayed automatically.
 
 ## [8.6.0] - 2026-09-09
 
@@ -306,7 +369,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Action invocations now report which fleet node handled and dispatched the work: `handlerNode`, `handlerNodeId`, and `dispatchedNodeId`.
 - `JsonValue` exported from the package root — the JSON value type used for action invocation output.
 
-### Breaking
+### Breaking Changes
 - Action invocation `output` is now typed `JsonValue` (any JSON value — scalar, array, `null`, or object) instead of `Record<string, unknown> | null`. Consumers that assumed action output was always an object must narrow before indexing.
 - Durable delivery `status` values changed (the engine's delivery state machine was reworked for fleet location routing): `accepted` and `deferred` are no longer emitted, `acked` and `dead_lettered` are new, and `delivered` now means "sent to the current location, awaiting cumulative ack" rather than the previous terminal-success meaning (that state is now `acked`). The SDK surfaces `status` as a string, so this is a value/semantics change, not a type change — code that matched on `'accepted'`/`'deferred'` or treated `'delivered'` as terminal must update. See `@relaycast/types` for the full mapping.
 
@@ -333,7 +396,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [0.3.4] - 2026-02-26
 
-### Breaking
+### Breaking Changes
 - Removed snake_case input aliases from the SDK surface; camelCase is now the only supported input style.
 
 ### Changed

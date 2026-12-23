@@ -50,6 +50,16 @@ it('upgrades existing actions and results additively, preserving rows and every 
       '0084_strict_spawn_dispatch_generation.sql',
       '0085_action_invocation_requester.sql',
       '0086_workspace_leaders.sql',
+      '0087_message_owner_approval.sql',
+      '0088_owner_approval_quote_redaction.sql',
+      '0089_agent_canonical_name.sql',
+      '0090_messages_channel_length_id_index.sql',
+      '0091_delivery_settlement.sql',
+      '0092_message_reply_intent.sql',
+      '0093_op_sender_incarnation.sql',
+      '0094_dm_thread_reads.sql',
+      '0095_agent_device_tokens.sql',
+      '0096_messaging_policy.sql',
     ]);
     for (const table of before) {
       const columns = db.pragma(`table_info(${table.name})`) as { name: string }[];

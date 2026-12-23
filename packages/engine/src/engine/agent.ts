@@ -1,6 +1,6 @@
 import { nodeLivenessAuthority, inspectNodeLiveness, inspectNodesLiveness, invalidateDirectPresence } from './nodeLiveness.js';
 import type { NodeLivenessSnapshot } from '../ports/nodeLiveness.js';
-import { eq, and, exists, gt, lt, ne, sql, inArray, type SQL } from 'drizzle-orm';
+import { eq, and, exists, gt, lt, ne, or, sql, inArray, isNull, type SQL } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { agents, agentNodeBindings, agentRecoveryCredentials, channels, channelMembers, dmParticipants, deliveries, nodes } from '../db/tables.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
@@ -11,13 +11,24 @@ import { codedError } from '../lib/httpError.js';
 import type { RegistrationAdmission } from './registrationAdmission.js';
 import { directNodeIdForAgent, isOnlineCandidate } from './node.js';
 import { addressNodeSelection, formatAgentAddress } from './address.js';
+import { deleteAgentDeviceTokens, forgetDeviceLiveness } from './agentDevice.js';
 import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
-import { AGENT_RECOVERY_PROOF_HASH_PATTERN } from '@relaycast/types';
-import { WEBHOOK_AGENT_NAME } from './messageMetadata.js';
+import {
+  AGENT_RECOVERY_PROOF_HASH_PATTERN,
+  canonicalizeAgentName,
+  validateAgentName,
+} from '@relaycast/types';
+import { APPROVAL_NOTICE_AGENT_NAME, WEBHOOK_AGENT_NAME } from './messageMetadata.js';
 import { issueCredential } from '../auth/credentials.js';
 import * as sqlx from '../db/sqlx.js';
 
-export { AGENT_RECOVERY_PROOF_HASH_PATTERN } from '@relaycast/types';
+export {
+  AGENT_NAME_MAX_LENGTH,
+  AGENT_NAME_PATTERN,
+  AGENT_RECOVERY_PROOF_HASH_PATTERN,
+  canonicalizeAgentName,
+  validateAgentName,
+} from '@relaycast/types';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -25,6 +36,9 @@ type Db = ReturnType<typeof getDb>;
 export const AGENT_IDENTITY_METADATA_KEY = 'identity_key';
 export const AGENT_IDENTITY_HASH_PATTERN = /^[a-f0-9]{64}$/;
 const AGENT_IDENTITY_METADATA_JSON_PATH = `$.${AGENT_IDENTITY_METADATA_KEY}`;
+export const DESKTOP_OWNER_RECOVERY_AUDIT_KEY = 'desktop_owner_recovery_audit_id';
+export const DESKTOP_OWNER_METADATA_KEYS = ['owner_hash', 'cloud_user_id', 'cloud_workspace_id'] as const;
+const DESKTOP_SESSION_BINDING_KEYS = ['source', 'session_kind', 'session_id'] as const;
 
 function hasValidRegistrationIdentity(
   metadata: Record<string, unknown> | undefined,
@@ -144,29 +158,72 @@ export function releasedAgentName(name: string, agentId: string): string {
 }
 
 /**
- * Reject names the engine reserves for itself.
+ * Reject names the engine reserves for itself (`__relay_webhook__` and the
+ * `#released-` tombstone namespace), matched case-insensitively.
  *
- * Called on every registration path. The tombstone namespace keeps the release
- * path atomic-safe (see {@link releasedAgentName}). {@link WEBHOOK_AGENT_NAME}
- * is the engine-provisioned inbound-webhook identity: only `createWebhook`
- * creates it, which is what lets registration admission leave it out of the
- * `register_agent` count.
+ * Used by both new registrations (via {@link assertRegistrableAgentName}) and
+ * recovery of existing identities (`recoverAgentViaNode`), so pre-existing
+ * legacy agents with spaces, non-ASCII characters, or >128-char names remain
+ * recoverable by their owning node while reserved namespaces stay protected.
  */
-export function assertRegistrableAgentName(name: string): void {
-  if (name === WEBHOOK_AGENT_NAME) {
+export function assertUnreservedAgentName(name: string): void {
+  const canonical = canonicalizeAgentName(name);
+  if (canonical === WEBHOOK_AGENT_NAME) {
     throw codedError(
       `Agent name "${name}" is reserved for the inbound webhook identity`,
       'invalid_agent_name',
       400,
     );
   }
-  if (name.includes(RELEASED_NAME_MARKER)) {
+  if (canonical === APPROVAL_NOTICE_AGENT_NAME) {
+    throw codedError(`Agent name "${name}" is reserved for approval notices`, 'invalid_agent_name', 400);
+  }
+  if (canonical.includes(RELEASED_NAME_MARKER)) {
     throw codedError(
       `Agent name "${name}" is reserved: "${RELEASED_NAME_MARKER}" marks a released agent`,
       'invalid_agent_name',
       400,
     );
   }
+}
+
+/**
+ * Validate an agent name and reject names the engine reserves for itself.
+ *
+ * Called on every new registration path. Rejects whitespace, control
+ * characters, invisible/bidi format characters, non-ASCII homoglyphs, and
+ * oversized names. Reserved checks run against the canonical (lowercased) name
+ * so case variants cannot spoof {@link WEBHOOK_AGENT_NAME} or collide with
+ * {@link releasedAgentName} tombstones. Returns the canonical uniqueness key.
+ */
+export function assertRegistrableAgentName(name: string): string {
+  const validation = validateAgentName(name);
+  if (!validation.ok) {
+    throw codedError(validation.reason, 'invalid_agent_name', 400);
+  }
+  assertUnreservedAgentName(name);
+  return validation.canonical;
+}
+
+/**
+ * Match any active (non-released) agent holding the same canonical name in a
+ * workspace. Checks `canonical_name` (indexed) as well as locale-independent
+ * ASCII `lower(name)` (`COLLATE "C"` on PostgreSQL) so any pre-0089 legacy
+ * case-collision row whose `canonical_name` stayed NULL still blocks new
+ * confusable registrations until it is released.
+ */
+export function activeAgentNameConflictFilter(db: Db, workspaceId: string, canonicalName: string): SQL {
+  const loweredName = sqlx.dialectOf(db) === 'pg'
+    ? sql`lower(${agents.name} COLLATE "C") = ${canonicalName}`
+    : sql`lower(${agents.name}) = ${canonicalName}`;
+  return and(
+    eq(agents.workspaceId, workspaceId),
+    sql`${agents.status} <> 'released'`,
+    or(
+      eq(agents.canonicalName, canonicalName),
+      loweredName,
+    ),
+  )!;
 }
 
 /**
@@ -242,7 +299,7 @@ export async function registerAgent(
    */
   afterVerifierReclaim = false,
 ) {
-  assertRegistrableAgentName(data.name);
+  const canonicalName = assertRegistrableAgentName(data.name);
   if (!hasValidRegistrationIdentity(data.metadata)) {
     throw codedError(
       'Agent registration identity_key must be a lowercase SHA-256 verifier',
@@ -260,15 +317,21 @@ export async function registerAgent(
       400,
     );
   }
+  // Check for an active exact or case-variant conflict before admission and
+  // insert. An established name must always return `agent_already_exists`
+  // (never an admission denial), and checking `lower(name)` also guards
+  // against any pre-0089 legacy duplicate row whose `canonical_name` is NULL.
+  // Concurrent races are caught atomically by the unique indexes below.
+  const [established] = await db
+    .select({ id: agents.id })
+    .from(agents)
+    .where(activeAgentNameConflictFilter(db, workspaceId, canonicalName))
+    .limit(1);
+  if (established) {
+    throw codedError(`Agent "${data.name}" already exists in this workspace`, 'agent_already_exists', 409);
+  }
   if (data.admitRegistration && !afterVerifierReclaim) {
-    // Only a NEW identity is admitted. An established name is answered by the
-    // unique-constraint conflict below — never by a denial — so a
-    // register-or-rotate client at a host cap still reaches its rotation.
-    const [established] = await db
-      .select({ id: agents.id })
-      .from(agents)
-      .where(and(eq(agents.workspaceId, workspaceId), eq(agents.name, data.name)));
-    if (!established) await data.admitRegistration((data.type ?? 'agent') === 'human' ? 'register_human' : 'register_agent');
+    await data.admitRegistration((data.type ?? 'agent') === 'human' ? 'register_human' : 'register_agent');
   }
   const agentId = generateId();
   const directMachineId = data.directMachinePrefix ? `${data.directMachinePrefix}-${agentId}` : null;
@@ -315,6 +378,7 @@ export async function registerAgent(
           id: agentId,
           workspaceId,
           name: data.name,
+          canonicalName,
           handle: `@${data.name}`,
           type: data.type || 'agent',
           // Set status explicitly: the column DEFAULT is the deprecated 'online'
@@ -669,9 +733,9 @@ export async function updateAgent(
 }
 
 /**
- * Update one exact agent row while preserving its identity verifier at write
- * time. Callers that already resolved an agent must use the id form so a
- * delete-and-recreate under the same name cannot redirect their mutation.
+ * Update one exact agent row while preserving its identity verifier and any
+ * recovered Desktop binding at write time. Callers that already resolved an
+ * agent must use the id form so a replacement cannot receive their update.
  */
 export async function updateAgentById(
   db: Db,
@@ -681,10 +745,13 @@ export async function updateAgentById(
     status?: string;
     persona?: string | null;
     metadata?: Record<string, unknown>;
+    /** Fields the HTTP caller supplied, before merging the stored snapshot. */
+    metadataPatch?: Record<string, unknown>;
     capabilities?: Record<string, unknown> | null;
   },
 ) {
   const setClause: Record<string, unknown> = {};
+  let recoveredBindingGuard: SQL | undefined;
   if (updates.status !== undefined) setClause.status = updates.status;
   if (updates.persona !== undefined) setClause.persona = updates.persona;
   if (updates.metadata !== undefined) {
@@ -695,31 +762,63 @@ export async function updateAgentById(
     // legacy claim immediately after its atomic UPDATE.
     const currentMetadata = sql`COALESCE(${agents.metadata}, '{}')`;
     const nextMetadataJson = sqlx.json(db, sql`${nextMetadata}`);
-    setClause.metadata = sql`CASE
+    const withVerifier = sql`CASE
       WHEN ${sqlx.jsonType(db, currentMetadata, { bind: AGENT_IDENTITY_METADATA_JSON_PATH })} IS NULL
         THEN ${nextMetadataJson}
       ELSE ${sqlx.jsonSet(db, nextMetadataJson, { bind: AGENT_IDENTITY_METADATA_JSON_PATH }, sqlx.jsonGet(db, currentMetadata, { bind: AGENT_IDENTITY_METADATA_JSON_PATH }), 'text')}
+    END`;
+    // Compare explicit changes against the binding present at write time.
+    // A merged PATCH snapshot can carry old fields the caller never sent.
+    const requested = updates.metadataPatch ?? updates.metadata;
+    const audit = sqlx.jsonGet(db, currentMetadata, { bind: `$.${DESKTOP_OWNER_RECOVERY_AUDIT_KEY}` });
+    const bindingChecks: SQL[] = [];
+    for (const field of DESKTOP_SESSION_BINDING_KEYS) {
+      if (!Object.hasOwn(requested, field)) continue;
+      const value = requested[field];
+      const current = sqlx.jsonGet(db, currentMetadata, { bind: `$.${field}` });
+      bindingChecks.push(typeof value === 'string' ? eq(current, value) : sql`false`);
+    }
+    if (bindingChecks.length) recoveredBindingGuard = or(isNull(audit), and(...bindingChecks));
+
+    let withRecoveredBinding = withVerifier;
+    for (const field of [
+      ...DESKTOP_SESSION_BINDING_KEYS,
+      ...DESKTOP_OWNER_METADATA_KEYS,
+      DESKTOP_OWNER_RECOVERY_AUDIT_KEY,
+    ]) {
+      const path = { bind: `$.${field}` };
+      withRecoveredBinding = sqlx.jsonSet(db, withRecoveredBinding, path, sqlx.jsonGet(db, currentMetadata, path), 'text');
+    }
+    setClause.metadata = sql`CASE
+      WHEN ${audit} IS NULL THEN ${withVerifier}
+      ELSE ${withRecoveredBinding}
     END`;
   }
   if (updates.capabilities !== undefined) setClause.capabilities = updates.capabilities;
 
   if (Object.keys(setClause).length === 0) return null;
 
+  // A released row is a tombstone kept only so history stays attributable.
+  const liveAgent = and(
+    eq(agents.workspaceId, workspaceId),
+    eq(agents.id, agentId),
+    ne(agents.status, RELEASED_AGENT_STATUS),
+  );
   const [updated] = await db
     .update(agents)
     .set(setClause)
-    // A released row is a tombstone kept only so history stays attributable —
-    // it is not a live agent and must not be updatable, matching the roster and
-    // presence reads that already exclude it. Without this, an id-scoped write
-    // against a released agent silently succeeds against the tombstone.
-    .where(and(
-      eq(agents.workspaceId, workspaceId),
-      eq(agents.id, agentId),
-      ne(agents.status, RELEASED_AGENT_STATUS),
-    ))
+    .where(and(liveAgent, recoveredBindingGuard))
     .returning();
 
-  if (!updated) return null;
+  if (!updated) {
+    if (recoveredBindingGuard) {
+      const [existing] = await db.select({ id: agents.id }).from(agents).where(liveAgent);
+      if (existing) {
+        throw codedError('The recovered Desktop session binding cannot change', 'desktop_owner_conflict', 409);
+      }
+    }
+    return null;
+  }
   const [node] = updated.locationNodeId
     ? await db.select(addressNodeSelection()).from(nodes).where(eq(nodes.id, updated.locationNodeId))
     : [];
@@ -792,7 +891,12 @@ export async function claimLegacyAgentIdentity(
   };
 }
 
-export async function deleteAgent(db: Db, workspaceId: string, name: string) {
+export async function deleteAgent(
+  db: Db,
+  workspaceId: string,
+  name: string,
+  options?: { onDeleted?: (agentId: string) => Promise<void> | void },
+) {
   const [agent] = await db
     .select()
     .from(agents)
@@ -822,6 +926,7 @@ export async function deleteAgent(db: Db, workspaceId: string, name: string) {
       .update(agents)
       .set({
         name: releasedName,
+        canonicalName: null,
         handle: `@${releasedName}`,
         status: RELEASED_AGENT_STATUS,
         tokenHash: releasedTokenHash,
@@ -853,6 +958,9 @@ export async function deleteAgent(db: Db, workspaceId: string, name: string) {
     // a tombstone, matching the release paths.
     writes.push(writeDb.delete(agentNodeBindings).where(eq(agentNodeBindings.agentId, agent.id)));
     writes.push(writeDb.delete(nodes).where(eq(nodes.id, directNodeIdForAgent(agent.id))));
+    // A tombstone keeps its row, so the device-token FK cascade never runs:
+    // drop a person's per-device tokens with the rest of its credentials.
+    writes.push(deleteAgentDeviceTokens(writeDb, workspaceId, agent.id));
     writes.push(buildDeadLetterReleasedAgentDeliveriesWrite(
       writeDb,
       workspaceId,
@@ -861,6 +969,12 @@ export async function deleteAgent(db: Db, workspaceId: string, name: string) {
     ));
     return writes;
   }, { requireAtomic: true });
+  const deletedDeviceHashes = (releaseResults[5] as Array<{ tokenHash: string }> | undefined)?.map((row) => row.tokenHash) ?? [];
+  forgetDeviceLiveness(deletedDeviceHashes);
+  // Trigger socket cleanup from the committed deletion result before cache work
+  // so a later lookup/invalidation failure cannot skip closing the tombstoned
+  // agent's direct-node sockets.
+  await options?.onDeleted?.(agent.id);
   await invalidateDirectPresence(db, workspaceId, [agent.id]);
   // Capture memberships at deletion, not a preflight read that can race joins.
   const removed = releaseResults[1] as Array<{ channelId: string }>;

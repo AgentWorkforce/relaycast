@@ -6,6 +6,29 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 
 ## [Unreleased]
 
+## [15.0.0] - 2026-12-21
+
+### Added
+
+- `AgentClient.dmGuarded` sends an expected recipient ID through the distinct guarded DM endpoint.
+
+## [14.0.0] - 2026-12-16
+
+### Breaking Changes
+
+- Agent sockets require `delivery.ack.delivery_id` (engine 12.10.0+). An incompatible registration reports an error and stops reconnecting. Acknowledgements follow matching synchronous callbacks and cover only the named message.
+
+## [13.0.0] - 2026-12-07
+
+### Added
+
+- Support the purpose-specific `credential-intake:read` observer scope. This adds a public enum case; downstream exhaustive switches must handle it or include an appropriate fallback.
+
+### Fixed
+
+- A node WebSocket client sends `delivery.ack { delivery_id }` after the `node.register` reply lists `delivery.ack.delivery_id`. Older engines, and frames with no `delivery_id`, still get `delivery.ack { up_to_seq }`.
+- Reconnect races no longer let an old connection disrupt the replacement connection's delivery acknowledgements.
+
 ## [12.7.0] - 2026-11-03
 
 ### Added
@@ -46,21 +69,31 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 
 ## [8.16.0] - 2026-10-01
 
+### Added
+
 - Workspace creation accepts arbitrary JSON metadata, and updates shallow merge metadata with top-level null values deleting keys.
 
 ## [7.0.0] - 2026-08-07
+
+### Changed
 
 - `NodeRosterEntry.load` is optional; provider and direct-agent heartbeats no longer label placeholder utilization as measured.
 
 ## [6.1.0] - 2026-07-16
 
+### Fixed
+
 - Allowed agent models to decode the hosted lifecycle statuses used during realtime connection setup.
 
 ## [6.0.0] - 2026-07-09
 
+### Added
+
 - Added `NodeProvider` support for hosting agents and node-scoped actions from Swift.
 
-## 0.1.0
+## [0.1.0]
+
+### Added
 
 - Added initial SwiftPM package.
 - Added `RelayCast`, `AgentClient`, `HttpClient`, `WsClient`, core models, realtime event helpers,

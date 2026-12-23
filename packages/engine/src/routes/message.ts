@@ -1,3 +1,4 @@
+import { codedError } from '../lib/httpError.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { and, eq } from 'drizzle-orm';
@@ -27,6 +28,7 @@ import {
   observerAllowsMessage,
 } from '../engine/observerToken.js';
 import { runInBackground } from './background.js';
+import { INVALID_OWNER_APPROVAL, parseOwnerApproval } from '../engine/ownerApproval.js';
 import { sendWebhookEvent } from './webhookOutbox.js';
 import { emitServerEvent, type TelemetryActor } from '../lib/serverTelemetry.js';
 import { errorResponse } from '../lib/httpError.js';
@@ -38,6 +40,7 @@ import {
   parseQueryParams,
 } from '../lib/httpResponse.js';
 import { parsePaginationQuery, positiveIntQueryParam } from '../lib/httpQuery.js';
+import { directNodeIdForAgent, IMPLICIT_DIRECT_NODE_ID_PREFIX } from '../engine/node.js';
 import {
   getMessagesBySessionRef,
   SessionRefSchema,
@@ -48,6 +51,8 @@ export const messageRoutes = new Hono<AppEnv>();
 
 const postMessageSchema = z.object({
   text: z.string().min(1),
+  /** Explicit authenticated sender intent; omission remains unknown. */
+  reply_required: z.boolean().optional(),
   blocks: z.array(z.unknown()).nullable().optional(),
   attachments: z.array(z.string()).optional(),
   data: z.record(z.string(), z.unknown()).nullable().optional(),
@@ -59,6 +64,8 @@ const postMessageSchema = z.object({
   // Confirmation budget (ms, 0–2000): park for the recipients' acceptance.
   // Not part of the idempotency fingerprint: a retry may wait differently.
   wait_ms: sendWaitMsSchema.optional(),
+  // Validated separately so a bad approval is `invalid_owner_approval`.
+  owner_approval: z.unknown().optional(),
 });
 
 const sessionMessagesQuerySchema = z.object({
@@ -96,9 +103,17 @@ messageRoutes.post(
       if (!parsed.ok) {
         return parsed.response;
       }
-      const { text, blocks, attachments, data, content_type, mode, from } = parsed.data;
+      const { text, blocks, attachments, data, content_type, mode, from, reply_required } = parsed.data;
+      if (reply_required !== undefined && !agent) {
+        return jsonError(c, 'reply_intent_not_allowed', 'Explicit reply intent requires an authenticated agent token', 403);
+      }
       const wait = resolveSendWaitMs(c, parsed.data.wait_ms);
       if (!wait.ok) return wait.response;
+      const ownerApproval = parseOwnerApproval(parsed.data.owner_approval);
+      if (!ownerApproval.ok) {
+        return jsonError(c, INVALID_OWNER_APPROVAL, ownerApproval.message, 400);
+      }
+      const owner_approval = ownerApproval.value ?? undefined;
 
       const { key: idempotencyKey, error: idempotencyError } = parseIdempotencyKey(c.req.header('Idempotency-Key'));
       if (idempotencyError) {
@@ -127,13 +142,34 @@ messageRoutes.post(
           return jsonError(c, 'from_required', 'A node token must set "from" (an agent name in the node workspace)', 400);
         }
         const [fromAgent] = await db
-          .select({ id: agents.id, name: agents.name, type: agents.type, metadata: agents.metadata })
+          .select({
+            id: agents.id, name: agents.name, type: agents.type, metadata: agents.metadata,
+            locationNodeId: agents.locationNodeId,
+          })
           .from(agents)
           .where(and(eq(agents.workspaceId, workspace.id), eq(agents.name, from)));
         if (!fromAgent) {
           return jsonNotFound(c, 'agent_not_found', `Agent "${from}" not found in this workspace`);
         }
-        sender = fromAgent;
+        // A direct node is one agent's own delivery host: an implicit direct
+        // node posts only as the agent whose id it names, and an explicit
+        // direct node posts only as the agent located on it. Broker nodes host
+        // many agents and keep `from` as before.
+        const isOwnDirectAgent = node.id.startsWith(IMPLICIT_DIRECT_NODE_ID_PREFIX)
+          ? node.id === directNodeIdForAgent(fromAgent.id)
+          : fromAgent.locationNodeId === node.id;
+        if (node.role === 'direct' && !isOwnDirectAgent) {
+          return jsonError(c, 'from_not_allowed', 'A direct node may post only as its own agent', 403);
+        }
+        // The by-message proof names this agent as the sender, and Cloud trusts
+        // that id for the delegation check. A node may attach an approval only
+        // for an agent it hosts, never for any agent name in the workspace.
+        if (owner_approval && fromAgent.locationNodeId !== node.id) {
+          return jsonError(c, 'owner_approval_not_allowed',
+            'A node token may attach owner_approval only for an agent hosted on that node', 403);
+        }
+        const { locationNodeId: _locationNodeId, ...fromIdentity } = fromAgent;
+        sender = fromIdentity;
       } else {
         return jsonError(c, 'agent_token_required', 'Agent or node token required to post messages', 403);
       }
@@ -141,8 +177,18 @@ messageRoutes.post(
       // A DM lives on an ordinary channel row; only its participants may post
       // to it by channel name. Checked on the resolved sender so a node token
       // posting as `from` is held to the same rule.
-      if ((await agentDmAccessForChannelName(db, workspace.id, senderAgentId, channelName)) === 'outsider') {
+      const dmAccess = await agentDmAccessForChannelName(db, workspace.id, senderAgentId, channelName);
+      if (dmAccess === 'outsider') {
         return jsonNotFound(c, 'channel_not_found', `Channel "${channelName}" not found`);
+      }
+      // Owner approvals ride on channel posts and `POST /v1/dm` only; a DM or
+      // group DM's backing channel never stores one through this route.
+      if (owner_approval && dmAccess !== 'not_dm') {
+        return jsonError(c, INVALID_OWNER_APPROVAL,
+          'owner_approval is accepted on channel posts and POST /v1/dm only, not on a DM channel', 400);
+      }
+      if (reply_required !== undefined && dmAccess !== 'not_dm') {
+        return jsonError(c, 'reply_intent_not_allowed', 'Explicit reply intent on a DM requires POST /v1/dm', 400);
       }
       const senderAgentName = sender.name;
 
@@ -160,7 +206,7 @@ messageRoutes.post(
         scope: `channel-message:${channel.id}`,
         key: idempotencyKey,
         status: 201,
-        fingerprint: JSON.stringify({ channelId: channel.id, text, blocks, attachments, data, content_type, mode, from }),
+        fingerprint: JSON.stringify({ channelId: channel.id, text, blocks, attachments, data, content_type, mode, from, owner_approval, ...(reply_required !== undefined ? { reply_required } : {}) }),
         kv: c.get('engine').kv,
         operation: () => {
           assertMessageAdmitted(c);
@@ -169,8 +215,19 @@ messageRoutes.post(
             workspace.id,
             channel.id,
             senderAgentId,
-            { text, blocks, attachments, data, content_type, mode },
-            { mailbox, workspaceDeliveryPolicy },
+            { text, blocks, attachments, data, content_type, mode, owner_approval, ...(reply_required !== undefined ? { reply_required } : {}) },
+            // An agent posting as itself carries its token's device. A node posting
+            // as `from` carries the device its token is bound to, but only for the
+            // person whose direct node it is; otherwise the device is unknown.
+            {
+              mailbox,
+              workspaceDeliveryPolicy,
+              // A messaging policy denial on a DM-backed channel is the outsider's 404.
+              messagingNotFound: () => codedError(`Channel "${channelName}" not found`, 'channel_not_found', 404),
+              senderDevice: agent
+                ? c.get('agentDevice')
+                : node && node.id === directNodeIdForAgent(senderAgentId) ? c.get('nodeDevice') : undefined,
+            },
           );
         },
         afterOperation: async (data) => {
@@ -326,7 +383,7 @@ messageRoutes.get(
         db,
         workspace.id,
         channel.id,
-        { limit, before, after },
+        { limit, before, after, observer },
       );
       return jsonOk(c, messages.filter((message) => observerAllowsMessage(observer, message)));
     } catch (err: unknown) {
@@ -356,7 +413,7 @@ messageRoutes.get(
           return jsonNotFound(c, 'message_not_found', 'Message not found');
         }
       }
-      const message = await messageEngine.getMessage(db, workspace.id, messageId);
+      const message = await messageEngine.getMessage(db, workspace.id, messageId, { observer });
       if (!message) {
         return jsonNotFound(c, 'message_not_found', 'Message not found');
       }

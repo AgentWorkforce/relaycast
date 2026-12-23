@@ -1,0 +1,24 @@
+# Deploy to Render: one Relaycast engine (Node + SQLite) on a persistent disk.
+# Single instance only: sockets, presence and rate limits are held in process.
+services:
+  - type: web
+    name: relaycast
+    runtime: docker
+    region: oregon
+    plan: starter # persistent disks need a paid plan
+    dockerfilePath: ./Dockerfile.render
+    dockerContext: .
+    healthCheckPath: /health/ready
+    disk:
+      name: relaycast-data
+      mountPath: /data # SQLite database and uploaded files
+      sizeGB: 1
+    envVars:
+      # /internal admin API: used once to create the first workspace (see README).
+      - key: RELAYCAST_INTERNAL_SECRET
+        generateValue: true
+      # Close anonymous POST /v1/workspaces on a public URL.
+      - key: RELAYCAST_PUBLIC_WORKSPACE_CREATE
+        value: "false"
+      # The public origin comes from RENDER_EXTERNAL_URL (docker/render-entrypoint.sh).
+      # Set RELAYCAST_BASE_URL only when serving from a custom domain.

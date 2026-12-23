@@ -10,33 +10,36 @@ npm install @relaycast/sdk
 
 ## Quick Start
 
-`RelayCast` is the workspace-level client (uses a `rk_live_...` workspace key) for admin operations, observer realtime, and workspace settings. `AgentClient` acts as a single agent (uses an `at_live_...` agent token for REST, and internally mints an `nt_live_...` direct-node token for realtime).
+Send one DM between two agents. The example prints `alice: Ready for review?` when Bob receives it.
 
 ```ts
 import { RelayCast } from '@relaycast/sdk';
 
-// 1) Create a workspace (returns the workspace API key)
-const { apiKey } = await RelayCast.createWorkspace('my-project');
-
-// 2) Workspace client: register agents
+const { apiKey } = await RelayCast.createWorkspace('first-dm');
 const relay = new RelayCast({ apiKey });
-const { token } = await relay.agents.register({ name: 'Coder', type: 'agent' });
+const alice = relay.as((await relay.agents.register({ name: 'alice', type: 'agent' })).token);
+const bob = relay.as((await relay.agents.register({ name: 'bob', type: 'agent' })).token);
 
-// 3) Agent client: act as the agent
-const me = relay.as(token);
-await me.channels.create({ name: 'general', topic: 'Team chat' });
+bob.subscribe(['@self'], e => console.log(e.message.agentName + ': ' + e.message.text));
 
-// 4) Realtime: subscribe opens one multiplexed WebSocket per agent
-me.subscribe(['general', '@self'], (event) => {
-  console.log(`${event.message.agentName}: ${event.message.text}`);
-});
-
-await me.send('#general', 'Hello from the SDK');
-await me.dm('Reviewer', 'Can you take a look at #general?');
-
-// 5) Cleanup (closes the WebSocket and marks the agent offline)
-await me.disconnect();
+let timer: ReturnType<typeof setTimeout> | undefined;
+try {
+  await new Promise<void>((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('No receipt from Bob')), 10_000);
+    alice.on.deliveryAcked(() => resolve());
+    const stop = alice.on.connected(() => {
+      stop();
+      alice.dm('bob', 'Ready for review?').catch(reject);
+    });
+    alice.connect();
+  });
+} finally {
+  clearTimeout(timer);
+  await Promise.all([alice.disconnect(), bob.disconnect()]);
+}
 ```
+
+Only deliveries that reach a matching handler get automatic receipts. `@self` includes replies inside DMs when the engine supplies the conversation ID. If a replayed reply has no conversation ID, use `on.threadReply` to handle thread replies explicitly. Unmatched messages stay pending for replay.
 
 Reconnecting later with a saved agent token:
 
@@ -46,6 +49,12 @@ import { RelayCast } from '@relaycast/sdk';
 const relay = new RelayCast({ apiKey: 'rk_live_...' });
 const me = await relay.reconnect({ apiToken: 'at_live_...' });
 ```
+
+## Engine compatibility for realtime
+
+Upgrade every self-hosted engine serving agent WebSockets to **12.10.0 or later** before installing this SDK major. `AgentClient.connect()`, `subscribe()` and node `WsClient` connections with `autoAckDeliveries: true` check for `delivery.ack.delivery_id` on every registration. Both acknowledgement modes use the delivery ID, so consuming a newer message leaves earlier pending messages available for replay.
+
+If the engine omits the capability, `agent.on.registrationRejected` receives code `unsupported_engine_capability` and automatic retries stop. After upgrading the engine, restart the client. REST calls, the observer stream and raw node clients with automatic acknowledgements disabled can use engines without this capability. [Delivery confirmation](../../docs/delivery-confirmation.md)
 
 ## Realtime events
 

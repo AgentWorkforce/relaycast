@@ -375,6 +375,16 @@ export async function getConsoleOverview(
   };
 }
 
+/** The distinct agents with a message log row in the window. */
+export async function listConsoleAgentIds(db: Db, workspaceId: string, windowDays = 7): Promise<string[]> {
+  const since = getWindowStart(windowDays);
+  const rows = await db
+    .selectDistinct({ agentId: messageLogs.agentId })
+    .from(messageLogs)
+    .where(and(eq(messageLogs.workspaceId, workspaceId), gte(messageLogs.createdAt, since)));
+  return rows.map((row) => row.agentId).filter((id): id is string => typeof id === 'string');
+}
+
 export async function getAgentStats(
   db: Db,
   workspaceId: string,

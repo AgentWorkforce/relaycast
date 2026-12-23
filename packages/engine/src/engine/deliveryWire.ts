@@ -1,4 +1,4 @@
-import type { FleetWireJsonValue, SentDelivery } from '@relaycast/types';
+import type { DeliveryState, FleetWireJsonValue, SentDelivery } from '@relaycast/types';
 import type { DeliveryFanoutRecord } from './deliveryWrites.js';
 import { deliveryStateOf } from './deliveryState.js';
 
@@ -12,6 +12,7 @@ export const SENT_DELIVERIES_RESPONSE_MAX = 50;
  */
 export function sentDeliveryReceipt(
   record: Pick<DeliveryFanoutRecord, 'id' | 'agentId' | 'status'> & {
+    state?: DeliveryState;
     expiresAt?: Date | string | null;
     acceptedAt?: Date | string | null;
     repliedAt?: Date | string | null;
@@ -23,7 +24,7 @@ export function sentDeliveryReceipt(
     id: record.id,
     agent_id: record.agentId,
     status: record.status as SentDelivery['status'],
-    state: deliveryStateOf(record),
+    state: record.state ?? deliveryStateOf(record),
     accepted_at: isoOrNull(record.acceptedAt),
     replied_at: isoOrNull(record.repliedAt),
     reply_message_id: record.replyMessageId ?? null,

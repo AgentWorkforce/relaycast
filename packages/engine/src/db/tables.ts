@@ -33,6 +33,7 @@ type TableName =
   | 'credentialUpgrades'
   | 'agents'
   | 'agentRecoveryCredentials'
+  | 'agentDeviceTokens'
   | 'agentIdentityAudit'
   | 'nodes'
   | 'nodeProviders'
@@ -48,6 +49,9 @@ type TableName =
   | 'channels'
   | 'channelMembers'
   | 'messages'
+  | 'senderIncarnations'
+  | 'senderChallenges'
+  | 'senderEnrollmentOperations'
   | 'directDmIdempotency'
   | 'messageSessions'
   | 'messageLogs'
@@ -59,6 +63,12 @@ type TableName =
   | 'fileCleanupQueue'
   | 'messageAttachments'
   | 'readReceipts'
+  | 'dmThreadReads'
+  | 'messagingPolicies'
+  | 'messagingPolicyPeople'
+  | 'messagingPolicyGuestGrants'
+  | 'messagingPolicyAgents'
+  | 'messagingReplyGrants'
   | 'usageRecords'
   | 'webhooks'
   | 'eventSubscriptions'
@@ -167,6 +177,7 @@ export let workspaceCreateIdempotency: EngineSchema['workspaceCreateIdempotency'
 export let credentialUpgrades: EngineSchema['credentialUpgrades'] = unbound('credentialUpgrades');
 export let agents: EngineSchema['agents'] = unbound('agents');
 export let agentRecoveryCredentials: EngineSchema['agentRecoveryCredentials'] = unbound('agentRecoveryCredentials');
+export let agentDeviceTokens: EngineSchema['agentDeviceTokens'] = unbound('agentDeviceTokens');
 export let agentIdentityAudit: EngineSchema['agentIdentityAudit'] = unbound('agentIdentityAudit');
 export let nodes: EngineSchema['nodes'] = unbound('nodes');
 export let nodeProviders: EngineSchema['nodeProviders'] = unbound('nodeProviders');
@@ -182,6 +193,9 @@ export let certifications: EngineSchema['certifications'] = unbound('certificati
 export let channels: EngineSchema['channels'] = unbound('channels');
 export let channelMembers: EngineSchema['channelMembers'] = unbound('channelMembers');
 export let messages: EngineSchema['messages'] = unbound('messages');
+export let senderIncarnations: EngineSchema['senderIncarnations'] = unbound('senderIncarnations');
+export let senderChallenges: EngineSchema['senderChallenges'] = unbound('senderChallenges');
+export let senderEnrollmentOperations: EngineSchema['senderEnrollmentOperations'] = unbound('senderEnrollmentOperations');
 export let directDmIdempotency: EngineSchema['directDmIdempotency'] = unbound('directDmIdempotency');
 export let messageSessions: EngineSchema['messageSessions'] = unbound('messageSessions');
 export let messageLogs: EngineSchema['messageLogs'] = unbound('messageLogs');
@@ -193,6 +207,12 @@ export let files: EngineSchema['files'] = unbound('files');
 export let fileCleanupQueue: EngineSchema['fileCleanupQueue'] = unbound('fileCleanupQueue');
 export let messageAttachments: EngineSchema['messageAttachments'] = unbound('messageAttachments');
 export let readReceipts: EngineSchema['readReceipts'] = unbound('readReceipts');
+export let dmThreadReads: EngineSchema['dmThreadReads'] = unbound('dmThreadReads');
+export let messagingPolicies: EngineSchema['messagingPolicies'] = unbound('messagingPolicies');
+export let messagingPolicyPeople: EngineSchema['messagingPolicyPeople'] = unbound('messagingPolicyPeople');
+export let messagingPolicyGuestGrants: EngineSchema['messagingPolicyGuestGrants'] = unbound('messagingPolicyGuestGrants');
+export let messagingPolicyAgents: EngineSchema['messagingPolicyAgents'] = unbound('messagingPolicyAgents');
+export let messagingReplyGrants: EngineSchema['messagingReplyGrants'] = unbound('messagingReplyGrants');
 export let usageRecords: EngineSchema['usageRecords'] = unbound('usageRecords');
 export let webhooks: EngineSchema['webhooks'] = unbound('webhooks');
 export let eventSubscriptions: EngineSchema['eventSubscriptions'] = unbound('eventSubscriptions');
@@ -216,6 +236,7 @@ function assign(s: EngineSchema): void {
   credentialUpgrades = s.credentialUpgrades;
   agents = s.agents;
   agentRecoveryCredentials = s.agentRecoveryCredentials;
+  agentDeviceTokens = s.agentDeviceTokens;
   agentIdentityAudit = s.agentIdentityAudit;
   nodes = s.nodes;
   nodeProviders = s.nodeProviders;
@@ -231,6 +252,9 @@ function assign(s: EngineSchema): void {
   channels = s.channels;
   channelMembers = s.channelMembers;
   messages = s.messages;
+  senderIncarnations = s.senderIncarnations;
+  senderChallenges = s.senderChallenges;
+  senderEnrollmentOperations = s.senderEnrollmentOperations;
   directDmIdempotency = s.directDmIdempotency;
   messageSessions = s.messageSessions;
   messageLogs = s.messageLogs;
@@ -242,6 +266,12 @@ function assign(s: EngineSchema): void {
   fileCleanupQueue = s.fileCleanupQueue;
   messageAttachments = s.messageAttachments;
   readReceipts = s.readReceipts;
+  dmThreadReads = s.dmThreadReads;
+  messagingPolicies = s.messagingPolicies;
+  messagingPolicyPeople = s.messagingPolicyPeople;
+  messagingPolicyGuestGrants = s.messagingPolicyGuestGrants;
+  messagingPolicyAgents = s.messagingPolicyAgents;
+  messagingReplyGrants = s.messagingReplyGrants;
   usageRecords = s.usageRecords;
   webhooks = s.webhooks;
   eventSubscriptions = s.eventSubscriptions;

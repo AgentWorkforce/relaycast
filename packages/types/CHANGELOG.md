@@ -9,6 +9,52 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [15.0.0] - 2026-12-21
+
+### Added
+
+- `SendDmRequestSchema` accepts `expected_recipient_id` for guarded DM sends.
+- `AgentDeviceSchema` / `AgentDevice` (`{ id, name, kind: desktop|cli|web|unknown }`) and an optional `agent_device` beside `agent_address` on message and delivery schemas.
+- `parseCredential` classifies agent device tokens (`at_live_dv_…`, `ar_ad_…`) as kind `agent` with `agentDevice: true`; `encodeArCredential` takes `agentDevice`. `AR_AGENT_DEVICE_CODE` and `LEGACY_AGENT_DEVICE_PREFIX` name the shapes, and `redactCredentials` redacts `ar_ad_` tokens.
+
+### Fixed
+
+- `resolveEmoji` checks own properties only so inherited `Object.prototype` keys such as `constructor` or `__proto__` are returned unchanged.
+
+## [14.1.0] - 2026-12-17
+
+### Added
+
+- `DmThreadReadStateSchema` and `MarkDmThreadReadRequestSchema`. `DmMessageSchema` and `MessageWithMetaSchema` accept `unread_reply_count` and `last_read_reply_id`; `DmLastMessageSchema` accepts `thread_id` and `reply_to_message_id`.
+
+## [14.0.0] - 2026-12-16
+
+### Added
+
+- `owner_approval` accepts the `push` action class: `owner/repo:<branch>@<40-hex sha>` pushes a commit, and `owner/repo:pr-open:<head>[-><base>]` opens a pull request. It takes only `not_before`.
+- Thread replies can carry an optional `conversation_id` when the thread belongs to a DM.
+- `MessageWithMetaSchema` accepts optional `conversation_id` and `last_reply_at`; `DmMessageSchema` accepts `thread_id`, `reply_count` and `last_reply_at`; `DeliveryMessageSchema` accepts `reply_to_message_id` and `conversation_id`.
+
+## [13.0.0] - 2026-12-07
+
+### Added
+
+- Dedicated `credential-intake:read` observer scope for qualified sender metadata; DM access still requires `dms:read` and explicit DM filters.
+- `DeliveryDeliveredEventSchema` (sender-side), `DeliveryAckedEventSchema` and `DeliveryRepliedEventSchema` accept the optional `channel_id` and `channel` (channel posts) or `conversation_id` (DMs) the engine now sends on sender delivery receipts.
+- Optional authenticated sender `reply_required` intent for direct DM/channel sends, immutably persisted with idempotency conflict detection. Receivers explicitly opt in through Fleet `relay:reply-intent-v1`, HTTP delivery `reply_intent_v1`, or polling `include_reply_intent=true`; omission remains unknown and legacy payloads stay unchanged.
+
+## [12.16.0] - 2026-11-27
+
+### Added
+
+- `validateAgentName`, `canonicalizeAgentName`, `AGENT_NAME_MAX_LENGTH`, `AGENT_NAME_PATTERN`, and `AgentNameValidationResult` for enforcing printable non-whitespace ASCII agent names and case-insensitive canonical uniqueness across engine and downstream callers.
+
+## [12.15.0] - 2026-11-24
+
+### Added
+
+- `OwnerApprovalSchema` / `OwnerApproval` (and `OwnerApprovalAction`, `OwnerApprovalConditionSchema` / `OwnerApprovalCondition`, `OWNER_APPROVAL_ACTION_CLASSES` with `prompt_approval` and `config_change`; approval strings refuse U+0000; `prompt_approval` targets end in `:approve` or `:deny` and take no conditions; `pr_ops` targets are `owner/repo#N:<op>`; `StoredOwnerApprovalSchema` adds the read-only `quote_redacted_at`): the v1 delegate owner approval. `PostMessageRequest` and `SendDmRequest` accept `owner_approval`; `CoreMessagePayload`, `MessageWithMeta` and `DeliveryMessage` expose `has_owner_approval?: true`.
+
 ## [12.14.0] - 2026-11-23
 
 ### Added
@@ -48,9 +94,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - `UpdateAgentRequestSchema` accepts `skills` and `capabilities`, matching the server.
-
-### Fixed
-
 - Realtime message payload schemas retain optional rich blocks, including explicit null and empty arrays.
 
 ## [12.8.0] - 2026-11-04
@@ -67,6 +110,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `ListDeliveriesQuerySchema.wait`: long-poll milliseconds, 0–25000. A blank value fails validation.
 
 ## [12.5.0] - 2026-11-01
+
+### Removed
 
 - Removed the `relaycast_server_request_authenticated` server telemetry event.
 
@@ -182,6 +227,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [8.11.0] - 2026-09-17
 
+### Added
+
 - Add task action capability mode, correlated execution metadata, action.accept, and fenced final/interim result validation.
 
 ## [8.9.0] - 2026-09-11
@@ -286,7 +333,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [4.0.0] - 2026-06-15
 
-### Breaking
+### Breaking Changes
 
 - `DeliveryStatus` reworked for the durable mailbox / fleet location routing.
   The enum changed from `['accepted', 'delivered', 'deferred', 'failed']` to
@@ -329,5 +376,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   snake_case throughout.
 
 ## [3.1.1]
+
+### Added
 
 - Baseline: first release tracked in this changelog.

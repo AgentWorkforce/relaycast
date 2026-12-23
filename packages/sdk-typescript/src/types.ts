@@ -344,6 +344,8 @@ export type NodeDeliveryAuth =
   };
 
 export interface HttpPushNodeDelivery {
+  /** Explicit receiver opt-in to immutable sender reply intent on delivery payloads. */
+  replyIntentV1?: boolean;
   url: string;
   ackMode?: NodeAckMode;
   auth?: NodeDeliveryAuth;
@@ -693,6 +695,7 @@ export type CreateWorkspaceResponse = Camelize<Raw.CreateWorkspaceResponse>;
 export type WorkspaceLookup = Camelize<Raw.WorkspaceLookup>;
 export type SendDmResponse = Camelize<Raw.SendDmResponse>;
 export type DmMessage = Camelize<Raw.DmMessage>;
+export type DmThreadReadState = Camelize<Raw.DmThreadReadState>;
 export interface DmMessagePage {
   messages: DmMessage[];
   nextBefore: string | null;
@@ -730,6 +733,14 @@ export type MessageUpdatedEvent = Camelize<Raw.MessageUpdatedEvent>;
 export type MessageWithMeta = Camelize<Raw.MessageWithMeta>;
 export type SessionMessagesResult = Camelize<Raw.SessionMessagesResult>;
 export type PostMessageRequest = Camelize<Raw.PostMessageRequest>;
+/** A delegate's owner approval claim (`owner_approval` on the wire). */
+export type OwnerApproval = Camelize<Raw.OwnerApproval>;
+export type OwnerApprovalAction = Camelize<Raw.OwnerApprovalAction>;
+export type OwnerApprovalActionClass = Raw.OwnerApprovalActionClass;
+export type OwnerApprovalCondition = Camelize<Raw.OwnerApprovalCondition>;
+export type OwnerApprovalConditionType = Raw.OwnerApprovalConditionType;
+/** An approval as Relaycast stores it: may carry `quoteRedactedAt` after Cloud redacts the quote. */
+export type StoredOwnerApproval = Camelize<Raw.StoredOwnerApproval>;
 export type AddedReaction = Camelize<Raw.AddedReaction>;
 export type ReactionGroup = Camelize<Raw.ReactionGroup>;
 export type ReadReceipt = Camelize<Raw.ReadReceipt>;
@@ -778,6 +789,11 @@ export type Delivery = Camelize<Raw.Delivery>;
 export type DeliveryItem = Camelize<Raw.DeliveryItem>;
 export type DeliveryMessage = Camelize<Raw.DeliveryMessage>;
 export type DeliveryStatus = Raw.DeliveryStatus;
+export type DeliveryCapabilities = Raw.DeliveryCapabilities;
+export type SettleDeliveryEvidence = Omit<Camelize<Extract<Raw.DeliveryEvidenceRequest, { kind: 'native_accepted' }>>, 'kind'>;
+export type ConsumeDeliveryEvidence = Omit<Camelize<Extract<Raw.DeliveryEvidenceRequest, { kind: 'explicit_consume' }>>, 'kind'>;
+export type RecordedSettlement = Camelize<Extract<Raw.RecordedDeliveryEvidence, { kind: 'native_accepted' }>>;
+export type RecordedConsume = Camelize<Extract<Raw.RecordedDeliveryEvidence, { kind: 'explicit_consume' }>>;
 export type FailDeliveryRequest = Camelize<Raw.FailDeliveryRequest>;
 export type DeferDeliveryRequest = Camelize<Raw.DeferDeliveryRequest>;
 export type DeliveryAcceptedEvent = Camelize<Raw.DeliveryAcceptedEvent>;

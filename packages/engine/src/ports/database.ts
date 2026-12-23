@@ -106,42 +106,27 @@ export interface BatchCapability {
   batch(statements: readonly [AtomicWrite, ...AtomicWrite[]]): Promise<unknown[]>;
 }
 
-/**
- * True when independent reads can share one round trip: a D1-style handle
- * with `batch()` and no `withTransaction`. Transaction-capable handles
- * (better-sqlite3, PostgreSQL, actor sqlite-proxy, whose `batch` has no
- * callback configured) answer false, so callers keep their sequential reads.
- */
-export function supportsReadBatch(db: object): boolean {
-  // Capability probe: the cast only adds optional capability members.
-  const handle = db as Partial<TransactionCapability> & Partial<BatchCapability>;
-  return typeof handle.batch === 'function' && typeof handle.withTransaction !== 'function';
-}
-
-/**
- * Run independent, side-effect-free SELECT builders in one D1 `batch()` round
- * trip; results come back in order. Without {@link supportsReadBatch} they
- * are awaited one at a time, in order. No read may depend on another's result.
- * Drizzle maps D1 batch rows by output column name, so every selected column
- * needs a distinct name (alias joined columns such as a second `name`).
- */
-export async function runIndependentReads<const T extends readonly AtomicWrite[]>(
-  db: object,
-  statements: T,
-): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
-  type Results = { -readonly [K in keyof T]: Awaited<T[K]> };
-  if (statements.length === 0) return [] as unknown as Results;
-  if (supportsReadBatch(db)) {
-    const { batch } = db as BatchCapability;
-    return await batch.call(db, statements as unknown as [AtomicWrite, ...AtomicWrite[]]) as Results;
-  }
-  return await runSequentially(statements) as Results;
-}
-
 /** A transaction handle carries the bindings of the handle it was opened from. */
 function inheritHandleBindings(tx: EngineDb, db: EngineDb): void {
   configureNodeLiveness(tx, nodeLivenessAuthority(db));
   inheritCredentials(tx, db);
+  linkRootHandle(tx, db);
+}
+
+const rootHandles = new WeakMap<object, object>();
+
+/**
+ * Remember that `child` (a transaction handle, or a wrapper of one) belongs to
+ * `parent`'s database, so per-database process caches keyed by
+ * {@link rootHandleOf} are shared by the handle and its transactions.
+ */
+export function linkRootHandle(child: object, parent: object): void {
+  if (child !== parent) rootHandles.set(child, rootHandleOf(parent));
+}
+
+/** The long-lived handle a transaction handle was opened from (or the handle itself). */
+export function rootHandleOf(db: object): object {
+  return rootHandles.get(db) ?? db;
 }
 
 function buildStatements(input: AtomicWriteInput, db: EngineDb): readonly AtomicWrite[] {
@@ -380,6 +365,10 @@ export const PG_UNIQUE_CONSTRAINTS: Readonly<Record<string, readonly [table: str
   actions_workspace_agent_name_unique: ['actions', ['workspace_id', 'name']],
   actions_workspace_global_name_unique: ['actions', ['workspace_id', 'name']],
   actions_workspace_node_name_unique: ['actions', ['workspace_id', 'handler_node_id', 'name']],
+  agent_device_tokens_agent_device_unique: ['agent_device_tokens', ['workspace_id', 'agent_id', 'device_id']],
+  agent_device_tokens_pkey: ['agent_device_tokens', ['id']],
+  agent_device_tokens_rowid_unique: ['agent_device_tokens', ['rowid']],
+  agent_device_tokens_token_hash_unique: ['agent_device_tokens', ['token_hash']],
   agent_identity_audit_pkey: ['agent_identity_audit', ['id']],
   agent_identity_audit_rowid_unique: ['agent_identity_audit', ['rowid']],
   agent_node_bindings_agent_node_unique: ['agent_node_bindings', ['agent_id', 'node_id']],
@@ -392,6 +381,7 @@ export const PG_UNIQUE_CONSTRAINTS: Readonly<Record<string, readonly [table: str
   agents_pkey: ['agents', ['id']],
   agents_rowid_unique: ['agents', ['rowid']],
   agents_token_hash_unique: ['agents', ['token_hash']],
+  agents_workspace_canonical_name_unique: ['agents', ['workspace_id', 'canonical_name']],
   agents_workspace_id_unique: ['agents', ['workspace_id', 'id']],
   agents_workspace_name_unique: ['agents', ['workspace_id', 'name']],
   certifications_pkey: ['certifications', ['id']],
@@ -425,6 +415,8 @@ export const PG_UNIQUE_CONSTRAINTS: Readonly<Record<string, readonly [table: str
   dm_conversations_rowid_unique: ['dm_conversations', ['rowid']],
   dm_participants_conversation_id_agent_id_pk: ['dm_participants', ['conversation_id', 'agent_id']],
   dm_participants_rowid_unique: ['dm_participants', ['rowid']],
+  dm_thread_reads_rowid_unique: ['dm_thread_reads', ['rowid']],
+  dm_thread_reads_thread_id_agent_id_pk: ['dm_thread_reads', ['thread_id', 'agent_id']],
   event_subscriptions_pkey: ['event_subscriptions', ['id']],
   event_subscriptions_rowid_unique: ['event_subscriptions', ['rowid']],
   file_cleanup_queue_pkey: ['file_cleanup_queue', ['storage_key']],
@@ -440,6 +432,16 @@ export const PG_UNIQUE_CONSTRAINTS: Readonly<Record<string, readonly [table: str
   message_logs_rowid_unique: ['message_logs', ['rowid']],
   message_sessions_rowid_unique: ['message_sessions', ['rowid']],
   message_sessions_workspace_id_session_ref_pk: ['message_sessions', ['workspace_id', 'session_ref']],
+  messaging_policies_pkey: ['messaging_policies', ['workspace_id']],
+  messaging_policies_rowid_unique: ['messaging_policies', ['rowid']],
+  messaging_policy_agents_rowid_unique: ['messaging_policy_agents', ['rowid']],
+  messaging_policy_agents_workspace_id_agent_id_pk: ['messaging_policy_agents', ['workspace_id', 'agent_id']],
+  messaging_policy_guest_grants_rowid_unique: ['messaging_policy_guest_grants', ['rowid']],
+  messaging_policy_guest_grants_pk: ['messaging_policy_guest_grants', ['workspace_id', 'guest_id', 'person_id']],
+  messaging_policy_people_rowid_unique: ['messaging_policy_people', ['rowid']],
+  messaging_policy_people_workspace_id_person_id_pk: ['messaging_policy_people', ['workspace_id', 'person_id']],
+  messaging_reply_grants_rowid_unique: ['messaging_reply_grants', ['rowid']],
+  messaging_reply_grants_pk: ['messaging_reply_grants', ['workspace_id', 'from_agent_id', 'to_agent_id', 'conversation_id']],
   messages_pkey: ['messages', ['id']],
   messages_rowid_unique: ['messages', ['rowid']],
   node_providers_node_name_unique: ['node_providers', ['workspace_id', 'node_id', 'name']],
@@ -466,6 +468,14 @@ export const PG_UNIQUE_CONSTRAINTS: Readonly<Record<string, readonly [table: str
   routing_configs_rowid_unique: ['routing_configs', ['rowid']],
   routing_failures_rowid_unique: ['routing_failures', ['rowid']],
   routing_failures_workspace_id_agent_id_pk: ['routing_failures', ['workspace_id', 'agent_id']],
+  sender_challenges_pkey: ['sender_challenges', ['id']],
+  sender_challenges_rowid_unique: ['sender_challenges', ['rowid']],
+  sender_enrollment_operations_pkey: ['sender_enrollment_operations', ['id']],
+  sender_enrollment_operations_rowid_unique: ['sender_enrollment_operations', ['rowid']],
+  sender_incarnations_active_unique: ['sender_incarnations', ['workspace_id', 'agent_id']],
+  sender_incarnations_key_unique: ['sender_incarnations', ['workspace_id', 'agent_id', 'public_key']],
+  sender_incarnations_pkey: ['sender_incarnations', ['id']],
+  sender_incarnations_rowid_unique: ['sender_incarnations', ['rowid']],
   session_events_agent_idempotency_unique: ['session_events', ['workspace_id', 'agent_id', 'idempotency_key_hash']],
   session_events_agent_sequence_unique: ['session_events', ['agent_id', 'sequence']],
   session_events_pkey: ['session_events', ['id']],

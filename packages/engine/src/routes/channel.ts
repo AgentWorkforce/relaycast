@@ -3,6 +3,8 @@ import { z } from 'zod';
 import type { AppEnv } from '../env.js';
 import { requireAuth, requireAgentToken, requireWorkspaceRead, requireWorkspaceKey } from '../middleware/auth.js';
 import { hideDmChannelFromOutsiders } from '../middleware/dmAccess.js';
+import { agentDmAccessForChannelName } from '../engine/dmAccess.js';
+import { filterMessageableAgents, messagingPolicyActive } from '../engine/messagingPolicy.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import * as channelEngine from '../engine/channel.js';
 import { fanoutToChannel, fanoutToWorkspace } from './fanout.js';
@@ -408,6 +410,13 @@ channelRoutes.get(
       const visibleMembers = observer
         ? members.filter((m) => observerAllowsAgent(observer, m.agent_id))
         : members;
+      // Messaging policy: an agent caller sees the members of a DM-backed
+      // channel it may message (ordinary channels are out of scope).
+      const agent = c.get('agent');
+      if (agent && await messagingPolicyActive(db, workspace.id)
+        && await agentDmAccessForChannelName(db, workspace.id, agent.id, name) === 'participant') {
+        return jsonOk(c, await filterMessageableAgents(db, workspace.id, agent.id, visibleMembers, (m) => m.agent_id, 'channel.members'));
+      }
       return jsonOk(c, visibleMembers);
     } catch (err: unknown) {
       return errorResponse(c, err);

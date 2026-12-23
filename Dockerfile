@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
-ARG RELAYCAST_ENGINE_VERSION=12.14.0
+ARG RELAYCAST_ENGINE_VERSION=15.0.0
 
 # Build the engine from this checkout so a source change is exercised by the
 # self-host image before the matching npm package is published.
-FROM node:22.23.2-bookworm-slim@sha256:d649c27dae7ba0137b3cef5dd75baa422c08dc3d9e3fc0c23dfb172dc3cc6436 AS engine-build
+FROM node:24.23.0-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS engine-build
 
 WORKDIR /workspace
 COPY package.json package-lock.json tsconfig.base.json ./
@@ -19,9 +19,9 @@ RUN npm ci --ignore-scripts --no-audit --no-fund \
   && npm run --workspace @relaycast/types build \
   && npm run --workspace @relaycast/engine build
 
-# Node 22.23.2, pinned to the multi-platform bookworm-slim index so the same
+# Node 24.23.0, pinned to the multi-platform bookworm-slim index so the same
 # Dockerfile resolves native linux/amd64 and linux/arm64 images.
-FROM node:22.23.2-bookworm-slim@sha256:d649c27dae7ba0137b3cef5dd75baa422c08dc3d9e3fc0c23dfb172dc3cc6436 AS engine-install
+FROM node:24.23.0-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS engine-install
 ARG RELAYCAST_ENGINE_VERSION
 
 # Build-only packages follow the pinned Bookworm base's security repository.
@@ -33,7 +33,7 @@ RUN apt-get update \
 WORKDIR /opt/relaycast
 COPY docker/package.json docker/package-lock.json ./
 
-# The lockfile pins @relaycast/engine to 8.5.5 and the source-build setting
+# The lockfile pins @relaycast/engine to 13.0.0 and the source-build setting
 # exercises the C/C++ toolchain for better-sqlite3 on every target architecture.
 ENV npm_config_build_from_source=true
 RUN test "$(node -p "require('./package.json').dependencies['@relaycast/engine']")" = "$RELAYCAST_ENGINE_VERSION" \
@@ -41,7 +41,7 @@ RUN test "$(node -p "require('./package.json').dependencies['@relaycast/engine']
   && node -e "const Database=require('better-sqlite3'); const db=new Database(':memory:'); db.prepare('select 1').get(); db.close()" \
   && npm cache clean --force
 
-FROM node:22.23.2-bookworm-slim@sha256:d649c27dae7ba0137b3cef5dd75baa422c08dc3d9e3fc0c23dfb172dc3cc6436
+FROM node:24.23.0-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
 ARG RELAYCAST_ENGINE_VERSION
 
 LABEL org.opencontainers.image.title="Relaycast self-host engine" \
@@ -64,6 +64,9 @@ COPY --chmod=0555 docker/entrypoint.mjs docker/entrypoint-core.mjs docker/start.
 
 RUN install -d -o node -g node /data /data/relaycast-files
 
+COPY LICENSE NOTICE /opt/relaycast/
+COPY packages/engine/LICENSE /opt/relaycast/node_modules/@relaycast/engine/LICENSE
+COPY docker/LICENSE /opt/relaycast/docker/LICENSE
 WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 8787

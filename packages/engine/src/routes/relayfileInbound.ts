@@ -317,6 +317,8 @@ async (c) => {
     return jsonCreated(c, { replayed: result.replayed, message_id: result.data.message_id });
   } catch (err) {
     const code = (err as Error & { code?: string }).code;
+    // A messaging policy denial into a DM-backed channel skips like a missing channel.
+    if (code === 'channel_not_found') return jsonOk(c, { skipped: 'channel_not_found' });
     if (code === 'mailbox_full') {
       c.header('Retry-After', '30');
       return jsonError(c, 'mailbox_full', 'A recipient mailbox is full; retry this event', 503);
