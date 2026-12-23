@@ -115,6 +115,7 @@ describe('internal admin API', () => {
     expect((await create()).status).toBe(201);
     const [a, b] = harness.controlPlane.invocations;
     expect(a.actorId).toBe(b.actorId);
+    expect(a.args[0]).toMatchObject({ internalWorkspaceCreate: true });
     // The actor records the create under the internal-scoped key (an HMAC of the caller's key under the bootstrap secret),
     // never the caller's raw key, so a public anonymous create presenting the same value reaches another actor and binding.
     const scoped = await deriveInternalWorkspaceCreateKey('bootstrap-secret-0123456789abcdef', 'cccccccccccccccccccccccccccccccc');
@@ -136,6 +137,7 @@ describe('internal admin API', () => {
     const publicCall = harness.controlPlane.invocations[2];
     expect(publicCall.actorId).toBe(await deriveKeyedWorkspaceId('bootstrap-secret-0123456789abcdef', 'cccccccccccccccccccccccccccccccc'));
     expect(publicCall.actorId).not.toBe(a.actorId);
+    expect(publicCall.args[0]).not.toHaveProperty('internalWorkspaceCreate');
     // No length floor on the internal caller's key: the internal secret is the authorization.
     const short = await fetch(`${harness.baseUrl}/internal/workspaces`, {
       method: 'POST',

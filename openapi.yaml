@@ -9795,6 +9795,10 @@ paths:
         that credential remains current. Public and internal creates have
         separate bindings. Drain outstanding retries before rotating the
         bootstrap secret or upgrading a gateway that used raw anonymous keys.
+        For PostgreSQL-to-actors migration, pause provisioning until import is
+        open and retain the bootstrap secret and original ar_ credential tag.
+        Cancel retries for deleted workspaces before cutover because the
+        export omits their bindings.
       tags:
         - Internal Admin
       security:
@@ -9865,8 +9869,9 @@ paths:
           description: >-
             `workspace_create_idempotency_conflict` for a different request,
             `workspace_create_idempotency_terminalized` after workspace deletion,
-            or `workspace_create_idempotency_unusable` when the original key
-            can no longer be recovered. No replacement is created.
+            `workspace_create_idempotency_unusable` when the original key
+            can no longer be recovered, or `workspace_exists` when another
+            workspace occupies the derived ID. No replacement is created.
           content:
             application/json:
               schema:

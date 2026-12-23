@@ -174,8 +174,9 @@ describe('internal admin routes inside a workspace actor', () => {
     const secret = 'bootstrap-secret-0123456789abcdef';
     const options = { config: { internalSecret: INTERNAL_SECRET, workspaceBootstrapSecret: secret } };
     const key = 'relay-control-6f1c2a4e-3b7d-4c59-9a8e-0d2f4b6c8e1a';
-    const create = (actor: FakeWorkspaceActor, header: string, name = 'team') => {
+    const create = (actor: FakeWorkspaceActor, header: string, name = 'team', internalCreate = true) => {
       const request = jsonRequest('POST', '/v1/workspaces', { name });
+      if (internalCreate) request.internalWorkspaceCreate = true;
       request.headers.push(['idempotency-key', header]);
       return actor.handle(request);
     };
@@ -183,7 +184,7 @@ describe('internal admin routes inside a workspace actor', () => {
     // Old gateways sent the raw key to the anonymous actor. That binding
     // cannot be distinguished from one made by a public caller.
     const legacy = new FakeWorkspaceActor(await deriveKeyedWorkspaceId(secret, key), options);
-    const raw = await create(legacy, key);
+    const raw = await create(legacy, key, 'team', false);
     expect(raw.status).toBe(201);
     const { bindingKey, actorKey } = await deriveInternalWorkspaceCreateKey(secret, key);
     const id = await deriveKeyedWorkspaceId(secret, bindingKey);
@@ -195,6 +196,13 @@ describe('internal admin routes inside a workspace actor', () => {
     expect(created.api_key).not.toBe(JSON.parse(raw.body).data.api_key);
 
     const restarted = actor.restart();
+    // Even a public caller routed to the same actor, presenting the digest
+    // and a forged header, cannot recover the internal binding.
+    const forged = jsonRequest('POST', '/v1/workspaces', { name: 'team' });
+    forged.headers.push(['idempotency-key', actorKey], ['internalWorkspaceCreate', 'true']);
+    const denied = await restarted.handle(forged);
+    expect(denied.status).toBe(409);
+    expect(JSON.parse(denied.body).error.code).toBe('workspace_exists');
     const replay = await create(restarted, actorKey);
     expect(replay.status).toBe(200);
     expect(JSON.parse(replay.body).data).toMatchObject({ workspace_id: id, api_key: created.api_key });
@@ -205,7 +213,7 @@ describe('internal admin routes inside a workspace actor', () => {
     const deleted = await create(restarted.restart(), actorKey);
     expect(deleted.status).toBe(409);
     expect(JSON.parse(deleted.body).error.code).toBe('workspace_create_idempotency_terminalized');
-    expect((await create(legacy.restart(), key)).status).toBe(200);
+    expect((await create(legacy.restart(), key, 'team', false)).status).toBe(200);
   });
 
   it('refuses a weak internal secret at construction', () => {

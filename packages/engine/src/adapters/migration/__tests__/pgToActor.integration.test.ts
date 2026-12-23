@@ -19,7 +19,8 @@ import { openPostgresPool } from '../../postgres/pool.js';
 import { holdFixtureLock, resetSchema, SCHEMA } from '../../postgres/__tests__/fixture.js';
 import { runMigrationExportCommand, runMigrationPreflightCommand } from '../../postgres/cli.js';
 import { blockPlace, exportKey, openBlock } from '../sealing.js';
-import { FakeWorkspaceActor } from '../../actor/__tests__/fakeActor.js';
+import { FakeWorkspaceActor, jsonRequest } from '../../actor/__tests__/fakeActor.js';
+import { deriveInternalWorkspaceCreateKey } from '../../../gateway.js';
 import type { WorkspaceManifest } from '../export.js';
 import type { MigrationRow } from '../rows.js';
 
@@ -31,6 +32,7 @@ const enabled = Boolean(OWNER_URL && RUNTIME_URL && CA_FILE);
 /** The keyring of the fake actor gateway (fakeActor.ts), so credentials minted on Postgres route to the actor. */
 const KEYRING = '{"current":"a","keys":{"a":"actor-test-tag-secret"}}';
 const INTERNAL_SECRET = 'migration-test-internal-secret-0123456789abcdef';
+const BOOTSTRAP_SECRET = 'migration-bootstrap-secret-0123456789abcdef';
 const PORT = 47000 + Math.floor(Math.random() * 900);
 const BASE = `http://127.0.0.1:${PORT}`;
 const SERVE = fileURLToPath(new URL('../../../bin/serve.ts', import.meta.url));
@@ -40,10 +42,14 @@ const configFor = (url: string, mode: PostgresMode) =>
 
 interface Envelope<T> { ok: boolean; data: T; error?: { code: string; message: string } }
 
-async function http<T>(method: string, path: string, body?: unknown, token?: string) {
+async function http<T>(method: string, path: string, body?: unknown, token?: string, idempotencyKey?: string) {
   const response = await fetch(`${BASE}${path}`, {
     method,
-    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    headers: {
+      'content-type': 'application/json',
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await response.text();
@@ -72,6 +78,7 @@ describe.skipIf(!enabled)('Postgres to workspace actor migration (integration)',
         RELAYCAST_CREDENTIAL_KEYRING: KEYRING,
         RELAYCAST_CREDENTIAL_FORMAT: 'ar',
         RELAYCAST_INTERNAL_SECRET: INTERNAL_SECRET,
+        RELAYCAST_WORKSPACE_BOOTSTRAP_SECRET: BOOTSTRAP_SECRET,
       },
       cwd: outDir,
       stdio: 'ignore',
@@ -93,8 +100,10 @@ describe.skipIf(!enabled)('Postgres to workspace actor migration (integration)',
   }, 60_000);
 
   it('moves every row of a seeded workspace, verified by digest, and the actor answers as Postgres did', async () => {
-    const created = await http<{ workspace_id: string; api_key: string }>('POST', '/internal/workspaces', { name: 'armadillo' },
-      INTERNAL_SECRET);
+    const createKey = 'migration-create-1';
+    const body = { name: 'armadillo', metadata: { plan: 'team' } };
+    const created = await http<{ workspace_id: string; api_key: string }>('POST', '/internal/workspaces', body,
+      INTERNAL_SECRET, createKey);
     expect(created.status).toBe(201);
     const workspaceId = created.json.data.workspace_id;
     const key = created.json.data.api_key;
@@ -151,7 +160,8 @@ describe.skipIf(!enabled)('Postgres to workspace actor migration (integration)',
     const exported = await readdir(join(outDir, workspaceId));
     expect(exported).toContain('messages.ndjson');
 
-    const actor = new FakeWorkspaceActor(workspaceId);
+    expect(manifest.tables.find((table) => table.name === 'workspace_create_idempotency')?.count).toBe(1);
+    const actor = new FakeWorkspaceActor(workspaceId, { config: { workspaceBootstrapSecret: BOOTSTRAP_SECRET } });
     const step = async (body: unknown) => {
       const response = await actor.importData(body);
       return { status: response.status, json: JSON.parse(response.body) as Envelope<unknown> };
@@ -175,6 +185,20 @@ describe.skipIf(!enabled)('Postgres to workspace actor migration (integration)',
     });
     expect(finished.status, JSON.stringify(finished.json)).toBe(200);
     expect((await step({ op: 'open', run_id: manifest.run_id })).status).toBe(200);
+
+    // A control plane lost the original 201. The gateway must route its
+    // retry to the imported actor and recover the original ar_ credential.
+    const scoped = await deriveInternalWorkspaceCreateKey(BOOTSTRAP_SECRET, createKey);
+    expect(scoped.workspaceId).toBe(actor.id);
+    const retry = jsonRequest('POST', '/v1/workspaces', body);
+    retry.internalWorkspaceCreate = true;
+    retry.headers.push(['idempotency-key', scoped.actorKey]);
+    const replay = await actor.handle(retry);
+    expect(replay.status, replay.body).toBe(200);
+    expect(JSON.parse(replay.body).data).toMatchObject({ workspace_id: workspaceId, api_key: key });
+    const conflict = await actor.handle({ ...retry, body: JSON.stringify({ ...body, name: 'other' }) });
+    expect(conflict.status).toBe(409);
+    expect(JSON.parse(conflict.body).error.code).toBe('workspace_create_idempotency_conflict');
 
     // The Postgres-issued credentials work on the actor, and every read answers the same.
     const readActor = async (path: string, token: string) => {

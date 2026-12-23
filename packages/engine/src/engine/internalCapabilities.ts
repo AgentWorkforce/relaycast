@@ -4,6 +4,7 @@
  * `@relaycast/engine/gateway` without loading the admin implementation.
  */
 import { hmacSha256Hex } from '../lib/crypto.js';
+import { deriveKeyedWorkspaceId } from './keyedWorkspaceId.js';
 
 /** Longest grace a pushed workspace key may keep its predecessor valid for. */
 export const WORKSPACE_KEY_MAX_GRACE_MS = 3_600_000;
@@ -76,5 +77,16 @@ export function internalCapabilities(options: { create: boolean; createIdempoten
  */
 export async function deriveInternalWorkspaceCreateKey(bootstrapSecret: string, idempotencyKey: string) {
   const actorKey = await hmacSha256Hex(`relaycast:internal-workspace-create:v1:${idempotencyKey}`, bootstrapSecret);
-  return { bindingKey: `internal\0${actorKey}`, actorKey };
+  const bindingKey = internalWorkspaceBindingKey(actorKey);
+  // PostgreSQL exports a live binding under its existing workspace id. A
+  // gateway retry after import must select exactly that actor.
+  const workspaceId = await deriveKeyedWorkspaceId(bootstrapSecret, bindingKey);
+  return { bindingKey, actorKey, workspaceId };
 }
+
+export function internalWorkspaceBindingKey(actorKey: string): string {
+  return `internal\0${actorKey}`;
+}
+
+/** Trusted actor RPC metadata. HTTP clients cannot supply this request property. */
+export const INTERNAL_WORKSPACE_CREATE = Symbol('internalWorkspaceCreate');

@@ -119,7 +119,7 @@ internalRoutes.post('/workspaces', async (c) => {
     const parsed = await parseJsonBody(c, createWorkspaceSchema, 'name is required (1-128 characters)');
     if (!parsed.ok) return parsed.response;
     const { name, metadata } = parsed.data;
-    let keyed: { bootstrapSecret: string; idempotencyKey: string; requestDigest: string } | undefined;
+    let keyed: { workspaceId: string; bootstrapSecret: string; idempotencyKey: string; requestDigest: string } | undefined;
     if (idempotencyKey !== undefined) {
       const bootstrapSecret = c.get('engine').config.workspaceBootstrapSecret;
       if (!bootstrapSecret) {
@@ -130,9 +130,11 @@ internalRoutes.post('/workspaces', async (c) => {
           503,
         );
       }
+      const scoped = await deriveInternalWorkspaceCreateKey(bootstrapSecret, idempotencyKey);
       keyed = {
+        workspaceId: scoped.workspaceId,
         bootstrapSecret,
-        idempotencyKey: (await deriveInternalWorkspaceCreateKey(bootstrapSecret, idempotencyKey)).bindingKey,
+        idempotencyKey: scoped.bindingKey,
         requestDigest: await workspaceEngine.workspaceCreateRequestDigest({
           name,
           ...(metadata === undefined ? {} : { metadata }),

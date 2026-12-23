@@ -98,7 +98,9 @@ prints one line and exits with code 64. Secret values are never logged.
   actor's 201 and body. With a bootstrap secret the gateway advertises
   `workspace_admin.create_idempotency`, derives a separate internal actor ID
   and supplies any required bootstrap proof itself. A matching replay returns
-  200. See [upgrade guidance for older raw keys](../../docs/self-hosting.md#retrying-internal-workspace-creation).
+  200. Upgrade the actors before enabling keyed creates at the gateway.
+  See [upgrade guidance for older raw keys](../../docs/self-hosting.md#retrying-internal-workspace-creation)
+  and [PostgreSQL migration requirements](../../docs/self-host-postgres.md#moving-a-deployment-to-durable-actors).
   `DELETE /internal/workspaces/:id` and
   `POST /internal/workspaces/:id/api-key` go to `handle` of actor `:id`
   (a 64-bit snowflake; others get 400) with the `Authorization` header intact,

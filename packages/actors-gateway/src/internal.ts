@@ -14,7 +14,6 @@ import {
   INTERNAL_CAPABILITIES,
   MESSAGING_POLICY_MAX_BODY_BYTES,
   deriveInternalWorkspaceCreateKey,
-  deriveKeyedWorkspaceId,
   generateWorkspaceId,
   internalCapabilities,
   parseArCredential,
@@ -115,9 +114,9 @@ export async function handleInternal(ctx: GatewayContext, { req, res, url, reque
       if (!bootstrapSecret) {
         return sendError(res, 503, 'workspace_create_idempotency_unavailable', 'Workspace create idempotency is not configured on this deployment');
       }
-      const { bindingKey, actorKey } = await deriveInternalWorkspaceCreateKey(bootstrapSecret, callerKey);
-      idempotencyKey = actorKey;
-      workspaceId = await deriveKeyedWorkspaceId(bootstrapSecret, bindingKey);
+      const scoped = await deriveInternalWorkspaceCreateKey(bootstrapSecret, callerKey);
+      idempotencyKey = scoped.actorKey;
+      workspaceId = scoped.workspaceId;
     }
     const keyed = idempotencyKey !== undefined;
     setWorkspace(workspaceId);
@@ -130,6 +129,7 @@ export async function handleInternal(ctx: GatewayContext, { req, res, url, reque
     // requires it; the gateway holds the same secret and proves it itself.
     const proof = keyed && ctx.config.workspaceBootstrapProofRequired ? bootstrapSecret : undefined;
     const request = {
+      ...(keyed ? { internalWorkspaceCreate: true } : {}),
       method: 'POST',
       url: `${url.origin}/v1/workspaces`,
       headers: [

@@ -379,6 +379,14 @@ before enabling keyed provisioning and keep the same bootstrap secret across
 gateways and actors. Drain retries before rotating it, since a new secret
 derives a new internal binding.
 
+**Moving from PostgreSQL to durable actors.** Pause provisioning during the
+[cutover](self-host-postgres.md#moving-a-deployment-to-durable-actors).
+This version preserves retries for imported live workspaces when the
+bootstrap secret, original `ar_ws_` credential and its signing tag stay the
+same. Resolve older or legacy-key requests first. Cancel retries for deleted
+workspaces because the migration omits their bindings and a retry could
+recreate them. Resume after the imported workspaces are open.
+
 #### Pushing and rotating workspace keys
 
 `POST /internal/workspaces/:id/api-key` semantics:

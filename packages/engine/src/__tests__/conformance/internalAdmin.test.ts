@@ -566,6 +566,20 @@ describe('internal admin API', () => {
       expect(await workspaceCount()).toBe(1);
     });
 
+    it('refuses an occupied derived id without claiming the existing workspace or choosing another', async () => {
+      stack = makeNodeStack({ internalSecret: SECRET, workspaceBootstrapSecret: BOOTSTRAP });
+      const { workspaceId } = await deriveInternalWorkspaceCreateKey(BOOTSTRAP, KEY);
+      const existing = await internal(`/workspaces/${workspaceId}/api-key`, {
+        method: 'POST', body: { api_key: `rk_live_${'a'.repeat(32)}`, key_generation: 1 },
+      });
+      expect(existing.status).toBe(201);
+      const replay = await keyedCreate({ name: 'job' });
+      expect(replay.status).toBe(409);
+      expect(await replay.json()).toMatchObject({ error: { code: 'workspace_exists' } });
+      expect(await workspaceCount()).toBe(1);
+      expect(await stack.runtime.deps.db.select().from(workspaceCreateIdempotency)).toHaveLength(0);
+    });
+
     it('converges concurrent first creates on one workspace', async () => {
       stack = makeNodeStack({ internalSecret: SECRET, workspaceBootstrapSecret: BOOTSTRAP });
       const results = await Promise.all([keyedCreate({ name: 'race' }), keyedCreate({ name: 'race' })]);
@@ -588,10 +602,13 @@ describe('internal admin API', () => {
 
     it('refuses a replay once the keyed workspace is deleted, creating no replacement', async () => {
       stack = makeNodeStack({ internalSecret: SECRET, workspaceBootstrapSecret: BOOTSTRAP });
-      const created = await data<{ workspace_id: string }>(await keyedCreate({ name: 'gone' }));
+      // The PostgreSQL harness shares a handle across tests. Its in-memory
+      // deletion fence survives table truncation, so give this id its own key.
+      const deleteKey = `${KEY}-deleted`;
+      const created = await data<{ workspace_id: string }>(await keyedCreate({ name: 'gone' }, deleteKey));
       expect((await internal(`/workspaces/${created.workspace_id}`, { method: 'DELETE' })).status).toBe(204);
       expect(await workspaceCount()).toBe(0);
-      const res = await keyedCreate({ name: 'gone' });
+      const res = await keyedCreate({ name: 'gone' }, deleteKey);
       expect(res.status).toBe(409);
       expect(await res.json()).toMatchObject({ ok: false, error: { code: 'workspace_create_idempotency_terminalized' } });
       expect(await workspaceCount()).toBe(0);

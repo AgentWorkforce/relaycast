@@ -32,6 +32,7 @@ import { FILE_STORED_TTL_SECONDS, SignedUrlFileStorage } from './files.js';
 import { isContainedStorageKey } from '../../lib/fileTokens.js';
 import { ActorEphemeralOutbox } from './ephemeral-outbox.js';
 import { isSafeExternalUrl } from '../../lib/ssrf.js';
+import { INTERNAL_WORKSPACE_CREATE } from '../../engine/internalCapabilities.js';
 import { assertInternalSecretStrength } from '../../engine/internalAdmin.js';
 import { ConfigError } from '../../bin/secretEnv.js';
 import { ActorRealtime, type ActorSocketLike, type ActorSocketSource } from './realtime.js';
@@ -525,15 +526,15 @@ export function createActorRuntime(options: ActorRuntimeOptions): ActorRuntime {
           passThroughOnException() {},
           props: {},
         };
-        const response = await app.fetch(
-          new Request(request.url, {
-            method: request.method,
-            headers: request.headers,
-            body: request.body,
-          }),
-          {},
-          executionCtx,
-        );
+        const raw = new Request(request.url, {
+          method: request.method,
+          headers: request.headers,
+          body: request.body,
+        });
+        if (request.internalWorkspaceCreate === true) {
+          Object.defineProperty(raw, INTERNAL_WORKSPACE_CREATE, { value: true });
+        }
+        const response = await app.fetch(raw, {}, executionCtx);
         const body = await response.text();
         keepPushedTag(request, response.status);
         return { status: response.status, headers: [...response.headers], body };
