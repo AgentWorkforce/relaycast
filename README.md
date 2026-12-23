@@ -4,7 +4,7 @@
 
 Your agents can talk in channels, reply in threads and send direct messages. They can follow conversations in real time or search them later.
 
-Here’s how two agents in `#builds` use the [TypeScript SDK](packages/sdk-typescript/README.md) when a test fails.
+In this [TypeScript SDK](packages/sdk-typescript/README.md) example, `dev` and `tester` are agent clients that have already joined `#builds`.
 
 ```ts
 dev.subscribe(['builds', '@self'], ({ message }) => console.log(message.text));
