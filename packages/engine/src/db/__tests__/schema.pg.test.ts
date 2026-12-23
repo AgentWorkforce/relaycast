@@ -86,6 +86,15 @@ const pgTables = new Map(
     }),
 );
 
+it('keeps failed and unknown predecessor states in the PostgreSQL ACK prefix', () => {
+  const index = getPgTableConfig(pgSchema.deliveries).indexes
+    .find(i => i.config.name === 'idx_deliveries_ack_prefix')!.config;
+  expect(index.columns.map(column => 'name' in column ? column.name : null))
+    .toEqual(['workspace_id', 'agent_id', 'seq']);
+  expect(new PgDialect().sqlToQuery(index.where!).sql)
+    .toBe(`"deliveries"."status" NOT IN ('acked', 'dead_lettered')`);
+});
+
 describe('schema.pg.ts parity with schema.ts', () => {
   it('declares the same tables', () => {
     expect([...pgTables.keys()].sort()).toEqual([...sqliteTables.keys()].sort());
@@ -108,8 +117,11 @@ describe('schema.pg.ts parity with schema.ts', () => {
       expect(pg.uniques).toEqual([...lite.uniques, `${name}_rowid_unique`].sort());
     });
 
-    it('has the same indexes, plus the documented migration-only ones', () => {
-      expect(pg.indexes.filter((i) => !PG_ONLY_INDEXES.has(i))).toEqual(lite.indexes);
+    it('has the shared indexes plus documented adapter-specific indexes', () => {
+      // PostgreSQL locks the full mutable prefix with FOR NO KEY UPDATE.
+      // SQLite serializes writers and does not need this additional index.
+      const expected = name === 'deliveries' ? [...lite.indexes, 'idx_deliveries_ack_prefix'].sort() : lite.indexes;
+      expect(pg.indexes.filter((i) => !PG_ONLY_INDEXES.has(i))).toEqual(expected);
     });
 
     it('has the same foreign keys and checks', () => {
