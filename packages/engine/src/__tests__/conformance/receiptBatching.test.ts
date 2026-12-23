@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { appendAndPublishWorkspaceEventBatch, listWorkspaceEvents } from '../../engine/workspaceEvents.js';
+import { appendAndPublishWorkspaceEventBatch, drainReceiptAppends, listWorkspaceEvents } from '../../engine/workspaceEvents.js';
 import { requireTransactionCapability, type EngineDb } from '../../ports/database.js';
 import { conformancePgDb } from './pgMode.js';
 
@@ -105,6 +105,89 @@ describe.skipIf(!db)('PostgreSQL sender receipt batching', () => {
     expect(publishToWorkspaceStream.mock.calls.map(([e]) => e.event)).toEqual([receipt(1).input.payload, receipt(3).input.payload]);
     await appendAndPublishWorkspaceEventBatch(deps, [receipt(4)]);
     expect(publishToWorkspaceStream.mock.lastCall?.[0].event).toEqual({ delivery_id: '4', seq: 1 });
+  });
+
+  it('bounds waiting work per workspace, drains accepted writes and bypasses a closing queue', async () => {
+    const handle = requireTransactionCapability(db!);
+    const isolated: EngineDb = Object.create(handle);
+    const realtime = { publishToWorkspaceStream: vi.fn().mockResolvedValue(undefined) };
+    const publish = (n: number) => appendAndPublishWorkspaceEventBatch({ db: isolated, realtime }, [receipt(n)]);
+    let release!: () => void;
+    const paused = new Promise<void>(resolve => { release = resolve; });
+    const real = handle.withTransaction;
+    vi.spyOn(handle, 'withTransaction').mockImplementationOnce(async fn => {
+      await paused;
+      return real(fn);
+    });
+    const first = publish(0);
+    await Promise.resolve();
+    const waiting = Array.from({ length: 383 }, (_, i) => publish(i + 1));
+    let drained = false;
+    try {
+      await publish(384);
+      expect(realtime.publishToWorkspaceStream).toHaveBeenCalledOnce();
+      const drain = drainReceiptAppends(isolated).then(() => { drained = true; });
+      await publish(385);
+      expect(realtime.publishToWorkspaceStream).toHaveBeenCalledTimes(2);
+      expect(drained).toBe(false);
+      release();
+      await drain;
+      expect((await listWorkspaceEvents(isolated, 'hot')).latestSeq).toBe(386);
+    } finally {
+      release();
+      await Promise.all([first, ...waiting]);
+    }
+    expect(realtime.publishToWorkspaceStream).toHaveBeenCalledTimes(386);
+  });
+
+  it('drains every chunk of a direct oversized receipt append before pool closure', async () => {
+    const handle = requireTransactionCapability(db!);
+    const isolated: EngineDb = Object.create(handle);
+    let release!: () => void;
+    const paused = new Promise<void>(resolve => { release = resolve; });
+    const real = handle.withTransaction;
+    const transactions = vi.spyOn(handle, 'withTransaction').mockImplementationOnce(async fn => {
+      await paused;
+      return real(fn);
+    });
+    const write = appendAndPublishWorkspaceEventBatch({
+      db: isolated, realtime: { publishToWorkspaceStream: vi.fn().mockResolvedValue(undefined) },
+    }, Array.from({ length: 385 }, (_, i) => receipt(i)));
+    let drained = false;
+    const drain = drainReceiptAppends(isolated).then(() => { drained = true; });
+    try {
+      await Promise.resolve();
+      expect(drained).toBe(false);
+    } finally {
+      release();
+      await drain;
+      await write;
+    }
+    expect(transactions).toHaveBeenCalledTimes(17);
+    expect((await listWorkspaceEvents(isolated, 'hot')).latestSeq).toBe(385);
+  });
+
+  it('bounds shutdown when a receipt append stalls', async () => {
+    const handle = requireTransactionCapability(db!);
+    const isolated: EngineDb = Object.create(handle);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let release!: () => void;
+    const paused = new Promise<void>(resolve => { release = resolve; });
+    const real = handle.withTransaction;
+    vi.spyOn(handle, 'withTransaction').mockImplementationOnce(async fn => {
+      await paused;
+      return real(fn);
+    });
+    const write = appendAndPublishWorkspaceEventBatch({
+      db: isolated, realtime: { publishToWorkspaceStream: vi.fn().mockResolvedValue(undefined) },
+    }, [receipt(0)]);
+    try {
+      await drainReceiptAppends(isolated, 5);
+      expect(warn).toHaveBeenCalledWith('[workspace.events] receipt drain timed out', { pending: 1 });
+    } finally {
+      release();
+      await write;
+    }
   });
 
   it('keeps transaction-scoped appends inside the caller rollback', async () => {

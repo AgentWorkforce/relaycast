@@ -359,7 +359,54 @@ interface ReceiptBatch {
   result: Promise<Array<number | null>>;
 }
 
-const receiptTails = new WeakMap<EngineDb, Map<string, ReceiptBatch>>();
+interface ReceiptQueue {
+  tails: Map<string, ReceiptBatch>;
+  pending: Map<string, number>;
+  total: number;
+  closing: boolean;
+  direct: number;
+  empty?: Promise<void>;
+  resolveEmpty?: () => void;
+}
+
+const receiptQueues = new WeakMap<EngineDb, ReceiptQueue>();
+// Count events, including multi-receipt calls and the in-flight batch.
+// Overflow uses the original append path with its normal pool timeouts,
+// preserving the chance of replay without growing the promise chain.
+const MAX_WORKSPACE_RECEIPTS = 16 * WORKSPACE_EVENT_APPEND_BATCH_SIZE;
+const MAX_HANDLE_RECEIPTS = 16 * MAX_WORKSPACE_RECEIPTS;
+
+function receiptQueue(db: EngineDb): ReceiptQueue {
+  let queue = receiptQueues.get(db);
+  if (!queue) {
+    queue = { tails: new Map(), pending: new Map(), total: 0, closing: false, direct: 0 };
+    receiptQueues.set(db, queue);
+  }
+  return queue;
+}
+
+/** Fence the coalescer before ending a PostgreSQL pool. The tail includes
+ * every preceding flush. Bound this drain, independently of pool shutdown. */
+export async function drainReceiptAppends(db: EngineDb, timeoutMs = 5000): Promise<void> {
+  const queue = receiptQueue(db);
+  queue.closing = true;
+  if (!queue.total && !queue.direct) return;
+  queue.empty ??= new Promise<void>(resolve => { queue.resolveEmpty = resolve; });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      queue.empty,
+      new Promise<void>(resolve => {
+        timer = setTimeout(() => {
+          console.warn('[workspace.events] receipt drain timed out', { pending: queue.total + queue.direct });
+          resolve();
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 /**
  * Concurrent ACKs for a hot workspace otherwise occupy a pool connection each
@@ -373,14 +420,26 @@ async function appendReceiptEvents(
   workspaceId: string,
   inputs: readonly ScopedWorkspaceEventInput[],
 ): Promise<Array<number | null>> {
+  const queue = receiptQueue(db);
+  const pending = queue.pending.get(workspaceId) ?? 0;
+  if (queue.closing || pending + inputs.length > MAX_WORKSPACE_RECEIPTS ||
+      queue.total + inputs.length > MAX_HANDLE_RECEIPTS) {
+    // Track even an oversized dispatch across every chunk. As before batching,
+    // concurrent direct appends can acquire the sequence lock in either order.
+    queue.direct += inputs.length;
+    try {
+      return await appendWorkspaceEventBatch(db, inputs);
+    } finally {
+      queue.direct -= inputs.length;
+      if (!queue.total && !queue.direct) queue.resolveEmpty?.();
+    }
+  }
   // Only merge singleton ACKs. Already batched calls wait their turn but
   // retain their own chunk boundaries and sequential publication loop.
   const events = inputs.length === 1 ? inputs.map(prepareEvent) : null;
-  let tails = receiptTails.get(db);
-  if (!tails) {
-    tails = new Map();
-    receiptTails.set(db, tails);
-  }
+  const { tails } = queue;
+  queue.total += inputs.length;
+  queue.pending.set(workspaceId, pending + inputs.length);
   const tail = tails.get(workspaceId);
   if (events && tail?.events && !tail.started && tail.events.length < WORKSPACE_EVENT_APPEND_BATCH_SIZE) {
     const offset = tail.events.length;
@@ -393,6 +452,12 @@ async function appendReceiptEvents(
     try {
       return await appendEventBatches(db, events ?? inputs);
     } finally {
+      const count = events?.length ?? inputs.length;
+      queue.total -= count;
+      if (!queue.total && !queue.direct) queue.resolveEmpty?.();
+      const left = queue.pending.get(workspaceId)! - count;
+      if (left) queue.pending.set(workspaceId, left);
+      else queue.pending.delete(workspaceId);
       if (tails.get(workspaceId) === batch) tails.delete(workspaceId);
     }
   };
