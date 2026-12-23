@@ -27,7 +27,7 @@ import { handleNodeControlMessage, handleProviderDisconnect, IMPLICIT_DIRECT_NOD
 import { deviceTokenLive } from '../../engine/agentDevice.js';
 import { agentLivenessRefresh, RELEASED_AGENT_STATUS } from '../../engine/agent.js';
 import { serializeNodeOp } from '../../engine/nodeLock.js';
-import { trackDelivery } from './deliveryDrain.js';
+import { deliveriesClosing, trackDelivery } from './deliveryDrain.js';
 import { sendDurableDeliveryBatch } from '../../engine/deliverySocket.js';
 import { DEFAULT_PROVIDER_NAME } from '../../engine/nodeProvider.js';
 import { providerAttachDecision } from '../../engine/placement.js';
@@ -339,6 +339,9 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     providerName: string,
     frames: readonly DurableDeliveryFrame[],
   ): Promise<DurableDeliveryBatchResult> {
+    if (deliveriesClosing(this.db)) {
+      return Promise.resolve({ sent: [], delivered: [], replied: [], interrupted: true });
+    }
     let owner: string | undefined;
     return trackDelivery(this.db, sendDurableDeliveryBatch(this.db, workspaceId, nodeId, providerName, frames, async ({ frame, projection }) => {
       const current = this.providerConnectionId(workspaceId, nodeId, providerName);
@@ -1071,6 +1074,10 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
       handleMessage: async (raw) => {
         if (deviceVerified && !(await deviceVerified)) return;
         conn.lastSeen = Date.now();
+        if (deliveriesClosing(this.db)) {
+          try { socket.close(1012, 'server restarting'); } catch { /* already closed */ }
+          return;
+        }
         const attachesBefore = conn.attaches;
         await trackDelivery(this.db, handleNodeControlMessage({
           db: this.db,

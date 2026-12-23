@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { drainDeliveries, trackDelivery } from '../../adapters/node/deliveryDrain.js';
+import { deliveriesClosing, drainDeliveries, trackDelivery } from '../../adapters/node/deliveryDrain.js';
 import type { EngineDb } from '../../ports/database.js';
 import { workspaceBatch } from '../pgWorkspaceBatch.js';
 
@@ -49,6 +49,8 @@ describe('PostgreSQL delivery groups', () => {
       throw new Error('sink failed');
     })).catch(() => undefined);
     const drained = drainDeliveries(db, 2000).then(complete);
+    expect(deliveriesClosing(db)).toBe(true);
+    expect(deliveriesClosing(handle())).toBe(false);
     await drainDeliveries(handle(), 10);
     expect(complete).not.toHaveBeenCalled();
     release();
