@@ -16,6 +16,7 @@ for (const name of [
   'pending-retention-regression',
   'a2a-lifecycle-regression',
   'a2a-review-regression',
+  'dm-read-regression',
   'a2a-redirect-regression',
   'public-consumer-compile',
   'task-invocations-regression',

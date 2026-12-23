@@ -106,6 +106,24 @@ export interface BatchCapability {
   batch(statements: readonly [AtomicWrite, ...AtomicWrite[]]): Promise<unknown[]>;
 }
 
+/** Actor sqlite-proxy has a batch method without a callback. Prefer
+ * interactive transactions on that handle, Node and PostgreSQL. */
+export function supportsReadBatch(db: EngineDb): db is EngineDb & BatchCapability {
+  return db.engineDialect === 'sqlite' && !hasTransactionCapability(db) && typeof (db as Partial<BatchCapability>).batch === 'function';
+}
+
+/**
+ * Independent SELECTs on a D1-style handle. Each query must give its columns
+ * distinct output names since Drizzle reconstructs rows from D1 object keys.
+ * D1 returns each statement's result in the order supplied.
+ */
+export async function batchReads<const T extends readonly [AtomicWrite, ...AtomicWrite[]]>(
+  db: BatchCapability,
+  statements: T,
+): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  return await db.batch(statements) as { -readonly [K in keyof T]: Awaited<T[K]> };
+}
+
 /** A transaction handle carries the bindings of the handle it was opened from. */
 function inheritHandleBindings(tx: EngineDb, db: EngineDb): void {
   configureNodeLiveness(tx, nodeLivenessAuthority(db));

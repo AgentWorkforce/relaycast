@@ -1,6 +1,6 @@
 import * as sqlx from '../db/sqlx.js';
 import { z } from 'zod';
-import { eq, and, sql, lte, isNull, inArray, desc } from 'drizzle-orm';
+import { eq, and, sql, lte, isNull, inArray, desc, exists } from 'drizzle-orm';
 import type { DmMessage, DmThreadReadState } from '@relaycast/types';
 import type { getDb } from '../db/index.js';
 import {
@@ -23,7 +23,7 @@ import {
   deliveries,
 } from '../db/tables.js';
 import { sha256Hex } from '../lib/crypto.js';
-import { runAtomicWrites, databaseConstraintKind, type AtomicWrite } from '../ports/database.js';
+import { batchReads, supportsReadBatch, runAtomicWrites, databaseConstraintKind, type AtomicWrite } from '../ports/database.js';
 import { generateId } from './snowflake.js';
 import * as a2aEngine from './a2a.js';
 import { buildMessageLogWrite } from './console.js';
@@ -258,22 +258,66 @@ async function resolveOrReserveConversation(
   }
 }
 
-/** The id {@link resolveConversation} gives the 1:1 DM between two agents. */
-async function directConversationId(workspaceId: string, agentA: string, agentB: string): Promise<string> {
-  const [first, second] = [agentA, agentB].sort() as [string, string];
-  return `dm_${await deriveDmPairKey(workspaceId, first, second)}`;
+async function conversationKeys(workspaceId: string, fromAgentId: string, toAgentId: string) {
+  const sortedPair = [fromAgentId, toAgentId].sort() as [string, string];
+  const pairKey = await deriveDmPairKey(workspaceId, sortedPair[0], sortedPair[1]);
+  return { workspaceId, fromAgentId, toAgentId, sortedPair, pairKey, conversationId: `dm_${pairKey}`, channelId: `dmch_${pairKey}` };
+}
+type ConversationKeys = Awaited<ReturnType<typeof conversationKeys>>;
+
+// Skip the five metadata writes only when the exact reservation, derived
+// channel, conversation and active roster already exist. The unique pair
+// index prevents another id for this pair. A miss still uses the atomic
+// reservation below, preserving both collision errors and roster repair.
+function sqliteConversationQuery(db: Db, keys: ConversationKeys) {
+  const { workspaceId, conversationId, channelId } = keys;
+  const [participantOneId, participantTwoId] = keys.sortedPair;
+  const activeParticipant = (agentId: string) => exists(
+    db
+      .select({ agentId: dmParticipants.agentId })
+      .from(dmParticipants)
+      .where(and(
+        eq(dmParticipants.conversationId, conversationId),
+        eq(dmParticipants.agentId, agentId),
+        isNull(dmParticipants.leftAt),
+      )),
+  );
+
+  return db
+    .select({ id: dmConversations.id, channelId: dmConversations.channelId })
+    .from(dmConversationReservations)
+    .innerJoin(dmConversations, and(
+      eq(dmConversations.id, dmConversationReservations.conversationId),
+      eq(dmConversations.workspaceId, workspaceId),
+      eq(dmConversations.channelId, channelId),
+      eq(dmConversations.dmType, '1:1'),
+    ))
+    .innerJoin(channels, and(
+      eq(channels.id, channelId),
+      eq(channels.workspaceId, workspaceId),
+      eq(channels.channelType, 1),
+    ))
+    .where(and(
+      eq(dmConversationReservations.conversationId, conversationId),
+      eq(dmConversationReservations.workspaceId, workspaceId),
+      eq(dmConversationReservations.participantOneId, participantOneId),
+      eq(dmConversationReservations.participantTwoId, participantTwoId),
+      activeParticipant(participantOneId),
+      participantTwoId === participantOneId ? undefined : activeParticipant(participantTwoId),
+    ))
+    .limit(1);
 }
 
 async function resolveConversation(
   db: Db,
-  workspaceId: string,
-  fromAgentId: string,
-  toAgentId: string,
+  keys: ConversationKeys,
+  prefetched?: Awaited<ReturnType<typeof sqliteConversationQuery>>,
 ) {
-  const sortedPair = [fromAgentId, toAgentId].sort() as [string, string];
-  const pairKey = await deriveDmPairKey(workspaceId, sortedPair[0], sortedPair[1]);
-  const conversationId = `dm_${pairKey}`;
-  const channelId = `dmch_${pairKey}`;
+  const { workspaceId, fromAgentId, toAgentId, sortedPair, pairKey, conversationId, channelId } = keys;
+  if (db.engineDialect === 'sqlite') {
+    const [steady] = prefetched ?? await sqliteConversationQuery(db, keys);
+    if (steady) return steady;
+  }
 
   // PostgreSQL autocommit pays a synchronous commit for each no-op upsert.
   // Resolve a complete, exactly reserved pair in one snapshot. Never infer the
@@ -670,9 +714,14 @@ export async function sendDm(
     ? await sha256Hex(JSON.stringify(options.expectedRecipientAgentId ? { data, expected_recipient_id: options.expectedRecipientAgentId } : data))
     : '';
   const idempotencyNow = new Date();
-  let [acceptedDirect] = directRequestId
-    ? await db.select().from(directDmIdempotency).where(eq(directDmIdempotency.id, directRequestId))
-    : [];
+  // Only durable identities may precede replay. Mutable recipient and sender
+  // data must be resolved after the workspace policy callback.
+  const directRead = (id: string) => db.select().from(directDmIdempotency).where(eq(directDmIdempotency.id, id));
+  const egressRead = (id: string) => db.select().from(a2aEgress).where(eq(a2aEgress.id, id));
+  let claims = directRequestId && requestEgressId && supportsReadBatch(db)
+    ? await batchReads(db, [directRead(directRequestId), egressRead(requestEgressId)])
+    : undefined;
+  let [acceptedDirect] = claims?.[0] ?? (directRequestId ? await directRead(directRequestId) : []);
   if (
     acceptedDirect
     && !acceptedDirect.senderBinding
@@ -682,18 +731,16 @@ export async function sendDm(
       eq(directDmIdempotency.id, acceptedDirect.id),
       lte(directDmIdempotency.createdAt, new Date(idempotencyNow.getTime() - DIRECT_DM_IDEMPOTENCY_TTL_MS)),
     ));
-    [acceptedDirect] = await db
-      .select()
-      .from(directDmIdempotency)
-      .where(eq(directDmIdempotency.id, directRequestId!));
+    // A concurrent re-admission may have replaced either claim.
+    claims = undefined;
+    [acceptedDirect] = await directRead(directRequestId!);
   }
+  const readEgress = async () => claims?.[1] ?? (requestEgressId ? await egressRead(requestEgressId) : []);
   if (acceptedDirect) {
     if (acceptedDirect.fingerprint !== directFingerprint) {
       throw codedError('Idempotency-Key was reused with a different request payload', 'idempotency_key_reused', 409);
     }
-    const [acceptedEgress] = requestEgressId
-      ? await db.select().from(a2aEgress).where(eq(a2aEgress.id, requestEgressId))
-      : [];
+    const [acceptedEgress] = await readEgress();
     if (acceptedEgress) await replayAcceptedA2aEgress(db, acceptedEgress.id);
     return {
       ...(acceptedDirect.response as Omit<SendDmResult, '_delivery' | '_delivery_rejections'>),
@@ -708,9 +755,7 @@ export async function sendDm(
   }
   // Resolve durable request identity before mutable recipient/attachment metadata.
   // A removed/recreated target must never turn an accepted retry into a new send.
-  let accepted: typeof a2aEgress.$inferSelect | undefined = requestEgressId
-    ? (await db.select().from(a2aEgress).where(eq(a2aEgress.id, requestEgressId)))[0]
-    : undefined;
+  let accepted: typeof a2aEgress.$inferSelect | undefined = (await readEgress())[0];
   if (
     accepted
     && accepted.createdAt.getTime() + A2A_EGRESS_RETRY_WINDOW_MS <= idempotencyNow.getTime()
@@ -721,7 +766,7 @@ export async function sendDm(
     } else {
       // A live transport lease may have won between the read and conditional
       // delete. Re-read the row rather than admitting a competing identity.
-      [accepted] = await db.select().from(a2aEgress).where(eq(a2aEgress.id, requestEgressId!));
+      [accepted] = await egressRead(requestEgressId!);
     }
   }
   if (accepted) {
@@ -794,21 +839,38 @@ export async function sendDm(
   }
   // Messaging policy: a denial is the same 404 as a missing agent. The
   // owner-approval notice is a server-selected system message, never policy-gated.
+  const keys = await conversationKeys(workspaceId, fromAgentId, toAgent.id);
   const messagingGate = options.systemNotice === true || !(await messagingPolicyActive(db, workspaceId))
     ? null
     : await assertMayMessage(db, workspaceId, fromAgentId, toAgent.id, {
       surface: 'dm',
       // The 1:1 conversation id is derived from the pair: replies count only in it.
-      conversationId: await directConversationId(workspaceId, fromAgentId, toAgent.id),
+      conversationId: keys.conversationId,
       replyToMessageId: data.reply_to_message_id,
       notFound: () => codedError(`Agent "${data.to}" not found`, 'agent_not_found', 404),
     });
 
-  const [fromAgent] = await db
-    .select({ name: agents.name, type: agents.type, node: addressNodeSelection() })
+  // Batch only after recipient identity and messaging policy checks. Leave
+  // private notices, inbound sends and attachment validation on their lazy
+  // paths. No metadata is created until the transport guards have passed.
+  const senderRead = db
+    .select({
+      // Alias the agent name, leaving the nullable node join intact.
+      name: sql<string>`${agents.name}`.as('sender_name'),
+      type: agents.type,
+      node: addressNodeSelection(),
+    })
     .from(agents)
     .leftJoin(nodes, eq(nodes.id, agents.locationNodeId))
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, fromAgentId)));
+  const lookups = !options.systemNotice && !options.skipA2aIntercept && !data.attachments?.length && supportsReadBatch(db)
+    ? await batchReads(db, [
+      senderRead,
+      a2aEngine.a2aAgentByRelayNameQuery(db, workspaceId, toAgent.name),
+      sqliteConversationQuery(db, keys),
+    ])
+    : undefined;
+  const [fromAgent] = lookups?.[0] ?? await senderRead;
 
   if (!fromAgent?.name) {
     throw codedError('Sender agent not found', 'internal_error', 500);
@@ -828,7 +890,7 @@ export async function sendDm(
   // must agree on whether this recipient is an external A2A agent.
   const a2aTarget = options.skipA2aIntercept
     ? null
-    : await a2aEngine.getA2aAgentByRelayName(db, workspaceId, toAgent.name);
+    : lookups ? a2aEngine.a2aAgentFromRows(lookups[1]) : await a2aEngine.getA2aAgentByRelayName(db, workspaceId, toAgent.name);
   if (a2aTarget && options.senderQualified) throw codedError('Qualified sender requires a local DM recipient', 'sender_incarnation_invalid', 403);
   if (a2aTarget && options.expectedRecipientAgentId !== undefined) throw codedError('Guarded DM requires a local recipient', 'recipient_identity_mismatch', 409);
   // Reply intent is not negotiated on A2A. Refuse rather than claiming the
@@ -847,7 +909,7 @@ export async function sendDm(
   // Resolve attachments first so invalid attachments fail before any DM
   // metadata (channel/conversation/participant rows) is created.
   const attachments = await resolveSendAttachments(db, workspaceId, data.attachments);
-  const conv = await resolveConversation(db, workspaceId, fromAgentId, toAgent.id);
+  const conv = await resolveConversation(db, keys, lookups?.[2]);
   if (data.reply_to_message_id !== undefined) {
     // An explicit correlation must be one the recipient can verify: their own
     // message, in this conversation. Anything else is a bad request, never a

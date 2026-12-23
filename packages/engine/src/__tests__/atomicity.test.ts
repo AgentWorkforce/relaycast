@@ -484,17 +484,20 @@ describe('atomic write paths', () => {
       expect(await db.select().from(deliveries)).toHaveLength(0);
     });
 
-    it('DM send issues exactly one batch: message + delivery + message_log', async () => {
+    it('DM send batches independent reads before a single atomic admission', async () => {
       const { ws, alice, bob, db } = await seed();
       const batches = attachFakeBatch(db);
 
       const sent = await sendDm(db, ws.workspaceId, alice.agentId, { to: 'bob', text: 'psst' });
 
-      expect(batches).toHaveLength(1);
-      expect(batches[0]).toHaveLength(3);
-      expectStatementOn(batches[0], 'insert', 'messages');
-      expectStatementOn(batches[0], 'insert', 'deliveries');
-      expectStatementOn(batches[0], 'insert', 'message_logs');
+      expect(batches).toHaveLength(2);
+      const [lookups, admission] = batches;
+      expect(lookups).toHaveLength(3);
+      expect(lookups.every(statement => statement.startsWith('select '))).toBe(true);
+      expect(admission).toHaveLength(3);
+      expectStatementOn(admission, 'insert', 'messages');
+      expectStatementOn(admission, 'insert', 'deliveries');
+      expectStatementOn(admission, 'insert', 'message_logs');
 
       expect(sent.message.id).toBeTruthy();
       const dmMessages = await db.select().from(messages);

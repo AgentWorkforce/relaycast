@@ -1,7 +1,10 @@
 import { eq, sql } from 'drizzle-orm';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import pg from 'pg';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { dmParticipants } from '../../db/tables.js';
 import * as sqlx from '../../db/sqlx.js';
+import { sendDm } from '../../engine/dm.js';
+import { requireTransactionCapability } from '../../ports/database.js';
 import { conformancePgDb } from './pgMode.js';
 import { createWorkspace, makeNodeStack, registerAgent, type TestStack } from './harness.js';
 
@@ -21,8 +24,35 @@ describe.skipIf(!conformancePgDb())('PostgreSQL existing DM metadata', () => {
     });
     expect((await send()).status).toBe(201);
     await stack.settle();
-    return { db: stack.runtime.deps.db, send, bob, ws };
+    return { db: stack.runtime.deps.db, send, alice, bob, ws };
   }
+
+  it('probes the reservation only once on an autocommit miss', async () => {
+    const query = vi.spyOn(pg.Client.prototype, 'query');
+    try {
+      await fixture();
+      const queryText = (q: string | pg.QueryConfig) => typeof q === 'string' ? q : q.text;
+      const probes = query.mock.calls
+        .map(([q]) => queryText(q))
+        .filter(text => /from\s+"?dm_conversation_reservations"?/i.test(text));
+      expect(probes).toHaveLength(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  it('still locks the reservation on a repeat send inside an explicit transaction', async () => {
+    const { db, alice, ws } = await fixture();
+    await requireTransactionCapability(db).withTransaction(async (tx) => {
+      const sent = await sendDm(tx, ws.workspaceId, alice.agentId, { to: 'bob', text: 'again' });
+      // A second connection cannot lock the row until this transaction ends.
+      const lock = () => sqlx.all(db, sql`
+        SELECT conversation_id FROM dm_conversation_reservations
+        WHERE conversation_id = ${sent.conversation_id} FOR UPDATE NOWAIT
+      `);
+      await expect(lock()).rejects.toMatchObject({ cause: { code: '55P03' } });
+    });
+  });
 
   it('preserves the exact reservation on repeat and reverse sends and repairs a stale participant', async () => {
     const { db, send, bob, ws } = await fixture();
