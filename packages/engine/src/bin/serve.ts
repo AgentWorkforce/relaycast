@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { once } from 'node:events';
+import { parseArgs as parseNodeArgs } from 'node:util';
 import { startPostgresServer, startServer } from '../entrypoints/node.js';
 import { credentialConfigFromEnv } from '../config/credentialEnv.js';
 import { ConfigError, secretFromEnv } from './secretEnv.js';
@@ -9,7 +11,7 @@ import { MIN_INTERNAL_SECRET_LENGTH } from '../engine/internalAdmin.js';
 const HELP = `relaycast-engine — run a self-hosted Relaycast server (Node + SQLite)
 
 Usage:
-  relaycast-engine [--db <path>] [--port <n>] [--base-url <url>] [--env <name>]
+  relaycast-engine [--db <path>] [--port <n>] [--host <addr>] [--base-url <url>] [--env <name>]
   relaycast-engine migrate      Apply PostgreSQL migrations (owner identity)
   relaycast-engine verify-db    Check PostgreSQL runtime identity and migrations
   relaycast-engine migration-preflight [--workspace <id>]... [--file-dir <dir>] [--ar-since <epoch s>]
@@ -21,6 +23,7 @@ Usage:
 Options:
   --db <path>        SQLite database file (default: $RELAYCAST_DB_PATH or ./relaycast.db)
   --port <n>         HTTP port (default: $PORT or 8787)
+  --host <addr>      Interface to bind, e.g. 127.0.0.1 (default: $RELAYCAST_HOST or every interface)
   --base-url <url>   Public origin for signed file URLs (default: http://localhost:<port>)
   --env <name>       Environment label (default: production)
       --license      Print the engine license
@@ -65,37 +68,36 @@ After start, create a workspace:
   curl -XPOST http://localhost:<port>/v1/workspaces -H 'content-type: application/json' -d '{"name":"my-team"}'
 `;
 
-interface ServeArgs {
-  db: string;
-  port: number;
-  baseUrl?: string;
-  environment: string;
-  help: boolean;
-  license: boolean;
-  version: boolean;
-}
-
-function parseArgs(argv: string[], env: NodeJS.ProcessEnv): ServeArgs {
-  const out: ServeArgs = {
-    db: env.RELAYCAST_DB_PATH ?? './relaycast.db',
-    port: env.PORT ? Number(env.PORT) : 8787,
-    baseUrl: undefined,
-    environment: env.RELAYCAST_ENV ?? 'production',
-    help: false,
-    license: false,
-    version: false,
-  };
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--help' || arg === '-h') out.help = true;
-    else if (arg === '--license') out.license = true;
-    else if (arg === '--version' || arg === '-v') out.version = true;
-    else if (arg === '--db') out.db = argv[++i] ?? out.db;
-    else if (arg === '--port') out.port = Number(argv[++i] ?? out.port);
-    else if (arg === '--base-url') out.baseUrl = argv[++i];
-    else if (arg === '--env') out.environment = argv[++i] ?? out.environment;
+/** Parse flags before applying environment defaults so a missing host cannot broaden the bind. */
+function parseArgs(argv: string[], env: NodeJS.ProcessEnv) {
+  try {
+    const { values } = parseNodeArgs({
+      args: argv,
+      options: {
+        db: { type: 'string' },
+        port: { type: 'string' },
+        host: { type: 'string', multiple: true },
+        'base-url': { type: 'string' },
+        env: { type: 'string' },
+        help: { type: 'boolean', short: 'h' },
+        license: { type: 'boolean' },
+        version: { type: 'boolean', short: 'v' },
+      },
+    });
+    if (values.host && values.host.length > 1) throw new ConfigError('Specify --host only once');
+    return {
+      db: values.db ?? env.RELAYCAST_DB_PATH ?? './relaycast.db',
+      port: Number(values.port ?? (env.PORT || 8787)),
+      hostname: values.host?.[0] ?? env.RELAYCAST_HOST,
+      baseUrl: values['base-url'],
+      environment: values.env ?? env.RELAYCAST_ENV ?? 'production',
+      help: values.help,
+      license: values.license,
+      version: values.version,
+    };
+  } catch (err) {
+    throw new ConfigError(err instanceof Error ? err.message : String(err));
   }
-  return out;
 }
 
 /** Exit code for a configuration the server refuses to run with (EX_USAGE). */
@@ -103,6 +105,7 @@ const CONFIG_EXIT_CODE = 64;
 /** Exit code for a database identity the server refuses (EX_DATAERR). */
 const IDENTITY_EXIT_CODE = 65;
 
+/** Run a maintenance command or start the selected server and wait for shutdown. */
 async function main(): Promise<void> {
   const command = process.argv[2];
   if (command === 'migrate' || command === 'verify-db') {
@@ -186,6 +189,7 @@ async function main(): Promise<void> {
 
   const serverOptions = {
     port: opts.port,
+    hostname: opts.hostname,
     baseUrl,
     config: {
       environment: opts.environment,
@@ -205,7 +209,15 @@ async function main(): Promise<void> {
     ? await startPostgresServer({ ...serverOptions, log: (line) => process.stdout.write(`${line}\n`) })
     : startServer({ ...serverOptions, dbPath: opts.db });
 
-  process.stdout.write(`Relaycast self-host listening on ${baseUrl} (db: ${usePostgres ? 'postgres' : opts.db})\n`);
+  if (!running.server.listening) await once(running.server, 'listening');
+  const address = running.server.address();
+  if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
+  const host = address.family === 'IPv6' ? `[${address.address}]` : address.address;
+  process.stdout.write(`Relaycast self-host listening on http://${host}:${address.port} (db: ${usePostgres ? 'postgres' : opts.db})\n`);
+  process.stdout.write(`Public URL: ${baseUrl}\n`);
+  if (opts.hostname && !opts.baseUrl && address.address !== '::1' && !address.address.startsWith('127.')) {
+    process.stderr.write('Set --base-url to a client-reachable origin for signed file URLs. The default uses localhost.\n');
+  }
   process.stdout.write(
     `Create a workspace:\n  curl -XPOST ${baseUrl}/v1/workspaces -H 'content-type: application/json' -d '{"name":"my-team"}'\n`,
   );

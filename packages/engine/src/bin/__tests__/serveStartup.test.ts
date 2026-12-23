@@ -1,9 +1,8 @@
 /**
- * The real `relaycast-engine` server process, spawned from source (tsx like
- * the other spawn-based tests): with any RELAYCAST_DATABASE_* variable set it
- * and no CA it must exit 64 before it opens the SQLite file or listens, and without one
- * the same command line serves from SQLite (the control).
+ * Spawn the real CLI with tsx to exercise host selection, startup reporting,
+ * and refusal of invalid host or PostgreSQL settings before opening SQLite.
  */
+import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
@@ -133,10 +132,10 @@ describe('relaycast-engine serve startup (spawned process)', { timeout: 90_000 }
     rmSync(secretDir, { recursive: true, force: true });
   });
 
-  async function expectRefused(env: NodeJS.ProcessEnv, variable: string) {
+  async function expectRefused(env: NodeJS.ProcessEnv, variable: string, args: string[] = []) {
     const port = await freePort();
     const db = join(dir, 'refused.db');
-    const child = startServe(['--db', db, '--port', String(port)], env);
+    const child = startServe(['--db', db, '--port', String(port), ...args], env);
     children.push(child);
     // Watch the whole lifetime: the SQLite file must never appear and the port
     // must never accept, not only after exit (stop watching on a violation).
@@ -173,10 +172,52 @@ describe('relaycast-engine serve startup (spawned process)', { timeout: 90_000 }
     await expectRefused(cleanEnv({ RELAYCAST_DATABASE_URL_FILE: urlFile }), 'RELAYCAST_DATABASE_CA_FILE');
   });
 
-  it('control: without RELAYCAST_DATABASE_* the same command serves from SQLite', async () => {
+  it.each([
+    ['missing', ['--host']],
+    ['option instead of a value', ['--host', '--base-url', 'https://example.com']],
+    ['blank', ['--host', '   ']],
+    ['numeric shorthand', ['--host', '0']],
+    ['duplicate', ['--host', '127.0.0.1', '--host', '0.0.0.0']],
+    ['empty assignment', ['--host=']],
+    ['URL instead of a hostname', ['--host', 'http://localhost']],
+  ] as const)('rejects a %s host even with an environment default', async (_, args) => {
+    await expectRefused(cleanEnv({ RELAYCAST_HOST: '127.0.0.1' }), '--host', [...args]);
+  });
+
+  it('rejects a blank host from the environment', async () => {
+    await expectRefused(cleanEnv({ RELAYCAST_HOST: ' ' }), 'RELAYCAST_HOST');
+  });
+
+  it('reports a bind error without claiming to be listening', async () => {
+    const busy = createServer().listen(0, '127.0.0.1');
+    await once(busy, 'listening');
+    try {
+      const address = busy.address();
+      if (!address || typeof address === 'string') throw new Error('no TCP address');
+      const child = startServe(['--db', ':memory:', '--port', String(address.port), '--host', '127.0.0.1'], cleanEnv());
+      children.push(child);
+      expect((await within(child.exited, 60_000, 'busy port')).code).toBe(1);
+      expect(child.stderr()).toContain('EADDRINUSE');
+      expect(child.stdout()).not.toContain('listening');
+    } finally {
+      await new Promise<void>((resolve) => busy.close(() => resolve()));
+    }
+  });
+
+  it.each([
+    { source: 'default', args: [], env: {}, host: undefined },
+    { source: 'environment', args: [], env: { RELAYCAST_HOST: ' 127.0.0.1 ' }, host: '127.0.0.1' },
+    {
+      source: 'flag over environment',
+      args: ['--host', '127.0.0.1', '--base-url', 'https://example.com'],
+      env: { RELAYCAST_HOST: '0.0.0.0' },
+      host: '127.0.0.1',
+    },
+    { source: 'explicit wildcard', args: ['--host', '0.0.0.0'], env: {}, host: '0.0.0.0' },
+  ])('serves from SQLite with the $source bind address', async ({ args, env, host }) => {
     const port = await freePort();
     const db = join(dir, 'control.db');
-    const child = startServe(['--db', db, '--port', String(port)], cleanEnv());
+    const child = startServe(['--db', db, '--port', String(port), ...args], cleanEnv(env));
     children.push(child);
 
     const deadline = Date.now() + 60_000;
@@ -191,7 +232,10 @@ describe('relaycast-engine serve startup (spawned process)', { timeout: 90_000 }
     expect(child.isRunning(), `server exited early: ${child.stderr()}`).toBe(true);
     expect(health).toBe(200);
     expect(existsSync(db)).toBe(true);
-    expect(child.stdout()).toContain(`listening on http://localhost:${port}`);
+    if (host) expect(child.stdout()).toContain(`listening on http://${host}:${port}`);
+    const publicUrl = args.includes('--base-url') ? 'https://example.com' : `http://localhost:${port}`;
+    expect(child.stdout()).toContain(`Public URL: ${publicUrl}`);
+    expect(child.stderr().includes('Set --base-url')).toBe(host === '0.0.0.0');
 
     const exit = await stop(child);
     expect(exit.code !== null || exit.signal !== null).toBe(true);

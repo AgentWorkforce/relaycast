@@ -1,9 +1,13 @@
+import { errorMonitor } from 'node:events';
+import { isIP } from 'node:net';
 import type { Server } from 'node:http';
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
+import { domainToASCII } from 'node:url';
 import { Hono } from 'hono';
 import { serve, type ServerType } from '@hono/node-server';
 import { WebSocketServer, type WebSocket as WsSocket } from 'ws';
+import { z } from 'zod';
 import { createEngine } from '../engine.js';
 import { assertInternalSecretStrength } from '../engine/internalAdmin.js';
 import { jsonNotFound } from '../lib/httpResponse.js';
@@ -42,6 +46,8 @@ export type { NodeTelemetryCollectorOptions } from '../adapters/node/index.js';
 export interface StartServerOptions {
   dbPath: string;
   port: number;
+  /** Interface to bind (default: every interface). Independent of the public origin. */
+  hostname?: string;
   /** Public origin. Default: `http://localhost:<port>`. */
   baseUrl?: string;
   fileDir?: string;
@@ -82,6 +88,17 @@ function rejectUpgrade(socket: { write: (s: string) => void; destroy: () => void
   }
 }
 
+/** Only omission may select Node's implicit wildcard bind. Check before opening a database. */
+function bindHostname(hostname: string | undefined): string | undefined {
+  if (hostname === undefined) return undefined;
+  const host = hostname.trim();
+  // Reject shorthand IPs such as "0" that resolvers can expand to 0.0.0.0.
+  if (!isIP(host) && (!z.hostname().safeParse(host).success || isIP(domainToASCII(host)))) {
+    throw new ConfigError('Invalid hostname (--host or RELAYCAST_HOST): expected a hostname or IP address');
+  }
+  return host;
+}
+
 /**
  * Start the self-host Relaycast server: Node + SQLite, single process.
  *
@@ -91,6 +108,7 @@ function rejectUpgrade(socket: { write: (s: string) => void; destroy: () => void
  * each socket to the in-process realtime adapter.
  */
 export function startServer(options: StartServerOptions): RunningServer {
+  const hostname = bindHostname(options.hostname);
   const baseUrl = options.baseUrl ?? `http://localhost:${options.port}`;
   // Refuse a weak admin secret before opening SQLite or starting the queue
   // and sweeper, so a rejected config leaves nothing running.
@@ -116,7 +134,7 @@ export function startServer(options: StartServerOptions): RunningServer {
     eventQueue: options.eventQueue,
   });
 
-  return serveRuntime(runtime, options.port, baseUrl);
+  return serveRuntime(runtime, options.port, baseUrl, hostname);
 }
 
 /** The parts of {@link StartServerOptions} a PostgreSQL server takes; there is no database path. */
@@ -145,6 +163,7 @@ export interface RunningPostgresServer {
  * Loaded lazily so a SQLite server never imports pg.
  */
 export async function startPostgresServer(options: StartPostgresServerOptions): Promise<RunningPostgresServer> {
+  const hostname = bindHostname(options.hostname);
   const baseUrl = options.baseUrl ?? `http://localhost:${options.port}`;
   assertInternalSecretStrength(options.config?.internalSecret);
   const { describePostgresConfig, loadPostgresConfig, openPostgresEngineDb } = await import('../adapters/postgres/index.js');
@@ -182,7 +201,7 @@ export async function startPostgresServer(options: StartPostgresServerOptions): 
     await handle.close().catch(() => {});
     throw err;
   }
-  return serveRuntime(runtime, options.port, baseUrl);
+  return serveRuntime(runtime, options.port, baseUrl, hostname);
 }
 
 /** PostgreSQL subcommands the container entrypoint dispatches here. */
@@ -275,30 +294,39 @@ export async function runMigrateFilesToS3Command(
   }
 }
 
+/** Start HTTP and WebSocket handling for either database and release resources on bind failure. */
 function serveRuntime<R extends NodeRuntimeWithDb>(
   runtime: R,
   port: number,
   baseUrl: string,
+  hostname?: string,
 ): { server: ServerType; runtime: R; stop(): Promise<void> } {
-  let engine: ReturnType<typeof createEngine>;
+  let server: ServerType;
   try {
-    engine = createEngine(runtime.deps);
+    const engine = createEngine(runtime.deps);
+    // Serve local files, then delegate everything else to the engine.
+    const app = new Hono<AppEnv>();
+    app.all(FILE_ROUTE_PREFIX, (c) => runtime.fileHandler(c.req.raw));
+    app.route('/', engine);
+    app.notFound((c) => jsonNotFound(c, 'not_found', 'Route not found'));
+    server = serve({ fetch: app.fetch, port, hostname });
   } catch (err) {
-    // Fail closed: never leave the DB handle and background workers behind.
     runtime.close();
     throw err;
   }
 
-  // Parent app: serve local files, then delegate everything else to the engine.
-  const app = new Hono<AppEnv>();
-  app.all(FILE_ROUTE_PREFIX, (c) => runtime.fileHandler(c.req.raw));
-  app.route('/', engine);
-  app.notFound((c) => jsonNotFound(c, 'not_found', 'Route not found'));
-
-  const server = serve({ fetch: app.fetch, port });
-
-  // WebSocket upgrades (Node owns these at the socket level).
   const wss = new WebSocketServer({ noServer: true });
+  let closed = false;
+  const closeRuntime = () => {
+    if (closed) return;
+    closed = true;
+    runtime.close();
+    wss.close();
+  };
+  // Observe asynchronous listen errors without swallowing them for callers.
+  server.once(errorMonitor, closeRuntime);
+  server.once('listening', () => server.off(errorMonitor, closeRuntime));
+
   const { auth, db } = runtime.deps;
   const wsAuthDeps = { auth, db };
 
@@ -361,8 +389,7 @@ function serveRuntime<R extends NodeRuntimeWithDb>(
     server,
     runtime,
     async stop() {
-      runtime.close();
-      wss.close();
+      closeRuntime();
       await Promise.all([
         new Promise<void>((resolve) => {
           (server as unknown as { close: (cb: () => void) => void }).close(() => resolve());

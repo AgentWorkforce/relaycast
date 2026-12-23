@@ -73,7 +73,8 @@ On start it migrates the database (idempotent), then serves on the port and prin
 a hint for creating your first workspace:
 
 ```
-Relaycast self-host listening on http://localhost:8787 (db: ./relaycast.db)
+Relaycast self-host listening on http://[::]:8787 (db: ./relaycast.db)
+Public URL: http://localhost:8787
 ```
 
 `Ctrl-C` shuts down cleanly.
@@ -82,12 +83,16 @@ Relaycast self-host listening on http://localhost:8787 (db: ./relaycast.db)
 
 ## 3. Configuration
 
-Flags take precedence over environment variables.
+Flags take precedence over environment variables. To allow only local connections,
+run `relaycast-engine --host 127.0.0.1`. This controls the HTTP and WebSocket
+listener. Set `--base-url` separately to the origin clients use for signed file
+URLs, such as the HTTPS origin of a reverse proxy.
 
 | Flag | Env var | Default | Purpose |
 |---|---|---|---|
 | `--db <path>` | `RELAYCAST_DB_PATH` | `./relaycast.db` | SQLite database file (created if absent). Use `:memory:` for throwaway runs. |
 | `--port <n>` | `PORT` | `8787` | HTTP/WebSocket listen port. |
+| `--host <addr>` | `RELAYCAST_HOST` | Every interface | IP address or hostname to bind in the npm CLI and standalone binary. Blank values are rejected. |
 | `--base-url <url>` | — | `http://localhost:<port>` | Public origin. **Set this in production** — it's embedded in signed file-upload/download URLs, so it must be the address clients actually reach. |
 | `--env <name>` | `RELAYCAST_ENV` | `production` | Environment label used in logs. |
 | — | `RELAYCAST_MESSAGE_TTL_DAYS` | unset (keep forever) | Opt in to pruning message history after this many days. Unset, `0`, or negative keeps messages forever. Per-workspace `retention` settings override this; operational tables (deliveries, message logs) prune at 90 days regardless. |
