@@ -1,9 +1,9 @@
 import { and, eq, inArray, isNotNull, sql } from 'drizzle-orm';
 import { FleetTaskContextSchema, type FleetActionAcceptMessage, type FleetActionResultMessage } from '@relaycast/types';
-import { actionInvocations, type TaskInvocationState } from '../db/schema.js';
+import { actionInvocations, type TaskInvocationState } from '../db/tables.js';
 import type { EngineDb } from '../ports/database.js';
 import { codedError } from '../lib/httpError.js';
-import { appendInvocationEvents, invocationEvent } from './invocationEvents.js';
+import * as sqlx from '../db/sqlx.js';
 
 type Invocation = typeof actionInvocations.$inferSelect;
 const liveStates = ['pending', 'dispatched', 'running'];
@@ -67,11 +67,10 @@ export async function expireTaskInvocation(db: EngineDb, row: Invocation): Promi
   if (!row.taskState || !liveStates.includes(row.status) || row.taskState.deadline > new Date().toISOString()) return row;
   const [updated] = await db.update(actionInvocations).set({
     status: 'failed', error: 'task_deadline_exceeded', completedAt: new Date(),
-    events: appendInvocationEvents(invocationEvent('failed', { error: 'task_deadline_exceeded' })),
   }).where(and(
     eq(actionInvocations.id, row.id), eq(actionInvocations.workspaceId, row.workspaceId),
     inArray(actionInvocations.status, liveStates),
-    sql`json_extract(${actionInvocations.taskState}, '$.deadline') <= ${new Date().toISOString()}`,
+    sql`${sqlx.jsonGet(db, actionInvocations.taskState, '$.deadline')} <= ${new Date().toISOString()}`,
   )).returning();
   return updated ?? (await read(db, row.workspaceId, row.id))!;
 }
@@ -90,16 +89,12 @@ export async function acceptTaskInvocation(
     ...row.taskState!, execution_id: message.execution_id,
     worker_generation: message.worker_generation, accepted_at: new Date().toISOString(),
   };
-  const [accepted] = await db.update(actionInvocations).set({
-    status: 'running',
-    taskState: state,
-    events: appendInvocationEvents(invocationEvent('acknowledged', { node_id: nodeId, provider })),
-  }).where(and(
+  const [accepted] = await db.update(actionInvocations).set({ status: 'running', taskState: state }).where(and(
     eq(actionInvocations.id, row.id), eq(actionInvocations.workspaceId, workspaceId),
     eq(actionInvocations.status, 'dispatched'), eq(actionInvocations.dispatchedNodeId, nodeId),
     eq(actionInvocations.dispatchedProvider, provider), eq(actionInvocations.dispatchAttempts, row.dispatchAttempts),
-    sql`json_extract(${actionInvocations.taskState}, '$.worker_generation') IS NULL`,
-    sql`json_extract(${actionInvocations.taskState}, '$.deadline') > ${new Date().toISOString()}`,
+    sql`${sqlx.jsonGet(db, actionInvocations.taskState, '$.worker_generation')} IS NULL`,
+    sql`${sqlx.jsonGet(db, actionInvocations.taskState, '$.deadline')} > ${new Date().toISOString()}`,
   )).returning();
   if (accepted) return { ...receipt(accepted), newly_accepted: true };
   row = owner(await read(db, workspaceId, row.id), nodeId, provider);
@@ -149,17 +144,13 @@ export async function completeTaskInvocation(
   const [completed] = await db.update(actionInvocations).set({
     status, output, error, completedAt: new Date(),
     taskState: { ...row.taskState!, ...(message.accounting ? { accounting: message.accounting } : {}) },
-    events: appendInvocationEvents(
-      invocationEvent('result_received', { node_id: nodeId, provider, ok: error === null, ...(error ? { error } : {}) }),
-      invocationEvent(status, { node_id: nodeId, ...(error ? { error } : {}) }),
-    ),
   }).where(and(
     eq(actionInvocations.id, row.id), eq(actionInvocations.workspaceId, workspaceId),
     eq(actionInvocations.status, 'running'), eq(actionInvocations.dispatchedNodeId, nodeId),
     eq(actionInvocations.dispatchedProvider, provider), eq(actionInvocations.dispatchAttempts, row.dispatchAttempts),
-    sql`json_extract(${actionInvocations.taskState}, '$.execution_id') = ${message.execution_id}`,
-    sql`json_extract(${actionInvocations.taskState}, '$.worker_generation') = ${message.worker_generation}`,
-    sql`json_extract(${actionInvocations.taskState}, '$.deadline') > ${new Date().toISOString()}`,
+    sql`${sqlx.jsonGet(db, actionInvocations.taskState, '$.execution_id')} = ${message.execution_id}`,
+    sql`${sqlx.jsonGet(db, actionInvocations.taskState, '$.worker_generation')} = ${message.worker_generation}`,
+    sql`${sqlx.jsonGet(db, actionInvocations.taskState, '$.deadline')} > ${new Date().toISOString()}`,
   )).returning();
   if (completed) return { receipt: receipt(completed), completed };
   row = owner(await read(db, workspaceId, row.id), nodeId, provider);
@@ -172,9 +163,8 @@ export async function completeTaskInvocation(
 export async function expireTaskInvocations(db: EngineDb): Promise<void> {
   await db.update(actionInvocations).set({
     status: 'failed', error: 'task_deadline_exceeded', completedAt: new Date(),
-    events: appendInvocationEvents(invocationEvent('failed', { error: 'task_deadline_exceeded' })),
   }).where(and(
     isNotNull(actionInvocations.taskState), inArray(actionInvocations.status, liveStates),
-    sql`json_extract(${actionInvocations.taskState}, '$.deadline') <= ${new Date().toISOString()}`,
+    sql`${sqlx.jsonGet(db, actionInvocations.taskState, '$.deadline')} <= ${new Date().toISOString()}`,
   ));
 }

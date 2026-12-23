@@ -270,8 +270,29 @@ export interface InvokeActionResult {
   handlerNodeId?: string | null;
   dispatchedNodeId?: string | null;
   input: Record<string, unknown>;
+  /** Agent the caller acted on behalf of (`requester_agent_id`), or null. */
+  requesterAgentId?: string | null;
+  /** Name of the requester agent recorded from `requesterAgentId`, or null when no requester. */
+  requesterName?: string | null;
   status: string;
   createdAt: string;
+}
+
+/** Options for `actions.invoke`. */
+export interface InvokeActionOptions {
+  idempotencyKey?: string;
+  /**
+   * Agent in this workspace the invocation is issued on behalf of. The
+   * authenticated agent stays `callerId`; an unknown id is rejected with 400.
+   */
+  requesterAgentId?: string;
+  /**
+   * Optional requester name. Requires `requesterAgentId` and must equal that
+   * agent's current name exactly (otherwise 400); the recorded name is always
+   * the agent's name. The requester is a claim by the authenticated caller,
+   * not authorization.
+   */
+  requesterName?: string;
 }
 
 export interface CompleteInvocationRequest {
@@ -281,10 +302,23 @@ export interface CompleteInvocationRequest {
 }
 
 export interface ActionInvocation {
+  /** Built-in spawn GET only. Targets and attempts do not confirm provider receipt or worker readiness. */
+  spawnDiagnostics?: {
+    explanation: string;
+    dispatchAttempts: number;
+    initialNodeId: string | null;
+    lastTargetNodeId: string | null;
+    /** Pending retry eligibility in UTC, when recorded. */
+    retryAfterAt: string | null;
+  };
   invocationId: string;
   actionName: string;
   callerId: string | null;
   callerName?: string | null;
+  /** Agent the caller acted on behalf of, or null when not supplied. */
+  requesterAgentId?: string | null;
+  /** Name of the requester agent recorded from `requesterAgentId`, or null when no requester. */
+  requesterName?: string | null;
   input?: Record<string, unknown>;
   output: JsonValue;
   status: string;
@@ -294,36 +328,6 @@ export interface ActionInvocation {
   dispatchedAt?: string | null;
   createdAt?: string;
   completedAt: string | null;
-  /** Bounded lifecycle timeline, oldest first (invocation GET only). */
-  events?: ActionInvocationEvent[];
-  /** One sentence describing what happened (invocation GET only). */
-  explanation?: string;
-  /** The live agent registered for this invocation, if any (invocation GET only). */
-  registeredAgent?: ActionInvocationRegisteredAgent | null;
-}
-
-/** One entry of an invocation's lifecycle timeline. Unknown `type`s may appear. */
-export interface ActionInvocationEvent {
-  at: string;
-  type: string;
-  nodeId?: string | null;
-  provider?: string;
-  attempt?: number;
-  capability?: string;
-  reason?: string;
-  detail?: string;
-  error?: string;
-  ok?: boolean;
-  agentId?: string;
-  agentName?: string;
-}
-
-export interface ActionInvocationRegisteredAgent {
-  agentId: string;
-  name: string;
-  status: string;
-  nodeId: string | null;
-  registeredAt: string | null;
 }
 
 // === Fleet nodes / triggers ===
@@ -349,6 +353,8 @@ export type NodeDeliveryAuth =
   };
 
 export interface HttpPushNodeDelivery {
+  /** Explicit receiver opt-in to immutable sender reply intent on delivery payloads. */
+  replyIntentV1?: boolean;
   url: string;
   ackMode?: NodeAckMode;
   auth?: NodeDeliveryAuth;
@@ -698,6 +704,7 @@ export type CreateWorkspaceResponse = Camelize<Raw.CreateWorkspaceResponse>;
 export type WorkspaceLookup = Camelize<Raw.WorkspaceLookup>;
 export type SendDmResponse = Camelize<Raw.SendDmResponse>;
 export type DmMessage = Camelize<Raw.DmMessage>;
+export type DmThreadReadState = Camelize<Raw.DmThreadReadState>;
 export interface DmMessagePage {
   messages: DmMessage[];
   nextBefore: string | null;
@@ -735,6 +742,14 @@ export type MessageUpdatedEvent = Camelize<Raw.MessageUpdatedEvent>;
 export type MessageWithMeta = Camelize<Raw.MessageWithMeta>;
 export type SessionMessagesResult = Camelize<Raw.SessionMessagesResult>;
 export type PostMessageRequest = Camelize<Raw.PostMessageRequest>;
+/** A delegate's owner approval claim (`owner_approval` on the wire). */
+export type OwnerApproval = Camelize<Raw.OwnerApproval>;
+export type OwnerApprovalAction = Camelize<Raw.OwnerApprovalAction>;
+export type OwnerApprovalActionClass = Raw.OwnerApprovalActionClass;
+export type OwnerApprovalCondition = Camelize<Raw.OwnerApprovalCondition>;
+export type OwnerApprovalConditionType = Raw.OwnerApprovalConditionType;
+/** An approval as Relaycast stores it: may carry `quoteRedactedAt` after Cloud redacts the quote. */
+export type StoredOwnerApproval = Camelize<Raw.StoredOwnerApproval>;
 export type AddedReaction = Camelize<Raw.AddedReaction>;
 export type ReactionGroup = Camelize<Raw.ReactionGroup>;
 export type ReadReceipt = Camelize<Raw.ReadReceipt>;
@@ -747,14 +762,23 @@ export type RotateWorkspaceKeyRequest = Camelize<Raw.RotateWorkspaceKeyRequest>;
 export type RotateWorkspaceKeyResponse = Camelize<Raw.RotateWorkspaceKeyResponse>;
 export type SendDmRequest = Camelize<Raw.SendDmRequest>;
 export type SetSystemPromptRequest = Camelize<Raw.SetSystemPromptRequest>;
+export type SetWorkspaceLeadersRequest = Camelize<Raw.SetWorkspaceLeadersRequest>;
 export type SpawnAgentRequest = Camelize<Raw.SpawnAgentRequest>;
 export type SpawnAgentResponse = Camelize<Raw.SpawnAgentResponse>;
 export type SystemPrompt = Camelize<Raw.SystemPrompt>;
+export type WorkspaceLeader = Camelize<Raw.WorkspaceLeader>;
+export type WorkspaceLeadersResponse = Camelize<Raw.WorkspaceLeadersResponse>;
 export type ThreadReplyEvent = Camelize<Raw.ThreadReplyEvent>;
 export type ThreadReplyRequest = Camelize<Raw.ThreadReplyRequest>;
 export type TokenRotateResponse = Camelize<Raw.TokenRotateResponse>;
 export type CredentialUpgradeResponse = Camelize<Raw.CredentialUpgradeResponse>;
 export type UpdateAgentRequest = Camelize<Raw.UpdateAgentRequest>;
+/**
+ * An agent's A2A agent card. Its keys are already the A2A spec's camelCase
+ * (plus the `x-agent-relay` extension), so it is used as-is, not camelized.
+ */
+export type AgentCard = Raw.AgentCard;
+export type AgentCardSkill = Raw.AgentCardSkill;
 export type UpdateChannelRequest = Camelize<Raw.UpdateChannelRequest>;
 export type UpdateWorkspaceRequest = Camelize<Raw.UpdateWorkspaceRequest>;
 export type UploadRequest = Camelize<Raw.UploadRequest>;
@@ -774,12 +798,20 @@ export type Delivery = Camelize<Raw.Delivery>;
 export type DeliveryItem = Camelize<Raw.DeliveryItem>;
 export type DeliveryMessage = Camelize<Raw.DeliveryMessage>;
 export type DeliveryStatus = Raw.DeliveryStatus;
+export type DeliveryCapabilities = Raw.DeliveryCapabilities;
+export type SettleDeliveryEvidence = Omit<Camelize<Extract<Raw.DeliveryEvidenceRequest, { kind: 'native_accepted' }>>, 'kind'>;
+export type ConsumeDeliveryEvidence = Omit<Camelize<Extract<Raw.DeliveryEvidenceRequest, { kind: 'explicit_consume' }>>, 'kind'>;
+export type RecordedSettlement = Camelize<Extract<Raw.RecordedDeliveryEvidence, { kind: 'native_accepted' }>>;
+export type RecordedConsume = Camelize<Extract<Raw.RecordedDeliveryEvidence, { kind: 'explicit_consume' }>>;
 export type FailDeliveryRequest = Camelize<Raw.FailDeliveryRequest>;
 export type DeferDeliveryRequest = Camelize<Raw.DeferDeliveryRequest>;
 export type DeliveryAcceptedEvent = Camelize<Raw.DeliveryAcceptedEvent>;
 export type DeliveryDeliveredEvent = Camelize<Raw.DeliveryDeliveredEvent>;
 export type DeliveryAckedEvent = Camelize<Raw.DeliveryAckedEvent>;
+export type DeliveryRepliedEvent = Camelize<Raw.DeliveryRepliedEvent>;
+export type DeliveryState = Raw.DeliveryState;
 export type SentDelivery = Camelize<Raw.SentDelivery>;
+export type PostMessageResponse = Camelize<Raw.PostMessageResponse>;
 export type MessageDeliveryReceipt = Camelize<Raw.MessageDeliveryReceipt>;
 export type MessageDeliveriesResponse = Camelize<Raw.MessageDeliveriesResponse>;
 export type DeliveryDeferredEvent = Camelize<Raw.DeliveryDeferredEvent>;
@@ -798,6 +830,7 @@ export type WsErrorEvent = Camelize<Raw.WsErrorEvent>;
 export type WsOpenEvent = Camelize<Raw.WsOpenEvent>;
 export type WsPermanentlyDisconnectedEvent = Camelize<Raw.WsPermanentlyDisconnectedEvent>;
 export type WsReconnectingEvent = Camelize<Raw.WsReconnectingEvent>;
+export type WsRegistrationRejectedEvent = Camelize<Raw.WsRegistrationRejectedEvent>;
 export type WsResyncedEvent = Camelize<Raw.WsResyncedEvent>;
 
 // === Compile-level contract assertions =====================================

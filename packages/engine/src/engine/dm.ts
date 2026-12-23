@@ -1,6 +1,7 @@
+import * as sqlx from '../db/sqlx.js';
 import { z } from 'zod';
-import { eq, and, sql, lt, lte, gt, isNull, inArray, desc } from 'drizzle-orm';
-import type { DmMessage } from '@relaycast/types';
+import { eq, and, sql, lte, isNull, inArray, desc } from 'drizzle-orm';
+import type { DmMessage, DmThreadReadState } from '@relaycast/types';
 import type { getDb } from '../db/index.js';
 import {
   messages,
@@ -9,6 +10,7 @@ import {
   dmConversations,
   dmConversationReservations,
   dmParticipants,
+  dmThreadReads,
   messageAttachments,
   a2aEgress,
   a2aEgressContext,
@@ -19,7 +21,7 @@ import {
   nodes,
   directDmIdempotency,
   deliveries,
-} from '../db/schema.js';
+} from '../db/tables.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { runAtomicWrites, databaseConstraintKind, type AtomicWrite } from '../ports/database.js';
 import { generateId } from './snowflake.js';
@@ -37,32 +39,46 @@ import {
 } from './workspaceDeliveryPolicy.js';
 import { A2A_EGRESS_RETRY_WINDOW_MS, dispatchA2aEgress, expireA2aEgressForReuse } from './a2aEgress.js';
 import { buildDmReceivedEventData } from './deliveryWire.js';
+import { fetchThreadReplyStats, threadUnreadFields } from './thread.js';
+import { buildReplyLinkWrite, repliedByReplyLinkWrite } from './delivery.js';
 import { buildWorkspaceEventWrite } from './workspaceEvents.js';
+import { seqLockedWrite } from './seqLock.js';
 import { transformForClient } from './wsTransform.js';
 import { codedError } from '../lib/httpError.js';
 import {
   addressNodeSelection,
   addressNotFound,
   addressSplits,
-  formatAgentAddress,
+  PERSON_AGENT_TYPE,
   selectAddressedRecipient,
-  SENDER_ADDRESS_METADATA_KEY,
-  senderAddressField,
+  senderFields,
+  senderStampMetadata,
 } from './address.js';
+import type { AgentDeviceStamp } from '../ports/auth.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
-import { canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
+import { APPROVAL_NOTICE_AGENT_NAME, APPROVAL_NOTICE_ORIGIN, canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
+import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
+import { newestSnowflakePage } from './snowflakePage.js';
 import { queryInChunks } from '../lib/queryChunks.js';
+import { assertMayMessage, messagingPolicyActive, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 
 type Db = ReturnType<typeof getDb>;
 const DIRECT_DM_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 interface SendDmOptions {
+  /**
+   * The device the sender authenticated as (a person's per-device token).
+   * Server-owned: routes pass `c.get('agentDevice')`, never caller input.
+   */
+  senderDevice?: AgentDeviceStamp | null;
+  /** Qualified local admission cannot dispatch external effects before its outer commit. */
+  senderQualified?: boolean;
   skipA2aIntercept?: boolean;
   /** Stable request identity for resuming already admitted outbound A2A. */
   idempotencyKey?: string;
-  /** Whether durable webhook fanout has any subscriber to receive it. */
-  hasWebhookSubscriptions?: boolean;
+  /** Whether durable webhook fanout has any subscriber to receive it (given its webhook data). */
+  hasWebhookSubscriptions?: boolean | ((webhookData: Record<string, unknown>) => boolean);
   /** Count an authenticated inbound peer in the same transaction as its DM. */
   receivedA2aAgentId?: string;
   /** Token hash authenticated by the route; checked with registration at SQL admission. */
@@ -74,7 +90,7 @@ interface SendDmOptions {
   /** Resolve only after durable accepted lookup (cached HTTP replay never calls sendDm). */
   resolveWorkspaceDeliveryPolicy?: () => Promise<WorkspaceDeliveryPolicy | undefined>;
   /** Fast paths only; durable events and delivery already committed before this hook. */
-  afterAdmission?: (data: SendDmResult, event: { seq: number; payload: Record<string, unknown>; data: Record<string, unknown>; outboxId?: string }) => void;
+  afterAdmission?: (data: SendDmResult, event: { seq: number; payload: Record<string, unknown>; data: Record<string, unknown>; webhookData: Record<string, unknown>; outboxId?: string }) => void;
   mailbox?: MailboxConfig;
   /** Server-resolved workspace growth policy; absent => no workspace guard. */
   workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy;
@@ -84,6 +100,18 @@ interface SendDmOptions {
    * agent moves, and re-checked inside the admission write.
    */
   address?: string;
+  /** Refuse admission if name resolution no longer names this immutable agent ID. */
+  expectedRecipientAgentId?: string;
+  /** A server-selected recipient for a system notice, never a name or address alias. */
+  recipientAgentId?: string;
+  /** Set only by the owner-approval notice route. A matching sender name is not enough. */
+  systemNotice?: boolean;
+  /**
+   * Server-derived material included in the direct-DM idempotency claim and
+   * not stored on the message. A retry whose rendered text matches still
+   * conflicts when this body differs.
+   */
+  idempotencyBody?: Record<string, unknown>;
 }
 
 /**
@@ -142,6 +170,7 @@ export function isPairReservationConflict(err: unknown): boolean {
 
     if (
       candidate.code === 'SQLITE_CONSTRAINT_UNIQUE'
+      || candidate.code === '23505'
       || lowerMessage.includes('unique constraint failed')
       || (candidate.code === 'SQLITE_CONSTRAINT' && lowerMessage.includes('unique'))
     ) {
@@ -229,6 +258,12 @@ async function resolveOrReserveConversation(
   }
 }
 
+/** The id {@link resolveConversation} gives the 1:1 DM between two agents. */
+async function directConversationId(workspaceId: string, agentA: string, agentB: string): Promise<string> {
+  const [first, second] = [agentA, agentB].sort() as [string, string];
+  return `dm_${await deriveDmPairKey(workspaceId, first, second)}`;
+}
+
 async function resolveConversation(
   db: Db,
   workspaceId: string,
@@ -239,6 +274,26 @@ async function resolveConversation(
   const pairKey = await deriveDmPairKey(workspaceId, sortedPair[0], sortedPair[1]);
   const conversationId = `dm_${pairKey}`;
   const channelId = `dmch_${pairKey}`;
+
+  // PostgreSQL autocommit pays a synchronous commit for each no-op upsert.
+  // Resolve a complete, exactly reserved pair in one snapshot. Never infer the
+  // participants from the digest, or reuse a stale, partial or legacy roster.
+  // Explicit transactions retain the original row-locking behavior.
+  if (db.engineDialect === 'pg' && !sqlx.inPgTransaction(db)) {
+    const [existing] = await sqlx.all<{ id: string }>(db, sql`
+      SELECT c.id FROM dm_conversation_reservations r
+      JOIN dm_conversations c ON c.id = r.conversation_id AND c.workspace_id = r.workspace_id
+      JOIN channels ch ON ch.id = c.channel_id AND ch.workspace_id = r.workspace_id
+      JOIN dm_participants p ON p.conversation_id = c.id AND p.agent_id = r.participant_one_id
+      JOIN dm_participants q ON q.conversation_id = c.id AND q.agent_id = r.participant_two_id
+      WHERE r.workspace_id = ${workspaceId} AND r.conversation_id = ${conversationId}
+        AND r.participant_one_id = ${sortedPair[0]} AND r.participant_two_id = ${sortedPair[1]}
+        AND c.dm_type = '1:1' AND c.channel_id = ${channelId} AND ch.channel_type = 1
+        AND p.left_at IS NULL AND q.left_at IS NULL
+      LIMIT 1
+    `);
+    if (existing) return { id: existing.id, channelId };
+  }
 
   // This is the mandatory resolution seam. It must happen before any metadata
   // creation so exactly one tuple can win a digest collision.
@@ -295,16 +350,16 @@ async function resolveConversation(
  * Persisted DM metadata. Server-owned keys go after caller metadata so a
  * federated peer cannot override how the local runtime is injected, and
  * `sanitizeUserMessageMetadata` already drops any caller-supplied
- * `__relaycast_` key such as the sender address.
+ * `__relaycast_` key such as the sender address or device.
  */
 function dmMessageMetadata(
   data: { mode?: 'wait' | 'steer'; data?: Record<string, unknown> | null },
-  senderAddress: string | null | undefined,
+  senderStamp: Record<string, unknown> | null | undefined,
 ): Record<string, unknown> {
   return {
     ...sanitizeUserMessageMetadata(data.data),
     injection_mode: data.mode ?? 'wait',
-    ...(senderAddress ? { [SENDER_ADDRESS_METADATA_KEY]: senderAddress } : {}),
+    ...(senderStamp ?? {}),
   };
 }
 
@@ -323,16 +378,19 @@ function buildDmMessageWrites(
     attachments?: string[];
     mode?: 'wait' | 'steer';
     data?: Record<string, unknown> | null;
+    reply_to_message_id?: string;
+    reply_required?: boolean;
+    owner_approval?: OwnerApproval | null;
   },
   attachments: AttachmentRow[],
   messageId: string,
+  metadata: Record<string, unknown>,
   createdAt = new Date(),
   inboundRegistration?: { id: string; tokenHash?: string },
-  senderAddress?: string | null,
-  addressedRecipient?: { agentId: string; nodeId: string; machine: string },
+  addressedRecipient?: { agentId: string; name: string; nodeId: string; machine: string; anyMachine?: boolean },
+  expectedRecipient?: { agentId: string; name?: string },
 ): AtomicWrite[] {
   const hasAttachments = attachments.length > 0;
-  const metadata = dmMessageMetadata(data, senderAddress);
   const sessionRef = requireSessionRefFromMetadata(metadata);
   const writes: AtomicWrite[] = [
     db
@@ -341,6 +399,8 @@ function buildDmMessageWrites(
         id: messageId,
         workspaceId,
         channelId,
+        replyToMessageId: data.reply_to_message_id ?? null,
+        replyRequired: data.reply_required ?? null,
         // NULL violates messages.agent_id inside the atomic write. A vanished,
         // reassigned registration or rotated caller token cannot silently make
         // the later counter UPDATE affect zero rows while the DM commits.
@@ -353,25 +413,43 @@ function buildDmMessageWrites(
         // NULL violates messages.body when an addressed recipient left the
         // addressed node (or was released) after it was selected, so the whole
         // admission rolls back instead of delivering to its new location.
-        body: addressedRecipient ? sql<string>`(
-          SELECT ${data.text} WHERE EXISTS (
+        body: addressedRecipient || expectedRecipient ? sql<string>`(
+          SELECT ${data.text} WHERE
+          ${expectedRecipient ? sql`EXISTS (
+            SELECT 1 FROM agents a WHERE a.id = ${expectedRecipient.agentId}
+              AND a.workspace_id = ${workspaceId} AND a.status <> 'released'
+              ${expectedRecipient.name === undefined ? sql`` : sql`AND a.name = ${expectedRecipient.name}`}
+          )` : sql`1 = 1`}
+          AND ${addressedRecipient ? sql`EXISTS (
             SELECT 1 FROM agents a JOIN nodes n ON n.id = a.location_node_id
-            WHERE a.id = ${addressedRecipient.agentId} AND a.workspace_id = ${workspaceId}
+            WHERE a.id = ${addressedRecipient.agentId} AND a.name = ${addressedRecipient.name}
+              AND a.workspace_id = ${workspaceId}
               AND a.status <> 'released' AND a.location_node_id = ${addressedRecipient.nodeId}
-              AND (
+              AND (${addressedRecipient.anyMachine ? 1 : 0} = 1 OR
                 (n.role = 'direct' AND (${addressedRecipient.machine} = 'direct' OR n.machine_id = ${addressedRecipient.machine}))
                 OR (n.role <> 'direct' AND ${addressedRecipient.machine} <> 'direct'
                   AND (n.name = ${addressedRecipient.machine} OR n.machine_id = ${addressedRecipient.machine}))
               )
-          )
+          )` : sql`1 = 1`}
         )` : data.text,
         hasAttachments,
         metadata,
         sessionRef,
+        ownerApproval: data.owner_approval ?? null,
         createdAt,
       })
       .returning(),
   ];
+
+  if (expectedRecipient) {
+    // On PostgreSQL, hold the same recipient row lock used by delivery
+    // allocation before checking identity in the message insert. A release
+    // must then happen wholly before this check (which rejects it) or after
+    // the delivery has committed. SQLite already serializes these writes.
+    writes[0] = seqLockedWrite(db, {
+      kind: 'delivery', workspaceId, agentIds: [expectedRecipient.agentId],
+    }, writes[0]!);
+  }
 
   const sessionWrite = buildMessageSessionWrite(
     db,
@@ -394,11 +472,13 @@ function buildDmMessageWrites(
 }
 
 function buildDmResult(
-  message: Pick<typeof messages.$inferSelect, 'id' | 'agentId' | 'body' | 'metadata' | 'createdAt'>,
-  conv: { id: string }, fromAgent: { name: string }, data: { to: string; mode?: 'wait' | 'steer' },
+  message: Pick<typeof messages.$inferSelect, 'id' | 'agentId' | 'body' | 'metadata' | 'createdAt'>
+    & Partial<Pick<typeof messages.$inferSelect, 'ownerApproval'>>,
+  conv: { id: string }, fromAgent: { name: string }, data: { to: string; mode?: 'wait' | 'steer'; reply_to_message_id?: string },
   attachments: AttachmentRow[],
 ) {
   const injectionMode = data.mode ?? 'wait';
+  const approvalFlag = ownerApprovalFlag(message.ownerApproval);
   return {
     // Canonical converged shape (new)
     conversation_id: conv.id,
@@ -406,11 +486,13 @@ function buildDmResult(
       id: message.id,
       agent_id: message.agentId,
       agent_name: fromAgent.name,
-      ...senderAddressField(message.metadata),
+      ...senderFields(message.metadata),
       text: message.body,
       injection_mode: injectionMode,
       attachments,
       metadata: publicMessageMetadata(message.metadata),
+      reply_to_message_id: data.reply_to_message_id ?? null,
+      ...approvalFlag,
     },
     created_at: message.createdAt.toISOString(),
 
@@ -422,6 +504,7 @@ function buildDmResult(
     injection_mode: injectionMode,
     attachments,
     metadata: publicMessageMetadata(message.metadata),
+    ...approvalFlag,
   };
 }
 
@@ -429,6 +512,12 @@ export type AcceptedDmResult = ReturnType<typeof buildDmResult>;
 export type SendDmResult = AcceptedDmResult & {
   _delivery: DeliveryOutcomeRecords['deliveries'][number] | null;
   _delivery_rejections: DeliveryOutcomeRecords['rejections'];
+  /**
+   * The deliveries this send's `reply_to_message_id` marked `replied`, in the
+   * admission's own atomic unit; the caller tells their senders. Absent on a
+   * replay, which created nothing new.
+   */
+  _replied_delivery_ids?: string[];
   _notifications_durable?: boolean;
   _idempotency_replayed?: boolean;
   _idempotency_ttl_seconds?: number;
@@ -519,6 +608,29 @@ async function replayAcceptedA2aEgress(db: Db, id: string): Promise<void> {
   }
 }
 
+/** Shared exact recipient resolution for admission lock planning and the write. */
+export async function resolveDirectRecipient(db: Db, workspaceId: string, fromAgentId: string, to: string, address?: string,
+  recipientAgentId?: string) {
+  const recipientQuery = db
+    .select({ agent: agents, node: addressNodeSelection() })
+    .from(agents)
+    .leftJoin(nodes, eq(nodes.id, agents.locationNodeId));
+  const [recipient] = address !== undefined
+    ? [selectAddressedRecipient(address, await recipientQuery.where(and(
+      eq(agents.workspaceId, workspaceId),
+      inArray(agents.name, addressSplits(address).map((split) => split.agent)),
+    )))]
+    : await recipientQuery.where(and(
+      eq(agents.workspaceId, workspaceId),
+      recipientAgentId ? eq(agents.id, recipientAgentId) : to === '@self' ? eq(agents.id, fromAgentId) : eq(agents.name, to),
+    ));
+  return recipient;
+}
+
+export function recipientIdentityMismatch() {
+  return codedError('Recipient identity changed before DM admission', 'recipient_identity_mismatch', 409);
+}
+
 export async function sendDm(
   db: Db,
   workspaceId: string,
@@ -529,6 +641,10 @@ export async function sendDm(
     attachments?: string[];
     mode?: 'wait' | 'steer';
     data?: Record<string, unknown> | null;
+    /** The recipient's message this DM answers; must be theirs, in this conversation. */
+    reply_to_message_id?: string;
+    reply_required?: boolean;
+    owner_approval?: OwnerApproval | null;
   },
   options: SendDmOptions = {},
 ): Promise<SendDmResult> {
@@ -537,7 +653,10 @@ export async function sendDm(
     ? `dmid_${await sha256Hex(JSON.stringify([workspaceId, fromAgentId, options.idempotencyKey]))}`
     : null;
   const directFingerprint = directRequestId
-    ? await sha256Hex(canonicalJson({ data, address: options.address ?? null }))
+    ? await sha256Hex(canonicalJson({ data, address: options.address ?? null,
+      ...(options.expectedRecipientAgentId ? { expected_recipient_id: options.expectedRecipientAgentId } : {}),
+      ...(options.recipientAgentId ? { recipient_agent_id: options.recipientAgentId } : {}),
+      ...(options.idempotencyBody !== undefined ? { idempotency_body: options.idempotencyBody } : {}) }))
     : '';
   // The request claim is transport-independent. If the recipient changes
   // between direct and A2A routing, both attempts still contend on one ID.
@@ -545,10 +664,10 @@ export async function sendDm(
     ? `a2ae_${await sha256Hex(JSON.stringify([workspaceId, fromAgentId, options.idempotencyKey]))}`
     : null;
   const requestEgressFingerprint = requestEgressId
-    ? await sha256Hex(canonicalJson(data))
+    ? await sha256Hex(canonicalJson(options.expectedRecipientAgentId ? { data, expected_recipient_id: options.expectedRecipientAgentId } : data))
     : '';
   const legacyRequestEgressFingerprint = requestEgressId
-    ? await sha256Hex(JSON.stringify(data))
+    ? await sha256Hex(JSON.stringify(options.expectedRecipientAgentId ? { data, expected_recipient_id: options.expectedRecipientAgentId } : data))
     : '';
   const idempotencyNow = new Date();
   let [acceptedDirect] = directRequestId
@@ -556,6 +675,7 @@ export async function sendDm(
     : [];
   if (
     acceptedDirect
+    && !acceptedDirect.senderBinding
     && acceptedDirect.createdAt.getTime() + DIRECT_DM_IDEMPOTENCY_TTL_MS <= idempotencyNow.getTime()
   ) {
     await db.delete(directDmIdempotency).where(and(
@@ -653,33 +773,39 @@ export async function sendDm(
   const workspacePolicy = options.resolveWorkspaceDeliveryPolicy
     ? await options.resolveWorkspaceDeliveryPolicy() : options.workspaceDeliveryPolicy;
 
-  const recipientQuery = db
-    .select({ agent: agents, node: addressNodeSelection })
-    .from(agents)
-    .leftJoin(nodes, eq(nodes.id, agents.locationNodeId));
-  const [recipient] = options.address !== undefined
-    ? [selectAddressedRecipient(options.address, await recipientQuery.where(and(
-      eq(agents.workspaceId, workspaceId),
-      inArray(agents.name, addressSplits(options.address).map((split) => split.agent)),
-    )))]
-    : await recipientQuery.where(and(
-      eq(agents.workspaceId, workspaceId),
-      data.to === '@self' ? eq(agents.id, fromAgentId) : eq(agents.name, data.to),
-    ));
+  const recipient = await resolveDirectRecipient(db, workspaceId, fromAgentId, data.to, options.address, options.recipientAgentId);
+  // A person's machine part is display only (machineMatches): the admission
+  // guard still checks the agent, its node and its status, but not the machine.
   const addressedRecipient = options.address !== undefined && recipient?.agent.locationNodeId
     ? {
       agentId: recipient.agent.id,
+      name: recipient.agent.name,
       nodeId: recipient.agent.locationNodeId,
       machine: addressSplits(options.address).find((split) => split.agent === recipient.agent.name)!.machine,
+      anyMachine: recipient.agent.type === PERSON_AGENT_TYPE,
     }
     : undefined;
   const toAgent = recipient?.agent;
-  if (!toAgent) {
+  if (options.expectedRecipientAgentId !== undefined && toAgent?.id !== options.expectedRecipientAgentId) {
+    throw recipientIdentityMismatch();
+  }
+  if (!toAgent || (options.recipientAgentId && toAgent.status === 'released')) {
     throw codedError(`Agent "${data.to}" not found`, 'agent_not_found', 404);
   }
+  // Messaging policy: a denial is the same 404 as a missing agent. The
+  // owner-approval notice is a server-selected system message, never policy-gated.
+  const messagingGate = options.systemNotice === true || !(await messagingPolicyActive(db, workspaceId))
+    ? null
+    : await assertMayMessage(db, workspaceId, fromAgentId, toAgent.id, {
+      surface: 'dm',
+      // The 1:1 conversation id is derived from the pair: replies count only in it.
+      conversationId: await directConversationId(workspaceId, fromAgentId, toAgent.id),
+      replyToMessageId: data.reply_to_message_id,
+      notFound: () => codedError(`Agent "${data.to}" not found`, 'agent_not_found', 404),
+    });
 
   const [fromAgent] = await db
-    .select({ name: agents.name, node: addressNodeSelection })
+    .select({ name: agents.name, type: agents.type, node: addressNodeSelection() })
     .from(agents)
     .leftJoin(nodes, eq(nodes.id, agents.locationNodeId))
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, fromAgentId)));
@@ -687,16 +813,53 @@ export async function sendDm(
   if (!fromAgent?.name) {
     throw codedError('Sender agent not found', 'internal_error', 500);
   }
-  const senderAddress = formatAgentAddress(fromAgent.name, fromAgent.node);
+  const senderStamp = senderStampMetadata(fromAgent, options.senderDevice);
+  const approvalNotice = options.systemNotice === true
+    && fromAgent.name === APPROVAL_NOTICE_AGENT_NAME
+    && fromAgent.type === 'system';
+  // A notice is private to its recipient. If the sender row changed after the
+  // route resolved it, fail closed: an ordinary DM would publish the decision
+  // to the workspace stream and the message log. Nothing has been written yet.
+  if (options.systemNotice === true && !approvalNotice) {
+    throw codedError('Approval notice sender is unavailable', 'approval_notice_unavailable', 503);
+  }
+
+  // Resolved once: the owner-approval guard below and the dispatch decision
+  // must agree on whether this recipient is an external A2A agent.
+  const a2aTarget = options.skipA2aIntercept
+    ? null
+    : await a2aEngine.getA2aAgentByRelayName(db, workspaceId, toAgent.name);
+  if (a2aTarget && options.senderQualified) throw codedError('Qualified sender requires a local DM recipient', 'sender_incarnation_invalid', 403);
+  if (a2aTarget && options.expectedRecipientAgentId !== undefined) throw codedError('Guarded DM requires a local recipient', 'recipient_identity_mismatch', 409);
+  // Reply intent is not negotiated on A2A. Refuse rather than claiming the
+  // external transport carries the sender fact. An external A2A agent also
+  // has no relay node to ask Cloud for an approval attestation
+  // and no by-message proof route, so an approval sent there would be
+  // reported as attached while the recipient never learns of it. Refuse it
+  // before anything is written.
+  if (data.reply_required !== undefined && (a2aTarget || options.receivedA2aAgentId)) {
+    throw codedError('Explicit reply intent is not supported for A2A transport', 'reply_intent_not_allowed', 400);
+  }
+  if (data.owner_approval && a2aTarget) {
+    throw codedError('owner_approval cannot be sent to an external A2A agent', 'invalid_owner_approval', 400);
+  }
 
   // Resolve attachments first so invalid attachments fail before any DM
   // metadata (channel/conversation/participant rows) is created.
   const attachments = await resolveSendAttachments(db, workspaceId, data.attachments);
   const conv = await resolveConversation(db, workspaceId, fromAgentId, toAgent.id);
-  const a2aTarget = options.skipA2aIntercept
-    ? null
-    : await a2aEngine.getA2aAgentByRelayName(db, workspaceId, toAgent.name);
-
+  if (data.reply_to_message_id !== undefined) {
+    // An explicit correlation must be one the recipient can verify: their own
+    // message, in this conversation. Anything else is a bad request, never a
+    // silently dropped hint.
+    const [answered] = await db
+      .select({ channelId: messages.channelId, agentId: messages.agentId })
+      .from(messages)
+      .where(and(eq(messages.id, data.reply_to_message_id), eq(messages.workspaceId, workspaceId)));
+    if (!answered || answered.channelId !== conv.channelId || answered.agentId !== toAgent.id) {
+      throw codedError('reply_to_message_id must name a message from the recipient in this conversation', 'invalid_request', 400);
+    }
+  }
   const egressId = a2aTarget
     ? `a2ae_${await sha256Hex(JSON.stringify([workspaceId, fromAgentId, options.idempotencyKey ?? generateId()]))}`
     : null;
@@ -741,25 +904,43 @@ export async function sendDm(
   }
 
   const deliveryId = toAgent.id !== fromAgentId ? `del_${generateId()}` : null;
+  const metadata = dmMessageMetadata(data, senderStamp);
+  if (approvalNotice) metadata.__relaycast_origin = APPROVAL_NOTICE_ORIGIN;
 
   const publicResult = buildDmResult({
     id: messageId, agentId: fromAgentId, body: data.text, createdAt,
-    metadata: dmMessageMetadata(data, senderAddress),
+    metadata,
+    ownerApproval: data.owner_approval ?? null,
   }, conv, fromAgent, options.address !== undefined ? { ...data, to: toAgent.name } : data, attachments);
   const eventData = buildDmReceivedEventData(publicResult, { fromName: fromAgent.name });
   const workspacePayload = transformForClient({
     type: 'dm.received', workspace_id: workspaceId, data: eventData, timestamp: createdAt.toISOString(),
   });
   const directClaimId = directRequestId;
-  const notificationsDurable = Boolean(egressId || options.receivedA2aAgentId || inboundId || directClaimId);
-  const persistWebhookOutbox = notificationsDurable && options.hasWebhookSubscriptions !== false;
-  // The optional webhook outbox, observer cursor log, response context and
-  // delivery share admission. None can escape a capacity rollback, or depend
-  // on external transport success.
+  const notificationsDurable = Boolean(options.senderQualified || egressId || options.receivedA2aAgentId || inboundId || directClaimId);
+  const publishWorkspaceEvent = notificationsDurable && !approvalNotice;
+  // Webhook payload only. The subscription pre-filter sees the intended
+  // recipient; the stored and delivered copies carry what the committed
+  // delivery row says (none for a self-DM or a mailbox rejection).
+  const intendedWebhookData = {
+    ...eventData,
+    recipients: deliveryId ? [{ agent_id: toAgent.id, agent_name: toAgent.name, delivery_id: deliveryId }] : [],
+  };
+  const persistWebhookOutbox = publishWorkspaceEvent && (typeof options.hasWebhookSubscriptions === 'function'
+    ? options.hasWebhookSubscriptions(intendedWebhookData)
+    : options.hasWebhookSubscriptions !== false);
+  // The optional webhook outbox, observer cursor log, response context,
+  // delivery and reply link share admission. None can escape a capacity
+  // rollback, or depend on external transport success.
+  let replyLinkIndex = -1;
   const persist = () => runAtomicWrites(db, (writeDb) => {
-    const writes = buildDmMessageWrites(writeDb, workspaceId, fromAgentId, conv.channelId, data, attachments, messageId, createdAt,
+    const writes = buildDmMessageWrites(writeDb, workspaceId, fromAgentId, conv.channelId, data, attachments, messageId, metadata, createdAt,
       options.receivedA2aAgentId ? { id: options.receivedA2aAgentId, tokenHash: options.receivedA2aTokenHash } : undefined,
-      senderAddress, addressedRecipient);
+      addressedRecipient,
+      options.expectedRecipientAgentId === undefined ? undefined : {
+        agentId: options.expectedRecipientAgentId,
+        ...(options.address === undefined && data.to !== '@self' ? { name: data.to } : {}),
+      });
 
     if (directClaimId) {
       // The unique claim is the first statement in the atomic admission. A
@@ -802,7 +983,7 @@ export async function sendDm(
       );
     }
 
-    writes.push(
+    if (!approvalNotice) writes.push(
       buildMessageLogWrite(writeDb, {
         workspaceId,
         messageId,
@@ -823,6 +1004,15 @@ export async function sendDm(
       }),
     );
 
+    if (data.reply_to_message_id !== undefined) {
+      // The answered message's delivery to this sender (verified above) is
+      // marked with the reply itself: a crash after commit cannot lose it,
+      // and a replayed retry has nothing left to mark.
+      replyLinkIndex = writes.length;
+      writes.push(buildReplyLinkWrite(writeDb, workspaceId, {
+        messageId: data.reply_to_message_id, recipientAgentId: fromAgentId, replyMessageId: messageId,
+      }));
+    }
     if (inboundId) writes.push(writeDb.insert(a2aInbound).values({ id: inboundId, workspaceId, messageId, fingerprint: inboundFingerprint, response: publicResult }));
     if (egressId) writes.push(writeDb.insert(a2aEgressContext).values({ id: egressId, messageId, response: publicResult }));
     if (deliveryId && (directClaimId || egressId)) {
@@ -831,42 +1021,73 @@ export async function sendDm(
       // batch, so a durable replay repeats the original `delivery` even after
       // the row is settled or pruned; a mailbox-rejected send (no row) stamps
       // `null`. `json()` keeps the subquery result an object, not a string.
-      const receipt = sql`json((SELECT json_object(
+      const receiptObject = sqlx.jsonObject(writeDb, sql`
         'id', ${deliveries.id}, 'agentId', ${deliveries.agentId}, 'status', ${deliveries.status},
-        'expiresAt', strftime('%Y-%m-%dT%H:%M:%fZ', ${deliveries.expiresAt}, 'unixepoch')
-      ) FROM ${deliveries} WHERE ${deliveries.id} = ${deliveryId}))`;
+        'expiresAt', ${sqlx.isoFromEpoch(writeDb, deliveries.expiresAt, 'iso-ms')}
+      `);
+      const receipt = sqlx.json(writeDb, sql`(SELECT ${receiptObject} FROM ${deliveries} WHERE ${deliveries.id} = ${deliveryId})`);
       if (directClaimId) {
         writes.push(writeDb.update(directDmIdempotency)
-          .set({ response: sql`json_set(${directDmIdempotency.response}, '$._delivery', ${receipt})` })
+          .set({ response: sqlx.jsonSet(writeDb, directDmIdempotency.response, '$._delivery', receipt, 'json') })
           .where(eq(directDmIdempotency.id, directClaimId)));
       }
       if (egressId) {
         writes.push(writeDb.update(a2aEgressContext)
-          .set({ response: sql`json_set(${a2aEgressContext.response}, '$._delivery', ${receipt})` })
+          .set({ response: sqlx.jsonSet(writeDb, a2aEgressContext.response, '$._delivery', receipt, 'json') })
           .where(eq(a2aEgressContext.id, egressId)));
       }
     }
+    // Reply exception (mode not off): the recipient may answer this sender.
+    if (deliveryId) writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, fromAgentId, [toAgent.id], conv.id));
     if (persistWebhookOutbox) {
+      // `recipients` is read from the delivery row written earlier in this
+      // batch, so the stored copy carries its SQL-assigned `seq`; no row
+      // (mailbox rejection) aggregates to `[]`. `json()` keeps the subquery
+      // result an array, not a string.
+      const recipientObject = sqlx.jsonObject(writeDb, sql`
+        'agent_id', ${deliveries.agentId}, 'agent_name', ${sqlx.textParam(writeDb, toAgent.name)},
+        'delivery_id', ${deliveries.id}, 'seq', ${deliveries.seq}
+      `);
+      const payload = deliveryId
+        ? sqlx.jsonSet(
+          writeDb,
+          sqlx.json(writeDb, sqlx.textParam(writeDb, JSON.stringify(eventData))),
+          '$.recipients',
+          sqlx.json(writeDb, sql`(SELECT ${sqlx.jsonAgg(writeDb, recipientObject)} FROM ${deliveries} WHERE ${deliveries.id} = ${deliveryId})`),
+          'json',
+        )
+        : { ...eventData, recipients: [] };
       writes.push(writeDb.insert(pendingEvents).values({
         id: messageId,
         workspaceId,
         eventType: 'dm.received',
-        payload: eventData,
+        payload,
         // Migration 0067 cannot change SQLite's existing column default; set
         // the per-target retry headroom explicitly on this direct insert.
         maxAttempts: 32,
       }));
     }
-    if (notificationsDurable) {
-      writes.push(buildWorkspaceEventWrite(writeDb, workspaceId, { type: 'dm.received', payload: workspacePayload }));
+    if (publishWorkspaceEvent) {
+      writes.push(seqLockedWrite(
+        writeDb,
+        { kind: 'workspace_event', workspaceId },
+        buildWorkspaceEventWrite(writeDb, workspaceId, { type: 'dm.received', payload: workspacePayload }),
+      ));
     }
     return writes;
-  }, { requireAtomic: Boolean(workspacePolicy || a2aTarget || options.receivedA2aAgentId || inboundId || directClaimId) });
+  }, { requireAtomic: Boolean(workspacePolicy || a2aTarget || options.receivedA2aAgentId || inboundId || directClaimId) || data.reply_required !== undefined });
   let admittedEventSeq: number | undefined;
+  let repliedDeliveryIds: string[] | undefined;
   try {
     const results = await persist();
-    if (notificationsDurable) admittedEventSeq = (results[results.length - 1] as { seq: number }[])[0].seq;
+    if (publishWorkspaceEvent) admittedEventSeq = (results[results.length - 1] as { seq: number }[])[0].seq;
+    if (replyLinkIndex >= 0) {
+      repliedDeliveryIds = repliedByReplyLinkWrite(results[replyLinkIndex] as { id: string; repliedAt: Date | null }[]);
+    }
   } catch (error) {
+    if (options.expectedRecipientAgentId !== undefined && databaseConstraintKind(error) === 'address_changed') {
+      throw recipientIdentityMismatch();
+    }
     if (options.address !== undefined && databaseConstraintKind(error) === 'address_changed') {
       throw addressNotFound(options.address);
     }
@@ -900,22 +1121,31 @@ export async function sendDm(
     }
     return sendDm(db, workspaceId, fromAgentId, data, options);
   }
+  noteReplyGrants(db, workspaceId, messagingGate, fromAgentId, [toAgent.id], conv.id);
   const deliveryOutcomes: DeliveryOutcomeRecords = deliveryId
     ? await fetchDirectDeliveryOutcomes(db, { messageId, recipientAgentId: toAgent.id })
     : { deliveries: [], rejections: [] };
   const dmDelivery = deliveryOutcomes.deliveries[0] ?? null;
+  // Same entry the outbox INSERT built in SQL from the same delivery row.
+  const webhookData = {
+    ...eventData,
+    recipients: dmDelivery
+      ? [{ agent_id: dmDelivery.agentId, agent_name: toAgent.name, delivery_id: dmDelivery.id, seq: dmDelivery.seq }]
+      : [],
+  };
 
   const result: SendDmResult = {
     ...publicResult,
     _delivery: dmDelivery,
     _delivery_rejections: deliveryOutcomes.rejections,
+    ...(repliedDeliveryIds ? { _replied_delivery_ids: repliedDeliveryIds } : {}),
     ...(notificationsDurable ? { _notifications_durable: true } : {}),
   };
-  if (notificationsDurable) {
+  if (publishWorkspaceEvent) {
     // Local fast paths run independently of transport. A crash here still leaves
     // any needed webhook outbox, workspace cursor log and queued delivery recoverable.
     options.afterAdmission?.(result, {
-      seq: admittedEventSeq!, payload: workspacePayload, data: eventData,
+      seq: admittedEventSeq!, payload: workspacePayload, data: eventData, webhookData,
       ...(persistWebhookOutbox ? { outboxId: messageId } : {}),
     });
   }
@@ -939,7 +1169,7 @@ export async function listConversations(
   // Conversation ids are deterministic hashes, while created_at only has
   // second precision. SQLite's insertion rowid supplies the chronological
   // tiebreaker for conversations created within the same second.
-  const insertionOrder = sql<number>`${dmConversations}.rowid`;
+  const insertionOrder = sqlx.rowid(db, dmConversations);
   const conversationQuery = db
     .select({
       id: dmConversations.id,
@@ -988,19 +1218,27 @@ export async function listConversations(
     .where(inArray(messages.channelId, ids))
     .groupBy(messages.channelId));
 
-  const latestMessageIds = await queryInChunks(channelIds, (ids) => db
-    .select({ channelId: messages.channelId, lastId: sql<string>`max(${messages.id})` })
-    .from(messages)
-    .where(inArray(messages.channelId, ids))
-    .groupBy(messages.channelId));
+  // Newest by numeric snowflake order (length, then text): one
+  // idx_messages_channel_length_id seek per conversation.
+  const latestMessageIds = await queryInChunks(conversationIds, (ids) => db
+    .select({
+      lastId: sql<string | null>`(
+        SELECT m.id FROM messages m WHERE m.channel_id = dm_conversations.channel_id
+        ORDER BY length(m.id) DESC, ${sqlx.binaryText(db, sql`m.id`)} DESC LIMIT 1
+      )`,
+    })
+    .from(dmConversations)
+    .where(inArray(dmConversations.id, ids)));
 
-  const lastIds = latestMessageIds.map((row) => row.lastId).filter(Boolean);
+  const lastIds = latestMessageIds.flatMap((row) => row.lastId ?? []);
   const lastMessages = await queryInChunks(lastIds, (ids) => db
     .select({
       id: messages.id,
       channelId: messages.channelId,
       agentId: messages.agentId,
       body: messages.body,
+      threadId: messages.threadId,
+      replyToMessageId: messages.replyToMessageId,
       createdAt: messages.createdAt,
     })
     .from(messages)
@@ -1033,6 +1271,8 @@ export async function listConversations(
           id: lastMessage.id,
           text: lastMessage.body,
           agent_id: lastMessage.agentId,
+          thread_id: lastMessage.threadId,
+          reply_to_message_id: lastMessage.replyToMessageId,
           created_at: lastMessage.createdAt.toISOString(),
         }
         : null,
@@ -1042,15 +1282,8 @@ export async function listConversations(
   });
 }
 
-export async function getDmMessages(
-  db: Db,
-  workspaceId: string,
-  conversationId: string,
-  agentId: string,
-  opts: { limit?: number; before?: string; after?: string } = {},
-): Promise<DmMessage[]> {
-  const limit = Math.min(Math.max(opts.limit || 50, 1), 100);
-
+/** The conversation, provided `agentId` currently takes part in it. */
+async function requireDmParticipation(db: Db, workspaceId: string, conversationId: string, agentId: string) {
   // Verify agent is a participant
   const [participant] = await db
     .select()
@@ -1082,44 +1315,113 @@ export async function getDmMessages(
     throw codedError('Conversation not found', 'not_found', 404);
   }
 
-  const conditions = [eq(messages.channelId, conv.channelId)];
+  return conv;
+}
 
-  // Compare/sort on the indexed text PK directly: snowflake ids are fixed-width
-  // (19 digits) so lexical order matches numeric order, and this keeps the PK
-  // index usable for range scans (a CAST would force a full scan).
-  if (opts.before) {
-    conditions.push(lt(messages.id, opts.before));
-  }
-  if (opts.after) {
-    conditions.push(gt(messages.id, opts.after));
-  }
+export async function getDmMessages(
+  db: Db,
+  workspaceId: string,
+  conversationId: string,
+  agentId: string,
+  opts: { limit?: number; before?: string; after?: string } = {},
+): Promise<DmMessage[]> {
+  const limit = Math.min(Math.max(opts.limit || 50, 1), 100);
 
-  const rows = await db
-    .select({
-      id: messages.id,
-      agentId: messages.agentId,
-      agentName: agents.name,
-      body: messages.body,
-      metadata: messages.metadata,
-      createdAt: messages.createdAt,
-    })
-    .from(messages)
-    .innerJoin(agents, eq(messages.agentId, agents.id))
-    .where(and(...conditions))
-    .orderBy(sql`${messages.id} DESC`)
-    .limit(limit);
+  const conv = await requireDmParticipation(db, workspaceId, conversationId, agentId);
 
-  const attachmentMap = await fetchAttachmentsBatch(db, workspaceId, rows.map((r) => r.id));
+  // Snowflake ids are variable-width decimal TEXT: page numerically over
+  // idx_messages_channel_length_id (channel_id, length(id), id).
+  const rows = await newestSnowflakePage(db, messages.id, { ...opts, limit }, (cursor, orderBy, pageLimit) =>
+    db
+      .select({
+        id: messages.id,
+        agentId: messages.agentId,
+        agentName: agents.name,
+        body: messages.body,
+        metadata: messages.metadata,
+        threadId: messages.threadId,
+        replyToMessageId: messages.replyToMessageId,
+        createdAt: messages.createdAt,
+      })
+      .from(messages)
+      .innerJoin(agents, eq(messages.agentId, agents.id))
+      .where(and(eq(messages.channelId, conv.channelId), cursor))
+      .orderBy(orderBy)
+      .limit(pageLimit));
+
+  const pageIds = rows.map((r) => r.id);
+  const [attachmentMap, threadStats] = await Promise.all([
+    fetchAttachmentsBatch(db, workspaceId, pageIds),
+    // Only top-level messages can be thread roots.
+    fetchThreadReplyStats(db, workspaceId, conv.channelId, rows.filter((r) => !r.threadId).map((r) => r.id), agentId),
+  ]);
 
   return rows.map((r) => ({
     id: r.id,
     agent_id: r.agentId,
     agent_name: r.agentName,
-    ...senderAddressField(r.metadata),
+    ...senderFields(r.metadata),
     text: r.body,
     injection_mode: r.metadata?.injection_mode as 'wait' | 'steer' | undefined,
     metadata: publicMessageMetadata(r.metadata),
     attachments: attachmentMap.get(r.id) || [],
+    reply_to_message_id: r.replyToMessageId,
+    thread_id: r.threadId,
+    reply_count: threadStats.get(r.id)?.replyCount ?? 0,
+    last_reply_at: threadStats.get(r.id)?.lastReplyAt ?? null,
+    ...threadUnreadFields(threadStats.get(r.id)),
     created_at: r.createdAt.toISOString(),
   }));
+}
+
+/**
+ * Move `agentId`'s cursor in one DM thread forward to `messageId`, a reply in
+ * it. An older or repeated id changes nothing. Only this cursor moves: no read
+ * receipt, delivery acknowledgement or conversation cursor, and no event.
+ */
+export async function markDmThreadRead(
+  db: Db,
+  workspaceId: string,
+  conversationId: string,
+  threadId: string,
+  agentId: string,
+  messageId: string,
+): Promise<DmThreadReadState> {
+  const conv = await requireDmParticipation(db, workspaceId, conversationId, agentId);
+
+  const rows = await db
+    .select({ id: messages.id, threadId: messages.threadId })
+    .from(messages)
+    .where(and(
+      inArray(messages.id, [threadId, messageId]),
+      eq(messages.workspaceId, workspaceId),
+      eq(messages.channelId, conv.channelId),
+    ));
+  const root = rows.find((row) => row.id === threadId);
+  // Only a top-level message is a thread root.
+  if (!root || root.threadId) {
+    throw codedError('Thread not found', 'thread_not_found', 404);
+  }
+  if (rows.find((row) => row.id === messageId)?.threadId !== threadId) {
+    throw codedError('"message_id" must be a reply in this thread', 'message_not_in_thread', 400);
+  }
+
+  const updatedAt = new Date();
+  await db
+    .insert(dmThreadReads)
+    .values({ threadId, agentId, lastReadId: messageId, updatedAt })
+    .onConflictDoUpdate({
+      target: [dmThreadReads.threadId, dmThreadReads.agentId],
+      set: { lastReadId: messageId, updatedAt },
+      setWhere: sql`${sqlx.castNumeric(db, dmThreadReads.lastReadId)} < ${sqlx.castNumeric(db, sql`${messageId}`)}`,
+    });
+
+  const stats = (await fetchThreadReplyStats(db, workspaceId, conv.channelId, [threadId], agentId)).get(threadId);
+  return {
+    conversation_id: conversationId,
+    thread_id: threadId,
+    reply_count: stats?.replyCount ?? 0,
+    last_reply_at: stats?.lastReplyAt ?? null,
+    ...threadUnreadFields(stats),
+  };
 }

@@ -1,131 +1,34 @@
-//! Basic example demonstrating RelayCast SDK usage.
-//!
-//! Run with:
-//! ```sh
-//! RELAYCAST_API_KEY=rk_live_xxx cargo run --example basic
-//! ```
-
-use relaycast::{CreateAgentRequest, CreateChannelRequest, RelayCast, RelayCastOptions, WsEvent};
+use relaycast::{CreateAgentRequest, RelayCast, RelayCastOptions, WsEvent};
 use std::env;
+use tokio::time::{timeout, Duration};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Get API key from environment
-    let api_key = env::var("RELAYCAST_API_KEY").expect("RELAYCAST_API_KEY must be set");
-
-    println!("Creating RelayCast client...");
-
-    // Create a workspace client
-    let relay = RelayCast::new(RelayCastOptions::new(api_key))?;
-
-    // Get workspace info
-    let workspace = relay.workspace_info().await?;
-    println!("Connected to workspace: {}", workspace.name);
-
-    // Get workspace stats
-    let stats = relay.stats().await?;
-    println!(
-        "Workspace has {} agents ({} online), {} messages",
-        stats.agents.total, stats.agents.online, stats.messages.total
-    );
-
-    // Register or get an agent
-    let agent_response = relay
-        .register_or_get_agent(CreateAgentRequest {
-            name: "rust-example-agent".to_string(),
-            persona: Some("Example agent from Rust SDK".to_string()),
-            agent_type: Some("agent".to_string()),
-            metadata: None,
-        })
-        .await?;
-    println!("Agent registered: {}", agent_response.name);
-
-    // Create an agent client
-    let mut agent = relay.as_agent(&agent_response.token)?;
-
-    // List channels
-    let channels = agent.list_channels(false).await?;
-    println!("Found {} channels", channels.len());
-
-    // Create a test channel if it doesn't exist
-    let channel_name = "sdk-rust-test";
-    if !channels.iter().any(|c| c.name == channel_name) {
-        agent
-            .create_channel(CreateChannelRequest {
-                name: channel_name.to_string(),
-                topic: Some("Test channel for Rust SDK".to_string()),
-                metadata: None,
-            })
-            .await?;
-        println!("Created channel: #{}", channel_name);
+    let mut options = RelayCastOptions::new(env::var("RELAYCAST_API_KEY")?);
+    if let Ok(url) = env::var("RELAYCAST_BASE_URL") {
+        options = options.with_base_url(url);
     }
+    let relay = RelayCast::new(options)?;
+    let agent = |name: &str| CreateAgentRequest {
+        name: name.into(),
+        agent_type: Some("agent".into()),
+        persona: None,
+        metadata: None,
+    };
+    let alice = relay.as_agent(relay.register_agent(agent("alice")).await?.token)?;
+    let mut bob = relay.as_agent(relay.register_agent(agent("bob")).await?.token)?;
 
-    // Join the channel
-    agent.join_channel(channel_name).await?;
-
-    // Send a message
-    let message = agent
-        .send(channel_name, "Hello from Rust SDK! 🦀", None, None, None)
-        .await?;
-    println!("Sent message: {}", message.id);
-
-    // React to the message
-    agent.react(&message.id, "rust").await?;
-    println!("Added reaction");
-
-    // Get messages
-    let messages = agent.messages(channel_name, None).await?;
-    println!("Channel has {} messages", messages.len());
-
-    // Connect to WebSocket for real-time events
-    println!("Connecting to WebSocket...");
-    agent.connect().await?;
-
-    // Subscribe to channel events
-    agent
-        .subscribe_channels(vec![channel_name.to_string()])
-        .await?;
-
-    // Subscribe to events
-    let mut events = agent.subscribe_events()?;
-
-    println!("Listening for events (Ctrl+C to stop)...");
-
-    // Listen for a few events
-    let mut event_count = 0;
-    while let Ok(event) = events.recv().await {
-        match event {
-            WsEvent::MessageCreated(e) => {
-                println!("📨 New message in #{}: {}", e.channel, e.message.text);
-            }
-            WsEvent::MessageReacted(e) => {
-                let action = e.action.as_deref().unwrap_or("added");
-                println!("👍 Reaction {}: {} on message {}", action, e.emoji, e.message_id);
-            }
-            WsEvent::AgentStatusActive(e) => {
-                println!("🟢 Agent active: {}", e.agent.name);
-            }
-            WsEvent::AgentStatusOffline(e) => {
-                println!("🔴 Agent offline: {}", e.agent.name);
-            }
-            WsEvent::Pong => {
-                // Heartbeat pong, ignore
-            }
-            _ => {
-                println!("📩 Event: {:?}", event);
+    let mut events = bob.connect_and_subscribe().await?;
+    alice.dm("bob", "Ready for review?", None).await?;
+    let message = timeout(Duration::from_secs(10), async {
+        loop {
+            if let WsEvent::DmReceived(dm) = events.recv().await? {
+                break Ok::<_, tokio::sync::broadcast::error::RecvError>(dm.message);
             }
         }
-
-        event_count += 1;
-        if event_count >= 5 {
-            println!("Received 5 events, disconnecting...");
-            break;
-        }
-    }
-
-    // Disconnect
-    agent.disconnect().await;
-    println!("Disconnected. Done!");
-
+    })
+    .await??;
+    println!("{}: {}", message.agent_name, message.text);
+    bob.disconnect().await;
     Ok(())
 }

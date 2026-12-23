@@ -10,7 +10,7 @@ import {
   type TestStack,
 } from './harness.js';
 import { sweepTimedOutInvocations } from '../../engine/action.js';
-import { actionInvocations, actions, agents } from '../../db/schema.js';
+import { actionInvocations, actions, agents } from '../../db/tables.js';
 
 // Issue #241: agent-published actions from an ephemeral publisher (register on
 // connect, re-register on every reconnect) must be able to re-assert their
@@ -306,13 +306,6 @@ describe('agent-published action lifecycle', () => {
       .where(eq(actionInvocations.id, invocationId));
     expect(row).toMatchObject({ actionId: null, status: 'dispatched', error: null });
     expect(row.providerAcceptedAttempt).toBe(row.dispatchAttempts);
-    // The socket owner recorded this agent-handled dispatch; the timeline shows it.
-    const [timeline] = await stack.runtime.handle.db
-      .select({ events: actionInvocations.events })
-      .from(actionInvocations)
-      .where(eq(actionInvocations.id, invocationId));
-    expect(timeline!.events.map((event) => event.type)).toEqual(['created', 'dispatched']);
-    expect(timeline!.events[1]).toMatchObject({ attempt: row.dispatchAttempts, agent_id: oldIdentity.agentId });
     await oldNode.handle.handleMessage(JSON.stringify({
       v: 1,
       type: 'action.result',

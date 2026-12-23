@@ -1,4 +1,5 @@
 export * from './workspace.js';
+export * from './agent-name.js';
 export * from './agent.js';
 export * from './channel.js';
 export * from './message.js';
@@ -16,4 +17,3 @@ export * from './emoji.js';
 export * from './event-id.js';
 export * from './fleet-wire.js';
 export * from './credentials.js';
-export * from './invocation.js';

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { brandSqliteEngineDb } from '../../adapters/sqlite-handle.js';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { getSqliteDb, runMigrations, type SqliteDbHandle } from '../../adapters/node/database.js';
-import * as schema from '../../db/schema.js';
+import * as schema from '../../db/tables.js';
 import type { EngineDb } from '../../ports/database.js';
 import { getThread } from '../thread.js';
 
@@ -32,7 +33,7 @@ function fixture() {
   sqlite.exec(`INSERT INTO messages(id,workspace_id,channel_id,agent_id,body,thread_id)
     VALUES ('reply-foreign','other','other-channel','other-agent','foreign','parent')`);
   const queries: { sql: string; params: unknown[] }[] = [];
-  const db = drizzle(sqlite, { schema, logger: { logQuery: (sql, params) => queries.push({ sql, params }) } }) as unknown as EngineDb;
+  const db = brandSqliteEngineDb(drizzle(sqlite, { schema, logger: { logQuery: (sql, params) => queries.push({ sql, params }) } }));
   return { sqlite, db, queries };
 }
 
@@ -51,6 +52,14 @@ describe('thread reads with retained workspace history', () => {
     expect(plan).not.toContain('idx_messages_workspace');
     expect(plan).not.toContain('USE TEMP B-TREE');
     expect((await getThread(f.db, 'ws', 'parent')).replies.map(r => r.id)).toEqual(['reply-1', 'reply-2', 'reply-3']);
+    f.queries.length = 0;
+    const filtered = await getThread(f.db, 'ws', 'parent', { limit: 1, observer: { filters: { agent_ids: ['agent'] } } });
+    expect(filtered.replies.map(r => r.id)).toEqual(['reply-1']);
+    const filteredQuery = f.queries.find(q => q.sql.includes('left join') && q.sql.includes('order by'))!;
+    const filteredPlan = JSON.stringify(f.sqlite.prepare('EXPLAIN QUERY PLAN ' + filteredQuery.sql).all(...filteredQuery.params));
+    expect(filteredPlan).toContain('SEARCH messages USING INDEX idx_messages_thread');
+    expect(filteredPlan).not.toContain('idx_messages_workspace');
+    expect(filteredPlan).not.toContain('USE TEMP B-TREE');
     await expect(getThread(f.db, 'other', 'parent')).rejects.toMatchObject({ code: 'message_not_found' });
   });
 });

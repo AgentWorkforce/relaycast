@@ -2,15 +2,15 @@ import { and, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { transformForClient } from './wsTransform.js';
 import { enqueueEvent } from './eventQueue.js';
-import { actionInvocations, nodes } from '../db/schema.js';
+import { actionInvocations, nodes } from '../db/tables.js';
 import type { EngineDb } from '../ports/database.js';
 import type { EngineDeps } from '../ports/index.js';
 import { sendNodeDeliveriesToAgents } from './nodeDeliver.js';
 import { appendAndPublishWorkspaceEvent, appendAndPublishWorkspaceEventWhen } from './workspaceEvents.js';
 import { ephemeralEventFetch } from '../ports/index.js';
-import { invocationEvent, invocationTouchedNode, recordInvocationEvent } from './invocationEvents.js';
+import * as sqlx from '../db/sqlx.js';
 
-export type InvocationCompletionDeps = Pick<EngineDeps, 'db' | 'realtime' | 'webhookQueue' | 'nodeConnections' | 'config'>;
+export type InvocationCompletionDeps = Pick<EngineDeps, 'db' | 'realtime' | 'webhookQueue' | 'nodeConnections' | 'config' | 'deliveryWaiters'>;
 
 type CompletionResult = {
   invocation_id: string;
@@ -176,18 +176,6 @@ export async function emitAgentExitedEffects(
   const payload = transformForClient(event);
 
   const fanoutTasks: Promise<unknown>[] = [];
-  if (input.invocationId && input.nodeId) {
-    // Close the spawn's timeline: the agent it started is gone (released,
-    // deregistered, or missing from its node's inventory). The correlation id
-    // was supplied by the registering node, so only annotate an invocation
-    // that node was actually placed on or dispatched to.
-    fanoutTasks.push(recordInvocationEvent(deps.db, workspaceId, input.invocationId, invocationEvent('agent_exited', {
-      node_id: input.nodeId,
-      agent_id: input.agentId,
-      agent_name: input.agentName,
-      reason: input.reason,
-    }), [invocationTouchedNode(input.nodeId)]));
-  }
   // Notify the spawn caller's mailbox so a spawner learns its agent exited. The
   // stable eventKey dedupes redundant emissions of the same logical exit.
   const callerId = input.invocationId ? await lookupSpawnCaller(deps.db, workspaceId, input.invocationId) : null;
@@ -274,11 +262,11 @@ export async function emitNodeStatusEffects(
           AND ${nodes.status} = 'offline'
           AND ${nodes.livenessRevision} = ${input.claimRevision}
           AND COALESCE((
-            SELECT we.type FROM workspace_events AS we INDEXED BY idx_workspace_events_created
+            SELECT we.type FROM workspace_events AS we ${sqlx.indexedBy(deps.db, 'idx_workspace_events_created')}
             WHERE we.workspace_id = ${workspaceId}
               AND we.created_at >= ${nodes.lastHeartbeatAt}
               AND we.type IN ('node.status.online', 'node.status.offline')
-              AND json_extract(we.payload, '$.node_id') = ${input.nodeId}
+              AND ${sqlx.jsonGet(deps.db, sql.raw('we.payload'), '$.node_id')} = ${input.nodeId}
             ORDER BY we.seq DESC
             LIMIT 1
           ), '') <> 'node.status.offline'

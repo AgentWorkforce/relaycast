@@ -1,9 +1,10 @@
 import { eq, and, sql } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
-import { agents, workspaces } from '../db/schema.js';
+import { agents, workspaces } from '../db/tables.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
 import { issueCredential } from '../auth/credentials.js';
+import { isEngineOwnedSenderName } from './messageMetadata.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -26,6 +27,9 @@ export async function rotateAgentToken(db: Db, workspaceId: string, agentName: s
 
   if (!existing) {
     throw codedError(`Agent "${agentName}" not found`, 'agent_not_found', 404);
+  }
+  if (isEngineOwnedSenderName(agentName)) {
+    throw codedError(`Agent name "${agentName}" is reserved`, 'invalid_agent_name', 400);
   }
 
   const newToken = await issueCredential(db, 'agent', workspaceId);
