@@ -1,3 +1,8 @@
+import { buildThreadReplyEventData } from './deliveryWire.js';
+import { buildReplyWebhookWrite } from './threadReplyEvents.js';
+import { buildWorkspaceEventWrite } from './workspaceEvents.js';
+import { transformForClient } from './wsTransform.js';
+import type { SubscriptionMatcher } from './eventSubscription.js';
 import { prepareAuthorityFanout } from './deliveryWrites.js';
 import { eq, and, sql, lt, lte, gt, count, isNull, max, type SQL } from 'drizzle-orm';
 import { toIso } from '../lib/serialize.js';
@@ -134,6 +139,13 @@ export async function fetchThreadReplyStats(
   return stats;
 }
 
+export interface CommittedReplyEvent {
+  seq: number;
+  payload: Record<string, unknown>;
+  outboxId?: string;
+  webhookData?: Record<string, unknown>;
+}
+
 export async function postReply(
   db: Db,
   workspaceId: string,
@@ -146,6 +158,8 @@ export async function postReply(
     senderDevice?: AgentDeviceStamp | null;
     /** D1 keyed reply receipt: replayed when committed, else written in the reply's batch. */
     claim?: UnsignedReplyClaim;
+    webhookMatchers?: () => Promise<SubscriptionMatcher[] | null>;
+    captureReplyEvent?: (event: CommittedReplyEvent) => void;
     /** Runs once the reply is known to be a new send, never for a claim replay (the route's admission refusal). */
     beforeFresh?: () => void;
   } = {},
@@ -222,7 +236,17 @@ export async function postReply(
     id: replyId, channelId: parent.channelId, agentId, threadId, replyToMessageId: parent.id,
     body: data.text, blocks: data.blocks || null, metadata, hasAttachments: false, createdAt,
   }, ch?.name, dmConversation?.id, agent?.name) : undefined;
+  const eventData = claimedResponse && buildThreadReplyEventData(claimedResponse, {
+    channelName: claimedResponse.channel_name ?? '', fromName: claimedResponse.agent_name,
+  });
+  const payload = eventData && transformForClient({
+    type: 'thread.reply', workspace_id: workspaceId, channel_id: parent.channelId,
+    data: eventData, timestamp: createdAt.toISOString(),
+  });
+  const matchers = claim ? await options.webhookMatchers?.() ?? null : null;
   let messageIndex = 0;
+  let outboxIndex = -1;
+  let streamIndex = -1;
   const persist = () => runAtomicWrites(db, (writeDb) => {
     const writes: AtomicWrite[] = [];
     if (claim) {
@@ -297,6 +321,16 @@ export async function postReply(
 
     writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds, dmConversation?.id));
 
+    if (eventData && payload) {
+      // D1 serializes writers. Append both notifications before the claim
+      // becomes replayable, even if no post-commit delivery read succeeds.
+      const outbox = buildReplyWebhookWrite(writeDb, workspaceId, replyId, eventData, matchers);
+      if (outbox) outboxIndex = writes.push(outbox) - 1;
+      streamIndex = writes.push(buildWorkspaceEventWrite(writeDb, workspaceId, {
+        type: 'thread.reply', channelId: parent.channelId, payload,
+      })) - 1;
+    }
+
     // A thread reply answers its parent: that message's delivery to the
     // replier is marked with the reply itself, so a crash after commit cannot
     // lose it and a replayed retry has nothing left to mark. Last statement.
@@ -317,6 +351,13 @@ export async function postReply(
     throw error;
   }
   noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds, dmConversation?.id);
+  if (payload) {
+    const [{ seq }] = results[streamIndex] as { seq: number }[];
+    const [outbox] = outboxIndex < 0 ? [] : results[outboxIndex] as { payload: Record<string, unknown> }[];
+    options.captureReplyEvent?.({
+      seq, payload, ...(outbox ? { outboxId: replyId, webhookData: outbox.payload } : {}),
+    });
+  }
   const [reply] = results[messageIndex] as (typeof messages.$inferSelect)[];
   const repliedDeliveryIds = repliedByReplyLinkWrite(results[results.length - 1] as { id: string; repliedAt: Date | null }[]);
   const deliveryOutcomes: DeliveryOutcomeRecords = dmConversation
@@ -345,7 +386,7 @@ export async function postReply(
     _delivery_rejections: deliveryOutcomes.rejections,
     // Internal: deliveries this reply marked `replied`; the route tells their senders.
     _replied_delivery_ids: repliedDeliveryIds,
-    ...(claim ? { _idempotency_ttl_seconds: claimTtlSeconds(createdAt, claim) } : {}),
+    ...(claim ? { _notifications_durable: true, _idempotency_ttl_seconds: claimTtlSeconds(createdAt, claim) } : {}),
   };
 }
 
@@ -376,6 +417,7 @@ export type PostReplyResult = ReturnType<typeof replyResponse> & {
   _deliveries: DeliveryOutcomeRecords['deliveries'];
   _delivery_rejections: DeliveryOutcomeRecords['rejections'];
   _replied_delivery_ids: string[];
+  _notifications_durable?: boolean;
   _idempotency_replayed?: true;
   _idempotency_ttl_seconds?: number;
 };

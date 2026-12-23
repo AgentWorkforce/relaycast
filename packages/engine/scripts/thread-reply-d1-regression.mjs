@@ -6,6 +6,9 @@ import { writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { createNodeRuntime } from '../dist/adapters/node/index.js';
 import { brandSqliteEngineDb, createEngine, schema } from '../dist/index.js';
+import { deliverEvent, withStoredRecipients } from '../dist/engine/eventDelivery.js';
+import { sweepPendingEvents } from '../dist/engine/eventQueue.js';
+import { listWorkspaceEvents } from '../dist/engine/workspaceEvents.js';
 import { senderRequestId } from '../dist/engine/senderProtocol.js';
 import { drizzle } from 'drizzle-orm/d1';
 import { createD1TestWorker } from './d1-test-worker.mjs';
@@ -67,6 +70,7 @@ try {
       },
       delete: async (k) => { kvMap.delete(k); },
     };
+    const queued = []; const published = [];
     let webhookSends = 0; let realtimePublishes = 0; const background = [];
     let denyMessages = false; // host admission refuses fresh sends, never replays
     const config = {
@@ -79,8 +83,8 @@ try {
       ...runtime.deps, db, config, kv,
       admission: { admit: async ({ action }) => denyMessages && action === 'message' ? { status: 429, code: 'message_quota_exceeded', message: 'fixture quota' } : null },
       rateLimiter: { check: async () => ({ allowed: true, remaining: 10000, resetAt: Date.now() + 1000 }) },
-      webhookQueue: { send: async () => { webhookSends++; } },
-      realtime: { ...runtime.deps.realtime, publishToWorkspaceStream: async (...a) => { realtimePublishes++; return runtime.deps.realtime.publishToWorkspaceStream(...a); } },
+      webhookQueue: { send: async (event) => { webhookSends++; if (event.type === 'thread.reply') queued.push(event); } },
+      realtime: { ...runtime.deps.realtime, publishToWorkspaceStream: async (...a) => { realtimePublishes++; if (a[0].event.type === 'thread.reply') published.push(a[0]); return runtime.deps.realtime.publishToWorkspaceStream(...a); } },
     });
     const post = async (ws, path, body, { key, as = 'sender' } = {}) => {
       const response = await app.fetch(new Request('http://fixture' + path, {
@@ -114,8 +118,15 @@ try {
     const replies = (ws, parentId) => scalar('SELECT count(*) FROM messages WHERE workspace_id=? AND thread_id=?', ws, parentId);
     const replyDeliveries = (ws, parentId) => scalar('SELECT count(*) FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE m.workspace_id=? AND m.thread_id=?', ws, parentId);
     const replyEvents = (ws) => scalar("SELECT count(*) FROM pending_events WHERE workspace_id=? AND event_type='thread.reply'", ws);
+    const streamEvents = (ws) => scalar("SELECT count(*) FROM workspace_events WHERE workspace_id=? AND type='thread.reply'", ws);
     const claims = (ws) => scalar("SELECT count(*) FROM direct_dm_idempotency WHERE workspace_id=? AND id LIKE 'sreply_%'", ws);
-    const effects = async (ws, parentId) => ({ replies: await replies(ws, parentId), deliveries: await replyDeliveries(ws, parentId), events: await replyEvents(ws), webhookSends, realtimePublishes });
+    const effects = async (ws, parentId) => ({ replies: await replies(ws, parentId), deliveries: await replyDeliveries(ws, parentId), events: await replyEvents(ws), stream: await streamEvents(ws), webhookSends, realtimePublishes });
+
+    const sent = (ws) => queued.filter(event => event.workspaceId === ws);
+    const live = (ws) => published.filter(event => event.workspaceId === ws);
+    const recipients = (id) => rows(`SELECT d.agent_id, a.name AS agent_name, d.id AS delivery_id, d.seq
+      FROM deliveries d JOIN agents a ON a.id=d.agent_id WHERE d.message_id=? ORDER BY d.agent_id`, id);
+    const frames = async (ws) => (await listWorkspaceEvents(db, ws)).events.filter(event => event.type === 'thread.reply');
 
     if (onD1) {
       {
@@ -128,8 +139,28 @@ try {
         const afterFailure = await effects(ws, parentId);
         assert.equal(afterFailure.replies, 1, 'reply committed with its claim');
         assert.equal(afterFailure.deliveries, 2);
+        assert.equal(afterFailure.events, 1, 'recoverable webhook after the post-commit failure');
+        assert.equal(afterFailure.stream, 1, 'recoverable workspace event after the post-commit failure');
         assert.equal(await claims(ws), 1);
         const [claim] = await rows("SELECT message_id FROM direct_dm_idempotency WHERE workspace_id=? AND id LIKE 'sreply_%'", ws);
+        // Recovery uses the ordinary outbox sweep and cursor log without
+        // re-running the send or relying on a live transport.
+        const recovered = (await sweepPendingEvents(db)).filter(event => event.workspaceId === ws);
+        assert.equal(recovered.length, 1);
+        const [event] = recovered;
+        assert.equal(event.id, claim.message_id);
+        assert.equal(event.eventType, 'thread.reply');
+        assert.deepEqual(event.payload.recipients, await recipients(event.id));
+        assert.equal(event.payload.from_name, 'sender');
+        assert.equal(event.payload.reply_to_message_id, parentId);
+        assert.ok(!Object.keys(event.payload).some(key => key.startsWith('_')));
+        const [frame] = await frames(ws);
+        assert.ok(frame.seq > 0);
+        assert.equal(frame.channel_id, ws + 'ch');
+        assert.equal(frame.payload.message.id, claim.message_id);
+        assert.equal(frame.payload.message.text, 'committed then failed');
+        assert.equal(frame.payload.parent_id, parentId);
+        assert.ok(!JSON.stringify(frame.payload).includes('recipients'));
         const retry = await reply(ws, parentId, 'committed then failed', 'k-post');
         await settle();
         expectStatus(retry, 201);
@@ -176,24 +207,126 @@ try {
         assert.equal(raced.filter((r) => !r.replayed).length, 1, 'exactly one fresh winner');
         const e = await effects(ws, parentId);
         assert.equal(e.replies, 1); assert.equal(e.deliveries, 2); assert.equal(e.events, 1);
+        assert.equal(e.stream, 1);
+        const [frame] = await frames(ws);
+        assert.deepEqual(live(ws), [{ workspaceId: ws, event: { ...frame.payload, seq: frame.seq } }]);
+        const [stored] = await rows('SELECT id, payload FROM pending_events WHERE workspace_id=?', ws);
+        assert.equal(stored.id, raced[0].body.data.id);
+        assert.deepEqual(sent(ws), [{ type: 'thread.reply', workspaceId: ws, outboxId: stored.id, data: JSON.parse(stored.payload) }]);
         record('8 concurrent same-key replies without a KV fence commit once', { racers: raced.length });
       }
-      {
-        const { ws, parentId } = await seed('rollback');
-        await run(`CREATE TRIGGER fixture_reply_abort BEFORE INSERT ON deliveries WHEN NEW.workspace_id = '${ws}' BEGIN SELECT RAISE(ABORT, 'fixture delivery failure'); END`);
+      for (const table of ['deliveries', 'pending_events', 'workspace_events']) {
+        const { ws, parentId } = await seed('rollback-' + table);
+        await run(`CREATE TRIGGER fixture_reply_abort BEFORE INSERT ON ${table} WHEN NEW.workspace_id = '${ws}' BEGIN SELECT RAISE(ABORT, 'fixture delivery failure'); END`);
         const failed = await reply(ws, parentId, 'rolled back', 'k-rollback');
         await run('DROP TRIGGER fixture_reply_abort');
         await settle();
         expectStatus(failed, 500);
         assert.equal(await replies(ws, parentId), 0, 'no reply escaped the failed batch');
         assert.equal(await claims(ws), 0, 'no claim escaped the failed batch');
+        assert.equal(await replyDeliveries(ws, parentId), 0);
+        assert.equal(await replyEvents(ws), 0);
+        assert.equal(await streamEvents(ws), 0);
+        assert.deepEqual(sent(ws), []);
+        assert.deepEqual(live(ws), []);
         const retry = await reply(ws, parentId, 'rolled back', 'k-rollback');
         await settle();
         expectStatus(retry, 201);
         assert.equal(retry.replayed, false);
         assert.equal(await replies(ws, parentId), 1);
         assert.equal(await claims(ws), 1);
-        record('batch failure rolls back claim and reply; retry commits fresh');
+        assert.equal(await replyEvents(ws), 1);
+        assert.equal(await streamEvents(ws), 1);
+        record('failed batch rolls back claim, reply and notifications; retry commits fresh', { table });
+      }
+      {
+        const { ws } = await seed('dm');
+        const parent = await post(ws, '/v1/dm', { to: 'sender', text: 'direct' }, { as: 'r1' });
+        expectStatus(parent, 201);
+        const r = await reply(ws, parent.body.data.id, 'answer', 'k-dm');
+        expectStatus(r, 201);
+        await settle();
+        const [event] = sent(ws);
+        const [frame] = await frames(ws);
+        const actual = await recipients(r.body.data.id);
+        assert.deepEqual(actual.map(row => row.agent_id), [ws + 'r1']);
+        assert.deepEqual(event.data.recipients, actual);
+        assert.ok(r.body.data.conversation_id);
+        assert.equal(event.data.conversation_id, r.body.data.conversation_id);
+        assert.equal(frame.payload.conversation_id, r.body.data.conversation_id);
+        assert.equal(frame.channel_id, r.body.data.channel_id);
+        record('DM reply keeps its conversation and only the other participant');
+      }
+      {
+        const { ws, parentId } = await seed('empty');
+        await run('UPDATE channel_members SET is_muted=1 WHERE channel_id=?', ws + 'ch');
+        expectStatus(await reply(ws, parentId, 'empty', 'k-empty'), 201);
+        await settle();
+        assert.deepEqual(sent(ws)[0].data.recipients, []);
+        await run('UPDATE event_subscriptions SET is_active=0 WHERE workspace_id=?', ws);
+        expectStatus(await reply(ws, parentId, 'unsubscribed', 'k-unsubscribed'), 201);
+        await settle();
+        assert.equal(await replyEvents(ws), 1);
+        assert.equal(sent(ws).length, 1);
+        assert.equal(await streamEvents(ws), 2);
+        assert.equal(live(ws).length, 2);
+        record('empty audience keeps an unfiltered webhook, inactive subscriptions skip it');
+      }
+      {
+        const { ws, parentId } = await seed('filtered');
+        await run('UPDATE channel_members SET is_muted=1 WHERE agent_id=?', ws + 'r2');
+        const filter = { channel: 'general', recipients: [ws + 'r2'] };
+        await run("UPDATE event_subscriptions SET filter=?, payload_mode='signal', signal_agent_id=? WHERE workspace_id=?",
+          JSON.stringify(filter), ws + 'r2', ws);
+        expectStatus(await reply(ws, parentId, 'muted', 'k-muted'), 201);
+        await settle();
+        assert.equal(await replyEvents(ws), 0, 'a muted member receives no delivery or signal');
+        assert.equal(await streamEvents(ws), 1);
+        assert.deepEqual(sent(ws), []);
+        const r = await reply(ws, parentId, 'private text @recipient-2', 'k-signal');
+        expectStatus(r, 201);
+        await settle();
+        assert.equal(await replyEvents(ws), 1);
+        assert.equal(await streamEvents(ws), 2);
+        const [event] = sent(ws);
+        const actual = await recipients(r.body.data.id);
+        assert.deepEqual(event.data.recipients, actual);
+        const bodies = [];
+        const options = {
+          eventId: event.outboxId,
+          fetch: async (_url, init) => { bodies.push(JSON.parse(init.body)); return new Response(null, { status: 202 }); },
+        };
+        await deliverEvent(db, ws, event.type, event.data, options);
+        await deliverEvent(db, ws, event.type, event.data, options);
+        assert.deepEqual(bodies, [{ type: 'inbox.changed', sequence: actual.find(row => row.agent_id === ws + 'r2').seq }]);
+        record('signal matches actual recipients only and uses the committed sequence once');
+      }
+      {
+        const { ws, parentId } = await seed('large');
+        // Exercise a name filter past the 500-entry body cap and a second
+        // late recipient excluded by channel. Compare with the JS path.
+        await run(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<501)
+          INSERT INTO agents(id,workspace_id,name,token_hash,status)
+          SELECT ?||i, ?, 'bulk-'||i, ?||i, 'offline' FROM n`, ws + 'bulk', ws, ws + 'hash');
+        await run("INSERT INTO channel_members(channel_id,agent_id) SELECT ?,id FROM agents WHERE workspace_id=? AND name LIKE 'bulk-%'", ws + 'ch', ws);
+        const matchers = [
+          { events: ['*'], filter: { mentions: 'sender', recipients: ['recipient-2'] } },
+          { events: ['thread.reply'], filter: { channel: 'wrong', recipients: [ws + 'r1'] } },
+        ];
+        await run('UPDATE event_subscriptions SET events=?, filter=? WHERE workspace_id=?', '["*"]', JSON.stringify(matchers[0].filter), ws);
+        await run('INSERT INTO event_subscriptions(id,workspace_id,events,filter,url) VALUES(?,?,?,?,?)',
+          ws + 'sub2', ws, '["thread.reply"]', JSON.stringify(matchers[1].filter), 'https://hooks.example/other');
+        const r = await reply(ws, parentId, '@sender large', 'k-large');
+        expectStatus(r, 201);
+        await settle();
+        const actual = await recipients(r.body.data.id);
+        assert.equal(actual.length, 503);
+        const [event] = sent(ws);
+        const { recipients: stored, recipients_truncated, ...data } = event.data;
+        assert.equal(stored.length, 501);
+        assert.equal(recipients_truncated, true);
+        assert.deepEqual(event.data, withStoredRecipients(data, actual, matchers, 'thread.reply'));
+        record('large webhook retains late name matches within storage bounds');
       }
       {
         const { ws, parentId } = await seed('conflict');
@@ -296,6 +429,9 @@ try {
       assert.equal(keyedReplay.body.data.id, keyed.body.data.id);
       assert.equal(await replies(ws, parentId), 3);
       assert.equal(await replyEvents(ws), 3);
+      assert.equal(await streamEvents(ws), 3);
+      assert.equal(live(ws).length, 3);
+      assert.equal(sent(ws).length, 3);
       assert.equal(await claims(ws), onD1 ? 1 : 0, onD1 ? 'only the keyed reply has a claim' : 'node without qualification keeps KV-only receipts');
       record('unkeyed replies unchanged; adapter receipt path as expected', { claims: onD1 ? 1 : 0 });
     }

@@ -27,7 +27,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Fixed
 
-- On Cloudflare D1, a thread reply retried with the same `Idempotency-Key` returns the original reply instead of posting a duplicate, even after a failure following the commit or a KV loss.
+- On Cloudflare D1, a thread reply retried with the same `Idempotency-Key` returns the original reply instead of posting a duplicate, even after a failure following the commit or a KV loss. The workspace event and any matching webhook remain available for recovery.
 
 ## [15.0.0] - 2026-12-21
 
