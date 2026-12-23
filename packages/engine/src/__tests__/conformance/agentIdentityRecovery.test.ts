@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
-import { agentIdentityAudit, agentRecoveryCredentials, agents } from '../../db/tables.js';
+import { agentIdentityAudit, agentRecoveryCredentials, agents, nodes } from '../../db/tables.js';
 import * as sqlx from '../../db/sqlx.js';
 import { sha256Hex } from '../../lib/crypto.js';
 import { DESKTOP_OWNER_RECOVERY_AUDIT_KEY, RELEASED_AGENT_STATUS, updateAgentById } from '../../engine/agent.js';
@@ -211,6 +211,115 @@ describe('explicit agent identity recovery', () => {
     expect(await auditRows()).toEqual([]);
     expect((await post(path, workspace.workspaceKey, body)).status).toBe(200);
     expect(await auditRows()).toHaveLength(1);
+  });
+
+  // Regression coverage for #770: formatAgentAddress emits `<name>@direct` when
+  // a direct node has no usable machineId (null, empty, or containing `@`), so
+  // the SQL that matches `expected_address` must mirror that fallback instead
+  // of concatenating a NULL / stale machineId that never matches.
+  async function directAddressDesktop(
+    workspaceName: string,
+    mutate?: (db: TestStack['runtime']['deps']['db'], agentId: string) => Promise<void>,
+  ) {
+    const workspace = await createWorkspace(stack.app, workspaceName);
+    const registration = await post('/v1/agents', workspace.workspaceKey, {
+      name: 'codex-incumbent',
+      metadata: { ...desktopBinding, objective: 'keep this' },
+    });
+    expect(registration.status).toBe(201);
+    const { data: { id, token } } = await registration.json() as { data: { id: string; token: string } };
+    if (mutate) await mutate(stack.runtime.deps.db, id);
+    const path = '/v1/agents/codex-incumbent/desktop-owner-recovery';
+    const body = {
+      expected_agent_id: id,
+      expected_address: 'codex-incumbent@direct',
+      expected_session_id: desktopBinding.session_id,
+      expected_workspace_id: workspace.workspaceId,
+      cloud_user_id: 'original-owner',
+      cloud_workspace_id: 'cloud-workspace',
+    };
+    return { workspace, id, token, path, body };
+  }
+
+  async function setDirectMachineId(
+    db: TestStack['runtime']['deps']['db'],
+    agentId: string,
+    machineId: string | null,
+  ) {
+    const [{ locationNodeId }] = await db
+      .select({ locationNodeId: agents.locationNodeId })
+      .from(agents)
+      .where(eq(agents.id, agentId));
+    await db.update(nodes).set({ machineId }).where(eq(nodes.id, locationNodeId!));
+  }
+
+  it('recovers a name@direct address when the direct node has a null machineId (#770)', async () => {
+    const { workspace, id, path, body } = await directAddressDesktop('codex-owner-null-machine');
+    const first = await post(path, workspace.workspaceKey, body);
+    expect(first.status).toBe(200);
+    const { data: receipt } = await first.json() as { data: { agent_id: string; recovered: boolean; audit_id?: string } };
+    expect(receipt).toMatchObject({ agent_id: id, recovered: true });
+    expect(receipt.audit_id).toBeTruthy();
+
+    const again = await post(path, workspace.workspaceKey, body);
+    expect(again.status).toBe(200);
+    await expect(again.json()).resolves.toMatchObject({ data: { recovered: false } });
+  });
+
+  it('recovers name@direct when the direct node machineId is empty or contains @ (#770)', async () => {
+    for (const [label, machineId] of [['empty', ''], ['at-containing', 'laptop@home']] as const) {
+      const { workspace, id, path, body } = await directAddressDesktop(
+        `codex-owner-${label}-machine`,
+        (db, agentId) => setDirectMachineId(db, agentId, machineId),
+      );
+      const recovery = await post(path, workspace.workspaceKey, body);
+      expect(recovery.status).toBe(200);
+      await expect(recovery.json()).resolves.toMatchObject({ data: { agent_id: id, recovered: true } });
+    }
+  });
+
+  // SQLite LIKE stops at an embedded NUL and would miss the `@`. PostgreSQL text cannot hold NUL.
+  it.skipIf(Boolean(conformancePgDb()))('recovers name@direct when the machineId has @ after an embedded NUL (#770)', async () => {
+    const { workspace, id, path, body } = await directAddressDesktop(
+      'codex-owner-nul-machine',
+      (db, agentId) => setDirectMachineId(db, agentId, 'mbp\u0000@home'),
+    );
+    const recovery = await post(path, workspace.workspaceKey, body);
+    expect(recovery.status).toBe(200);
+    await expect(recovery.json()).resolves.toMatchObject({ data: { agent_id: id, recovered: true } });
+  });
+
+  it('refuses name@direct when the direct node carries a valid machineId, and accepts name@<machineId> (#770 safety)', async () => {
+    const workspace = await createWorkspace(stack.app, 'codex-owner-direct-safety');
+    const registration = await post('/v1/agents', workspace.workspaceKey, {
+      name: 'codex-incumbent',
+      direct_machine_prefix: 'mbp',
+      metadata: { ...desktopBinding, objective: 'keep this' },
+    });
+    expect(registration.status).toBe(201);
+    const { data: { id } } = await registration.json() as { data: { id: string } };
+    const path = '/v1/agents/codex-incumbent/desktop-owner-recovery';
+    const common = {
+      expected_agent_id: id,
+      expected_session_id: desktopBinding.session_id,
+      expected_workspace_id: workspace.workspaceId,
+      cloud_user_id: 'original-owner',
+      cloud_workspace_id: 'cloud-workspace',
+    };
+    const spoofed = await post(path, workspace.workspaceKey, { ...common, expected_address: 'codex-incumbent@direct' });
+    expect(spoofed.status).toBe(409);
+    await expect(spoofed.json()).resolves.toMatchObject({ error: { code: 'desktop_owner_conflict' } });
+
+    const correct = await post(path, workspace.workspaceKey, { ...common, expected_address: `codex-incumbent@mbp-${id}` });
+    expect(correct.status).toBe(200);
+    await expect(correct.json()).resolves.toMatchObject({ data: { agent_id: id, recovered: true } });
+  });
+
+  it('still refuses a mismatched session for a name@direct address (#770 safety)', async () => {
+    const { workspace, path, body } = await directAddressDesktop('codex-owner-direct-session-mismatch');
+    const bad = await post(path, workspace.workspaceKey, { ...body, expected_session_id: 'other-session' });
+    expect(bad.status).toBe(409);
+    await expect(bad.json()).resolves.toMatchObject({ error: { code: 'desktop_owner_conflict' } });
   });
 
   async function registerViaNode(
