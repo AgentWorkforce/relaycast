@@ -544,13 +544,15 @@ async function ackRows(
   agentId: string,
   rows: DeliveryWithChannel[],
   cumulative?: CumulativeAckScope,
+  commitCursor?: number,
 ): Promise<{ rows: DeliveryRow[]; repliedIds: string[] }> {
   const ids = rows.map((row) => row.id);
   const scope = and(eq(deliveries.workspaceId, workspaceId), inArray(deliveries.id, ids))!;
   const guard = cumulative ? cumulativeRowGuard(workspaceId, agentId, cumulative) : undefined;
   const ackable = and(scope, notInArray(deliveries.status, ['acked', 'dead_lettered']), guard);
   // Keep each row's read/reply effects in the same atomic unit as its ACK.
-  // The cumulative cursor has a separate guarded commit after every page.
+  // A PostgreSQL final page already owns the agent and prefix locks.
+  // Recheck the cursor after settlement under those same locks.
   const results = await runAtomicWrites(db, (tx) => {
     const writes: AtomicWrite[] = [
       tx
@@ -581,12 +583,15 @@ async function ackRows(
         .where(ackable)
         .returning());
     }
+    if (commitCursor !== undefined && cumulative) {
+      writes.push(guardedCursorWrite(tx, workspaceId, agentId, commitCursor, cumulative));
+    }
     return writes;
   }, cumulative ? { requireAtomic: true } : undefined);
   if (ids.length === 0) return { rows: [], repliedIds: [] };
   // Lock before the legacy read writes so concurrent settlement cannot race
-  // their eligibility check. The final result is the status update.
-  const updated = results[results.length - 1] as DeliveryRow[];
+  // their eligibility check. The optional cursor write follows the status update.
+  const updated = results[results.length - (commitCursor === undefined ? 1 : 2)] as DeliveryRow[];
   const locked = results[1] as ReplyLinkState[];
   return { rows: updated, repliedIds: appliedReplyLinks(locked, updated) };
 }
@@ -723,6 +728,17 @@ export function cumulativeAckPlan(
   return { cursorTarget, eligibleThrough };
 }
 
+function guardedCursorWrite(tx: Db, workspaceId: string, agentId: string, target: number, scope: CumulativeAckScope) {
+  return tx.update(agents).set({ deliveryAckSeq: target }).where(and(
+    eq(agents.workspaceId, workspaceId), eq(agents.id, agentId), cumulativeAgentGuard(scope),
+    lt(agents.deliveryAckSeq, target), sql`${agents.deliverySeq} >= ${target}`,
+    sql`NOT EXISTS (SELECT 1 FROM ${deliveries}
+      WHERE ${deliveries.workspaceId} = ${workspaceId} AND ${deliveries.agentId} = ${agentId}
+        AND ${deliveries.seq} > ${agents.deliveryAckSeq} AND ${deliveries.seq} <= ${target}
+        AND ${deliveries.status} NOT IN ('acked', 'dead_lettered'))`,
+  ));
+}
+
 async function advanceCumulativeCursor(
   db: Db, workspaceId: string, agentId: string, target: number, scope: CumulativeAckScope,
 ): Promise<void> {
@@ -732,14 +748,7 @@ async function advanceCumulativeCursor(
       eq(agents.workspaceId, workspaceId), eq(agents.id, agentId), cumulativeAgentGuard(scope),
     )),
     lockReplyLinks(tx, cumulativePrefixScope(workspaceId, agentId, target)),
-    tx.update(agents).set({ deliveryAckSeq: target }).where(and(
-      eq(agents.workspaceId, workspaceId), eq(agents.id, agentId), cumulativeAgentGuard(scope),
-      lt(agents.deliveryAckSeq, target), sql`${agents.deliverySeq} >= ${target}`,
-      sql`NOT EXISTS (SELECT 1 FROM ${deliveries}
-        WHERE ${deliveries.workspaceId} = ${workspaceId} AND ${deliveries.agentId} = ${agentId}
-          AND ${deliveries.seq} > ${agents.deliveryAckSeq} AND ${deliveries.seq} <= ${target}
-          AND ${deliveries.status} NOT IN ('acked', 'dead_lettered'))`,
-    )),
+    guardedCursorWrite(tx, workspaceId, agentId, target, scope),
   ], { requireAtomic: true });
 }
 
@@ -864,14 +873,19 @@ async function ackDeliveriesUpToSeqOwned(
     acked: ackedDeliveryIds.length,
     acked_delivery_ids: ackedDeliveryIds, replied_delivery_ids: repliedDeliveryIds,
   });
+  // Empty pages use advanceCumulativeCursor above. Only combine a guarded
+  // cursor covered by this prefix. A failed final page then rolls back as a
+  // unit, with earlier committed pages still reported to the node.
+  const combine = db.engineDialect === 'pg' && cursorTarget > agent.deliveryAckSeq && cursorTarget <= eligibleThrough;
   try {
     for (let offset = 0; offset < pending.length; offset += DELIVERY_EXPIRY_BATCH_SIZE) {
       const chunk = pending.slice(offset, offset + DELIVERY_EXPIRY_BATCH_SIZE);
-      const { rows: updated, repliedIds } = await ackRows(db, workspaceId, agent.id, chunk, scope);
+      const { rows: updated, repliedIds } = await ackRows(db, workspaceId, agent.id, chunk, scope,
+        combine && offset + chunk.length === pending.length ? cursorTarget : undefined);
       for (const row of updated) ackedDeliveryIds.push(row.id);
       repliedDeliveryIds.push(...repliedIds);
     }
-    if (cursorTarget > agent.deliveryAckSeq) await advanceCumulativeCursor(db, workspaceId, agent.id, cursorTarget, scope);
+    if (!combine && cursorTarget > agent.deliveryAckSeq) await advanceCumulativeCursor(db, workspaceId, agent.id, cursorTarget, scope);
   } catch (failure) {
     // A failing later page or cursor transaction cannot erase earlier
     // committed transition evidence. Never report a rolled-back page.

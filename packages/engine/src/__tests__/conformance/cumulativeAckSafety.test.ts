@@ -72,6 +72,74 @@ async function fixture(memory = false) {
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('cumulative ACK durable safety', () => {
+  it.skipIf(!conformancePgDb())('settles a PG final page and its cursor in a single rollback boundary', async () => {
+    const f = await fixture();
+    const transaction = f.db.withTransaction;
+    try {
+      const sent = await f.send('guarded final page');
+      await f.stack.settle();
+      const failure = new Error('injected failure before commit');
+      f.db.withTransaction = fn => transaction.call(f.db, async tx => {
+        await fn(tx);
+        const [agent] = await tx.select().from(agents).where(eq(agents.id, f.bob.agent_id));
+        expect(agent!.deliveryAckSeq).toBe(1);
+        const [row] = await tx.select().from(deliveries).where(eq(deliveries.id, sent.delivery.id));
+        expect(row!.status).toBe('acked');
+        throw failure;
+      });
+      await expect(f.ack(1)).rejects.toBe(failure);
+      expect(await f.cursor()).toBe(0);
+      expect((await f.row(sent.delivery.id)).status).toBe('delivered');
+      expect(await f.db.select().from(readReceipts).where(and(
+        eq(readReceipts.messageId, sent.id), eq(readReceipts.agentId, f.bob.agent_id),
+      ))).toHaveLength(0);
+      f.db.withTransaction = transaction;
+      const spy = vi.spyOn(f.db, 'withTransaction');
+      expect(await f.ack(1)).toMatchObject({ acked: 1, acked_delivery_ids: [sent.delivery.id] });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(await f.cursor()).toBe(1);
+      expect(await f.ack(1)).toMatchObject({ acked: 0 });
+    } finally {
+      f.db.withTransaction = transaction;
+      await f.stack.close();
+    }
+  });
+
+  it.skipIf(!conformancePgDb())('reports only earlier committed PG pages after a final cursor failure', async () => {
+    const f = await fixture();
+    const transaction = f.db.withTransaction;
+    try {
+      const ids: string[] = [];
+      const end = delivery.DELIVERY_EXPIRY_BATCH_SIZE + 1;
+      for (let n = 1; n <= end; n++) ids.push((await f.send('page ' + n)).delivery.id);
+      await f.stack.settle();
+      const failure = new Error('injected last page rollback');
+      let page = 0;
+      f.db.withTransaction = fn => transaction.call(f.db, async tx => {
+        const result = await fn(tx);
+        if (++page === 2) {
+          const [agent] = await tx.select().from(agents).where(eq(agents.id, f.bob.agent_id));
+          expect(agent!.deliveryAckSeq).toBe(end);
+          throw failure;
+        }
+        return result;
+      });
+      const error: unknown = await f.ack(end).catch((err: unknown) => err);
+      if (!(error instanceof delivery.CumulativeAckCommittedError)) throw new Error('expected a committed first page');
+      expect(error.originalFailure).toBe(failure);
+      expect(error.committed.acked_delivery_ids.sort()).toEqual(ids.slice(0, -1).sort());
+      expect(await f.cursor()).toBe(0);
+      const last = ids[end - 1]!;
+      expect((await f.row(last)).status).toBe('delivered');
+      f.db.withTransaction = transaction;
+      expect(await f.ack(end)).toMatchObject({ acked: 1, acked_delivery_ids: [last] });
+      expect(await f.cursor()).toBe(end);
+    } finally {
+      f.db.withTransaction = transaction;
+      await f.stack.close();
+    }
+  }, 30_000);
+
   it('accepts only the durable recorded route while current-route replay follows the same immutable recipient to its new socket', async () => {
     const f = await fixture();
     try {
