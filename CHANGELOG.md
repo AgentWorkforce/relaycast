@@ -16,11 +16,18 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased]
+## [Unreleased - Minor]
 
 ### Added
 
 - Messaging policy, dark by default: Control can push a per-workspace snapshot of who may message whose agents (`PUT /internal/workspaces/:id/messaging-policy`; `GET` reports `{ generation, mode }`). With no policy, or mode `off`, nothing changes. Mode `audit` logs `messaging_policy.would_deny` and delivers; `enforce` refuses DMs, group DMs, DM thread replies, posts and webhooks into a DM's backing channel, action invokes and releases with the same `404` a missing agent gets, and hides agents the caller may not message from presence, console, directory and routing results. Replies are allowed only in the conversation the other side started. `GET /v1/agents?visible_to=<agentName>` returns the roster as one agent may see it. See [docs/messaging-policy.md](docs/messaging-policy.md).
+
+### Fixed
+
+- The inbox now lists unread channels by name and unread DMs newest first, with consistent ordering for reactions posted in the same second.
+- DM participant lists now follow the same order on SQLite and PostgreSQL.
+- DM previews now show the latest message even when message IDs grow longer.
+- The agent roster now lists agents in creation order on both databases.
 
 ## [15.0.0] - 2026-12-21
 

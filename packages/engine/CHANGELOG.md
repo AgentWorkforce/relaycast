@@ -18,6 +18,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `GET /v1/inbox` sorts unread channels by name and unread DMs by newest unread message. Group DMs show the other active participant with the lowest agent ID in `from`. Same-second reactions appear in descending reaction ID order.
+- `GET /v1/dm/conversations` and `GET /v1/dm/conversations/all` list participants by ascending agent ID.
+- Inbox and workspace DM previews now show the latest message across changes in message ID length.
+- `GET /v1/agents` lists agents oldest first, breaking ties by ascending agent ID.
 - `GET /v1/channels/:name/messages` and `GET /v1/messages/:id` now scope `reply_count` for observer tokens using `fetchThreadReplyStats`, matching `GET /v1/messages/:id/replies`.
 - `GET /v1/messages/:id/replies` applies an observer token's `agent_ids` filter in SQL before `limit` pagination so disallowed replies cannot hide allowed ones behind an empty page.
 

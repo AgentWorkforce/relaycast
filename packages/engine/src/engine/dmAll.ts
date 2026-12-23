@@ -8,6 +8,8 @@ import {
   agents,
 } from '../db/tables.js';
 import { codedError } from '../lib/httpError.js';
+import { latestDmMessageIds } from './dmPreview.js';
+import { snowflakeAsc } from './retention.js';
 import { D1_SAFE_IN_QUERY_CHUNK_SIZE, queryInChunks } from '../lib/queryChunks.js';
 import { senderDeviceField } from './address.js';
 import { publicMessageMetadata } from './messageMetadata.js';
@@ -132,7 +134,8 @@ async function enrichDmConversations(
     })
     .from(dmParticipants)
     .innerJoin(agents, eq(dmParticipants.agentId, agents.id))
-    .where(inArray(dmParticipants.conversationId, chunk)));
+    .where(inArray(dmParticipants.conversationId, chunk))
+    .orderBy(snowflakeAsc(dmParticipants.agentId, db)));
 
   const messageCounts = await queryInChunks(channelIds, (chunk) => db
     .select({ channelId: messages.channelId, count: sql<number>`count(*)` })
@@ -140,13 +143,7 @@ async function enrichDmConversations(
     .where(inArray(messages.channelId, chunk))
     .groupBy(messages.channelId));
 
-  const latestMessageIds = await queryInChunks(channelIds, (chunk) => db
-    .select({ channelId: messages.channelId, lastId: sql<string>`max(${messages.id})` })
-    .from(messages)
-    .where(inArray(messages.channelId, chunk))
-    .groupBy(messages.channelId));
-
-  const lastIds = latestMessageIds.map((row) => row.lastId).filter(Boolean);
+  const lastIds = await latestDmMessageIds(db, conversationIds);
   const latestMessages = await queryInChunks(lastIds, (chunk) => db
     .select({
       id: messages.id,
