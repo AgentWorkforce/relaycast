@@ -1676,3 +1676,71 @@ export const senderEnrollmentOperations = sqliteTable('sender_enrollment_operati
   }, (table) => [
     index('sender_enrollment_operations_actor').on(table.workspaceId, table.agentId),
   ]);
+
+// ============================================
+// Messaging policy (who may message whose agents)
+// ============================================
+// A full snapshot Control pushes with PUT
+// /internal/workspaces/:id/messaging-policy (engine/messagingPolicy.ts). No
+// row means mode `off`: everyone in the workspace may message everyone.
+// Every table is keyed by workspace and replaced as one unit per generation.
+export const messagingPolicies = sqliteTable('messaging_policies', {
+  workspaceId: text('workspace_id').primaryKey().references(() => workspaces.id, { onDelete: 'cascade' }),
+  // Monotonic per workspace; a push at or below it is stale.
+  generation: integer('generation').notNull(),
+  // 'off' | 'audit' | 'enforce'
+  mode: text('mode').notNull(),
+  // 'everyone' | 'teams'
+  defaultScope: text('default_scope').notNull(),
+  // sha256 of the canonical snapshot: an identical replay of the stored generation is a no-op.
+  fingerprint: text('fingerprint').notNull(),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+export const messagingPolicyPeople = sqliteTable('messaging_policy_people', {
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  personId: text('person_id').notNull(),
+  // Effective scope, already narrowed by the workspace default: 'everyone' | 'teams' | 'only'.
+  scope: text('scope').notNull(),
+  allow: text('allow', { mode: 'json' }).$type<string[]>().notNull(),
+  teams: text('teams', { mode: 'json' }).$type<string[]>().notNull(),
+  admin: integer('admin', { mode: 'boolean' }).notNull(),
+  guest: integer('guest', { mode: 'boolean' }).notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.workspaceId, table.personId] }),
+]);
+
+/** A guest may message one person's agents. */
+export const messagingPolicyGuestGrants = sqliteTable('messaging_policy_guest_grants', {
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  guestId: text('guest_id').notNull(),
+  personId: text('person_id').notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.workspaceId, table.guestId, table.personId] }),
+]);
+
+/** The person who owns an agent. No agents reference: Control may name an agent before it registers. */
+export const messagingPolicyAgents = sqliteTable('messaging_policy_agents', {
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  agentId: text('agent_id').notNull(),
+  personId: text('person_id').notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.workspaceId, table.agentId] }),
+]);
+
+/**
+ * Reply exception: `from_agent_id` may answer `to_agent_id`, because a message
+ * from `to_agent_id` to `from_agent_id` was accepted at `granted_at`. Written
+ * only while the workspace policy mode is not `off`; ignored after 30 days.
+ */
+export const messagingReplyGrants = sqliteTable('messaging_reply_grants', {
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  fromAgentId: text('from_agent_id').notNull(),
+  toAgentId: text('to_agent_id').notNull(),
+  /** The DM or group DM (dm_conversations.id) the grant answers in; it admits replies there only. */
+  conversationId: text('conversation_id').notNull(),
+  grantedAt: integer('granted_at', { mode: 'timestamp' }).notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.workspaceId, table.fromAgentId, table.toAgentId, table.conversationId] }),
+  index('idx_messaging_reply_grants_granted').on(table.workspaceId, table.grantedAt),
+]);

@@ -106,6 +106,12 @@ const DRAIN_STEPS: readonly DrainStep[] = [
   { table: 'sender_challenges', chunk: 500 },
   { table: 'sender_enrollment_operations', chunk: 500 },
   { table: 'sender_incarnations', chunk: 500 },
+  // Messaging policy snapshot (up to tens of thousands of rows) and reply grants.
+  { table: 'messaging_reply_grants', chunk: 500 },
+  { table: 'messaging_policy_agents', chunk: 500 },
+  { table: 'messaging_policy_guest_grants', chunk: 500 },
+  { table: 'messaging_policy_people', chunk: 500 },
+  { table: 'messaging_policies', chunk: 500 },
 ];
 
 /** Tables the drain pages through, children included (for coverage checks). */

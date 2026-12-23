@@ -9,9 +9,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased - Minor]
 
+### Added
+
+- Messaging policy (docs/messaging-policy.md), dark by default: no behaviour changes until Control pushes a policy in mode `audit` or `enforce`. `PUT /internal/workspaces/:id/messaging-policy` (internal secret) replaces a workspace's snapshot (`generation`, `mode`, `defaultScope`, `people`, `guestGrants`, optional `agents`, and optional `relaycastWorkspaceId`, which must match the path, else `400 workspace_mismatch`, and `workspaceId`, ignored) in one transaction fenced on generation and body fingerprint, so concurrent pushes never mix; any body change needs a new generation (a generation at or below the stored one, or the same one with another body, is `409 stale_generation`; an identical replay `200`). Caps are `MESSAGING_POLICY_LIMITS` (10,000 people, 50 allow and 100 teams per person, 25,000 of each in all, 10,000 guest grants, 50,000 agents, ids up to 64 characters), so the largest body fits the gateway's 16 MiB `MESSAGING_POLICY_MAX_BODY_BYTES`. `GET` on the same path returns `{ generation, mode }`. New additive tables `messaging_policies`, `messaging_policy_people`, `messaging_policy_guest_grants`, `messaging_policy_agents` and `messaging_reply_grants` (SQLite 0096, Postgres 0023, actor bundle).
+- Enforcement runs inside `sendDm` (and the A2A routes over it), group DM create, post and add participant, DM thread replies, channel posts (with attachments), inbound webhooks and relayfile integration messages into a channel that backs a DM or group DM (`404 channel_not_found`, `404 webhook_not_found`; ordinary channels are not gated), action invoke (caller to handler agent) and release (the policy runs after the name resolves and before the identity or generation guard, so a denial is exactly what a missing agent gets: `404`, or the absent `409` for `release-exact`). `audit` logs one `messaging_policy.would_deny` JSON line (workspace, agents, reason, surface; no content) and delivers; `enforce` answers `404 agent_not_found` (`404 action_not_found` for an action). Accepted messages record a 30-day reply grant for the conversation they were sent in, honoured only there; `reply_to_message_id` must name the recipient's message in the same conversation within those 30 days. Mode `off` costs one cached policy-row read per workspace every 5 seconds. A failed policy read uses the cached policy (`enforce` included), or admits the send only when this process holds none, and logs `messaging_policy.read_failed`. An applied push is written straight into the serving process's cache, and a full cache (1,000 workspaces) evicts mode-off workspaces before the least recently used.
+- In `enforce` mode an agent caller of `GET /v1/agents/presence`, `/v1/console/agents`, `/v1/directory/agents`, `/v1/directory/search`, `/v1/directory/agents/:slug` (404), `/v1/console/stats` (`unique_agents`), `POST /v1/route` candidates and the members of a DM-backed channel sees only agents it may message (websocket presence is not filtered) (`audit` logs `messaging_policy.would_hide`). `GET /v1/agents?visible_to=<agentName>` (workspace key) and `GET /internal/workspaces/:id/agents?visible_to=` return the roster as that agent may see it.
+- The actors gateway forwards the messaging policy and roster routes to the workspace actor.
+
 ### Changed
 
-- Settlement (`POST /v1/deliveries/:id/settle`) and explicit consume (`POST /v1/deliveries/:id/consume`) are served on Cloudflare D1, which has no interactive transaction. There, settlement is one native `batch()` of the reply-link pre-read plus an UPDATE guarded on `settlement IS NULL` and an active status, and consume is one UPDATE guarded on `explicit_consume IS NULL` and the exact settlement it was checked against. Hosted D1 therefore advertises `delivery.settle_without_read.v1` and serves both writes instead of answering `501 capability_unavailable`. Node SQLite, PostgreSQL and durable actors keep reading and writing evidence in one interactive transaction. Exact retries, conflicts, terminal races, reply reporting and the no-read rule are unchanged. A handle with neither transactions nor batch still advertises nothing and answers 501.
+- Cloudflare D1 now advertises `delivery.settle_without_read.v1` and serves `POST /v1/deliveries/:id/settle` and `POST /v1/deliveries/:id/consume`. Settlement batches the reply-link read with a guarded update. Consume writes only if the settlement still matches. Node SQLite, PostgreSQL and durable actors keep both reads and writes inside an interactive transaction. Handles with neither transactions nor native batches still return `501 capability_unavailable`.
+
+### Fixed
+
+- `GET /v1/channels/:name/messages` and `GET /v1/messages/:id` now scope `reply_count` for observer tokens using `fetchThreadReplyStats`, matching `GET /v1/messages/:id/replies`.
+- `GET /v1/messages/:id/replies` applies an observer token's `agent_ids` filter in SQL before `limit` pagination so disallowed replies cannot hide allowed ones behind an empty page.
 
 ## [15.0.0] - 2026-12-21
 
@@ -36,6 +48,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `GET /v1/messages/:id/replies` gives a scoped observer token a thread parent whose `reply_count` and `last_reply_at` cover only the replies its `agent_ids` filter allows. They used to count every reply.
 - Hardened device-bound node socket lifecycle: retry transient failures when closing revoked device sockets, isolate individual dead-device socket teardown failures on actor wake so sibling teardowns still run, and check untracked direct-node checkpoint heartbeats against cached node device liveness (evicting cache on revocation).
 - SQLite FTS search filters hits by workspace rowids before message lookup and BM25 scoring.
 

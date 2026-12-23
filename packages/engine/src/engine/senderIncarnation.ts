@@ -4,7 +4,7 @@ import { configureNodeLiveness, nodeLivenessAuthority } from '../ports/nodeLiven
 import { buildIdempotencyStorageKey, stripDeliveryInternals } from '../middleware/idempotency.js';
 import type { KeyValueStore } from '../ports/kv.js';
 import type { EngineDb } from '../ports/database.js';
-import { DEADLOCK_RETRIES, hasTransactionCapability, isDeadlockError, runAtomic } from '../ports/database.js';
+import { DEADLOCK_RETRIES, hasTransactionCapability, isDeadlockError, linkRootHandle, runAtomic } from '../ports/database.js';
 import type { SenderIncarnationConfig, SenderEnrollmentResolution } from '../ports/senderIncarnation.js';
 import { senderEnrollmentResolutionSchema } from '../ports/senderIncarnation.js';
 import { a2aAgents, agents, directDmIdempotency, deliveries, dmConversations, dmParticipants, messages, pendingEvents, senderChallenges, senderEnrollmentOperations, senderIncarnations } from '../db/tables.js';
@@ -50,6 +50,7 @@ async function atomic<T>(db: EngineDb, fn: (tx: EngineDb) => Promise<T>): Promis
         } });
         inheritCredentials(joined, tx);
         configureNodeLiveness(joined, nodeLivenessAuthority(tx));
+        linkRootHandle(joined, tx);
         return fn(joined);
       });
     } catch (error) {

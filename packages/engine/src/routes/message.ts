@@ -1,3 +1,4 @@
+import { codedError } from '../lib/httpError.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { and, eq } from 'drizzle-orm';
@@ -221,6 +222,8 @@ messageRoutes.post(
             {
               mailbox,
               workspaceDeliveryPolicy,
+              // A messaging policy denial on a DM-backed channel is the outsider's 404.
+              messagingNotFound: () => codedError(`Channel "${channelName}" not found`, 'channel_not_found', 404),
               senderDevice: agent
                 ? c.get('agentDevice')
                 : node && node.id === directNodeIdForAgent(senderAgentId) ? c.get('nodeDevice') : undefined,
@@ -380,7 +383,7 @@ messageRoutes.get(
         db,
         workspace.id,
         channel.id,
-        { limit, before, after },
+        { limit, before, after, observer },
       );
       return jsonOk(c, messages.filter((message) => observerAllowsMessage(observer, message)));
     } catch (err: unknown) {
@@ -410,7 +413,7 @@ messageRoutes.get(
           return jsonNotFound(c, 'message_not_found', 'Message not found');
         }
       }
-      const message = await messageEngine.getMessage(db, workspace.id, messageId);
+      const message = await messageEngine.getMessage(db, workspace.id, messageId, { observer });
       if (!message) {
         return jsonNotFound(c, 'message_not_found', 'Message not found');
       }

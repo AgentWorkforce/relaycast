@@ -1,3 +1,5 @@
+import { codedError } from '../lib/httpError.js';
+import { assertMayPostToChannel, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 import { prepareAuthorityFanout } from './deliveryWrites.js';
 import { parseMessageMentions } from './mentions.js';
 import { eq, and, sql, isNull, inArray } from 'drizzle-orm';
@@ -21,6 +23,8 @@ import type { WorkspaceDeliveryPolicy } from './workspaceDeliveryPolicy.js';
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
+import { fetchThreadReplyStats } from './thread.js';
+import type { ObserverToken } from './observerToken.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -40,9 +44,21 @@ export async function postMessage(
     /** Validated by the route; stored in its own immutable column. */
     owner_approval?: OwnerApproval | null;
   },
-  options: { mailbox?: MailboxConfig; workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy; senderDevice?: AgentDeviceStamp | null } = {},
+  options: {
+    mailbox?: MailboxConfig;
+    workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy;
+    senderDevice?: AgentDeviceStamp | null;
+    /** The not-found a messaging policy denial answers with (the route's own for this channel). */
+    messagingNotFound?: () => Error;
+  } = {},
 ) {
   const startedAtMs = Date.now();
+  // Messaging policy: a channel backing a DM or group DM is that conversation.
+  // Ordinary channels are out of scope; mode off returns before any query.
+  const { gate: messagingGate, recipientIds, conversationId: messagingConversationId } = await assertMayPostToChannel(db, workspaceId, channelId, agentId, {
+    surface: 'channel.dm_post',
+    notFound: options.messagingNotFound ?? (() => codedError('Channel not found', 'channel_not_found', 404)),
+  });
   const messageId = generateId();
 
   const mentionedHandles = new Set(parseMessageMentions(data.text));
@@ -146,8 +162,11 @@ export async function postMessage(
       }),
     );
 
+    writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds, messagingConversationId));
+
     return writes;
   }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy) || data.reply_required !== undefined });
+  noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds, messagingConversationId);
   const [message] = results[0] as (typeof messages.$inferSelect)[];
   const deliveryOutcomes: DeliveryOutcomeRecords = await fetchChannelDeliveryOutcomes(db, {
     messageId,
@@ -184,7 +203,7 @@ export async function getMessages(
   db: Db,
   workspaceId: string,
   channelId: string,
-  opts: { limit?: number; before?: string; after?: string } = {},
+  opts: { limit?: number; before?: string; after?: string; observer?: Pick<ObserverToken, 'filters'> } = {},
 ) {
   const limit = Math.min(Math.max(opts.limit || 50, 1), 100);
 
@@ -224,20 +243,15 @@ export async function getMessages(
 
   const msgIds = rows.map((r) => r.id);
 
-  // Batch: reply counts (single query for all messages)
-  const replyCounts = await db
-    .select({
-      threadId: messages.threadId,
-      count: sql<number>`count(*)`,
-    })
-    .from(messages)
-    .where(inArray(messages.threadId, msgIds))
-    .groupBy(messages.threadId);
-
-  const replyCountMap = new Map<string, number>();
-  for (const r of replyCounts) {
-    if (r.threadId) replyCountMap.set(r.threadId, r.count);
-  }
+  // Batch: reply counts (single query for all messages, scoped to observer when present)
+  const replyStats = await fetchThreadReplyStats(
+    db,
+    workspaceId,
+    channelId,
+    msgIds,
+    undefined,
+    opts.observer,
+  );
 
   // Batch: reaction rows with agent names (single query for all messages)
   const reactionRows = await db
@@ -295,14 +309,19 @@ export async function getMessages(
     thread_id: row.threadId,
     reply_to_message_id: row.replyToMessageId,
     created_at: row.createdAt.toISOString(),
-    reply_count: replyCountMap.get(row.id) ?? 0,
+    reply_count: replyStats.get(row.id)?.replyCount ?? 0,
     reactions: reactionMap.get(row.id) || [],
     read_by_count: readCountMap.get(row.id) ?? 0,
     attachments: attachmentMap.get(row.id) || [],
   }));
 }
 
-export async function getMessage(db: Db, workspaceId: string, messageId: string) {
+export async function getMessage(
+  db: Db,
+  workspaceId: string,
+  messageId: string,
+  opts: { observer?: Pick<ObserverToken, 'filters'> } = {},
+) {
   const [row] = await db
     .select({
       id: messages.id,
@@ -326,11 +345,8 @@ export async function getMessage(db: Db, workspaceId: string, messageId: string)
   if (!row) return null;
 
   // Parallel enrichment queries for single message
-  const [replyCounts, reactionRows, readCounts, attachmentMap] = await Promise.all([
-    db
-      .select({ count: sql<number>`count(*)` })
-      .from(messages)
-      .where(eq(messages.threadId, row.id)),
+  const [replyStats, reactionRows, readCounts, attachmentMap] = await Promise.all([
+    fetchThreadReplyStats(db, workspaceId, row.channelId, [row.id], undefined, opts.observer),
     db
       .select({
         emoji: reactions.emoji,
@@ -359,7 +375,7 @@ export async function getMessage(db: Db, workspaceId: string, messageId: string)
     thread_id: row.threadId,
     reply_to_message_id: row.replyToMessageId,
     created_at: row.createdAt.toISOString(),
-    reply_count: replyCounts[0]?.count ?? 0,
+    reply_count: replyStats.get(row.id)?.replyCount ?? 0,
     reactions: Object.values(reactionRows.reduce<Record<string, { emoji: string; count: number; agents: string[] }>>((acc, r) => {
       if (!acc[r.emoji]) acc[r.emoji] = { emoji: r.emoji, count: 0, agents: [] };
       acc[r.emoji].count++;

@@ -1,3 +1,4 @@
+import { assertMayMessage } from './messagingPolicy.js';
 import { invalidateDirectPresence, nodeLive, nodeReady, providerLive } from './nodeLiveness.js';
 import { and, asc, eq, gt, inArray, isNotNull, isNull, like, lt, lte, or, sql, type AnyColumn } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
@@ -1577,56 +1578,69 @@ async function dispatchRelease(args: {
     return markInvocationReplay(invocationAck(settled, { actionName: 'release' }));
   }
 
-  const [agent] = await args.db
+  const failExactClaim = async (error: string) => {
+    if (!exactClaim) return;
+    await args.db
+      .update(actionInvocations)
+      .set({ status: 'failed', error, completedAt: new Date() })
+      .where(and(
+        eq(actionInvocations.workspaceId, args.workspaceId),
+        eq(actionInvocations.id, exactClaim.invocation.id),
+        inArray(actionInvocations.status, OPEN_INVOCATION_STATUSES),
+      ));
+  };
+  const absent = () => expectedAgentId
+    ? codedError(`Agent "${name}" with expected identity is absent`, RELEASE_IDENTITY_MISMATCH_CODE, 409)
+    : codedError(`Agent "${name}" not found`, 'agent_not_found', 404);
+
+  // Resolve by name first, then the messaging policy, then the identity and
+  // generation guards: a caller who may not message the agent gets exactly
+  // what a missing name gets on this route, whatever id or token hash it
+  // expected, so neither guard can tell it the agent exists.
+  const [named] = await args.db
     .select()
     .from(agents)
-    .where(and(
-      eq(agents.workspaceId, args.workspaceId),
-      eq(agents.name, name),
-      ...(expectedAgentId ? [eq(agents.id, expectedAgentId)] : []),
-      ...(expectedTokenHash ? [eq(agents.tokenHash, expectedTokenHash)] : []),
-    ));
+    .where(and(eq(agents.workspaceId, args.workspaceId), eq(agents.name, name)));
+  // Messaging policy: releasing another person's agent needs the same right
+  // as messaging it. A workspace-key or node caller has no caller agent and
+  // is not gated.
+  if (named && args.data.caller_id && args.data.caller_id !== named.id) {
+    try {
+      await assertMayMessage(args.db, args.workspaceId, args.data.caller_id, named.id, {
+        surface: 'action.release',
+        recipientName: name,
+        notFound: absent,
+      });
+    } catch (error) {
+      await failExactClaim(expectedAgentId ? RELEASE_IDENTITY_MISMATCH_CODE : 'agent_not_found');
+      throw error;
+    }
+  }
+  const agent = named
+    && (!expectedAgentId || named.id === expectedAgentId)
+    && (!expectedTokenHash || named.tokenHash === expectedTokenHash)
+    ? named
+    : undefined;
   if (!agent) {
     if (expectedAgentId) {
-      await args.db
-        .update(actionInvocations)
-        .set({ status: 'failed', error: RELEASE_IDENTITY_MISMATCH_CODE, completedAt: new Date() })
-        .where(and(
-          eq(actionInvocations.workspaceId, args.workspaceId),
-          eq(actionInvocations.id, exactClaim!.invocation.id),
-          inArray(actionInvocations.status, OPEN_INVOCATION_STATUSES),
-        ));
-      const [sameName] = await args.db
-        .select({ id: agents.id })
-        .from(agents)
-        .where(and(eq(agents.workspaceId, args.workspaceId), eq(agents.name, name)));
-      if (sameName) {
+      await failExactClaim(RELEASE_IDENTITY_MISMATCH_CODE);
+      if (named) {
         throw codedError(
           `Agent "${name}" no longer matches the expected immutable identity`,
           RELEASE_IDENTITY_MISMATCH_CODE,
           409,
         );
       }
+      throw absent();
+    }
+    if (expectedTokenHash && named) {
       throw codedError(
-        `Agent "${name}" with expected identity is absent`,
-        RELEASE_IDENTITY_MISMATCH_CODE,
+        `Agent "${name}" no longer matches the expected token generation`,
+        RELEASE_GENERATION_CONFLICT_CODE,
         409,
       );
     }
-    if (expectedTokenHash) {
-      const [sameName] = await args.db
-        .select({ id: agents.id })
-        .from(agents)
-        .where(and(eq(agents.workspaceId, args.workspaceId), eq(agents.name, name)));
-      if (sameName) {
-        throw codedError(
-          `Agent "${name}" no longer matches the expected token generation`,
-          RELEASE_GENERATION_CONFLICT_CODE,
-          409,
-        );
-      }
-    }
-    throw codedError(`Agent "${name}" not found`, 'agent_not_found', 404);
+    throw absent();
   }
   // Legacy requests retain their prior behavior: invalid names/generation
   // guards fail before creating an invocation. Exact requests have already
@@ -2963,6 +2977,15 @@ export async function invokeAction(
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, action.handlerAgentId)));
   if (!handlerAgent || handlerAgent.locationType !== 'via_node' || !handlerAgent.locationNodeId) {
     throw codedError(`Action "${actionName}" handler is not bound to a node`, 'handler_unavailable', 503);
+  }
+  // Messaging policy: invoking an action is messaging its handler agent. A
+  // denial is the 404 an unknown action gets; a workspace-key caller has no
+  // caller agent and is not gated.
+  if (data.caller_id && data.caller_id !== handlerAgent.id) {
+    await assertMayMessage(db, workspaceId, data.caller_id, handlerAgent.id, {
+      surface: 'action.invoke',
+      notFound: () => codedError(`Action "${actionName}" not found`, 'action_not_found', 404),
+    });
   }
 
   // Fail fast when the handler agent's connection is not live: an invocation
