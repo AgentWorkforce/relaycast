@@ -23,7 +23,7 @@ import {
   deliveries,
 } from '../db/tables.js';
 import { sha256Hex } from '../lib/crypto.js';
-import { runAtomicWrites, databaseConstraintKind, type AtomicWrite } from '../ports/database.js';
+import { batchReads, supportsReadBatch, runAtomicWrites, databaseConstraintKind, type AtomicWrite } from '../ports/database.js';
 import { generateId } from './snowflake.js';
 import * as a2aEngine from './a2a.js';
 import { buildMessageLogWrite } from './console.js';
@@ -307,8 +307,12 @@ function steadyConversationQuery(db: Db, keys: ConversationKeys) {
     .limit(1);
 }
 
-async function resolveConversation(db: Db, keys: ConversationKeys) {
-  const [steady] = await steadyConversationQuery(db, keys);
+async function resolveConversation(
+  db: Db,
+  keys: ConversationKeys,
+  prefetched?: Awaited<ReturnType<typeof steadyConversationQuery>>,
+) {
+  const [steady] = prefetched ?? await steadyConversationQuery(db, keys);
   if (steady) return steady;
   const { workspaceId, fromAgentId, toAgentId, sortedPair, pairKey, conversationId, channelId } = keys;
 
@@ -687,9 +691,14 @@ export async function sendDm(
     ? await sha256Hex(JSON.stringify(options.expectedRecipientAgentId ? { data, expected_recipient_id: options.expectedRecipientAgentId } : data))
     : '';
   const idempotencyNow = new Date();
-  let [acceptedDirect] = directRequestId
-    ? await db.select().from(directDmIdempotency).where(eq(directDmIdempotency.id, directRequestId))
-    : [];
+  // Only durable identities may precede replay. Mutable recipient and sender
+  // data must be resolved after the workspace policy callback.
+  const directRead = (id: string) => db.select().from(directDmIdempotency).where(eq(directDmIdempotency.id, id));
+  const egressRead = (id: string) => db.select().from(a2aEgress).where(eq(a2aEgress.id, id));
+  let claims = directRequestId && requestEgressId && supportsReadBatch(db)
+    ? await batchReads(db, [directRead(directRequestId), egressRead(requestEgressId)])
+    : undefined;
+  let [acceptedDirect] = claims?.[0] ?? (directRequestId ? await directRead(directRequestId) : []);
   if (
     acceptedDirect
     && !acceptedDirect.senderBinding
@@ -699,18 +708,16 @@ export async function sendDm(
       eq(directDmIdempotency.id, acceptedDirect.id),
       lte(directDmIdempotency.createdAt, new Date(idempotencyNow.getTime() - DIRECT_DM_IDEMPOTENCY_TTL_MS)),
     ));
-    [acceptedDirect] = await db
-      .select()
-      .from(directDmIdempotency)
-      .where(eq(directDmIdempotency.id, directRequestId!));
+    // A concurrent re-admission may have replaced either claim.
+    claims = undefined;
+    [acceptedDirect] = await directRead(directRequestId!);
   }
+  const readEgress = async () => claims?.[1] ?? (requestEgressId ? await egressRead(requestEgressId) : []);
   if (acceptedDirect) {
     if (acceptedDirect.fingerprint !== directFingerprint) {
       throw codedError('Idempotency-Key was reused with a different request payload', 'idempotency_key_reused', 409);
     }
-    const [acceptedEgress] = requestEgressId
-      ? await db.select().from(a2aEgress).where(eq(a2aEgress.id, requestEgressId))
-      : [];
+    const [acceptedEgress] = await readEgress();
     if (acceptedEgress) await replayAcceptedA2aEgress(db, acceptedEgress.id);
     return {
       ...(acceptedDirect.response as Omit<SendDmResult, '_delivery' | '_delivery_rejections'>),
@@ -725,9 +732,7 @@ export async function sendDm(
   }
   // Resolve durable request identity before mutable recipient/attachment metadata.
   // A removed/recreated target must never turn an accepted retry into a new send.
-  let accepted: typeof a2aEgress.$inferSelect | undefined = requestEgressId
-    ? (await db.select().from(a2aEgress).where(eq(a2aEgress.id, requestEgressId)))[0]
-    : undefined;
+  let accepted: typeof a2aEgress.$inferSelect | undefined = (await readEgress())[0];
   if (
     accepted
     && accepted.createdAt.getTime() + A2A_EGRESS_RETRY_WINDOW_MS <= idempotencyNow.getTime()
@@ -738,7 +743,7 @@ export async function sendDm(
     } else {
       // A live transport lease may have won between the read and conditional
       // delete. Re-read the row rather than admitting a competing identity.
-      [accepted] = await db.select().from(a2aEgress).where(eq(a2aEgress.id, requestEgressId!));
+      [accepted] = await egressRead(requestEgressId!);
     }
   }
   if (accepted) {
@@ -822,11 +827,27 @@ export async function sendDm(
       notFound: () => codedError(`Agent "${data.to}" not found`, 'agent_not_found', 404),
     });
 
-  const [fromAgent] = await db
-    .select({ name: agents.name, type: agents.type, node: addressNodeSelection() })
+  // Batch only after recipient identity and messaging policy checks. Leave
+  // private notices, inbound sends and attachment validation on their lazy
+  // paths. No metadata is created until the transport guards have passed.
+  const senderRead = db
+    .select({
+      // Alias the agent name, leaving the nullable node join intact.
+      name: sql<string>`${agents.name}`.as('sender_name'),
+      type: agents.type,
+      node: addressNodeSelection(),
+    })
     .from(agents)
     .leftJoin(nodes, eq(nodes.id, agents.locationNodeId))
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, fromAgentId)));
+  const lookups = !options.systemNotice && !options.skipA2aIntercept && !data.attachments?.length && supportsReadBatch(db)
+    ? await batchReads(db, [
+      senderRead,
+      a2aEngine.a2aAgentByRelayNameQuery(db, workspaceId, toAgent.name),
+      steadyConversationQuery(db, keys),
+    ])
+    : undefined;
+  const [fromAgent] = lookups?.[0] ?? await senderRead;
 
   if (!fromAgent?.name) {
     throw codedError('Sender agent not found', 'internal_error', 500);
@@ -846,7 +867,7 @@ export async function sendDm(
   // must agree on whether this recipient is an external A2A agent.
   const a2aTarget = options.skipA2aIntercept
     ? null
-    : await a2aEngine.getA2aAgentByRelayName(db, workspaceId, toAgent.name);
+    : lookups ? a2aEngine.a2aAgentFromRows(lookups[1]) : await a2aEngine.getA2aAgentByRelayName(db, workspaceId, toAgent.name);
   if (a2aTarget && options.senderQualified) throw codedError('Qualified sender requires a local DM recipient', 'sender_incarnation_invalid', 403);
   if (a2aTarget && options.expectedRecipientAgentId !== undefined) throw codedError('Guarded DM requires a local recipient', 'recipient_identity_mismatch', 409);
   // Reply intent is not negotiated on A2A. Refuse rather than claiming the
@@ -865,7 +886,7 @@ export async function sendDm(
   // Resolve attachments first so invalid attachments fail before any DM
   // metadata (channel/conversation/participant rows) is created.
   const attachments = await resolveSendAttachments(db, workspaceId, data.attachments);
-  const conv = await resolveConversation(db, keys);
+  const conv = await resolveConversation(db, keys, lookups?.[2]);
   if (data.reply_to_message_id !== undefined) {
     // An explicit correlation must be one the recipient can verify: their own
     // message, in this conversation. Anything else is a bad request, never a
