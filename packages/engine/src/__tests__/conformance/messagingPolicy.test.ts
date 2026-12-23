@@ -815,6 +815,40 @@ describe('messaging policy discovery', () => {
     }
   }
 
+  it('discovers only messageable agents by skill and addresses a guarded DM from the result', async () => {
+    w = await world('enforce');
+    for (const agent of [w.bob, w.carol]) {
+      const updated = await call(w.stack, w.workspaceKey, `/agents/${agent.name}`, {
+        skills: [{ id: 'infra', name: 'Infrastructure' }],
+      }, 'PATCH');
+      expect(updated.status).toBe(200);
+    }
+
+    const path = '/agents/presence?skill=INFRA';
+    const all = await json<{ data: Array<{ agent_name: string }> }>(await call(w.stack, w.workspaceKey, path));
+    expect(names(all.data)).toEqual(['bob-agent', 'carol-agent']);
+    const observer = await json<{ data: { token: string } }>(await call(w.stack, w.workspaceKey, '/observer-tokens', {
+      name: 'bob-only', scopes: ['agents:read'], filters: { agent_ids: [w.bob.agentId] },
+    }));
+    const scoped = await json<{ data: Array<{ agent_name: string }> }>(await call(w.stack, observer.data.token, path));
+    expect(names(scoped.data)).toEqual(['bob-agent']);
+
+    const visible = await json<{ data: Array<{ agent_id: string; agent_name: string }> }>(await call(w.stack, w.alice.token, path));
+    expect(visible.data).toEqual([{
+      agent_id: w.carol.agentId,
+      agent_name: 'carol-agent',
+      status: expect.stringMatching(/^(online|offline)$/),
+      matched_skill: { id: 'infra', name: 'Infrastructure' },
+    }]);
+    const [recipient] = visible.data;
+    const sent = await w.stack.app.request('/v1/dm/guarded', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${w.alice.token}`, 'idempotency-key': 'infra-question' },
+      body: JSON.stringify({ to: recipient.agent_name, expected_recipient_id: recipient.agent_id, text: 'Can you check the deployment?' }),
+    });
+    expect(sent.status).toBe(201);
+  });
+
   it('enforce hides agents the caller may not message', async () => {
     w = await world(null);
     await seedDirectory(w);

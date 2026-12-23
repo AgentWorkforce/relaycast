@@ -111,6 +111,49 @@ describe('agent cards', () => {
     });
   });
 
+  it('filters presence by exact card skill name or derived id without exposing other metadata', async () => {
+    const ws = await createWorkspace(stack.app, 'skill-presence');
+    const reader = await registerAgent(stack.app, ws.workspaceKey, 'reader');
+    const created = await send('POST', '/v1/agents', ws.workspaceKey, {
+      name: 'infra-ops', skills: SKILLS, metadata: { card: CARD, source: 'hosted' },
+    });
+    expect(created.status).toBe(201);
+    const { data: { id } } = await created.json() as { data: { id: string } };
+    const presence = (query: string) => send('GET', `/v1/agents/presence${query}`, reader.token);
+    const unfiltered = await (await presence('')).json() as { data: Array<{ agent_id: string }> };
+    const original = unfiltered.data.find(row => row.agent_id === id);
+    expect(original).toEqual({ agent_id: id, agent_name: 'infra-ops', status: expect.any(String) });
+
+    for (const query of ['?skill=%20Drift%20Check%20', '?skill=DRIFT-CHECK']) {
+      expect(await (await presence(query)).json()).toEqual({
+        ok: true, data: [{ ...original, matched_skill: { id: 'drift-check', name: 'Drift check' } }],
+      });
+    }
+    for (const query of ['?skill=drift', '?skill=aws']) {
+      expect(await (await presence(query)).json()).toEqual({ ok: true, data: [] });
+    }
+    for (const query of ['?skill=', '?skill=%20']) {
+      expect((await presence(query)).status).toBe(400);
+    }
+  });
+
+  it('skips non-agents, released agents and malformed legacy skills in presence discovery', async () => {
+    const ws = await createWorkspace(stack.app, 'legacy-skill-presence');
+    const reader = await registerAgent(stack.app, ws.workspaceKey, 'reader');
+    for (const [name, values] of [
+      ['human', { type: 'human', metadata: { skills: SKILLS } }],
+      ['proxy', { type: 'external', metadata: { skills: SKILLS } }],
+      ['gone', { status: 'released', metadata: { skills: SKILLS } }],
+      ['malformed', { metadata: { skills: 'invalid' } }],
+      ['legacy', { metadata: { skills: [null, { id: 'drift-check' }, 5] } }],
+    ] as const) {
+      const agent = await registerAgent(stack.app, ws.workspaceKey, name);
+      await stack.runtime.deps.db.update(agents).set(values).where(eq(agents.id, agent.agentId));
+    }
+    const result = await send('GET', '/v1/agents/presence?skill=drift-check', reader.token);
+    expect(await result.json()).toEqual({ ok: true, data: [] });
+  });
+
   it('returns a minimal card for an agent with no card and no skills', async () => {
     const ws = await createWorkspace(stack.app, 'card-minimal');
     await send('POST', '/v1/agents', ws.workspaceKey, { name: 'plain', persona: 'Writes release notes.' });

@@ -5,7 +5,7 @@ import type {
   Agent,
   AgentCard,
   AgentListQuery,
-  AgentPresenceInfo,
+  AgentPresenceQuery,
   Channel,
   ChannelMemberInfo,
   CreateObserverTokenRequest,
@@ -144,6 +144,7 @@ import {
   WorkspaceLookupSchema,
 } from '@relaycast/types';
 import { ZodError } from 'zod';
+import { listPresence } from './presence.js';
 import { AgentClient, type AgentClientOptions } from './agent.js';
 import { HttpClient, type RetryPolicyInput } from './client.js';
 import { WsClient, type WsClientOptions, withInternalWsOrigin } from './ws.js';
@@ -951,8 +952,7 @@ export class RelayCast {
       this.client.patch(`/v1/agents/${encodeURIComponent(name)}`, data),
     delete: (name: string): Promise<void> =>
       this.client.delete(`/v1/agents/${encodeURIComponent(name)}`),
-    presence: (): Promise<AgentPresenceInfo[]> =>
-      this.client.get('/v1/agents/presence'),
+    presence: (query?: AgentPresenceQuery) => listPresence(this.client, query),
     registerOrGet: async (data: CreateAgentRequest): Promise<CreateAgentResponse> => {
       emitCompatibilityTelemetry('agents.registerOrGet.deprecated', {
         replacement: 'agents.register or agents.recover',

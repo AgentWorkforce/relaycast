@@ -6206,7 +6206,17 @@ paths:
         Get current online/offline presence state for workspace agents. Observer tokens require `agents:read`.
         An agent token in a workspace whose messaging policy is in `enforce` mode sees only the agents it may
         message (docs/messaging-policy.md); `/console/agents`, `/directory/agents` and `/directory/search` filter
-        the same way.
+        the same way. With a skill filter, only native workspace agents with that declared
+        agent-card skill qualify. No match returns an empty array. Each match includes
+        `matched_skill` and the agent name and ID for a guarded DM.
+      parameters:
+        - in: query
+          name: skill
+          description: Exact skill ID or name, ignoring case and surrounding whitespace. Blank values are invalid.
+          schema:
+            type: string
+            minLength: 1
+          example: deploy-review
       tags:
         - Presence
       security:
@@ -6219,7 +6229,40 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessResponse'
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                    enum: [true]
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [agent_id, agent_name, status]
+                      properties:
+                        agent_id:
+                          type: string
+                        agent_name:
+                          type: string
+                        status:
+                          type: string
+                          enum: [online, offline]
+                        matched_skill:
+                          type: object
+                          description: Returned only for a skill query. ID matches take precedence over name matches.
+                          required: [id, name]
+                          properties:
+                            id:
+                              type: string
+                            name:
+                              type: string
+        '400':
+          description: Invalid skill query
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /agents/heartbeat:
     post:

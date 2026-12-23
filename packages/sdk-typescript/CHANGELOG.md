@@ -7,7 +7,11 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Added
+
+- `agent.presence.list({ skill })` and `relay.agents.presence({ skill })` find workspace agents by declared skill ID or name. Filtered calls reject unfiltered rows from older engines.
 
 ## [15.0.0] - 2026-12-21
 

@@ -18,6 +18,8 @@ describe('registration tools', () => {
   let session: SessionState;
   let originalFetch: typeof global.fetch;
 
+  const listPresence = vi.fn();
+  const getAgentClient = vi.fn(() => ({ presence: { list: listPresence } }) as any);
   const mockRelay = {
     agents: {
       register: vi.fn(),
@@ -67,6 +69,7 @@ describe('registration tools', () => {
     registerRegistrationTools(
       mcpServer,
       () => mockRelay as any,
+      getAgentClient,
       () => session,
       (partial) => {
         Object.assign(session, partial);
@@ -250,6 +253,7 @@ describe('registration tools', () => {
     registerRegistrationTools(
       strictServer,
       () => mockRelay as any,
+      getAgentClient,
       () => strictSession,
       (partial) => {
         Object.assign(strictSession, partial);
@@ -308,6 +312,49 @@ describe('registration tools', () => {
     expect(mockRelay.agents.list).toHaveBeenCalledWith({ status: 'all', includeStale: true, includeMetadata: false });
     expect(JSON.parse((result.content as any)[0].text)).toEqual([{ name: 'bot1', metadata: {} }]);
   });
+
+  it('publishes declared skills on a new registration', async () => {
+    session.workspaceKey = 'rk_live_test';
+    mockRelay.agents.register.mockResolvedValue({ token: 'at_live_1' });
+    const skills = [{ id: 'infra', name: 'Infrastructure' }];
+    const result = await client.callTool({ name: 'agent.register', arguments: { name: 'Ops', skills } });
+    expect(result.isError).toBeFalsy();
+    expect(mockRelay.agents.register).toHaveBeenCalledWith(expect.objectContaining({ skills }));
+  });
+
+  it('discovers matching teammates with just an agent token and filters their status', async () => {
+    session.agentToken = arCredential('agent', 1);
+    const matchedSkill = { id: 'infra', name: 'Infrastructure' };
+    listPresence.mockResolvedValue([
+      { agentId: 'a1', agentName: 'Ops', status: 'online', matchedSkill },
+      { agentId: 'a2', agentName: 'Away', status: 'offline', matchedSkill },
+    ]);
+    const result = await client.callTool({ name: 'agent.list', arguments: { skill: ' infra ', status: 'online' } });
+    expect(listPresence).toHaveBeenCalledWith({ skill: 'infra' });
+    expect(mockRelay.agents.list).not.toHaveBeenCalled();
+    const agents = [{ id: 'a1', name: 'Ops', status: 'online', matchedSkill }];
+    expect(result.structuredContent).toEqual({ agents });
+    expect(JSON.parse((result.content as any)[0].text)).toEqual(agents);
+  });
+
+  it.each([null, 'rk_live_test', arCredential('observer', 2)])('never uses a non-agent credential for skill discovery (%#)', async token => {
+    session.workspaceKey = 'rk_live_test';
+    session.agentToken = token;
+    const result = await client.callTool({ name: 'agent.list', arguments: { skill: 'infra' } });
+    expect(result.isError).toBe(true);
+    expect(getAgentClient).not.toHaveBeenCalled();
+    expect(mockRelay.agents.list).not.toHaveBeenCalled();
+  });
+
+  it.each([{ skill: ' ' }, { skill: 'infra', include_stale: true }, { skill: 'infra', include_metadata: false }])(
+    'rejects invalid skill queries (%#)', async args => {
+      session.agentToken = 'at_live_a';
+      const result = await client.callTool({ name: 'agent.list', arguments: args });
+      expect(result.isError).toBe(true);
+      expect(getAgentClient).not.toHaveBeenCalled();
+      expect(mockRelay.agents.list).not.toHaveBeenCalled();
+    },
+  );
 
   // Multi-workspace tools
 

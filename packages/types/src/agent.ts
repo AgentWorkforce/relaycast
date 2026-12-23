@@ -194,6 +194,8 @@ export const AgentPresenceInfoSchema = z.object({
   agent_id: z.string(),
   agent_name: z.string(),
   status: z.enum(['online', 'offline']),
+  /** Returned only for a presence lookup filtered by a declared skill. */
+  matched_skill: z.object({ id: z.string(), name: z.string() }).optional(),
 });
 export type AgentPresenceInfo = z.infer<typeof AgentPresenceInfoSchema>;
 
