@@ -3888,6 +3888,17 @@ paths:
             type: string
             enum: ['0', '1']
             default: '1'
+        - name: visible_to
+          in: query
+          description: >-
+            Only the agents this agent (by name) may message under the
+            workspace's messaging policy (docs/messaging-policy.md). Filters in
+            `enforce` mode only; `audit` and `off` return the whole roster.
+            Unknown name: `404 agent_not_found`.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 256
       responses:
         '200':
           description: List of agents
@@ -6183,7 +6194,11 @@ paths:
   /agents/presence:
     get:
       summary: List agent presence
-      description: Get current online/offline presence state for workspace agents. Observer tokens require `agents:read`.
+      description: >-
+        Get current online/offline presence state for workspace agents. Observer tokens require `agents:read`.
+        An agent token in a workspace whose messaging policy is in `enforce` mode sees only the agents it may
+        message (docs/messaging-policy.md); `/console/agents`, `/directory/agents` and `/directory/search` filter
+        the same way.
       tags:
         - Presence
       security:
@@ -10032,6 +10047,262 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: The workspace is past its deadline (`workspace_expired`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /internal/workspaces/{id}/messaging-policy:
+    servers:
+      - url: http://localhost:8787
+        description: Self-hosted engine (root, no /v1 prefix)
+    put:
+      summary: Replace a workspace's messaging policy (control plane)
+      description: >-
+        Control's full snapshot of who may message whose agents
+        (docs/messaging-policy.md). Replaced in one transaction. `generation`
+        is monotonic per workspace: a generation at or below the stored one is
+        `409 stale_generation`, except an identical replay of the stored
+        generation, which answers 200 with `replayed: true`; any change to the
+        body, `agents` included, needs a new generation. Mode `off` (or no
+        policy) changes nothing; `audit` logs `messaging_policy.would_deny` and
+        delivers; `enforce` refuses with the 404 a missing agent gets. Field
+        names are Control's (camelCase), as its contract defines them.
+      tags:
+        - Internal Admin
+      security:
+        - internalSecret: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The Relaycast workspace id.
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9_-]{1,128}$'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [generation, mode, defaultScope, people, guestGrants]
+              properties:
+                relaycastWorkspaceId:
+                  type: string
+                  maxLength: 64
+                  description: Optional; when present it must equal the path's workspace id (else `400 workspace_mismatch`).
+                workspaceId:
+                  type: string
+                  maxLength: 64
+                  description: Optional; Control's own workspace id, accepted and ignored.
+                generation:
+                  type: integer
+                  minimum: 1
+                  maximum: 9007199254740991
+                mode:
+                  type: string
+                  enum: ['off', audit, enforce]
+                defaultScope:
+                  type: string
+                  enum: [everyone, teams]
+                people:
+                  type: array
+                  maxItems: 10000
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [personId, scope, allow, teams, admin, guest]
+                    properties:
+                      personId:
+                        type: string
+                        minLength: 1
+                        maxLength: 64
+                        pattern: '^[!#-\[\]-~]+$'
+                      scope:
+                        type: string
+                        enum: [everyone, teams, only]
+                        description: Effective scope, already narrowed by the workspace default.
+                      allow:
+                        type: array
+                        maxItems: 50
+                        description: At most 25,000 entries across all people.
+                        items:
+                          type: string
+                      teams:
+                        type: array
+                        maxItems: 100
+                        description: At most 25,000 entries across all people.
+                        items:
+                          type: string
+                      admin:
+                        type: boolean
+                      guest:
+                        type: boolean
+                guestGrants:
+                  type: array
+                  maxItems: 10000
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [guestId, personId]
+                    properties:
+                      guestId:
+                        type: string
+                      personId:
+                        type: string
+                agents:
+                  type: array
+                  maxItems: 50000
+                  description: Each agent's owner. Optional; an agent not listed has no known owner.
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [agentId, personId]
+                    properties:
+                      agentId:
+                        type: string
+                      personId:
+                        type: string
+      responses:
+        '200':
+          description: Applied, or an identical replay of the stored generation
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                    enum: [true]
+                  data:
+                    type: object
+                    required: [workspace_id, generation, mode, replayed]
+                    properties:
+                      workspace_id:
+                        type: string
+                      generation:
+                        type: integer
+                      mode:
+                        type: string
+                        enum: ['off', audit, enforce]
+                      replayed:
+                        type: boolean
+        '400':
+          description: Invalid workspace id or snapshot (`invalid_request`, `invalid_json`), or a `relaycastWorkspaceId` naming another workspace (`workspace_mismatch`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or wrong internal secret (`unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: The admin API is disabled, or no such workspace (`not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            `stale_generation`: the stored generation is newer, or equal with a
+            different snapshot. `error.details` carries the stored
+            `{ generation, mode }`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    get:
+      summary: Read a workspace's messaging policy generation and mode (control plane)
+      description: For Control's health check. A workspace with no policy is generation 0, mode `off`.
+      tags:
+        - Internal Admin
+      security:
+        - internalSecret: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9_-]{1,128}$'
+      responses:
+        '200':
+          description: The stored generation and mode
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                    enum: [true]
+                  data:
+                    type: object
+                    required: [generation, mode]
+                    properties:
+                      generation:
+                        type: integer
+                      mode:
+                        type: string
+                        enum: ['off', audit, enforce]
+        '401':
+          description: Missing or wrong internal secret (`unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: The admin API is disabled, or no such workspace (`not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /internal/workspaces/{id}/agents:
+    servers:
+      - url: http://localhost:8787
+        description: Self-hosted engine (root, no /v1 prefix)
+    get:
+      summary: List a workspace's agents, optionally as one agent may message them (control plane)
+      description: >-
+        The roster `GET /v1/agents` returns. With `visible_to`, only the agents
+        that agent may message under the workspace's messaging policy
+        (`enforce` mode filters; `audit` and `off` return the whole roster).
+      tags:
+        - Internal Admin
+      security:
+        - internalSecret: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9_-]{1,128}$'
+        - name: visible_to
+          in: query
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 256
+      responses:
+        '200':
+          description: The agents
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+        '401':
+          description: Missing or wrong internal secret (`unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: The admin API is disabled, no such workspace (`not_found`), or no agent named `visible_to` (`agent_not_found`)
           content:
             application/json:
               schema:

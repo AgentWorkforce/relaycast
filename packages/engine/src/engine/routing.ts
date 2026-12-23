@@ -2,6 +2,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { agents, routingConfigs, routingFailures } from '../db/tables.js';
 import { buildFtsQuery } from './searchQuery.js';
+import { filterMessageableAgents } from './messagingPolicy.js';
 import { codedError } from '../lib/httpError.js';
 import { toIso } from '../lib/serialize.js';
 import * as sqlx from '../db/sqlx.js';
@@ -372,6 +373,7 @@ export async function routeBySkill(
   workspaceId: string,
   skill: string,
   message: string,
+  options: { viewerAgentId?: string } = {},
 ): Promise<{
   agentName: string;
   score: number;
@@ -433,11 +435,15 @@ export async function routeBySkill(
     if (cur === undefined || m.rank < cur) agentRankMap.set(m.directory_agent_id, m.rank);
   }
 
-  const rows: CandidateRow[] = baseRows.map((row) => ({
+  const ranked: CandidateRow[] = baseRows.map((row) => ({
     ...row,
     skill_rank: skillRankMap.get(row.skill_id) ?? null,
     agent_rank: agentRankMap.get(row.directory_agent_id) ?? null,
   }));
+  // Messaging policy: an agent caller is routed only to agents it may message.
+  const rows = options.viewerAgentId
+    ? await filterMessageableAgents(db, workspaceId, options.viewerAgentId, ranked, (row) => row.agent_id, 'route')
+    : ranked;
 
   if (rows.length === 0) {
     throw codedError(`No active agents found for skill "${skill}"`, 'route_not_found', 404);

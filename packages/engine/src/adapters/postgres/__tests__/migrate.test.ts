@@ -208,6 +208,7 @@ describe("loadBundledPostgresMigrations", () => {
       "0020_op_sender_feedback_indexes.sql",
       "0021_dm_thread_reads.sql",
       "0022_agent_device_tokens.sql",
+      "0023_messaging_policy.sql",
     ]);
     expect(bundled.every((m) => m.statements.length > 0)).toBe(true);
   });

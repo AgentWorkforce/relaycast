@@ -1,3 +1,4 @@
+import { visibleToAgent } from '../engine/messagingPolicy.js';
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import { and, eq } from 'drizzle-orm';
@@ -758,6 +759,8 @@ const agentListQuerySchema = z.object({
   status: z.string().optional(),
   include_stale: z.enum(['0', '1']).transform(value => value === '1').optional(),
   include_metadata: z.enum(['0', '1']).transform(value => value === '1').optional(),
+  // Only the agents this agent may message (messaging policy, enforce mode).
+  visible_to: z.string().min(1).max(256).optional(),
 });
 
 agentRoutes.get(
@@ -789,7 +792,9 @@ agentRoutes.get(
         names: names && [...new Set(names)],
       }))
         .filter((agent) => observerAllowsAgent(observer, agent.id));
-      return jsonOkWithEtag(c, agents);
+      const visible = await visibleToAgent(db, workspace.id, query.data.visible_to, agents);
+      if (!visible) return agentNotFound(c, query.data.visible_to!);
+      return jsonOkWithEtag(c, visible);
     } catch (err: unknown) {
       return errorResponse(c, err);
     }
