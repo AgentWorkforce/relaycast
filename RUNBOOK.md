@@ -21,6 +21,27 @@ this volume: WebSocket connections, presence, sequencing, and rate limits have
 in-process state. This package is an interoperability deployment, not a scale
 claim.
 
+## Verifying a published image
+
+For a published `ghcr.io/agentworkforce/relaycast-self-host` image, pin the
+digest from the **Publish Container** run summary. Run its `gh attestation verify`
+command and check the source ref and commit against the release you expect.
+
+For maintainers, publication is manual. The workflow builds the engine from
+the selected commit, which must be reachable from `main`.
+
+- For a release, dispatch on the annotated npm tag `v<version>` with image tag
+  `<version>`. This selects the release commit even when `main` has advanced.
+  A dispatch on `main` can publish that version only at the identical commit.
+  Only a stable release marked `latest` by the npm workflow can opt into `:latest`.
+- For unreleased source, dispatch on `main` using the pinned version plus a
+  suffix such as `-selfhost.1`. Leave `latest` off. The suffix must start with
+  a letter or digit, use only letters, digits, dots and hyphens, and avoid
+  existing release tags.
+
+Tag dispatch uses the workflow stored at that tag. These checks apply starting
+with the first release containing this workflow.
+
 ## Prerequisites
 
 - A Linux host with `linux/amd64` or `linux/arm64`.
