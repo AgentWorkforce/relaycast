@@ -82,7 +82,7 @@ threadRoutes.post(
         prepareFresh: async () => { workspaceDeliveryPolicy = await resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace); },
         captureReplyEvent: (event) => { capturedReplyEvent = event; },
         path: c.req.path, rawBody: signedRawBody!, incarnation: incarnation!, proof: runtimeProof!, translation, requestKey: idempotencyKey,
-        operation: (tx) => { assertMessageAdmitted(c); return threadEngine.postReply(tx, workspace.id, parentId, agentId, { text, blocks, data }, { mailbox, workspaceDeliveryPolicy }); },
+        operation: (tx) => { assertMessageAdmitted(c); return threadEngine.postReply(tx, workspace.id, parentId, agentId, { text, blocks, data }, { mailbox, workspaceDeliveryPolicy, senderDevice: c.get('agentDevice') }); },
       }) : undefined;
       const idempotent = protectedResult ? { ...protectedResult, status: 201 } : await runIdempotent({
         workspaceId: workspace.id,
@@ -101,7 +101,7 @@ threadRoutes.post(
             parentId,
             agentId,
             { text, blocks, data },
-            { mailbox, workspaceDeliveryPolicy },
+            { mailbox, workspaceDeliveryPolicy, senderDevice: c.get('agentDevice') },
           ), Boolean(c.get('engine').config.senderIncarnations));
         },
         afterOperation: async (data) => {
@@ -209,7 +209,7 @@ threadRoutes.get(
         db,
         workspace.id,
         parentId,
-        { limit, before, after, readerId: c.get('agent')?.id },
+        { limit, before, after, readerId: c.get('agent')?.id, observer },
       );
       if (!observer) return jsonOk(c, result);
       const replies = result.replies.filter((reply) => observerAllowsMessage(observer, reply));

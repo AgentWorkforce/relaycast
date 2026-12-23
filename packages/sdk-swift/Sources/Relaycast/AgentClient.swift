@@ -273,6 +273,25 @@ public final class AgentClient: @unchecked Sendable {
         )
     }
 
+    /// Send only while `agent` still has the expected immutable identity.
+    /// An older server rejects this distinct route instead of ignoring the guard.
+    public func dmGuarded(
+        _ agent: String,
+        text: String,
+        expectedRecipientId: String,
+        idempotencyKey: String,
+        options: DMOptions = DMOptions()
+    ) async throws -> SendDMResponse {
+        try await client.post(
+            "/v1/dm/guarded",
+            body: GuardedDMRequest(
+                to: agent, text: text, attachments: options.attachments,
+                mode: options.mode, expectedRecipientId: expectedRecipientId
+            ),
+            options: RequestOptions(idempotencyKey: idempotencyKey)
+        )
+    }
+
     public func react(messageID: String, emoji: String) async throws -> AddedReaction {
         try await client.post("/v1/messages/\(percentEncodePathComponent(messageID))/reactions", body: ReactionRequest(emoji: emoji))
     }

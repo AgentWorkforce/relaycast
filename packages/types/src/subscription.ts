@@ -51,24 +51,36 @@ const SubscriptionHeadersSchema = z.record(HeaderNameSchema, HeaderValueSchema);
 export const SubscriptionSignatureSchemeSchema = z.enum(['legacy', 'standard-webhooks']);
 export type SubscriptionSignatureScheme = z.infer<typeof SubscriptionSignatureSchemeSchema>;
 
+export const SubscriptionPayloadModeSchema = z.enum(['full', 'signal']);
+export type SubscriptionPayloadMode = z.infer<typeof SubscriptionPayloadModeSchema>;
+
+/** A wake-up hint. Never advance a consumer's durable cursor from this value. */
+export const WebhookSignalSchema = z.union([
+  z.object({ type: z.literal('event.available') }).strict(),
+  z.object({ type: z.literal('inbox.changed'), sequence: z.number().int().nonnegative().optional() }).strict(),
+]);
+export type WebhookSignal = z.infer<typeof WebhookSignalSchema>;
+
 export const EventSubscriptionSchema = z.object({
   id: z.string(),
-  events: z.array(SubscribableEventTypeSchema),
+  events: z.array(z.string()).min(1),
   filter: SubscriptionFilterSchema.nullable(),
   url: z.string(),
   headers: SubscriptionHeadersSchema.nullable().optional(),
+  payload_mode: SubscriptionPayloadModeSchema.default('full'),
   signature_scheme: SubscriptionSignatureSchemeSchema,
   is_active: z.boolean(),
   created_at: z.string(),
 });
 export type EventSubscription = z.infer<typeof EventSubscriptionSchema>;
 
-export const CreateSubscriptionRequestSchema = z.object({
-  events: z.array(SubscribableEventTypeSchema),
-  filter: SubscriptionFilterSchema.optional(),
-  url: z.string(),
+export const CreateSubscriptionRequestSchema = z.strictObject({
+  events: z.array(z.string()).min(1),
+  filter: SubscriptionFilterSchema.nullable().optional(),
+  url: z.string().min(1),
   headers: SubscriptionHeadersSchema.optional(),
-  secret: z.string().optional(),
+  secret: z.string().nullable().optional(),
+  payload_mode: SubscriptionPayloadModeSchema.optional(),
   signature_scheme: SubscriptionSignatureSchemeSchema.optional(),
 });
 export type CreateSubscriptionRequest = z.infer<typeof CreateSubscriptionRequestSchema>;
@@ -80,12 +92,13 @@ export type CreateSubscriptionRequest = z.infer<typeof CreateSubscriptionRequest
  * subscription with stored headers also needs `headers` (400
  * `subscription_headers_required` otherwise).
  */
-export const UpdateSubscriptionRequestSchema = z.object({
+export const UpdateSubscriptionRequestSchema = z.strictObject({
   events: z.array(z.string()).min(1).optional(),
   filter: SubscriptionFilterSchema.nullable().optional(),
   url: z.string().min(1).optional(),
   headers: SubscriptionHeadersSchema.nullable().optional(),
   secret: z.string().nullable().optional(),
+  payload_mode: SubscriptionPayloadModeSchema.optional(),
   signature_scheme: SubscriptionSignatureSchemeSchema.optional(),
   is_active: z.boolean().optional(),
 }).refine((value) => Object.keys(value).length > 0, 'at least one field is required');
@@ -100,16 +113,7 @@ export const WebhookRecipientSchema = z.object({
 });
 export type WebhookRecipient = z.infer<typeof WebhookRecipientSchema>;
 
-export const CreateSubscriptionResponseSchema = z.object({
-  id: z.string(),
-  events: z.array(SubscribableEventTypeSchema),
-  filter: SubscriptionFilterSchema.nullable(),
-  url: z.string(),
-  headers: SubscriptionHeadersSchema.nullable().optional(),
-  signature_scheme: SubscriptionSignatureSchemeSchema,
-  is_active: z.boolean(),
-  created_at: z.string(),
-});
+export const CreateSubscriptionResponseSchema = EventSubscriptionSchema;
 export type CreateSubscriptionResponse = z.infer<typeof CreateSubscriptionResponseSchema>;
 
 export const WebhookDeliveryStatusSchema = z.enum(['pending', 'succeeded', 'failed', 'dead_letter']);

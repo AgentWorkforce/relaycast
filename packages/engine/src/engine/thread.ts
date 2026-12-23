@@ -3,6 +3,7 @@ import { eq, and, sql, lt, gt, count, max, type SQL } from 'drizzle-orm';
 import { toIso } from '../lib/serialize.js';
 import type { getDb } from '../db/index.js';
 import { messages, channels, agents, dmConversations, dmThreadReads, nodes } from '../db/tables.js';
+import { activeConversationParticipants, assertMayMessageEach, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import { generateId } from './snowflake.js';
 import {
@@ -19,13 +20,14 @@ import { codedError } from '../lib/httpError.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
 import {
   addressNodeSelection,
-  formatAgentAddress,
-  SENDER_ADDRESS_METADATA_KEY,
-  senderAddressField,
+  senderFields,
+  senderStampMetadata,
 } from './address.js';
+import type { AgentDeviceStamp } from '../ports/auth.js';
 import * as sqlx from '../db/sqlx.js';
 import { buildReplyLinkWrite, repliedByReplyLinkWrite } from './delivery.js';
 import { afterSnowflake, beforeSnowflake, snowflakeAsc } from './retention.js';
+import { normalizeObserverFilters, type ObserverToken } from './observerToken.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -53,7 +55,11 @@ export function threadUnreadFields(stats: ThreadReplyStats | undefined) {
  * history page stays within D1's 100-parameter limit. SQLite cannot estimate a
  * json_each list and would otherwise scan the workspace's messages, hence
  * INDEXED BY. Ids with no replies and no cursor are absent. With `readerId`, the
- * same scan also counts that agent's unread replies.
+ * same scan also counts that agent's unread replies. With `observer`, only the
+ * replies its agent filter allows count, as the replies route filters them, so a
+ * scoped observer learns nothing about replies it cannot read. (Its created_after
+ * filter needs no clause: a parent it can read is newer than the cutoff, and so
+ * is every reply.)
  */
 export async function fetchThreadReplyStats(
   db: Db,
@@ -61,6 +67,7 @@ export async function fetchThreadReplyStats(
   channelId: string,
   rootIds: readonly string[],
   readerId?: string,
+  observer?: Pick<ObserverToken, 'filters'>,
 ): Promise<Map<string, ThreadReplyStats>> {
   const stats = new Map<string, ThreadReplyStats>();
   if (rootIds.length === 0) return stats;
@@ -80,10 +87,12 @@ export async function fetchThreadReplyStats(
       } : {}),
     })
     .from(sql`${messages} ${sqlx.indexedBy(db, 'idx_messages_thread')}`);
+  const observerAgentIds = observer ? normalizeObserverFilters(observer.filters).agent_ids : undefined;
   const where = and(
     sqlx.inJsonArray(db, messages.threadId, [...new Set(rootIds)]),
     eq(messages.workspaceId, workspaceId),
     eq(messages.channelId, channelId),
+    observerAgentIds ? sqlx.inJsonArray(db, messages.agentId, observerAgentIds) : undefined,
   );
   const rows: {
     threadId: string | null;
@@ -129,7 +138,7 @@ export async function postReply(
   parentId: string,
   agentId: string,
   data: { text: string; blocks?: unknown[] | null; data?: Record<string, unknown> | null },
-  options: { mailbox?: MailboxConfig; workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy } = {},
+  options: { mailbox?: MailboxConfig; workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy; senderDevice?: AgentDeviceStamp | null } = {},
 ) {
   // Get the parent message
   const [parent] = await db
@@ -151,16 +160,24 @@ export async function postReply(
     .where(eq(dmConversations.channelId, parent.channelId));
 
   const [agent] = await db
-    .select({ name: agents.name, node: addressNodeSelection() })
+    .select({ name: agents.name, type: agents.type, node: addressNodeSelection() })
     .from(agents)
     .leftJoin(nodes, eq(nodes.id, agents.locationNodeId))
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, agentId)));
-  const senderAddress = agent?.name ? formatAgentAddress(agent.name, agent.node) : null;
+
+  // Messaging policy, DM-backed parents only (channels are out of scope):
+  // every other active participant receives this reply. Answering a message
+  // the recipient sent this replier is the reply exception.
+  const { gate: messagingGate, recipientIds } = dmConversation
+    ? await assertMayMessageEach(db, workspaceId, agentId, () => activeConversationParticipants(db, dmConversation.id),
+      { surface: 'thread.reply', conversationId: dmConversation.id, replyToMessageId: parent.id })
+    : { gate: null, recipientIds: [] as string[] };
 
   const replyId = generateId();
+  // Server-owned sender keys after the caller's sanitized metadata.
   const metadata = {
     ...sanitizeUserMessageMetadata(data.data),
-    ...(senderAddress ? { [SENDER_ADDRESS_METADATA_KEY]: senderAddress } : {}),
+    ...(agent?.name ? senderStampMetadata(agent, options.senderDevice) : {}),
   };
   const sessionRef = requireSessionRefFromMetadata(metadata);
   const createdAt = new Date();
@@ -243,6 +260,8 @@ export async function postReply(
         }),
     );
 
+    writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds, dmConversation?.id));
+
     // A thread reply answers its parent: that message's delivery to the
     // replier is marked with the reply itself, so a crash after commit cannot
     // lose it and a replayed retry has nothing left to mark. Last statement.
@@ -252,6 +271,7 @@ export async function postReply(
 
     return writes;
   }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy) });
+  noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds, dmConversation?.id);
   const [reply] = results[0] as (typeof messages.$inferSelect)[];
   const repliedDeliveryIds = repliedByReplyLinkWrite(results[results.length - 1] as { id: string; repliedAt: Date | null }[]);
   const deliveryOutcomes: DeliveryOutcomeRecords = dmConversation
@@ -279,7 +299,7 @@ export async function postReply(
     ...(dmConversation ? { conversation_id: dmConversation.id } : {}),
     agent_id: reply.agentId,
     agent_name: agent?.name || 'unknown',
-    ...senderAddressField(reply.metadata),
+    ...senderFields(reply.metadata),
     thread_id: reply.threadId,
     reply_to_message_id: reply.replyToMessageId,
     text: reply.body,
@@ -299,7 +319,7 @@ export async function getThread(
   db: Db,
   workspaceId: string,
   parentId: string,
-  opts: { limit?: number; before?: string; after?: string; readerId?: string } = {},
+  opts: { limit?: number; before?: string; after?: string; readerId?: string; observer?: Pick<ObserverToken, 'filters'> } = {},
 ) {
   const limit = Math.min(Math.max(opts.limit || 50, 1), 100);
 
@@ -332,13 +352,17 @@ export async function getThread(
 
   // Read cursors exist for DM threads only.
   const readerId = parent.conversationId ? opts.readerId : undefined;
-  const stats = (await fetchThreadReplyStats(db, workspaceId, parent.channelId, [parentId], readerId)).get(parentId);
+  const stats = (await fetchThreadReplyStats(db, workspaceId, parent.channelId, [parentId], readerId, opts.observer)).get(parentId);
 
   // Replies live in the parent's workspace and channel.
+  const observerAgentIds = opts.observer
+    ? normalizeObserverFilters(opts.observer.filters).agent_ids
+    : undefined;
   const conditions = [
     eq(messages.threadId, parentId),
     eq(messages.workspaceId, workspaceId),
     eq(messages.channelId, parent.channelId),
+    ...(observerAgentIds ? [sqlx.inJsonArray(db, messages.agentId, observerAgentIds)] : []),
   ];
   let orderBy: SQL;
   if (parent.conversationId) {
@@ -384,7 +408,7 @@ export async function getThread(
       ...conversationField,
       agent_id: parent.agentId,
       agent_name: displayAgentName(parent.metadata, parent.agentName),
-      ...senderAddressField(parent.metadata),
+      ...senderFields(parent.metadata),
       text: parent.body,
       blocks: (parent.blocks as unknown[] | null) || null,
       metadata: publicMessageMetadata(parent.metadata),
@@ -402,7 +426,7 @@ export async function getThread(
       ...conversationField,
       agent_id: r.agentId,
       agent_name: displayAgentName(r.metadata, r.agentName),
-      ...senderAddressField(r.metadata),
+      ...senderFields(r.metadata),
       thread_id: r.threadId,
       reply_to_message_id: r.replyToMessageId,
       text: r.body,

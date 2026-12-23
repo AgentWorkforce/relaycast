@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { createWorkloadIntrospector } from '../../auth/workload.js';
+import { putMessagingPolicy } from '../../engine/messagingPolicy.js';
 import { messages } from '../../db/tables.js';
 import { createWorkspace, makeNodeStack, registerAgent } from './harness.js';
 
@@ -40,6 +41,12 @@ it('attributes workload DMs to the bound agent and checks the authority on each 
   result = { ...active, aud: 'https://other.example.test/v1' };
   expect((await send()).status).toBe(503);
   result = active;
+  const guarded = await app.app.request('/v1/dm/guarded', {
+    method: 'POST',
+    headers: { ...headers, 'idempotency-key': 'guarded' },
+    body: JSON.stringify({ to: recipient.name, expected_recipient_id: recipient.agentId, text: 'guarded' }),
+  });
+  expect(guarded.status).toBe(401);
   expect(admit).not.toHaveBeenCalled();
   admit.mockResolvedValueOnce({ status: 429, code: 'workspace_busy', message: 'Workspace write capacity is busy' });
   const denied = await send();
@@ -88,6 +95,18 @@ it('attributes workload DMs to the bound agent and checks the authority on each 
     String(url) === 'https://control.example.test/internal/v1/auth/introspect' &&
     init?.redirect === 'error' && init?.body === JSON.stringify({ token, aud: resource }))).toBe(true);
   expect((await app.app.request('/v1/dm/conversations', { headers })).status).toBe(401);
+
+  // A workload sends as its bound agent and cannot bypass that agent's messaging policy.
+  await putMessagingPolicy(db, ws.workspaceId, {
+    generation: 1, mode: 'enforce', defaultScope: 'everyone', guestGrants: [],
+    people: [
+      { personId: 'a', scope: 'everyone', allow: [], teams: [], admin: false, guest: false },
+      { personId: 'b', scope: 'only', allow: [], teams: [], admin: false, guest: false },
+    ],
+    agents: [{ agentId: sender.agentId, personId: 'a' }, { agentId: recipient.agentId, personId: 'b' }],
+  });
+  expect((await send()).status).toBe(404);
+  expect(await db.select().from(messages)).toHaveLength(3);
 
   const released = await app.app.request(`/v1/agents/${sender.name}`, {
     method: 'DELETE', headers: { authorization: `Bearer ${ws.workspaceKey}` },

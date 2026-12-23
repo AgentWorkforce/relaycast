@@ -32,6 +32,8 @@ export const SendDmRequestSchema = z.object({
   reply_required: z.boolean().optional(),
   to: z.string().optional(),
   address: z.string().optional(),
+  /** Immutable recipient identity checked at message admission; requires Idempotency-Key. */
+  expected_recipient_id: z.string().optional(),
   text: z.string(),
   attachments: z.array(z.string()).optional(),
   data: z.record(z.string(), z.unknown()).nullable().optional(),

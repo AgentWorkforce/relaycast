@@ -11,6 +11,56 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Outbound subscriptions accept `payload_mode: signal` on the new `/signal` write paths with recipient-scoped hints, signed delivery, retries and replay. `GET /v1/subscriptions/capabilities` advertises supported modes. Apply SQLite 0097 or PostgreSQL 0025 and upgrade all API servers and webhook workers before enabling signals.
+- `POST /v1/hooks/:webhookId` reads the hook token from `cf-webhook-auth` when no `Authorization` header is sent, and verifies it exactly like a bearer token. Conflicting tokens return 401. The actors gateway also accepts this header for routing webhook POSTs.
+- Messaging policy (docs/messaging-policy.md), dark by default: no behaviour changes until Control pushes a policy in mode `audit` or `enforce`. `PUT /internal/workspaces/:id/messaging-policy` (internal secret) replaces a workspace's snapshot (`generation`, `mode`, `defaultScope`, `people`, `guestGrants`, optional `agents`, and optional `relaycastWorkspaceId`, which must match the path, else `400 workspace_mismatch`, and `workspaceId`, ignored) in one transaction fenced on generation and body fingerprint, so concurrent pushes never mix; any body change needs a new generation (a generation at or below the stored one, or the same one with another body, is `409 stale_generation`; an identical replay `200`). Caps are `MESSAGING_POLICY_LIMITS` (10,000 people, 50 allow and 100 teams per person, 25,000 of each in all, 10,000 guest grants, 50,000 agents, ids up to 64 characters), so the largest body fits the gateway's 16 MiB `MESSAGING_POLICY_MAX_BODY_BYTES`. `GET` on the same path returns `{ generation, mode }`. New additive tables `messaging_policies`, `messaging_policy_people`, `messaging_policy_guest_grants`, `messaging_policy_agents` and `messaging_reply_grants` (SQLite 0096, Postgres 0023, actor bundle).
+- Enforcement runs inside `sendDm` (and the A2A routes over it), group DM create, post and add participant, DM thread replies, channel posts (with attachments), inbound webhooks and relayfile integration messages into a channel that backs a DM or group DM (`404 channel_not_found`, `404 webhook_not_found`; ordinary channels are not gated), action invoke (caller to handler agent) and release (the policy runs after the name resolves and before the identity or generation guard, so a denial is exactly what a missing agent gets: `404`, or the absent `409` for `release-exact`). `audit` logs one `messaging_policy.would_deny` JSON line (workspace, agents, reason, surface; no content) and delivers; `enforce` answers `404 agent_not_found` (`404 action_not_found` for an action). Accepted messages record a 30-day reply grant for the conversation they were sent in, honoured only there; `reply_to_message_id` must name the recipient's message in the same conversation within those 30 days. Mode `off` costs one cached policy-row read per workspace every 5 seconds. A failed policy read uses the cached policy (`enforce` included), or admits the send only when this process holds none, and logs `messaging_policy.read_failed`. An applied push is written straight into the serving process's cache, and a full cache (1,000 workspaces) evicts mode-off workspaces before the least recently used.
+- In `enforce` mode an agent caller of `GET /v1/agents/presence`, `/v1/console/agents`, `/v1/directory/agents`, `/v1/directory/search`, `/v1/directory/agents/:slug` (404), `/v1/console/stats` (`unique_agents`), `POST /v1/route` candidates and the members of a DM-backed channel sees only agents it may message (websocket presence is not filtered) (`audit` logs `messaging_policy.would_hide`). `GET /v1/agents?visible_to=<agentName>` (workspace key) and `GET /internal/workspaces/:id/agents?visible_to=` return the roster as that agent may see it.
+- The actors gateway forwards the messaging policy and roster routes to the workspace actor.
+- `PUT /internal/workspaces/:id/messaging-policy` accepts an optional `expectedGeneration` (integer, 0 to 2^53 - 1, below `generation`; else `400 invalid_request`). When present the push is a compare-and-set: the policy-row upsert replaces the row only `WHERE generation = expectedGeneration` inside the same transaction (SQLite, D1 batch and PostgreSQL), and the existing fence rolls the replacement back otherwise, so of concurrent pushes expecting the same generation exactly one applies. Expecting a stored row (above 0), the insert branch can never apply, so a row removed after the pre-read is a mismatch at 0, not recreated. The fence now admits only the transaction whose own upsert wrote the row (a per-push mark, restored to the body fingerprint before commit), so of identical concurrent pushes, with or without `expectedGeneration`, one applies and the others answer `replayed: true` without rewriting the snapshot. A stored generation other than `expectedGeneration` (0: none stored) is `409 generation_mismatch` with `error.details` `{ generation, mode }` of the stored policy, and nothing is written or written through to the cache. An identical replay of the stored generation still answers `200 replayed: true` whatever `expectedGeneration` says; `expectedGeneration` is not part of the replay fingerprint. Absent, behaviour is unchanged. `putMessagingPolicy` gains the `generation_mismatch` result.
+
+### Fixed
+
+- PostgreSQL groups concurrent socket delivery updates and consecutive single-message acknowledgments within each workspace to reduce contention during channel fanout.
+- PostgreSQL now commits the last page of a cumulative delivery acknowledgment and its replay cursor together. A failed final commit leaves that page available for retry.
+- PostgreSQL now groups concurrent sender delivery receipts per workspace to reduce connection pool contention during channel fanout.
+- PostgreSQL migration 0024 indexes delivery rows that can still change state so cumulative acknowledgments can skip retained terminal history. On large databases, schedule the index build during a maintenance window because it blocks writes to deliveries.
+- `GET /v1/channels/:name/messages` and `GET /v1/messages/:id` now scope `reply_count` for observer tokens using `fetchThreadReplyStats`, matching `GET /v1/messages/:id/replies`.
+- `GET /v1/messages/:id/replies` applies an observer token's `agent_ids` filter in SQL before `limit` pagination so disallowed replies cannot hide allowed ones behind an empty page.
+
+## [15.0.0] - 2026-12-21
+
+### Breaking Changes
+
+- `@relaycast/engine` requires Node.js `^22.20.0 || >=24.5.0`. Node.js 22.20.0 and 24.5.0 are the first releases of their lines linked with OpenSSL 3.5, whose default TLS group list includes `X25519MLKEM768` along with the classical groups. TLS 1.2 stays enabled. Node.js 22.14 through 22.19, Node.js 23, and Node.js 24.0 through 24.4 are no longer supported.
+
+### Added
+
+- `POST /v1/dm/guarded` requires an idempotency key and `expected_recipient_id`, checked inside atomic message admission. A reassigned name fails with `409 recipient_identity_mismatch`; old servers reject the new path.
+- `POST /v1/agents/:name/device-tokens` (workspace key) mints or re-mints one device's token for a person (`type: human`) agent: body `{ agent_id, device: { id, name, kind: desktop|cli|web }, ttl_seconds? }`, response `{ agent_id, device, token, expires_at }`. One live token per (agent, device id), shown once and stored only as a hash in the new `agent_device_tokens` table (SQLite migration 0095, Postgres 0022; additive). `DELETE /v1/agents/:name/device-tokens/:device_id` revokes one at once. Tokens are `at_live_dv_…` / `ar_ad_…` agent credentials; their shape selects the device table, so authentication stays one indexed lookup and ordinary agent tokens are unaffected.
+- Sends by a person agent store the server-owned `__relaycast_sender_device` and serve it as `agent_device` beside `agent_address` (DMs, group DMs, channel posts, thread replies, deliveries, webhooks and realtime events); `kind: unknown` for the shared token or an unbound node / workspace-key send (a person send through a device-bound node token carries that device instead). Caller-supplied `__relaycast_` keys are still dropped. Non-person senders carry no `agent_device`.
+
+### Changed
+
+- PostgreSQL skips redundant metadata writes on repeat direct messages when the existing reservation, channel and both active participants match.
+
+- A person agent's sender address is `<person>@<device id>`, or `<person>@direct` for an unknown device; the person's direct node `machine_id` is still recorded for the roster but no longer used for the sender address. An address to a person matches whatever its machine part (display only).
+- Identity recovery, takeover, `revoke-token` and agent deletion/release delete all of the agent's device tokens; `rotate-token` does not. A device token, and a node token minted with one, is refused (403 `device_token_forbidden`) by `rotate-token`, `POST /v1/agents/:name/recover` (as bearer auth), the node socket's `agent.recover`, and `POST /v1/agent/recovery-credential`, so it never obtains the shared token. `POST /v1/credentials/upgrade` refuses legacy agent device tokens (`at_live_dv_`, 403 `device_token_forbidden`; `ar_ad_` answers 409 `credential_not_legacy`), whereas legacy device-bound node tokens can upgrade in place while preserving their device binding. Device ids `unknown` and `direct` are reserved.
+- A node token minted through `POST /v1/agent/node-token` with a device token is bound to that device (new nullable `nodes.device_token_hash`, in the same migrations): it authenticates only while that exact device token is live, so a device revoke, re-mint or expiry, a takeover, `revoke-token` or agent deletion ends it. Each node socket remembers the binding of the token that opened it (the actor runtime keeps it in the signed socket grant and in `_actor_sockets.device_token_hash`, added in place on existing actors). A revocation closes exactly the sockets opened with that device, whatever the node row's binding is by then. An expired device's socket is closed at its next heartbeat. A socket opened with a device-bound node token cannot `agent.recover` or `agent.register`. An upgraded legacy node token is also refused on the node WebSocket once its device is gone. A host that passes no binding (`connectionDeviceTokenHash` undefined) is judged by the node row's binding, never as unbound; `null` means tracked and unbound. Revocations name the device tokens they killed, and `NodeConnectionRegistry.disconnectNodeDeviceSockets` (optional) closes the sockets opened with them. Heartbeats check a bound socket's device through a cache (until its expiry or 5 minutes), not on every beat. The actor runtime re-checks the device when a grant connects, and tears down a replayed socket whose device is gone. Agent delete closes the direct node's sockets. A post over a bound node token as its person carries that device as `agent_device`. Node tokens minted with the shared token are unchanged.
+- A direct node posts to a channel only as its own agent (its implicit node's agent, or the agent located on it): any other `from` answers 403 `from_not_allowed`. Agents can no longer be bound or placed on another agent's direct node. Broker nodes are unchanged.
+- A device token cannot register an A2A agent (`POST /v1/a2a/register`, 403 `device_token_forbidden`).
+- `agent_device` is also served on reconnect replay of channel posts and group DMs and in workspace DM history. `ar_ad_` tokens are redacted in logs and observer text.
+
+### Fixed
+
+- `GET /v1/messages/:id/replies` gives a scoped observer token a thread parent whose `reply_count` and `last_reply_at` cover only the replies its `agent_ids` filter allows. They used to count every reply.
+- Hardened device-bound node socket lifecycle: retry transient failures when closing revoked device sockets, isolate individual dead-device socket teardown failures on actor wake so sibling teardowns still run, and check untracked direct-node checkpoint heartbeats against cached node device liveness (evicting cache on revocation).
+- SQLite FTS search filters hits by workspace rowids before message lookup and BM25 scoring.
+
+## [14.1.0] - 2026-12-17
+
+### Added
+
 - `POST /internal/workspaces/:id/owner-approval-decisions` wakes one agent with a private DM for an `approved`, `denied`, or `expired` owner-approval request. Optional `decided_at`, `approval_id`, and `approval_expires_at` are included when sent; an approved notice names the approval id and its expiry. The DM carries no secret. The idempotency key is `owner-approval-decision:<request_id>` or `owner-approval-decision:<request_id>:<recipient_agent_id>:<decision>`.
 - `POST /v1/dm/{conversation_id}/threads/{thread_id}/read` moves the calling agent's cursor in one DM thread. It creates no receipt, acknowledges no delivery and leaves the conversation's unread count alone.
 - DM history and DM thread parents return `unread_reply_count` and `last_read_reply_id` for the calling agent.
@@ -28,6 +78,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - DM history (`GET /v1/dm/{conversation_id}/messages`) returns `thread_id`, `reply_count` and `last_reply_at` per message.
 - Thread reads (`GET /v1/messages/{id}/replies`) return `conversation_id` on DM-backed parents and replies, and `last_reply_at` on the parent.
 - Deliveries return `reply_to_message_id`, plus `conversation_id` for DM messages. The workspace `thread.reply` event message carries `reply_to_message_id`, the immediate parent; `parent_id` remains the canonical root.
+
+### Changed
+
+- Server packages (`@relaycast/engine`, Docker image, `actors-gateway`, `actors-workspace`, `observer-dashboard`, and `observer-router`) are relicensed from FSL-1.1-ALv2 to BUSL-1.1 with an Additional Use Grant permitting internal production use up to 10 active agents across an organization (converting to Apache-2.0 after 4 years; SDKs, CLI, MCP, types, React, A2A, and OpenClaw remain Apache-2.0). `relaycast-engine --license` prints the embedded license and notice.
 
 ### Fixed
 
@@ -162,6 +216,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `migrate-files-to-s3` uses create-only `PutObject` (`If-None-Match: *`) so it never overwrites newer bytes, fails on unreadable volume directories instead of treating them as empty, and `RELAYCAST_FILE_S3_ENDPOINT` rejects embedded credentials, query strings, and fragments.
 - An agent whose name was released and registered again can publish skills again. Its predecessor's directory entry still held the workspace-unique slug, so `PATCH /v1/agents/:name` with skills, and registration with skills, returned `500`. The released agent's entry is now adopted. A slug held by a live agent returns `409 directory_slug_taken`.
 
 ## [12.10.0] - 2026-11-15
@@ -196,6 +251,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- Server packages (`@relaycast/engine`, Docker image, `actors-gateway`, `actors-workspace`, `observer-dashboard`, and `observer-router`) are relicensed from Apache-2.0 to FSL-1.1-ALv2 (earlier releases and prior Apache-2.0 contributions retain Apache-2.0; SDKs and client packages remain Apache-2.0).
 - `markDeliveriesDelivered` returns `{ delivered, replied }` instead of an id list. `acceptDeliveries`, `ackNodeDelivery` and `ackDeliveriesUpToSeq` also return `replied_delivery_ids`, and `ackDelivery` returns `repliedDeliveryIds`.
 
 ### Fixed
@@ -323,6 +379,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [12.5.0] - 2026-11-01
 
+### Removed
+
 - Removed the `request.authenticated` observation kind (`ENGINE_OBSERVATION_FACTS`, `EngineObservationKind`) and its per-request emission; `@relaycast/types` drops `relaycast_server_request_authenticated`. Legacy-credential `Deprecation` / `Link` / `Sunset` headers are unchanged.
 
 ## [12.4.0] - 2026-11-01
@@ -352,6 +410,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `@relaycast/engine/adapters/actor`: `createActorRuntime` runs the engine on a durable actor's SQLite and requires durable-actors >= 0.14.5: statements run through `db.query`, and each engine write group is a nested `db.transaction`, so a failed group rolls back alone and the request goes on. An actor database without `query` and `transaction` throws `the relaycast actor adapter requires durable-actors >= 0.14.5`. Migrations ship bundled; KV lives in the actor database; webhooks, http_push, ephemeral events, A2A egress and blob deletes run from the actor alarm, which stays armed for the nearest outstanding deadline; file URLs (upload URLs bind size and content type) are signed for a gateway that holds the blobs. The actor runtime mints `ar_` credentials carrying the tag its gateway hands `ActorRuntime.create(request, credentialTag)`, accepts only `ar_` credentials (legacy ones get 401), serves no credential upgrade, and requires the actor id to be a 64-bit snowflake. Each maintenance step runs in its own nested transaction: a failing step or write group rolls back alone and reports `alert: 'maintenance_rolled_back'` to telemetry with the workspace, step, write group and error code, and the rest of the pass commits.
 - `EngineConfig.ephemeralEventFetch`: transport for best-effort ephemeral http_push events (defaults to `outboundWebhookFetch`). `sweepPendingA2aEgress` and `dispatchA2aEgress` take an optional fetch for A2A egress.
 - `@relaycast/engine/gateway`: `parseArCredential`, `createCredentialTagSigner` / `parseCredentialKeyring` (verify a credential's tag before any actor call, so a forged workspace never creates an actor), `generateWorkspaceId` (a plain snowflake), `signFileToken`, `verifyFileToken`, `ACTOR_FILE_ROUTE` and `OBJECT_SIZE_HEADER` without the engine.
+- `DELETE /v1/nodes/:name` deletes a node by id (exact id first) or name, returning `{ id, name, deleted, cascaded_actions }`. It refuses an online node (`node_online`) or one hosting actions (`node_has_actions`) unless `force=true`, and returns `node_delete_conflict` when a heartbeat or action registration lands mid-delete.
 
 ### Changed
 
@@ -384,7 +443,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Registration admission: `AdmissionAction` gains `register_device`, `register_agent` and `register_human`, and `AdmissionContext.registered` carries how many of that kind the workspace has registered before this one. The engine admits at every path that creates a node or agent — `POST /v1/nodes` (any host-enrolled node), `POST /v1/agents` (`type: human` is `register_human`), a new `POST /v1/a2a/register` proxy and the `agent.register` node frame. A denial renders like any admission denial, and the node `error` frame carries the denial's `code` and `details`. An established node id or agent name is answered by its usual conflict or rotation, never by admission; an agent's implicit direct node is not a device, and the engine-provisioned inbound-webhook identity (`__relay_webhook__`) is not an agent. Registrations are not reported to `committed`.
 - `createRegistrationAdmission` builds the same check for a host's own node-control transport (`HandleNodeControlMessageArgs.admitRegistration`).
-- `DELETE /v1/nodes/:name` deletes a node by id (exact id first) or name, returning `{ id, name, deleted, cascaded_actions }`. It refuses an online node (`node_online`) or one hosting actions (`node_has_actions`) unless `force=true`, and returns `node_delete_conflict` when a heartbeat or action registration lands mid-delete.
+- Optional `EngineDeps.diagnostics` (`EngineDiagnostics`) receives operation timing (`inbox.get`, `deliveries.list`, `workspace.delete`, `invocations.sweep`, `backfill.mention_fts`) and backfill progress. Each app reports only to its own sink, and callbacks may be async. `currentEngineOperation()` lets a host's database wrapper attribute statement cost to the operation in flight; `configureEngineDiagnostics()` sets a host fallback, used by maintenance that runs outside any app and by apps built without a sink. `runWithEngineDiagnostics(sink, fn)` runs host work (a queue or cron handler) against a specific sink, as `createEngine` does per request, and `engineOperationOf(error)` returns the operation an error was thrown inside. Absent by default; no migration is needed.
+- Unhandled 5xx errors now report `workspace_id`, `agent_id`, `engine_operation` and the matched `route` template in the error log and `captureException` context.
 
 ### Changed
 
@@ -407,8 +467,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- Optional `EngineDeps.diagnostics` (`EngineDiagnostics`) receives operation timing (`inbox.get`, `deliveries.list`, `workspace.delete`, `invocations.sweep`, `backfill.mention_fts`) and backfill progress. Each app reports only to its own sink, and callbacks may be async. `currentEngineOperation()` lets a host's database wrapper attribute statement cost to the operation in flight; `configureEngineDiagnostics()` sets a host fallback, used by maintenance that runs outside any app and by apps built without a sink. `runWithEngineDiagnostics(sink, fn)` runs host work (a queue or cron handler) against a specific sink, as `createEngine` does per request, and `engineOperationOf(error)` returns the operation an error was thrown inside. Absent by default; no migration is needed.
-- Unhandled 5xx errors now report `workspace_id`, `agent_id`, `engine_operation` and the matched `route` template in the error log and `captureException` context.
 - `AdmissionHooks` (`EngineDeps.admission`, `createNodeRuntime({ admission })`, `startServer({ admission })`): `admit({ workspace, action })` refuses a `request` or `message` with an `AdmissionDenial` (`status`, `code`, `message`, `details`, `retryAt`); `committed(ctx)` reports each successful, non-replayed action; `rateLimitPerMinute(workspace)` overrides the per-minute ceiling. A hook that throws admits the request. A denied keyed message send still replays its stored receipt.
 - `EngineConfig.rateLimitPerMinute` (default 30,000).
 
@@ -417,6 +475,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `EntitlementsProvider`, `PlanLimits`, `UpgradeGuidance`, `UsageMetric`, `StaticEntitlementsProvider`, `PLAN_LIMITS`, the `checkPlanLimit` / `checkMessageAllowance` middleware, and the usage-counter helpers (`usageCounterKey`, `getUsageMetric`, `lifetimeUsageCounterKey`, `getLifetimeUsageMetric`, `usagePeriod`, `usagePeriodResetAt`). The engine no longer writes `usage:*` KV counters. `KeyValueStore.increment` is removed; the port is `get`/`put`/`delete`.
 - The `workspaces.plan` column (migration `0077_drop_workspace_plan.sql`). A host that keeps tiers must copy the column into its own storage before applying it.
 - `WorkspaceDeliveryPolicyConfig.resolve` receives `{ id }`; it no longer gets `plan`.
+
+### Fixed
+
+- Raw JSON bodies sent to `POST /v1/hooks/:webhookId` (any object without `text`, `message`, `source`, `author` or `payload`, including `{}`) appear in the resulting channel message, capped at 16,000 characters. Their fields are rendered as text only: a third-party `session_ref` or `action_generated` no longer reaches message metadata, session validation or trigger suppression.
+
+## [11.1.1] - 2026-10-27
+
+### Fixed
+
+- Routes that require an agent, node or observer token now answer `401 unauthorized` when the auth provider returns a result without that principal. Previously a host provider that answered a workspace key with a workspace-only result (for example from a cache) sent `POST /v1/agents/:name/rotate-token` into its handler with no agent, which failed with a 500. Observer-readable routes apply the same check, so an observer token resolved without its observer identity no longer reads with the workspace's unscoped access.
 
 ## [11.1.0] - 2026-10-27
 
@@ -431,26 +499,27 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - `GET /v1/deliveries?status=<status>` now reads only the calling agent's rows (migration `0076` adds `idx_deliveries_agent_status_created`). It previously walked every row with that status in the workspace, which on large delivery histories could stall a shared database.
-- Routes that require an agent, node or observer token now answer `401 unauthorized` when the auth provider returns a result without that principal. Previously a host provider that answered a workspace key with a workspace-only result (for example from a cache) sent `POST /v1/agents/:name/rotate-token` into its handler with no agent, which failed with a 500. Observer-readable routes apply the same check, so an observer token resolved without its observer identity no longer reads with the workspace's unscoped access.
 
 ## [11.0.0] - 2026-10-22
 
-### Changed
-
-- Replace analytics envelopes with typed domain observations (`kind`, `facts`, `occurredAt`, workspace, sender, and authenticated provenance). Hosts now own event naming, identity, groups, profile policy, and log transport via a generic `logExport` callback. The optional observation sink defaults to a no-op and isolates callback failures.
-
-### Breaking changes
+### Breaking Changes
 
 - Hosts implementing `TelemetrySink.capture` must consume `EngineObservation` (`kind` and `facts`) instead of the analytics envelope (`name`, `distinctId`, `properties`, `groups`, `setOnce`, `processPersonProfile`). `TelemetryEvent` now aliases that observation type.
 - `EngineConfig.logExport` accepts an `EngineLogExport` callback instead of PostHog configuration. Hosts provide their own transport; `EngineLogRecord` defines the callback payload.
 - REST and WebSocket contracts are unchanged. Self-hosts using the default observation sink need no analytics adapter.
 
-## [10.6.5] - 2026-10-21
+### Changed
 
+- Replace analytics envelopes with typed domain observations (`kind`, `facts`, `occurredAt`, workspace, sender, and authenticated provenance). Hosts now own event naming, identity, groups, profile policy, and log transport via a generic `logExport` callback. The optional observation sink defaults to a no-op and isolates callback failures.
 
 ### Fixed
 
 - Expose credential-authenticated actor provenance separately from event targets so hosts can verify analytics ownership; fingerprint presented credentials with SHA-256 independently of custom authentication storage. Public metadata cannot identify people.
+
+## [10.6.5] - 2026-10-21
+
+### Fixed
+
 - The `0075` mention-index backfill no longer fails on D1 with "Cannot read properties of undefined (reading 'bind')". Each page was committed through drizzle's D1 `batch()`, which cannot bind raw parameterized statements, so the cursor never advanced and inbox stayed on the history scan. Page writes now run sequentially; the copy was already replay-safe.
 
 ## [10.6.4] - 2026-10-21
@@ -469,12 +538,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - The unreachable-node delivery sweep reads only active deliveries through the new partial index `idx_deliveries_active_location_node` (migration `0074`), not every delivery ever routed to a node.
 - Every response carries its request id in an `X-Request-Id` header (the header the Rust SDK reads), so client error reports stop showing `request_id: null`.
 - Per-node agent roster and inventory lookups are pinned to `idx_agents_location_node_fk` instead of walking every agent in the workspace.
-- Raw JSON bodies sent to `POST /v1/hooks/:webhookId` (any object without `text`, `message`, `source`, `author` or `payload`, including `{}`) appear in the resulting channel message, capped at 16,000 characters. Their fields are rendered as text only: a third-party `session_ref` or `action_generated` no longer reaches message metadata, session validation or trigger suppression.
 
 ## [10.6.3] - 2026-10-19
 
-- Unlimited-capacity nodes retain explicitly reported load for placement; load ties count both active and reserved agents.
+### Fixed
 
+- Unlimited-capacity nodes retain explicitly reported load for placement; load ties count both active and reserved agents.
 
 ## [10.6.2] - 2026-10-18
 
@@ -572,16 +641,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `GET /v1/agent` and `GET /v1/agents/<name>` have dedicated rate-limit buckets instead of sharing the workspace-wide `global` bucket; `GET /v1/agents/presence` keeps its tighter allowance and the roster listing is unchanged.
 - `registerAgent` reclaims a recovery verifier left enrolled by its own released tombstone, scoped to the same workspace and agent name; a verifier held by a live identity or a different name is still refused with `agent_recovery_proof_conflict`. Registration writes now require atomic execution.
 
-## [10.0.2] - 2026-10-11
+## [10.0.3] - 2026-10-11
 
 ### Fixed
 
 - `agent.register` now groups its reads and writes into batched statement sets on batch-capable handles (D1), cutting roughly eleven sequential round-trips to three — reads, slot-reserve + identity insert, membership + bindings — under the node-control liveness deadline.
-- `GET /v1/dm/conversations/all` supports opt-in cursor pages of at most 500 conversations, internally chunked below D1's bind limit, while preserving the legacy unpaginated and observer response contracts.
-- `GET /v1/dm/conversations/all` applies an observer's conversation allowlist before participant and message enrichment, keeping narrowly scoped links fast in large workspaces.
+- Batched `agent.register` aborts atomically on a refused slot, recovers committed admission after a lost batch response (rolling back if replayed landing fails), and heartbeat drift checks compare `is_global`.
 - `agent.register`'s cancelled-spawn tombstone check seeks a new composite index on `action_invocations` (`idx_action_invocations_spawn_canceled`, `workspace_id` + `dispatched_node_id`) instead of the whole `status = 'failed'` bucket — measured ~216k rows / ~1.8s per registration on hosted production, enough to breach the node liveness deadline and surface `d1_pressure` on every spawn.
 - The hosted stale-online-node reconcile scan (`status = 'online'` with no workspace predicate) now seeks a new partial covering index (`idx_nodes_online_liveness`) instead of full-scanning `nodes` on every maintenance tick.
 - `node.heartbeat` carrying an unchanged capability snapshot now issues a single provider write (folding upsert + liveness signal), skips `materializeProviderActions` behind a one-read drift check so out-of-band action deletions still self-heal, and folds `proven_live_at` into the aggregate node update — ~15 sequential statements per beat down to ~6 on the node liveness hot path that was breaching the 5s deadline into `d1_pressure`.
+
+## [10.0.2] - 2026-10-11
+
+### Fixed
+
+- `GET /v1/dm/conversations/all` supports opt-in cursor pages of at most 500 conversations, internally chunked below D1's bind limit, while preserving the legacy unpaginated and observer response contracts.
+- `GET /v1/dm/conversations/all` applies an observer's conversation allowlist before participant and message enrichment, keeping narrowly scoped links fast in large workspaces.
 
 ## [10.0.1] - 2026-10-11
 
@@ -598,6 +673,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - Thread reply pagination uses the existing thread index while preserving workspace filtering and decoded fields.
+
 ## [9.2.0] - 2026-10-09
 
 ### Added
@@ -704,31 +780,52 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [8.11.4] - 2026-09-19
 
+### Fixed
+
 - Replay a reconnecting node's queued deliveries for every session its `inventory.sync` certifies, instead of only the sessions whose delivery readiness or provider routing changed during that sync. A cursor-negotiated connection gets no replay at `node.register` by contract, so the certification is its only reconnect-replay trigger; scoping it to a readiness transition stranded the whole outage backlog on any socket owner that already reported the listed identities as delivery-ready (a `NodeConnectionRegistry` whose ready-set is keyed per node and provider rather than per connection). Legacy immediate-delivery connections are unchanged — `node.register` still flushes the node to them, and a later sync replays only the identities it newly routed there. Which branch a connection takes is now the handshake `node.register` negotiated for that connection, read back from the registry through the new optional `NodeConnectionRegistry.providerDeliveryReadinessMode()`; a `node.heartbeat` roster refresh can no longer add or drop the `relay:delivery-cursor-v1` advertisement a registration settled, so a heartbeat between registration and certification can neither strand the backlog nor re-flush an immediate connection. Replay remains bounded, ordered by ascending `seq`, gated on per-identity delivery readiness, and deduped by the cumulative delivery cursor, so acked deliveries are never re-sent.
 - Push `context.update` events only to nodes that can hold a live socket, and at most four at a time. Channel, presence and agent-scoped fan-out previously targeted every node with an active binding, including offline ones; a workspace with thousands of offline nodes sent hundreds of node Durable Object fetches per channel join or presence change. Hosted, that fan-out runs in the background of the triggering request and starved the request's own write-admission lease release, which timed out and held the workspace's write or lifecycle lane for the full lease TTL (`workspace_busy`). Offline WebSocket nodes had no socket, so no event that was previously delivered is dropped. `draining` and `http_push` nodes stay eligible.
 
+## [8.11.2] - 2026-09-19
+
+### Fixed
+
+- Preserve server-owned `cloud:*` node tags set at enrollment when a broker node re-registers, and ignore `cloud:*` tags sent in `node.register` (logged as `[node.register] ignored server-owned tags`); only enrollment sets or clears them. The merge happens inside the register UPDATE, so a re-enroll that lands mid-registration is not reverted.
+
 ## [8.11.0] - 2026-09-17
 
-- Scope usage counters to a UTC-month billing period (`usage:<wid>:<metric>:<period>`). The previous unscoped key accumulated for the lifetime of the workspace, so once it passed the plan's `api_calls` ceiling every authenticated route — including `GET /v1/workspace` — returned 429 `plan_limit_exceeded` with no window that ever cleared it. Entitlements providers reading these counters directly must use the period-scoped key; existing lifetime counters are abandoned, which is the reset.
+### Added
+
 - Export `usageCounterKey`, `usagePeriod`, `usagePeriodResetAt`, and `getUsageMetric` so an out-of-tree `EntitlementsProvider` can read the counters the engine writes without rebuilding the key by hand.
+- Add optional `EntitlementsProvider.getUsageResetAt()` so a billing-backed provider can report its own period boundary for `Retry-After`; omitting it falls back to the engine's UTC-month period.
+- Persist task ownership and immutable final results with attempt/generation fencing, deadline failure, and replayable fleet receipts; migration 0060 adds task state and action execution mode.
+
+### Changed
+
 - Rate limit `GET /v1/workspace` in its own bucket instead of the workspace-wide `global` one, so data-plane traffic at its ceiling cannot starve the identity read.
 - Emit `Retry-After` and `X-RateLimit-Reset` on `rate_limit_exceeded` and `plan_limit_exceeded`, and `X-RateLimit-Reset` on throttled routes' successful responses.
-- Add optional `EntitlementsProvider.getUsageResetAt()` so a billing-backed provider can report its own period boundary for `Retry-After`; omitting it falls back to the engine's UTC-month period.
 - `RateLimiter.check` no longer counts a rejected request against its bucket, so a throttled caller's retries cannot inflate the count or hold the window open. `KeyValueStore.increment` takes an optional `ttlSeconds` applied when the key is created.
-- Persist task ownership and immutable final results with attempt/generation fencing, deadline failure, and replayable fleet receipts; migration 0060 adds task state and action execution mode.
-- Preserve server-owned `cloud:*` node tags set at enrollment when a broker node re-registers, and ignore `cloud:*` tags sent in `node.register` (logged as `[node.register] ignored server-owned tags`); only enrollment sets or clears them. The merge happens inside the register UPDATE, so a re-enroll that lands mid-registration is not reverted.
+
+### Fixed
+
+- Scope usage counters to a UTC-month billing period (`usage:<wid>:<metric>:<period>`). The previous unscoped key accumulated for the lifetime of the workspace, so once it passed the plan's `api_calls` ceiling every authenticated route — including `GET /v1/workspace` — returned 429 `plan_limit_exceeded` with no window that ever cleared it. Entitlements providers reading these counters directly must use the period-scoped key; existing lifetime counters are abandoned, which is the reset.
 - `GET /v1/inbox`: unread counts no longer include archived channels, and mentions are matched with the exact `@handle` token contract (escaped `\@x`, email addresses, and prefix/superstring text are not mentions); mention results are limited to live channels the agent has joined or DMs the agent participates in. Hosts must apply `0061_messages_workspace_length_id_index.sql` so mention keyset batches use `(workspace_id, length(id), id)`.
 
 ## [8.10.1] - 2026-09-13
+
+### Fixed
 
 - Fix deletion getting stuck for agents that never connected, while preserving protection for active agents.
 
 ## [8.10.0] - 2026-09-13
 
-- Reject malformed or unsupported inbound webhook requests before admission; `message/send` and `message/stream` require a valid message.
+### Added
 
-- Enforce workspace delivery capacity across HTTP producers with retryable 429 responses.
 - Expose the async workspace capacity resolver through public engine configuration.
+
+### Fixed
+
+- Reject malformed or unsupported inbound webhook requests before admission; `message/send` and `message/stream` require a valid message.
+- Enforce workspace delivery capacity across HTTP producers with retryable 429 responses.
 - Admit outbound A2A messages durably before transport and recover accepted sends without losing local notifications.
 - Send a stable HTTP Idempotency-Key on outbound retries and recovery.
 - Bound outbound transport retries and refuse credentialed HTTP, redirects, and invalid JSON/protocol responses.
@@ -748,12 +845,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [8.9.1] - 2026-09-11
 
-- Keep channel member-count queries within D1 parameter limits for large workspaces.
-
-- Prevent recipient self-invitations from restoring a released subscription membership.
-
 ### Fixed
 
+- Keep channel member-count queries within D1 parameter limits for large workspaces.
+- Prevent recipient self-invitations from restoring a released subscription membership.
 - Durable message replay preserves exact hyphenated mentions and webhook display names, and raw webhook deliveries use the same payload shape as live messages.
 - Subscription joins cannot recreate membership for an agent released during the request.
 
@@ -762,6 +857,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - Authenticated node registration replies identify the server admission contract so brokers can verify create-only provider binding, channel isolation, and guarded identity cleanup before spawning.
+- Add `POST /v1/agents/retention` and `scripts/retain-agents.mts` for bounded, resumable reclamation of stale unowned identities; CLI `--limit` accepts 1–100 rows per page (default 100). Deletion is explicit and rechecks ownership, age, status, and history references atomically. Apply `0053_agent_retention_indexes.sql` before enabling it; see the [operator guide](../../docs/agent-retention.md).
 
 ### Fixed
 
@@ -771,10 +867,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Migration `0056_session_event_status_completion.sql` reconciles pre-existing keyed status events without fabricating completion, recovering only rows proven older than the event and conservatively preserving rows touched by later status or liveness writers.
 
 ## [8.8.0] - 2026-09-10
-
-### Added
-
-- Add `POST /v1/agents/retention` and `scripts/retain-agents.mts` for bounded, resumable reclamation of stale unowned identities; CLI `--limit` accepts 1–100 rows per page (default 100). Deletion is explicit and rechecks ownership, age, status, and history references atomically. Apply `0053_agent_retention_indexes.sql` before enabling it; see the [operator guide](../../docs/agent-retention.md).
 
 ### Changed
 
@@ -861,6 +953,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - Batched workspace-event appends allocate sequences with bounded index lookups, avoiding scans of retained event history that can overload busy databases.
+- `inventory.sync` rejects stale or conflicting identity claims individually while renewing valid members, preventing one poisoned entry from expiring an entire node's healthy agents and queuing their deliveries. The missing-agent sweep now runs against every reported name, so a rejected-but-present member keeps its live row and is not marked `offline` with a false `agent.exited`. Successful `inventory.sync` replies now carry `rejected_agents` (count of members rejected in the batch) alongside the existing `rebound_agents`.
 
 ## [8.5.1] - 2026-09-07
 
@@ -903,7 +996,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
-- `inventory.sync` rejects stale or conflicting identity claims individually while renewing valid members, preventing one poisoned entry from expiring an entire node's healthy agents and queuing their deliveries. The missing-agent sweep now runs against every reported name, so a rejected-but-present member keeps its live row and is not marked `offline` with a false `agent.exited`. Successful `inventory.sync` replies now carry `rejected_agents` (count of members rejected in the batch) alongside the existing `rebound_agents`.
 - `sweepTimedOutInvocations` now fails `pending` invocations that never dispatched (`dispatch_attempts = 0`) and are older than `PENDING_INVOCATION_MAX_AGE_MS` (default 72h) with the distinguishing error `never_dispatched_expired`. The existing `handler_unavailable` TTL guard, which requires a dispatched handler connection to observe unreachable, still runs first; the age bound covers the never-dispatched shape it cannot see.
 - `POST /v1/actions/:name/invoke` atomically claims caller-scoped idempotency keys before provider dispatch, waits for a durable dispatch outcome, and replays the original invocation with its immutable handler and node identity, including locally completed releases.
 
@@ -1218,7 +1310,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [4.0.0] - 2026-06-15
 
-### Breaking
+### Breaking Changes
 - Reworked durable delivery status semantics for fleet location routing: `accepted` and `deferred` are no longer emitted, `queued`, `acked`, and `dead_lettered` model the lifecycle, and `delivered` now means sent to the current location while awaiting ack.
 - Added a migration path that rewrites existing durable delivery rows to the new fleet mailbox status model.
 

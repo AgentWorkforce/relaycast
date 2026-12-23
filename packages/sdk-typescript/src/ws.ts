@@ -8,7 +8,7 @@ import type {
   WsResyncedEvent,
   WsRegistrationRejectedEvent,
 } from './types.js';
-import { NODE_CAPABILITY_DELIVERY_ACK_BY_ID, ServerEventSchema } from '@relaycast/types';
+import { AgentDeviceSchema, NODE_CAPABILITY_DELIVERY_ACK_BY_ID, ServerEventSchema } from '@relaycast/types';
 import {
   SDK_ORIGIN,
   applyAgentRelayIdentityQuery,
@@ -139,6 +139,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function agentDeviceField(value: unknown): { agent_device?: ReturnType<typeof AgentDeviceSchema.parse> } {
+  const parsed = AgentDeviceSchema.safeParse(value);
+  return parsed.success ? { agent_device: parsed.data } : {};
+}
+
 export function withInternalWsOrigin<T extends WsClientOptions>(
   options: T,
   origin: InternalOrigin,
@@ -229,6 +234,8 @@ export class WsClient {
   private engineCapabilities = new Set<string>();
   private ws: WebSocket | null = null;
   private connecting = false;
+  /** Invalidates async token lookups from earlier connect attempts. */
+  private connectionAttempt = 0;
   private handlers: Map<string, Set<EventHandler>> = new Map();
   /**
    * `'open'` has been emitted for the current socket. On the node transport
@@ -337,10 +344,11 @@ export class WsClient {
     this.closed = false;
     this.permanentlyDisconnected = false;
     this.connecting = true;
+    const attempt = ++this.connectionAttempt;
 
-    void this.openSocket().catch((err) => {
+    void this.openSocket(attempt).catch((err) => {
+      if (attempt !== this.connectionAttempt || this.closed) return;
       this.connecting = false;
-      if (this.closed) return;
       if (this.debug) {
         console.warn('[relaycast] Failed to open WebSocket:', err);
       }
@@ -349,12 +357,9 @@ export class WsClient {
     });
   }
 
-  private async openSocket(): Promise<void> {
+  private async openSocket(attempt: number): Promise<void> {
     const token = typeof this.token === 'function' ? await this.token() : this.token;
-    if (this.closed) {
-      this.connecting = false;
-      return;
-    }
+    if (attempt !== this.connectionAttempt || this.closed) return;
 
     const wsUrl = new URL(this.path, `${this.baseUrl}/`);
     wsUrl.searchParams.set('token', token);
@@ -660,6 +665,7 @@ export class WsClient {
   }
 
   disconnect(): void {
+    this.connectionAttempt += 1;
     this.closed = true;
     this.isOpen = false;
     this.connecting = false;
@@ -687,6 +693,7 @@ export class WsClient {
   }
 
   reconnect(): void {
+    this.connectionAttempt += 1;
     this.closed = false;
     this.isOpen = false;
     this.connecting = false;
@@ -1110,6 +1117,8 @@ export class WsClient {
             id: data.id,
             agent_id: data.agent_id,
             agent_name: data.from_name,
+            ...(typeof data.agent_address === 'string' ? { agent_address: data.agent_address } : {}),
+            ...agentDeviceField(data.agent_device),
             text: data.text,
             ...(data.blocks !== undefined ? { blocks: data.blocks } : {}),
             attachments: Array.isArray(data.attachments) ? data.attachments : [],
@@ -1130,6 +1139,8 @@ export class WsClient {
             id: data.id,
             agent_id: data.agent_id,
             agent_name: data.from_name,
+            ...(typeof data.agent_address === 'string' ? { agent_address: data.agent_address } : {}),
+            ...agentDeviceField(data.agent_device),
             // The immediate parent; `parent_id` is the canonical thread root.
             ...(typeof data.reply_to_message_id === 'string' ? { reply_to_message_id: data.reply_to_message_id } : {}),
             text: data.text,
@@ -1144,6 +1155,8 @@ export class WsClient {
             id: data.id,
             agent_id: data.agent_id,
             agent_name: data.from_name,
+            ...(typeof data.agent_address === 'string' ? { agent_address: data.agent_address } : {}),
+            ...agentDeviceField(data.agent_device),
             text: data.text,
             ...(data.blocks !== undefined ? { blocks: data.blocks } : {}),
           },
@@ -1173,6 +1186,10 @@ export class WsClient {
             id: message.id ?? data.id,
             agent_id: message.agent_id ?? data.from_agent_id ?? data.agent_id,
             agent_name: message.agent_name ?? data.from_name,
+            ...(typeof (message.agent_address ?? data.agent_address) === 'string'
+              ? { agent_address: message.agent_address ?? data.agent_address }
+              : {}),
+            ...agentDeviceField(message.agent_device ?? data.agent_device),
             text: message.text ?? data.text,
             ...((message.blocks !== undefined || data.blocks !== undefined)
               ? { blocks: message.blocks !== undefined ? message.blocks : data.blocks }

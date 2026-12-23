@@ -126,6 +126,21 @@ describe('qualified OP sender admission', () => {
     const copiedBearer = await request('/v1/dm', alice.token, body, { ...headers, 'Relay-Sender-Proof': encode({ ...JSON.parse(Buffer.from(headers['Relay-Sender-Proof'], 'base64url').toString()), signature: 'A'.repeat(86) }) });
     expect(copiedBearer.response.status).toBe(403);
   });
+  it('binds a guarded DM proof to its path and recipient ID, with exact replay', async () => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const path = '/v1/dm/guarded';
+    const body = JSON.stringify({ to: 'bob', expected_recipient_id: bob.agentId, text: 'guarded qualified request' });
+    const frozen = proofHeaders(epoch, body, 'guarded-qualified', path);
+    const sent = await request(path, alice.token, body, frozen.headers);
+    expect(sent.response.status).toBe(201);
+    expect((await request(path, alice.token, body, frozen.headers)).json.data.id).toBe(sent.json.data.id);
+    const mismatched = JSON.stringify({ to: 'bob', expected_recipient_id: alice.agentId, text: 'wrong target' });
+    const rejected = await request(path, alice.token, mismatched, proofHeaders(epoch, mismatched, 'guarded-mismatch', path).headers);
+    expect(rejected.response.status).toBe(409);
+    expect(rejected.json.error.code).toBe('recipient_identity_mismatch');
+    expect((await request('/v1/dm', alice.token, body, frozen.headers)).response.status).toBe(400);
+    expect((await stack.runtime.deps.db.select().from(messages)).map((message) => message.body)).toEqual(['guarded qualified request']);
+  });
   it('keeps exact enrollment retry stable, same-key renewal stable, replacement terminal and cross-generation request reuse conflicting', async () => {
     const e = await enroll(); const epoch = e.json.data.sender_incarnation.id;
     const again = await request('/v1/agent/sender-incarnation/enroll', alice.token, e.proof);

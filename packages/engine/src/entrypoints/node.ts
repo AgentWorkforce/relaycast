@@ -4,6 +4,7 @@ import type { Duplex } from 'node:stream';
 import { Hono } from 'hono';
 import { serve, type ServerType } from '@hono/node-server';
 import { WebSocketServer, type WebSocket as WsSocket } from 'ws';
+import { bindSocketClose, disconnectSockets } from '../adapters/node/socketDrain.js';
 import { createEngine } from '../engine.js';
 import { assertInternalSecretStrength } from '../engine/internalAdmin.js';
 import { jsonNotFound } from '../lib/httpResponse.js';
@@ -29,6 +30,7 @@ import {
   authenticateRealtimeWs,
   missingWsToken,
   queryOrBearerToken,
+  attachAuthenticatedNodeSocket,
 } from '../engine/wsAuth.js';
 
 export { credentialConfigFromEnv, type CredentialEnvConfig } from '../config/credentialEnv.js';
@@ -160,7 +162,20 @@ export async function startPostgresServer(options: StartPostgresServerOptions): 
   // Refuse to serve with an S3 store that cannot work (SDK missing: exit 64;
   // bucket unreachable or access denied: exit 1) instead of failing uploads.
   if ('verifyAccess' in fileBlobs && typeof fileBlobs.verifyAccess === 'function') await fileBlobs.verifyAccess();
+  const { drainDeliveries } = await import('../adapters/node/deliveryDrain.js');
+  const { drainReceiptAppends } = await import('../engine/workspaceEvents.js');
   const handle = await openPostgresEngineDb(config, { log });
+  let closing: Promise<void> | undefined;
+  // Wait for the bounded receipt drain. Preserve the existing asynchronous
+  // pool teardown: a checked-out client can keep pool.end pending.
+  const drainPending = async () => {
+    const deadline = Date.now() + 5000;
+    await drainDeliveries(handle.db, 5000);
+    await drainReceiptAppends(handle.db, Math.max(0, deadline - Date.now()));
+  };
+  const closePool = () => closing ??= drainPending()
+    .catch(() => { log('postgres receipt drain failed'); })
+    .then(() => { void handle.close().catch(() => { log('postgres pool close failed'); }); });
   let runtime: NodeRuntimeWithDb;
   try {
     runtime = createNodeRuntimeWithDb(handle.db, {
@@ -176,12 +191,19 @@ export async function startPostgresServer(options: StartPostgresServerOptions): 
       config: options.config,
       presence: options.presence,
       eventQueue: options.eventQueue,
-    }, () => { void handle.close().catch(() => {}); });
+    }, () => { void closePool(); });
   } catch (err) {
     await handle.close().catch(() => {});
     throw err;
   }
-  return serveRuntime(runtime, options.port, baseUrl);
+  const running = serveRuntime(runtime, options.port, baseUrl);
+  return {
+    ...running,
+    async stop() {
+      await running.stop();
+      await closePool();
+    },
+  };
 }
 
 /** PostgreSQL subcommands the container entrypoint dispatches here. */
@@ -300,10 +322,12 @@ function serveRuntime<R extends NodeRuntimeWithDb>(
   const wss = new WebSocketServer({ noServer: true });
   const { auth, db } = runtime.deps;
   const wsAuthDeps = { auth, db };
+  let stopping = false;
 
   (server as unknown as Server).on(
     'upgrade',
     (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+      if (stopping) return rejectUpgrade(socket, 503, 'Service Unavailable');
       const url = new URL(req.url ?? '/', baseUrl);
       if (url.pathname !== '/v1/ws' && url.pathname !== '/v1/node/ws') {
         rejectUpgrade(socket, 426, 'Upgrade Required');
@@ -324,23 +348,22 @@ function serveRuntime<R extends NodeRuntimeWithDb>(
       void (async () => {
         if (url.pathname === '/v1/node/ws') {
           const authResult = await authenticateNodeWs(wsAuthDeps, token);
+          if (stopping) return rejectUpgrade(socket, 503, 'Service Unavailable');
           if (!authResult.ok) {
             rejectUpgrade(socket, authResult.status, authResult.upgradeMessage);
             return;
           }
           wss.handleUpgrade(req, socket, head, (ws) => {
-            const handle = runtime.realtime.attachNodeSocket(
-              authResult.node.workspaceId,
-              authResult.node.id,
-              toEngineSocket(ws),
-            );
+            // The socket remembers the binding of the token that opened it.
+            const handle = attachAuthenticatedNodeSocket(runtime.realtime, authResult, toEngineSocket(ws));
             ws.on('message', (data) => { void handle.handleMessage(data.toString()); });
-            ws.on('close', () => { void handle.handleClose(); });
+            bindSocketClose(db, ws, () => handle.handleClose());
           });
           return;
         }
 
         const authResult = await authenticateRealtimeWs(wsAuthDeps, token);
+        if (stopping) return rejectUpgrade(socket, 503, 'Service Unavailable');
         if (!authResult.ok) {
           rejectUpgrade(socket, authResult.status, authResult.upgradeMessage);
           return;
@@ -353,7 +376,7 @@ function serveRuntime<R extends NodeRuntimeWithDb>(
             authResult.observerToken,
           );
           ws.on('message', (data) => { void handle.handleMessage(data.toString()); });
-          ws.on('close', () => { void handle.handleClose(); });
+          bindSocketClose(db, ws, () => handle.handleClose());
         });
       })().catch(() => rejectUpgrade(socket, 500, 'Internal Server Error'));
     },
@@ -363,8 +386,10 @@ function serveRuntime<R extends NodeRuntimeWithDb>(
     server,
     runtime,
     async stop() {
-      runtime.close();
+      stopping = true;
+      disconnectSockets(db, wss.clients);
       wss.close();
+      runtime.close();
       await Promise.all([
         new Promise<void>((resolve) => {
           (server as unknown as { close: (cb: () => void) => void }).close(() => resolve());

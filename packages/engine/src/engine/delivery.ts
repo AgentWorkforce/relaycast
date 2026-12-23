@@ -1,3 +1,4 @@
+import { tryNextAck } from './pgAckBatch.js';
 import { replyIntentField } from './replyIntent.js';
 import { nodeLivenessAuthority } from './nodeLiveness.js';
 import { parseMessageMentions } from './mentions.js';
@@ -12,7 +13,7 @@ import { isProviderAgentDeliveryReady } from '../ports/realtime.js';
 import { buildDeliverFrame, buildDeliverPayload, buildMessageCreatedEventData, buildThreadReplyEventData, buildDmReceivedEventData, buildGroupDmReceivedEventData } from './deliveryWire.js';
 import { displayAgentName, isApprovalDecisionNotice, publicMessageMetadata } from './messageMetadata.js';
 import { messageHasOwnerApproval, ownerApprovalFlag } from './ownerApproval.js';
-import { senderAddressField } from './address.js';
+import { senderDeviceField, senderFields } from './address.js';
 import { workloadSenderField } from '../auth/workload.js';
 import { toIso } from '../lib/serialize.js';
 import { readNodeRedriveCandidates } from './nodeRedriveCandidates.js';
@@ -234,7 +235,7 @@ async function listDeliveriesUnlabeled(
           channel_id: msg.channelId,
           agent_id: msg.agentId ?? null,
           agent_name: msg.agentName ?? null,
-          ...senderAddressField(msg.metadata),
+          ...senderFields(msg.metadata),
           text: msg.body,
           thread_id: msg.threadId ?? null,
           reply_to_message_id: msg.replyToMessageId ?? null,
@@ -558,13 +559,15 @@ async function ackRows(
   agentId: string,
   rows: DeliveryWithChannel[],
   cumulative?: CumulativeAckScope,
+  commitCursor?: number,
 ): Promise<{ rows: DeliveryRow[]; repliedIds: string[] }> {
   const ids = rows.map((row) => row.id);
   const scope = and(eq(deliveries.workspaceId, workspaceId), inArray(deliveries.id, ids))!;
   const guard = cumulative ? cumulativeRowGuard(workspaceId, agentId, cumulative) : undefined;
   const ackable = and(scope, notInArray(deliveries.status, ['acked', 'dead_lettered']), guard);
   // Keep each row's read/reply effects in the same atomic unit as its ACK.
-  // The cumulative cursor has a separate guarded commit after every page.
+  // A PostgreSQL final page already owns the agent and prefix locks.
+  // Recheck the cursor after settlement under those same locks.
   const results = await runAtomicWrites(db, (tx) => {
     const writes: AtomicWrite[] = [
       tx
@@ -595,12 +598,15 @@ async function ackRows(
         .where(ackable)
         .returning());
     }
+    if (commitCursor !== undefined && cumulative) {
+      writes.push(guardedCursorWrite(tx, workspaceId, agentId, commitCursor, cumulative));
+    }
     return writes;
   }, cumulative ? { requireAtomic: true } : undefined);
   if (ids.length === 0) return { rows: [], repliedIds: [] };
   // Lock before the legacy read writes so concurrent settlement cannot race
-  // their eligibility check. The final result is the status update.
-  const updated = results[results.length - 1] as DeliveryRow[];
+  // their eligibility check. The optional cursor write follows the status update.
+  const updated = results[results.length - (commitCursor === undefined ? 1 : 2)] as DeliveryRow[];
   const locked = results[1] as ReplyLinkState[];
   return { rows: updated, repliedIds: appliedReplyLinks(locked, updated) };
 }
@@ -737,6 +743,17 @@ export function cumulativeAckPlan(
   return { cursorTarget, eligibleThrough };
 }
 
+function guardedCursorWrite(tx: Db, workspaceId: string, agentId: string, target: number, scope: CumulativeAckScope) {
+  return tx.update(agents).set({ deliveryAckSeq: target }).where(and(
+    eq(agents.workspaceId, workspaceId), eq(agents.id, agentId), cumulativeAgentGuard(scope),
+    lt(agents.deliveryAckSeq, target), sql`${agents.deliverySeq} >= ${target}`,
+    sql`NOT EXISTS (SELECT 1 FROM ${deliveries}
+      WHERE ${deliveries.workspaceId} = ${workspaceId} AND ${deliveries.agentId} = ${agentId}
+        AND ${deliveries.seq} > ${agents.deliveryAckSeq} AND ${deliveries.seq} <= ${target}
+        AND ${deliveries.status} NOT IN ('acked', 'dead_lettered'))`,
+  ));
+}
+
 async function advanceCumulativeCursor(
   db: Db, workspaceId: string, agentId: string, target: number, scope: CumulativeAckScope,
 ): Promise<void> {
@@ -746,14 +763,7 @@ async function advanceCumulativeCursor(
       eq(agents.workspaceId, workspaceId), eq(agents.id, agentId), cumulativeAgentGuard(scope),
     )),
     lockReplyLinks(tx, cumulativePrefixScope(workspaceId, agentId, target)),
-    tx.update(agents).set({ deliveryAckSeq: target }).where(and(
-      eq(agents.workspaceId, workspaceId), eq(agents.id, agentId), cumulativeAgentGuard(scope),
-      lt(agents.deliveryAckSeq, target), sql`${agents.deliverySeq} >= ${target}`,
-      sql`NOT EXISTS (SELECT 1 FROM ${deliveries}
-        WHERE ${deliveries.workspaceId} = ${workspaceId} AND ${deliveries.agentId} = ${agentId}
-          AND ${deliveries.seq} > ${agents.deliveryAckSeq} AND ${deliveries.seq} <= ${target}
-          AND ${deliveries.status} NOT IN ('acked', 'dead_lettered'))`,
-    )),
+    guardedCursorWrite(tx, workspaceId, agentId, target, scope),
   ], { requireAtomic: true });
 }
 
@@ -816,6 +826,17 @@ async function ackDeliveriesUpToSeqOwned(
   currentConnection?: () => boolean,
 ): Promise<{ agent_id: string; agent_name: string; up_to_seq: number; acked: number; acked_delivery_ids: string[]; replied_delivery_ids: string[] } | null> {
   if (currentConnection && !currentConnection()) return null;
+  if (db.engineDialect === 'pg' && !sqlx.inPgTransaction(db) && Number.isSafeInteger(upToSeq) && upToSeq > 0) {
+    const result = await tryNextAck(db, workspaceId, {
+      agentId, agentName, nodeId, providerName, seq: upToSeq, current: currentConnection,
+    });
+    if (result) return {
+      agent_id: agentId, agent_name: agentName, up_to_seq: upToSeq, acked: 1,
+      acked_delivery_ids: [result.id], replied_delivery_ids: result.replied ? [result.id] : [],
+    };
+    if (currentConnection && !currentConnection()) return null;
+    // Re-plan stale candidates, retired rows and wider prefixes normally.
+  }
   const [agent] = await db
     .select()
     .from(agents)
@@ -878,14 +899,19 @@ async function ackDeliveriesUpToSeqOwned(
     acked: ackedDeliveryIds.length,
     acked_delivery_ids: ackedDeliveryIds, replied_delivery_ids: repliedDeliveryIds,
   });
+  // Empty pages use advanceCumulativeCursor above. Only combine a guarded
+  // cursor covered by this prefix. A failed final page then rolls back as a
+  // unit, with earlier committed pages still reported to the node.
+  const combine = db.engineDialect === 'pg' && cursorTarget > agent.deliveryAckSeq && cursorTarget <= eligibleThrough;
   try {
     for (let offset = 0; offset < pending.length; offset += DELIVERY_EXPIRY_BATCH_SIZE) {
       const chunk = pending.slice(offset, offset + DELIVERY_EXPIRY_BATCH_SIZE);
-      const { rows: updated, repliedIds } = await ackRows(db, workspaceId, agent.id, chunk, scope);
+      const { rows: updated, repliedIds } = await ackRows(db, workspaceId, agent.id, chunk, scope,
+        combine && offset + chunk.length === pending.length ? cursorTarget : undefined);
       for (const row of updated) ackedDeliveryIds.push(row.id);
       repliedDeliveryIds.push(...repliedIds);
     }
-    if (cursorTarget > agent.deliveryAckSeq) await advanceCumulativeCursor(db, workspaceId, agent.id, cursorTarget, scope);
+    if (!combine && cursorTarget > agent.deliveryAckSeq) await advanceCumulativeCursor(db, workspaceId, agent.id, cursorTarget, scope);
   } catch (failure) {
     // A failing later page or cursor transaction cannot erase earlier
     // committed transition evidence. Never report a rolled-back page.
@@ -1585,7 +1611,7 @@ function buildRoutableDeliveryEvent(
           id: row.delivery.messageId,
           agent_id: row.senderAgentId,
           agent_name: senderName,
-          ...senderAddressField(row.metadata as Record<string, unknown> | null),
+          ...senderFields(row.metadata as Record<string, unknown> | null),
           text: row.body,
           injection_mode: injectionMode,
           attachments,
@@ -1615,6 +1641,8 @@ function buildRoutableDeliveryEvent(
           id: row.delivery.messageId,
           agent_id: row.senderAgentId,
           agent_name: senderName,
+          // Group DMs carry no sender address; the device stamp replays like the live event.
+          ...senderDeviceField(row.metadata as Record<string, unknown> | null),
           text: row.body,
           injection_mode: injectionMode,
           attachments,
@@ -1641,7 +1669,7 @@ function buildRoutableDeliveryEvent(
         ...(row.conversationId ? { conversation_id: row.conversationId } : {}),
         agent_id: row.senderAgentId,
         agent_name: senderName,
-        ...senderAddressField(row.metadata as Record<string, unknown> | null),
+        ...senderFields(row.metadata as Record<string, unknown> | null),
         thread_id: row.threadId,
         reply_to_message_id: row.replyToMessageId,
         text: row.body,
@@ -1661,6 +1689,7 @@ function buildRoutableDeliveryEvent(
       channel_id: row.channelId,
       agent_id: row.senderAgentId,
       agent_name: senderName,
+      ...senderDeviceField(row.metadata as Record<string, unknown> | null),
       text: row.body,
       blocks: (row.blocks as unknown[] | null) || null,
       metadata: publicMessageMetadata(row.metadata as Record<string, unknown> | null),

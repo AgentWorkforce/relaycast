@@ -307,6 +307,19 @@ describe('AgentClient', () => {
       expect(init.body).toBe(JSON.stringify({ to: 'Worker-1', text: 'hi', mode: 'wait' }));
     });
 
+    it('uses the guarded endpoint for an expected recipient ID', async () => {
+      mockFetch.mockImplementation(() => mockResponse({ id: 'dm_1' }));
+
+      await me.dm('Worker-1', 'private', { expectedRecipientId: 'agent_123', idempotencyKey: 'guard-1' });
+
+      const [url, init] = mockFetch.mock.calls[0]!;
+      expect(url).toBe('https://cast.agentrelay.com/v1/dm/guarded');
+      expect(init.body).toBe(JSON.stringify({
+        to: 'Worker-1', text: 'private', expected_recipient_id: 'agent_123', mode: 'wait',
+      }));
+      expect((init.headers as Record<string, string>)['Idempotency-Key']).toBe('guard-1');
+    });
+
     it('forwards steer mode when provided', async () => {
       mockFetch.mockImplementation(() => mockResponse({ id: 'dm_1' }));
 

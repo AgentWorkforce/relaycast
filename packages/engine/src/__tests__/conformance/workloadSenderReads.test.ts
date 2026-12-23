@@ -80,6 +80,12 @@ it('reads the originally admitted workload on a retried DM and omits it for lega
   }), 201);
   const channelRows = await readData<Message[]>(app.request(channel + includeWorkload, { headers: recipientHeaders }));
   expect(channelRows.find(({ id }) => id === posted.id)?.workload_sender).toEqual({ issuer, subject });
+  const observer = await readData<{ token: string }>(app.request('/v1/observer-tokens', {
+    method: 'POST', headers: auth(ws.workspaceKey),
+    body: JSON.stringify({ name: 'limited-reader', scopes: ['messages:read'], filters: { agent_ids: [recipient.agentId] } }),
+  }), 201);
+  const filtered = await readData<Message[]>(app.request(channel + includeWorkload, { headers: auth(observer.token) }));
+  expect(filtered.map(row => row.id)).not.toContain(posted.id);
   const defaultChannelRows = await readData<Message[]>(app.request(channel, { headers: recipientHeaders }));
   expect(defaultChannelRows.find(({ id }) => id === posted.id)).not.toHaveProperty('workload_sender');
 });

@@ -11,6 +11,24 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Added `subscriptions.capabilities()`, `subscriptions.update()` and `payloadMode` on subscription creation. Signal writes use dedicated paths and require explicit confirmation. Legacy responses default to full.
+
+## [15.0.0] - 2026-12-21
+
+### Added
+
+- `dm()` and `sendTo()` accept `expectedRecipientId` and use the guarded DM endpoint, which fails closed on older engines.
+- WebSocket `message.created`, `thread.reply`, `dm.received`, and `group_dm.received` events forward `agentAddress` and validated `agentDevice` (`{ id, name, kind }`) on the camelCase event payload.
+
+### Fixed
+
+- Reconnecting or connecting after `disconnect()` no longer lets an earlier WebSocket token lookup open a stale socket.
+- A stale WebSocket token lookup no longer emits an error or triggers reconnecting after a newer connection attempt supersedes it.
+
+## [14.1.0] - 2026-12-17
+
+### Added
+
 - `dms.markThreadRead()` moves the agent's cursor in one DM thread. `dms.messages()` and `thread()` type `unreadReplyCount` and `lastReadReplyId`.
 
 ## [14.0.0] - 2026-12-16
@@ -130,6 +148,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [12.2.0] - 2026-10-29
 
+### Changed
+
 - Avoid redundant automatic HTTP heartbeats while the server confirms direct-agent WebSocket presence, with fallback when confirmations stop and jittered WebSocket keepalives.
 
 ## [12.1.0] - 2026-10-28
@@ -223,6 +243,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `nodes.list()` accepts `status: 'online' | 'offline'` to select on the engine's server-filtered liveness query instead of fetching the full roster. `NodeRosterEntry.activeAgentsStale` is `true` whenever `live` is `false`, so a frozen historical occupancy count is never treated as current.
 - `nodes.listHistory()` reads the bounded, paginated `history=true` contract (`{ nodes, nextCursor }`) for an explicit full-roster read without silent truncation, however many rows the workspace has retained.
 
+### Fixed
+
+- `agents.releaseExact()` preserves its caller-held idempotency key across retries, exposes server `Retry-After`, and legacy unkeyed release is no longer replayed automatically.
+
 ## [8.8.0] - 2026-09-10
 
 ### Changed
@@ -232,7 +256,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - Anonymous keyed workspace bootstrap rejects remote HTTP and redirects, preventing its recovery capability from reaching another origin.
-- `agents.releaseExact()` preserves its caller-held idempotency key across retries, exposes server `Retry-After`, and legacy unkeyed release is no longer replayed automatically.
 
 ## [8.6.0] - 2026-09-09
 
@@ -350,7 +373,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Action invocations now report which fleet node handled and dispatched the work: `handlerNode`, `handlerNodeId`, and `dispatchedNodeId`.
 - `JsonValue` exported from the package root — the JSON value type used for action invocation output.
 
-### Breaking
+### Breaking Changes
 - Action invocation `output` is now typed `JsonValue` (any JSON value — scalar, array, `null`, or object) instead of `Record<string, unknown> | null`. Consumers that assumed action output was always an object must narrow before indexing.
 - Durable delivery `status` values changed (the engine's delivery state machine was reworked for fleet location routing): `accepted` and `deferred` are no longer emitted, `acked` and `dead_lettered` are new, and `delivered` now means "sent to the current location, awaiting cumulative ack" rather than the previous terminal-success meaning (that state is now `acked`). The SDK surfaces `status` as a string, so this is a value/semantics change, not a type change — code that matched on `'accepted'`/`'deferred'` or treated `'delivered'` as terminal must update. See `@relaycast/types` for the full mapping.
 
@@ -377,7 +400,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [0.3.4] - 2026-02-26
 
-### Breaking
+### Breaking Changes
 - Removed snake_case input aliases from the SDK surface; camelCase is now the only supported input style.
 
 ### Changed

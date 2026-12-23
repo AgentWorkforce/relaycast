@@ -34,7 +34,7 @@ function fixture() {
   const receiver = path.join(directory, "receiver");
   mkdirSync(source);
   const metadata =
-    /^(?:package(?:-lock)?\.json|Dockerfile|RUNBOOK\.md|CHANGELOG\.md|docker\/package(?:-lock)?\.json|packages\/[^/]+\/(?:package\.json|CHANGELOG\.md)|packages\/(?:sdk-typescript|cli)\/src\/version\.ts)$/;
+    /^(?:package(?:-lock)?\.json|Dockerfile(?:\.render)?|RUNBOOK\.md|CHANGELOG\.md|docker\/package(?:-lock)?\.json|packages\/[^/]+\/(?:package\.json|CHANGELOG\.md)|packages\/(?:sdk-typescript|cli)\/src\/version\.ts)$/;
   const files = git(repository, ["ls-files"])
     .split("\n")
     .filter((file) => metadata.test(file));
@@ -84,14 +84,16 @@ function fixture() {
     lock.packages[""].version = releaseVersion;
     lock.packages[""].dependencies["@relaycast/engine"] = releaseVersion;
     json(path.join(source, "docker/package-lock.json"), lock);
-    const dockerfile = path.join(source, "Dockerfile");
-    writeFileSync(
-      dockerfile,
-      readFileSync(dockerfile, "utf8").replace(
-        /^ARG RELAYCAST_ENGINE_VERSION=\S+/m,
-        `ARG RELAYCAST_ENGINE_VERSION=${releaseVersion}`,
-      ),
-    );
+    for (const name of ["Dockerfile", "Dockerfile.render"]) {
+      const dockerfile = path.join(source, name);
+      writeFileSync(
+        dockerfile,
+        readFileSync(dockerfile, "utf8").replace(
+          /^ARG RELAYCAST_ENGINE_VERSION=\S+/m,
+          `ARG RELAYCAST_ENGINE_VERSION=${releaseVersion}`,
+        ),
+      );
+    }
     for (const [dir, symbol] of [
       ["sdk-typescript", "SDK"],
       ["cli", "CLI"],

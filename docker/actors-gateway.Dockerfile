@@ -4,9 +4,9 @@
 # Build from the repository root:
 #   docker build -f docker/actors-gateway.Dockerfile -t relaycast-actors-gateway .
 #
-# Node 22.23.2, pinned to the same multi-platform bookworm-slim index as the
+# Node 24.23.0, pinned to the same multi-platform bookworm-slim index as the
 # self-host engine image (Dockerfile at the repository root).
-FROM node:22.23.2-bookworm-slim@sha256:d649c27dae7ba0137b3cef5dd75baa422c08dc3d9e3fc0c23dfb172dc3cc6436 AS build
+FROM node:24.23.0-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS build
 
 WORKDIR /workspace
 COPY package.json package-lock.json tsconfig.base.json ./
@@ -29,7 +29,7 @@ RUN npm ci --ignore-scripts --no-audit --no-fund \
 # A production-only install of the gateway and its workspace dependencies:
 # the built packages are copied in as plain directories (no symlinks), so the
 # runtime image carries one pruned node_modules under /opt/relaycast.
-FROM node:22.23.2-bookworm-slim@sha256:d649c27dae7ba0137b3cef5dd75baa422c08dc3d9e3fc0c23dfb172dc3cc6436 AS install
+FROM node:24.23.0-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS install
 
 WORKDIR /workspace
 COPY --from=build /workspace/package.json /workspace/package-lock.json ./
@@ -52,7 +52,7 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
   && printf '%s\n' "import '@relaycast/actors-gateway/bin';" > /opt/relaycast/gateway.mjs \
   && npm cache clean --force
 
-FROM node:22.23.2-bookworm-slim@sha256:d649c27dae7ba0137b3cef5dd75baa422c08dc3d9e3fc0c23dfb172dc3cc6436
+FROM node:24.23.0-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
 
 LABEL org.opencontainers.image.title="Relaycast actors gateway" \
       org.opencontainers.image.description="Stateless gateway in front of relaycast Workspace actors on durable-actors" \

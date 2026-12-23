@@ -954,10 +954,37 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
     ]
   ],
   [
-    "0095_message_workload_sender.sql",
+    "0095_agent_device_tokens.sql",
+    [
+      "CREATE TABLE agent_device_tokens (\n  id TEXT PRIMARY KEY NOT NULL,\n  workspace_id TEXT NOT NULL,\n  agent_id TEXT NOT NULL,\n  device_id TEXT NOT NULL,\n  device_name TEXT NOT NULL,\n  device_kind TEXT NOT NULL,\n  token_hash TEXT NOT NULL,\n  expires_at INTEGER,\n  created_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  updated_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,\n  FOREIGN KEY (workspace_id, agent_id) REFERENCES agents(workspace_id, id) ON DELETE CASCADE\n)",
+      "CREATE UNIQUE INDEX agent_device_tokens_agent_device_unique\n  ON agent_device_tokens(workspace_id, agent_id, device_id)",
+      "CREATE UNIQUE INDEX agent_device_tokens_token_hash_unique\n  ON agent_device_tokens(token_hash)",
+      "ALTER TABLE nodes ADD COLUMN device_token_hash TEXT"
+    ]
+  ],
+  [
+    "0096_message_workload_sender.sql",
     [
       "ALTER TABLE messages ADD COLUMN workload_sender TEXT",
       "CREATE TRIGGER messages_workload_sender_immutable\nBEFORE UPDATE OF workload_sender ON messages\nWHEN NEW.workload_sender IS NOT OLD.workload_sender\nBEGIN\n  SELECT RAISE(ABORT, 'workload_sender is immutable');\nEND"
+    ]
+  ],
+  [
+    "0096_messaging_policy.sql",
+    [
+      "CREATE TABLE messaging_policies (\n  workspace_id TEXT PRIMARY KEY NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,\n  generation INTEGER NOT NULL,\n  mode TEXT NOT NULL,\n  default_scope TEXT NOT NULL,\n  fingerprint TEXT NOT NULL,\n  updated_at INTEGER NOT NULL DEFAULT (unixepoch())\n)",
+      "CREATE TABLE messaging_policy_people (\n  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,\n  person_id TEXT NOT NULL,\n  scope TEXT NOT NULL,\n  allow TEXT NOT NULL,\n  teams TEXT NOT NULL,\n  admin INTEGER NOT NULL,\n  guest INTEGER NOT NULL,\n  PRIMARY KEY (workspace_id, person_id)\n)",
+      "CREATE TABLE messaging_policy_guest_grants (\n  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,\n  guest_id TEXT NOT NULL,\n  person_id TEXT NOT NULL,\n  PRIMARY KEY (workspace_id, guest_id, person_id)\n)",
+      "CREATE TABLE messaging_policy_agents (\n  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,\n  agent_id TEXT NOT NULL,\n  person_id TEXT NOT NULL,\n  PRIMARY KEY (workspace_id, agent_id)\n)",
+      "CREATE TABLE messaging_reply_grants (\n  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,\n  from_agent_id TEXT NOT NULL,\n  to_agent_id TEXT NOT NULL,\n  conversation_id TEXT NOT NULL,\n  granted_at INTEGER NOT NULL,\n  PRIMARY KEY (workspace_id, from_agent_id, to_agent_id, conversation_id)\n)",
+      "CREATE INDEX idx_messaging_reply_grants_granted ON messaging_reply_grants(workspace_id, granted_at)"
+    ]
+  ],
+  [
+    "0097_subscription_payload_mode.sql",
+    [
+      "ALTER TABLE event_subscriptions ADD COLUMN payload_mode TEXT NOT NULL DEFAULT 'full'",
+      "ALTER TABLE event_subscriptions ADD COLUMN signal_agent_id TEXT"
     ]
   ]
 ];

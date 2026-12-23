@@ -159,15 +159,43 @@
     {
       "idx": 22,
       "version": "7",
-      "when": 1797513334628,
-      "tag": "0022_message_workload_sender",
+      "when": 1797564223452,
+      "tag": "0022_agent_device_tokens",
       "breakpoints": true
     },
     {
       "idx": 23,
       "version": "7",
-      "when": 1797513334978,
-      "tag": "0023_message_workload_sender_immutable",
+      "when": 1797984855339,
+      "tag": "0023_messaging_policy",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1798008722316,
+      "tag": "0024_delivery_ack_prefix",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1798037402526,
+      "tag": "0025_subscription_payload_mode",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1798042677730,
+      "tag": "0026_message_workload_sender",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1798042678189,
+      "tag": "0027_message_workload_sender_immutable",
       "breakpoints": true
     }
   ]

@@ -1,3 +1,4 @@
+import type { SubscriptionPayloadMode, WebhookSignal } from '@relaycast/types';
 import { and, desc, eq, exists, gte, inArray, lt, lte, sql } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import * as sqlx from '../db/sqlx.js';
@@ -9,6 +10,7 @@ import { signStandardWebhook } from '../lib/standardWebhook.js';
 import { runAtomicWrites } from '../ports/database.js';
 import {
   getActiveSubscriptions,
+  visibleSubscription,
   subscribesToEventType,
   type SubscriptionFilter,
   type SubscriptionMatcher,
@@ -40,6 +42,8 @@ interface DeliveryTarget {
   id: string;
   url: string;
   secret: string | null;
+  payloadMode: SubscriptionPayloadMode;
+  signalAgentId: string | null;
   signatureScheme: 'legacy' | 'standard-webhooks';
   headers: Record<string, string> | null;
   filter: SubscriptionFilter | null;
@@ -388,6 +392,27 @@ async function attemptDelivery(
   }
 }
 
+// An agent name may be reassigned. Never infer an agent's inbox from a
+// name match or from the full-mode fallback for a truncated recipient list.
+function matchesTarget(target: DeliveryTarget, payload: Record<string, unknown>): boolean {
+  if (target.payloadMode === 'full') return deliveryMatchesFilter(target.filter, payload);
+  if (!matchesFilter(target.filter, payload)) return false;
+  return target.signalAgentId === null || (Array.isArray(payload.recipients)
+    && payload.recipients.some(r => r?.agent_id === target.signalAgentId));
+}
+
+// Construct from an allowlist, never by redacting a growing event schema.
+// Only one stable recipient ID can identify a sequence space unambiguously.
+function projectSignal(target: DeliveryTarget, payload: Record<string, unknown>): WebhookSignal {
+  const ids = target.filter?.recipients;
+  if (!ids) return { type: 'event.available' };
+  if (ids.length === 1 && Array.isArray(payload.recipients)) {
+    const seq = payload.recipients.find(r => r?.agent_id === ids[0])?.seq;
+    if (Number.isSafeInteger(seq) && seq >= 0) return { type: 'inbox.changed', sequence: seq };
+  }
+  return { type: 'inbox.changed' };
+}
+
 async function activeTargets(
   db: Db,
   workspaceId: string,
@@ -398,6 +423,8 @@ async function activeTargets(
     id: row.id,
     url: row.url,
     secret: row.secret,
+    payloadMode: row.payloadMode,
+    signalAgentId: row.signalAgentId,
     signatureScheme: row.signatureScheme,
     headers: (row.headers as Record<string, string> | null) ?? null,
     filter: row.filter as SubscriptionFilter | null,
@@ -594,19 +621,20 @@ async function deliverWithoutPersistence(
   workspaceId: string,
   eventType: string,
   payload: Record<string, unknown>,
-  bodyFor: (target: DeliveryTarget) => string,
+  bodyFor: (target: DeliveryTarget) => { type: string; body: string },
   now: Date,
   fetchImpl: Fetch | undefined,
 ): Promise<EventDeliverySummary> {
   const targets = (await activeTargets(db, workspaceId, eventType))
-    .filter((target) => deliveryMatchesFilter(target.filter, payload));
+    .filter((target) => matchesTarget(target, payload));
   if (targets.length === 0) return emptySummary();
 
   const safeFetch = requireSafeFetch(fetchImpl);
 
   const results = await Promise.all(targets.map(async (target) => {
     const id = `whd_${globalThis.crypto.randomUUID()}`;
-    return attemptDelivery(safeFetch, target, eventType, id, bodyFor(target), now);
+    const { type, body } = bodyFor(target);
+    return attemptDelivery(safeFetch, target, type, id, body, now);
   }));
   const retryableFailures = results.filter((result) => !result.ok && result.retryable).length;
   if (retryableFailures > 0) {
@@ -625,6 +653,15 @@ async function deliverWithoutPersistence(
     deadLettered: 0,
     nextRetryAt: null,
   };
+}
+
+// A failed write for one subscription must not let a worker reschedule the
+// parent or release its shutdown drain before its siblings finish recording.
+async function settleSubscriptions(attempts: Promise<unknown>[]): Promise<void> {
+  const outcomes = await Promise.allSettled(attempts);
+  for (const outcome of outcomes) {
+    if (outcome.status === 'rejected') throw outcome.reason;
+  }
 }
 
 /**
@@ -658,22 +695,20 @@ export async function deliverEvent(
   let timestampSource = options.eventTimestamp;
   if (!timestampSource && eventId) timestampSource = parent?.createdAt;
   const eventTimestamp = new Date(timestampSource ?? now).toISOString();
-  const sharedBody = JSON.stringify({
-    type: eventType,
-    workspace_id: workspaceId,
-    timestamp: eventTimestamp,
-    data: payload,
+  const envelope = (data: Record<string, unknown>) => ({
+    type: eventType, workspace_id: workspaceId, timestamp: eventTimestamp, data,
   });
-  // `recipients` differs per target, so those bodies (and signatures) do too,
-  // and each list is cut to fit the body size cap.
-  const bodyFor = (target: DeliveryTarget) => Array.isArray(payload.recipients)
-    ? fitRecipientsBody(payloadForTarget(target, payload), (data) => ({
-      type: eventType,
-      workspace_id: workspaceId,
-      timestamp: eventTimestamp,
-      data,
-    }))
-    : sharedBody;
+  let sharedBody: string | undefined;
+  const bodyFor = (target: DeliveryTarget) => {
+    if (target.payloadMode !== 'full') {
+      const signal = projectSignal(target, payload);
+      return { type: signal.type, body: JSON.stringify(signal) };
+    }
+    const body = Array.isArray(payload.recipients)
+      ? fitRecipientsBody(payloadForTarget(target, payload), envelope)
+      : sharedBody ??= JSON.stringify(envelope(payload));
+    return { type: eventType, body };
+  };
   const fetchImpl = options.fetch;
 
   if (!eventId) {
@@ -686,11 +721,12 @@ export async function deliverEvent(
     return emptySummary();
   }
 
-  const targets = subscribed.filter((target) => deliveryMatchesFilter(target.filter, payload));
+  const targets = subscribed.filter((target) => matchesTarget(target, payload));
   const deliver = async (target: DeliveryTarget, deliveryId: string, safeFetch: Fetch) => {
     const claimed = await claimDelivery(db, deliveryId, now);
     if (!claimed) return;
-    const result = await attemptDelivery(safeFetch, target, eventType, claimed.id, bodyFor(target), now);
+    const { type, body } = bodyFor(target);
+    const result = await attemptDelivery(safeFetch, target, type, claimed.id, body, now);
     await settleDelivery(db, claimed, result, now);
   };
 
@@ -713,7 +749,7 @@ export async function deliverEvent(
     // are still pending and due afterwards, and are settled below, in this
     // pass. Without a fetch the full path keeps today's order of failing
     // stale rows before refusing to deliver.
-    await Promise.all(targets.map((target, index) => deliver(target, deliveryIds[index], fetchImpl)));
+    await settleSubscriptions(targets.map((target, index) => deliver(target, deliveryIds[index], fetchImpl)));
   } else {
     await deadLetterExpiredFinalAttempts(db, eventId, now);
     const rows = await selectRows();
@@ -722,14 +758,14 @@ export async function deliverEvent(
     const dueRows = rows.filter(
       (row) => row.status === 'pending' && row.nextAttemptAt.getTime() <= now.getTime(),
     );
-    await Promise.all(dueRows
+    await settleSubscriptions(dueRows
       .filter((row) => !targetById.has(row.subscriptionId))
       .map((row) => failUnavailableDelivery(db, row.id, now)));
     const safeFetch = dueRows.some((row) => targetById.has(row.subscriptionId))
       ? requireSafeFetch(fetchImpl)
       : undefined;
 
-    await Promise.all(rows.map(async (row) => {
+    await settleSubscriptions(rows.map(async (row) => {
       if (row.status !== 'pending' || row.nextAttemptAt.getTime() > now.getTime()) return;
       const target = targetById.get(row.subscriptionId);
       if (!target) return;
@@ -750,7 +786,7 @@ export async function deliverEvent(
     );
     if (due.length > 0) {
       await deadLetterExpiredFinalAttempts(db, eventId, now);
-      await Promise.all(due
+      await settleSubscriptions(due
         .filter((row) => !targetById.has(row.subscriptionId))
         .map((row) => failUnavailableDelivery(db, row.id, now)));
       settled = await selectRows();
@@ -846,6 +882,7 @@ export async function replayWebhookDelivery(
   workspaceId: string,
   subscriptionId: string,
   deliveryId: string,
+  agentId?: string,
 ): Promise<ReplayWebhookDeliveryResult> {
   const [row] = await db
     .select({
@@ -862,6 +899,7 @@ export async function replayWebhookDelivery(
       eq(eventSubscriptions.workspaceId, workspaceId),
       eq(webhookDeliveries.subscriptionId, subscriptionId),
       eq(webhookDeliveries.id, deliveryId),
+      visibleSubscription(agentId),
     ));
   if (!row) return { kind: 'not_found' };
   if (row.status !== 'failed' && row.status !== 'dead_letter') {
@@ -874,51 +912,71 @@ export async function replayWebhookDelivery(
   // concurrent replay cannot resurrect the parent after another replay wins.
   // Atomicity also prevents a queue poll from claiming the parent between the
   // two statements and settling it before the child becomes pending.
-  const [, replayedRows] = await runAtomicWrites(db, tx => [
-    tx
-      .update(pendingEvents)
-      .set({
-        status: 'pending',
-        attempts: 0,
-        maxAttempts: 32,
-        processAfter: now,
-        lastError: null,
-        completedAt: null,
-      })
+  const [, replayedRows] = await runAtomicWrites(db, tx => {
+    // Conversion to a workspace-owned signal can revoke the caller between
+    // the initial read and this transaction. Lock the visible subscription
+    // through both resets on PostgreSQL. SQLite serializes the batch writes.
+    const authorized = exists(sqlx.lockSelectedRows(tx, tx
+      .select({ id: eventSubscriptions.id })
+      .from(eventSubscriptions)
       .where(and(
-        eq(pendingEvents.id, row.eventId),
-        exists(
-          tx
-            .select({ id: webhookDeliveries.id })
-            .from(webhookDeliveries)
-            .where(and(
-              eq(webhookDeliveries.id, row.id),
-              inArray(webhookDeliveries.status, ['failed', 'dead_letter']),
-            )),
-        ),
-      )),
-    tx
-      .update(webhookDeliveries)
-      .set({
-        status: 'pending',
-        attempts: 0,
-        nextAttemptAt: now,
-        lastError: null,
-        lastStatus: null,
-        completedAt: null,
-      })
-      .where(and(
-        eq(webhookDeliveries.id, row.id),
-        inArray(webhookDeliveries.status, ['failed', 'dead_letter']),
-      ))
-      .returning({ id: webhookDeliveries.id }),
-  ], { requireAtomic: true });
+        eq(eventSubscriptions.id, subscriptionId),
+        eq(eventSubscriptions.workspaceId, workspaceId),
+        visibleSubscription(agentId),
+      ))));
+    return [
+      tx
+        .update(pendingEvents)
+        .set({
+          status: 'pending',
+          attempts: 0,
+          maxAttempts: 32,
+          processAfter: now,
+          lastError: null,
+          completedAt: null,
+        })
+        .where(and(
+          authorized,
+          eq(pendingEvents.id, row.eventId),
+          exists(
+            tx
+              .select({ id: webhookDeliveries.id })
+              .from(webhookDeliveries)
+              .where(and(
+                eq(webhookDeliveries.id, row.id),
+                inArray(webhookDeliveries.status, ['failed', 'dead_letter']),
+              )),
+          ),
+        )),
+      tx
+        .update(webhookDeliveries)
+        .set({
+          status: 'pending',
+          attempts: 0,
+          nextAttemptAt: now,
+          lastError: null,
+          lastStatus: null,
+          completedAt: null,
+        })
+        .where(and(
+          authorized,
+          eq(webhookDeliveries.id, row.id),
+          inArray(webhookDeliveries.status, ['failed', 'dead_letter']),
+        ))
+        .returning({ id: webhookDeliveries.id }),
+    ];
+  }, { requireAtomic: true });
   const [replayed] = replayedRows as Array<{ id: string }>;
   if (!replayed) {
     const [current] = await db
       .select({ status: webhookDeliveries.status })
       .from(webhookDeliveries)
-      .where(eq(webhookDeliveries.id, row.id));
+      .innerJoin(eventSubscriptions, eq(eventSubscriptions.id, webhookDeliveries.subscriptionId))
+      .where(and(
+        eq(webhookDeliveries.id, row.id),
+        eq(eventSubscriptions.workspaceId, workspaceId),
+        visibleSubscription(agentId),
+      ));
     return current
       ? { kind: 'not_replayable', status: current.status }
       : { kind: 'not_found' };

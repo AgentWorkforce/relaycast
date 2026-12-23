@@ -107,6 +107,8 @@ function snapshot(handle: SqliteDbHandle) {
       }
       if (name === 'nodes') {
         const {
+          // 0094 appends the nullable device binding.
+          device_token_hash: _deviceTokenHash,
           previous_token_hash: _previousTokenHash,
           previous_token_expires_at: _previousTokenExpiresAt,
           rotation_idempotency_key_hash: _rotationIdempotencyKeyHash,
@@ -149,6 +151,12 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
       'a2a_egress',
       'a2a_egress_context',
       'a2a_inbound',
+      'agent_device_tokens',
+      'messaging_policies',
+      'messaging_policy_people',
+      'messaging_policy_guest_grants',
+      'messaging_policy_agents',
+      'messaging_reply_grants',
       'credential_upgrades',
       'direct_dm_idempotency',
       'webhook_deliveries',
@@ -196,7 +204,13 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
         };
       }
       if (table.name === 'event_subscriptions') {
-        table = { ...table, sql: table.sql.replace(", signature_scheme TEXT NOT NULL DEFAULT 'legacy'", '') };
+        table = {
+          ...table,
+          sql: table.sql
+            .replace(", signature_scheme TEXT NOT NULL DEFAULT 'legacy'", '')
+            .replace(", payload_mode TEXT NOT NULL DEFAULT 'full'", '')
+            .replace(', signal_agent_id TEXT', ''),
+        };
       }
       if (table.name === 'pending_events') {
         table = { ...table, sql: table.sql.replace(', webhook_initialized INTEGER NOT NULL DEFAULT 0', '') };
@@ -262,7 +276,8 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
             .replace(', previous_token_expires_at INTEGER DEFAULT NULL', '')
             .replace(', rotation_idempotency_key_hash TEXT DEFAULT NULL', '')
             .replace(', rotation_request_digest TEXT DEFAULT NULL', '')
-            .replace(', liveness_revision INTEGER NOT NULL DEFAULT 0', ''),
+            .replace(', liveness_revision INTEGER NOT NULL DEFAULT 0', '')
+            .replace(', device_token_hash TEXT', ''),
         };
       }
       if (table.name === 'node_providers') {
@@ -313,7 +328,7 @@ describe('compact maintenance migration path', () => {
     expect(handle.sqlite.prepare("SELECT type, \"notnull\" AS required, dflt_value FROM pragma_table_info('messages') WHERE name = 'reply_required'").get()).toEqual({ type: 'INTEGER', required: 0, dflt_value: null });
     expect(handle.sqlite.prepare('SELECT status_before_liveness_loss FROM agents').all())
       .toEqual([{ status_before_liveness_loss: null }]);
-    // Remote-DM, direct-idempotency and credential-upgrade migrations add empty tables; every
+    // Remote-DM, direct-idempotency, credential-upgrade and agent-device-token migrations add empty tables; every
     // pre-existing row and table must remain. messages_mention_fts is a new
     // index over those same message bodies, so its shadow tables are not
     // pre-existing rows.
@@ -321,6 +336,12 @@ describe('compact maintenance migration path', () => {
       'a2a_egress',
       'a2a_egress_context',
       'a2a_inbound',
+      'agent_device_tokens',
+      'messaging_policies',
+      'messaging_policy_people',
+      'messaging_policy_guest_grants',
+      'messaging_policy_agents',
+      'messaging_reply_grants',
       'credential_upgrades',
       'direct_dm_idempotency',
       'webhook_deliveries',

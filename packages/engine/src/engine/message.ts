@@ -1,4 +1,6 @@
 import type { WorkloadSenderRef } from '@relaycast/types';
+import { codedError } from '../lib/httpError.js';
+import { assertMayPostToChannel, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 import { prepareAuthorityFanout } from './deliveryWrites.js';
 import { parseMessageMentions } from './mentions.js';
 import { eq, and, sql, isNull, inArray } from 'drizzle-orm';
@@ -14,7 +16,8 @@ import {
   fetchChannelDeliveryOutcomes,
   type DeliveryOutcomeRecords,
 } from './deliveryWrites.js';
-import { senderAddressField } from './address.js';
+import { senderFields, senderStampMetadata } from './address.js';
+import type { AgentDeviceStamp } from '../ports/auth.js';
 import { displayAgentName, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
 import { DEFAULT_MAILBOX_DEPTH_CAP, DEFAULT_MAILBOX_TTL_MS, DEFAULT_OFFLINE_FANOUT_EXCLUDE_MS, type MailboxConfig } from './mailboxConfig.js';
 import type { WorkspaceDeliveryPolicy } from './workspaceDeliveryPolicy.js';
@@ -22,6 +25,8 @@ import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } fro
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
 import { workloadSenderField } from '../auth/workload.js';
+import { fetchThreadReplyStats } from './thread.js';
+import type { ObserverToken } from './observerToken.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -41,15 +46,26 @@ export async function postMessage(
     /** Validated by the route; stored in its own immutable column. */
     owner_approval?: OwnerApproval | null;
   },
-  options: { mailbox?: MailboxConfig; workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy; workloadSender?: WorkloadSenderRef } = {},
+  options: {
+    mailbox?: MailboxConfig;
+    workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy;
+    workloadSender?: WorkloadSenderRef;
+    senderDevice?: AgentDeviceStamp | null;
+    /** The not-found a messaging policy denial answers with (the route's own for this channel). */
+    messagingNotFound?: () => Error;
+  } = {},
 ) {
   const startedAtMs = Date.now();
+  // Messaging policy: a channel backing a DM or group DM is that conversation.
+  // Ordinary channels are out of scope; mode off returns before any query.
+  const { gate: messagingGate, recipientIds, conversationId: messagingConversationId } = await assertMayPostToChannel(db, workspaceId, channelId, agentId, {
+    surface: 'channel.dm_post',
+    notFound: options.messagingNotFound ?? (() => codedError('Channel not found', 'channel_not_found', 404)),
+  });
   const messageId = generateId();
 
   const mentionedHandles = new Set(parseMessageMentions(data.text));
 
-  const metadata = sanitizeUserMessageMetadata(data.data);
-  const sessionRef = requireSessionRefFromMetadata(metadata);
   const createdAt = new Date();
 
   const mailbox = options.mailbox ?? {
@@ -60,8 +76,15 @@ export async function postMessage(
 
   const [attachments, [agent]] = await Promise.all([
     resolveSendAttachments(db, workspaceId, data.attachments),
-    db.select({ name: agents.name }).from(agents).where(eq(agents.id, agentId)),
+    db.select({ name: agents.name, type: agents.type }).from(agents).where(eq(agents.id, agentId)),
   ]);
+  // Channel posts carry no sender address; a person's device stamp goes after
+  // the caller's sanitized metadata.
+  const metadata = {
+    ...sanitizeUserMessageMetadata(data.data),
+    ...(agent ? senderStampMetadata({ ...agent, node: null }, options.senderDevice, { withAddress: false }) : {}),
+  };
+  const sessionRef = requireSessionRefFromMetadata(metadata);
   const hasAttachments = attachments.length > 0;
 
   // Durable writes run as one atomic unit when the adapter supports it; fanout
@@ -132,8 +155,9 @@ export async function postMessage(
         deliveryKind: 'channel',
         body: data.text,
         contentType: data.content_type ?? null,
+        // Console logs keep the caller's metadata only: no __relaycast_ key is served.
         metadata: {
-          ...metadata,
+          ...sanitizeUserMessageMetadata(data.data),
           injection_mode: data.mode ?? 'wait',
         },
         attachmentCount: attachments.length,
@@ -142,8 +166,11 @@ export async function postMessage(
       }),
     );
 
+    writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds, messagingConversationId));
+
     return writes;
   }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy) || data.reply_required !== undefined });
+  noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds, messagingConversationId);
   const [message] = results[0] as (typeof messages.$inferSelect)[];
   const deliveryOutcomes: DeliveryOutcomeRecords = await fetchChannelDeliveryOutcomes(db, {
     messageId,
@@ -159,6 +186,7 @@ export async function postMessage(
     channel_id: message.channelId,
     agent_id: message.agentId,
     agent_name: agent?.name || 'unknown',
+    ...senderFields(message.metadata),
     text: message.body,
     blocks: (message.blocks as unknown[] | null) || null,
     metadata: publicMessageMetadata(message.metadata),
@@ -179,7 +207,7 @@ export async function getMessages(
   db: Db,
   workspaceId: string,
   channelId: string,
-  opts: { limit?: number; before?: string; after?: string; includeWorkloadSender?: boolean } = {},
+  opts: { limit?: number; before?: string; after?: string; includeWorkloadSender?: boolean; observer?: Pick<ObserverToken, 'filters'> } = {},
 ) {
   const limit = Math.min(Math.max(opts.limit || 50, 1), 100);
 
@@ -220,20 +248,15 @@ export async function getMessages(
 
   const msgIds = rows.map((r) => r.id);
 
-  // Batch: reply counts (single query for all messages)
-  const replyCounts = await db
-    .select({
-      threadId: messages.threadId,
-      count: sql<number>`count(*)`,
-    })
-    .from(messages)
-    .where(inArray(messages.threadId, msgIds))
-    .groupBy(messages.threadId);
-
-  const replyCountMap = new Map<string, number>();
-  for (const r of replyCounts) {
-    if (r.threadId) replyCountMap.set(r.threadId, r.count);
-  }
+  // Batch: reply counts (single query for all messages, scoped to observer when present)
+  const replyStats = await fetchThreadReplyStats(
+    db,
+    workspaceId,
+    channelId,
+    msgIds,
+    undefined,
+    opts.observer,
+  );
 
   // Batch: reaction rows with agent names (single query for all messages)
   const reactionRows = await db
@@ -283,7 +306,7 @@ export async function getMessages(
     channel_id: row.channelId,
     agent_id: row.agentId,
     agent_name: displayAgentName(row.metadata, row.agentName),
-    ...senderAddressField(row.metadata),
+    ...senderFields(row.metadata),
     ...workloadSenderField(opts.includeWorkloadSender ? row.workloadSender : undefined),
     text: row.body,
     blocks: (row.blocks as unknown[] | null) || null,
@@ -292,14 +315,19 @@ export async function getMessages(
     thread_id: row.threadId,
     reply_to_message_id: row.replyToMessageId,
     created_at: row.createdAt.toISOString(),
-    reply_count: replyCountMap.get(row.id) ?? 0,
+    reply_count: replyStats.get(row.id)?.replyCount ?? 0,
     reactions: reactionMap.get(row.id) || [],
     read_by_count: readCountMap.get(row.id) ?? 0,
     attachments: attachmentMap.get(row.id) || [],
   }));
 }
 
-export async function getMessage(db: Db, workspaceId: string, messageId: string) {
+export async function getMessage(
+  db: Db,
+  workspaceId: string,
+  messageId: string,
+  opts: { observer?: Pick<ObserverToken, 'filters'> } = {},
+) {
   const [row] = await db
     .select({
       id: messages.id,
@@ -323,11 +351,8 @@ export async function getMessage(db: Db, workspaceId: string, messageId: string)
   if (!row) return null;
 
   // Parallel enrichment queries for single message
-  const [replyCounts, reactionRows, readCounts, attachmentMap] = await Promise.all([
-    db
-      .select({ count: sql<number>`count(*)` })
-      .from(messages)
-      .where(eq(messages.threadId, row.id)),
+  const [replyStats, reactionRows, readCounts, attachmentMap] = await Promise.all([
+    fetchThreadReplyStats(db, workspaceId, row.channelId, [row.id], undefined, opts.observer),
     db
       .select({
         emoji: reactions.emoji,
@@ -348,7 +373,7 @@ export async function getMessage(db: Db, workspaceId: string, messageId: string)
     channel_id: row.channelId,
     agent_id: row.agentId,
     agent_name: displayAgentName(row.metadata, row.agentName),
-    ...senderAddressField(row.metadata),
+    ...senderFields(row.metadata),
     text: row.body,
     blocks: (row.blocks as unknown[] | null) || null,
     metadata: publicMessageMetadata(row.metadata),
@@ -356,7 +381,7 @@ export async function getMessage(db: Db, workspaceId: string, messageId: string)
     thread_id: row.threadId,
     reply_to_message_id: row.replyToMessageId,
     created_at: row.createdAt.toISOString(),
-    reply_count: replyCounts[0]?.count ?? 0,
+    reply_count: replyStats.get(row.id)?.replyCount ?? 0,
     reactions: Object.values(reactionRows.reduce<Record<string, { emoji: string; count: number; agents: string[] }>>((acc, r) => {
       if (!acc[r.emoji]) acc[r.emoji] = { emoji: r.emoji, count: 0, agents: [] };
       acc[r.emoji].count++;

@@ -156,6 +156,19 @@ $$;`;
     );
   });
 
+  it("excludes only a canonical leading compatibility line from snapshot comparisons", async () => {
+    const { normaliseStatements } = await import(
+      // @ts-expect-error -- plain JS module without type declarations
+      "../../../../scripts/generate-pg-migrations.mjs"
+    );
+    const header = "-- min_compatible_generation: 24\n";
+    const ddl = "CREATE INDEX i ON d (seq);";
+    expect(normaliseStatements(header + ddl)).toEqual([ddl]);
+    expect(normaliseStatements(header + "DROP TABLE d;")).toEqual(["DROP TABLE d;"]);
+    expect(normaliseStatements(ddl + "\n" + header)).not.toEqual([ddl]);
+    expect(normaliseStatements(header + header + ddl)).not.toEqual([ddl]);
+  });
+
   it("matches the generator's list and verdicts", async () => {
     const generator = (await import(
       // @ts-expect-error -- plain JS module without type declarations
@@ -207,8 +220,12 @@ describe("loadBundledPostgresMigrations", () => {
       "0019_op_sender_guards.sql",
       "0020_op_sender_feedback_indexes.sql",
       "0021_dm_thread_reads.sql",
-      "0022_message_workload_sender.sql",
-      "0023_message_workload_sender_immutable.sql",
+      "0022_agent_device_tokens.sql",
+      "0023_messaging_policy.sql",
+      "0024_delivery_ack_prefix.sql",
+      "0025_subscription_payload_mode.sql",
+      "0026_message_workload_sender.sql",
+      "0027_message_workload_sender_immutable.sql",
     ]);
     expect(bundled.every((m) => m.statements.length > 0)).toBe(true);
   });
@@ -645,6 +662,16 @@ describe("assessLedger", () => {
 
 describe("verifyPostgresMigrations", () => {
   const verifyOpts = { schema: "relaycast" };
+
+  it("allows the generation 24 image to restart after adding the delivery prefix index", async () => {
+    const pool = new FakePool();
+    const bundled = loadBundledPostgresMigrations().slice(0, 25);
+    await runPostgresMigrations(pool, { ...opts, bundled });
+    expect(await verifyPostgresMigrations(await pool.connect(), {
+      ...verifyOpts,
+      bundled: bundled.slice(0, 24),
+    })).toEqual({ ok: true, generation: 24, problems: [], unknown: ["0024_delivery_ack_prefix.sql"] });
+  });
 
   it("fails before migrate and passes after", async () => {
     const pool = new FakePool();

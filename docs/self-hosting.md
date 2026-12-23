@@ -342,6 +342,9 @@ both.
 | `DELETE /internal/workspaces/:id` | — | `204`, including when the workspace is already gone; current/previous workspace keys and agent tokens stop authenticating |
 | `POST /internal/workspaces/:id/api-key` | `{ api_key?, key_generation?, grace_ms?, plan? }` | `{ workspace_id, api_key_generation }` (`201` when the push created the workspace); plus `api_key` when the engine minted it |
 | `POST /internal/workspaces/:id/expiry` | `{ expires_in_seconds: 60..7776000 \| null }` | `{ workspace_id, expires_at }`: moves a live workspace's deadline to that many seconds from now, or clears it (`null`). A workspace already past its deadline (expired, or being deleted) is never revived: `409 workspace_expired`; unknown id `404` |
+| `PUT /internal/workspaces/:id/messaging-policy` | Control's messaging policy snapshot `{ generation, mode, defaultScope, people, guestGrants, agents? }` | `{ workspace_id, generation, mode, replayed }`; a generation at or below the stored one is `409 stale_generation` (an identical replay is `200`, `replayed: true`); optional `expectedGeneration` makes it a compare-and-set (`409 generation_mismatch` unless the stored generation is exactly that). See [`docs/messaging-policy.md`](messaging-policy.md) |
+| `GET /internal/workspaces/:id/messaging-policy` | — | `{ generation, mode }`; `{ 0, "off" }` with no policy |
+| `GET /internal/workspaces/:id/agents?visible_to=<agentName>` | — | The roster; with `visible_to`, only the agents that agent may message (`enforce` mode) |
 
 `POST /internal/workspaces/:id/api-key` semantics:
 
@@ -598,11 +601,11 @@ applies.
 - **Upgrade**: for a global install, run
   `npm install -g @relaycast/engine@<tested-version>`. For the repository image,
   update the exact dependency and package version in `docker/package.json`, its
-  lockfile, the `RELAYCAST_ENGINE_VERSION` default in `Dockerfile`, and the
-  expected version in `RUNBOOK.md` only after confirming federation peers use
-  the same version. The image build fails if the Docker version and package pin
-  differ. Rebuild after changing all pins. New migrations apply automatically
-  on boot; already-applied ones are skipped.
+  lockfile, the `RELAYCAST_ENGINE_VERSION` default in `Dockerfile` and
+  `Dockerfile.render`, and the expected version in `RUNBOOK.md` only after
+  confirming federation peers use the same version. The image build fails if
+  the Docker version and package pin differ. Rebuild after changing all pins.
+  New migrations apply automatically on boot; already-applied ones are skipped.
 - Versioning is lockstep across `@relaycast/*`, so a single version bump covers the
   engine, CLI, and SDKs.
 

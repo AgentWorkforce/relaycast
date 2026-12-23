@@ -264,6 +264,41 @@ export const agentRecoveryCredentials = sqliteTable(
 );
 
 /**
+ * Per-device tokens of a person (`type: 'human'`) agent, beside
+ * `agents.token_hash`: the same agent, one live token per (agent, device).
+ * A message sent with one is stamped with its device
+ * (`__relaycast_sender_device`). Minted and revoked with the workspace key
+ * (engine/agentDevice.ts); the agent's identity takeover deletes them all.
+ */
+export const agentDeviceTokens = sqliteTable(
+  'agent_device_tokens',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id').notNull(),
+    deviceId: text('device_id').notNull(),
+    deviceName: text('device_name').notNull(),
+    deviceKind: text('device_kind').notNull(),
+    tokenHash: text('token_hash').notNull(),
+    expiresAt: integer('expires_at', { mode: 'timestamp' }),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+    updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  },
+  (table) => [
+    uniqueIndex('agent_device_tokens_agent_device_unique').on(table.workspaceId, table.agentId, table.deviceId),
+    uniqueIndex('agent_device_tokens_token_hash_unique').on(table.tokenHash),
+    foreignKey({
+      columns: [table.workspaceId, table.agentId],
+      foreignColumns: [agents.workspaceId, agents.id],
+      name: 'agent_device_tokens_agent_fk',
+    }).onDelete('cascade'),
+  ],
+);
+
+
+/**
  * Append-only security record. There is intentionally no agent foreign key:
  * an identity audit must survive release/deletion and retention pruning.
  */
@@ -303,6 +338,11 @@ export const nodes = sqliteTable(
       .references(() => workspaces.id, { onDelete: 'cascade' }),
     name: text('name').notNull(),
     tokenHash: text('token_hash').notNull().unique(),
+    // Set when the node token was minted with a person's per-device token
+    // (engine/agentDevice.ts): the hash of that device token. The node token
+    // authenticates only while that exact device token is live, so revoking,
+    // re-minting or expiring the device (or a takeover) also ends it.
+    deviceTokenHash: text('device_token_hash'),
     // A successful idempotent rotation retains only the superseded token hash
     // and request binding for a bounded recovery window. This lets a caller
     // recover the replacement after a lost 201 without making the workspace
@@ -1157,6 +1197,9 @@ export const eventSubscriptions = sqliteTable(
     url: text('url').notNull(),
     headers: text('headers', { mode: 'json' }).$type<Record<string, string>>(),
     secret: text('secret'),
+    payloadMode: text('payload_mode').$type<'full' | 'signal'>().notNull().default('full'),
+    // Agent-created signals remain pinned to this immutable inbox ID.
+    signalAgentId: text('signal_agent_id'),
     signatureScheme: text('signature_scheme')
       .$type<'legacy' | 'standard-webhooks'>()
       .notNull()
@@ -1638,3 +1681,71 @@ export const senderEnrollmentOperations = sqliteTable('sender_enrollment_operati
   }, (table) => [
     index('sender_enrollment_operations_actor').on(table.workspaceId, table.agentId),
   ]);
+
+// ============================================
+// Messaging policy (who may message whose agents)
+// ============================================
+// A full snapshot Control pushes with PUT
+// /internal/workspaces/:id/messaging-policy (engine/messagingPolicy.ts). No
+// row means mode `off`: everyone in the workspace may message everyone.
+// Every table is keyed by workspace and replaced as one unit per generation.
+export const messagingPolicies = sqliteTable('messaging_policies', {
+  workspaceId: text('workspace_id').primaryKey().references(() => workspaces.id, { onDelete: 'cascade' }),
+  // Monotonic per workspace; a push at or below it is stale.
+  generation: integer('generation').notNull(),
+  // 'off' | 'audit' | 'enforce'
+  mode: text('mode').notNull(),
+  // 'everyone' | 'teams'
+  defaultScope: text('default_scope').notNull(),
+  // sha256 of the canonical snapshot: an identical replay of the stored generation is a no-op.
+  fingerprint: text('fingerprint').notNull(),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+});
+
+export const messagingPolicyPeople = sqliteTable('messaging_policy_people', {
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  personId: text('person_id').notNull(),
+  // Effective scope, already narrowed by the workspace default: 'everyone' | 'teams' | 'only'.
+  scope: text('scope').notNull(),
+  allow: text('allow', { mode: 'json' }).$type<string[]>().notNull(),
+  teams: text('teams', { mode: 'json' }).$type<string[]>().notNull(),
+  admin: integer('admin', { mode: 'boolean' }).notNull(),
+  guest: integer('guest', { mode: 'boolean' }).notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.workspaceId, table.personId] }),
+]);
+
+/** A guest may message one person's agents. */
+export const messagingPolicyGuestGrants = sqliteTable('messaging_policy_guest_grants', {
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  guestId: text('guest_id').notNull(),
+  personId: text('person_id').notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.workspaceId, table.guestId, table.personId] }),
+]);
+
+/** The person who owns an agent. No agents reference: Control may name an agent before it registers. */
+export const messagingPolicyAgents = sqliteTable('messaging_policy_agents', {
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  agentId: text('agent_id').notNull(),
+  personId: text('person_id').notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.workspaceId, table.agentId] }),
+]);
+
+/**
+ * Reply exception: `from_agent_id` may answer `to_agent_id`, because a message
+ * from `to_agent_id` to `from_agent_id` was accepted at `granted_at`. Written
+ * only while the workspace policy mode is not `off`; ignored after 30 days.
+ */
+export const messagingReplyGrants = sqliteTable('messaging_reply_grants', {
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  fromAgentId: text('from_agent_id').notNull(),
+  toAgentId: text('to_agent_id').notNull(),
+  /** The DM or group DM (dm_conversations.id) the grant answers in; it admits replies there only. */
+  conversationId: text('conversation_id').notNull(),
+  grantedAt: integer('granted_at', { mode: 'timestamp' }).notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.workspaceId, table.fromAgentId, table.toAgentId, table.conversationId] }),
+  index('idx_messaging_reply_grants_granted').on(table.workspaceId, table.grantedAt),
+]);

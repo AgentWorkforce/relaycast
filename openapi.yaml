@@ -186,7 +186,15 @@ components:
     webhookToken:
       type: http
       scheme: bearer
-      description: Per-webhook bearer token returned by `POST /webhooks` (wh_live_*)
+      description: Per-webhook bearer token returned by `POST /webhooks`
+    cloudflareWebhookAuth:
+      type: apiKey
+      in: header
+      name: cf-webhook-auth
+      description: >-
+        The per-webhook token returned by `POST /webhooks`, sent as a Cloudflare
+        Notifications webhook destination secret. If a bearer token is also
+        provided, the two tokens must match.
     internalSecret:
       type: http
       scheme: bearer
@@ -233,6 +241,30 @@ components:
       schema:
         type: boolean
   schemas:
+    AgentDevice:
+      type: object
+      description: >-
+        The device a person (`type: human`) agent sent from, stamped by the
+        server from the per-device token it authenticated with
+        (`POST /agents/{name}/device-tokens`); `kind: unknown` for the
+        agent's shared token or an unbound node/workspace-key send. Present
+        only for person senders. Never taken from caller metadata: any
+        `__relaycast_` key a caller sends is dropped.
+      required: [id, name, kind]
+      properties:
+        id:
+          type: string
+          description: >-
+            Address-safe device id; also the machine part of the person's
+            `agent_address`, except when `kind` is `unknown` (shared-token or
+            unbound sends), where `agent_device.id` is `unknown` while
+            `agent_address` uses `@direct`.
+        name:
+          type: string
+          maxLength: 80
+        kind:
+          type: string
+          enum: [desktop, cli, web, unknown]
     SenderEnrollment:
       type: object
       additionalProperties: false
@@ -298,7 +330,6 @@ components:
           type: string
           pattern: '^[A-Za-z0-9_-]{86}$'
           description: Unpadded base64url Ed25519 signature, 64 bytes
-
     WorkspaceProvenanceInput:
       type: object
       description: >-
@@ -1128,6 +1159,8 @@ components:
         agent_address:
           type: string
           description: Sender's `agent@machine` address at send time when the server recorded one. Omitted when the sender has no location node.
+        agent_device:
+          $ref: '#/components/schemas/AgentDevice'
         agent_type:
           type: string
           enum: [agent, human, system]
@@ -1165,11 +1198,12 @@ components:
           description: DM conversation id when the message belongs to a direct or group DM. Present on thread reply creation responses and thread reads; omitted for channel messages.
         reply_count:
           type: integer
+          description: Number of replies under this message. For scoped observer tokens, counts only replies allowed by the token's `agent_ids` filter.
         last_reply_at:
           type: string
           format: date-time
           nullable: true
-          description: When the newest thread reply was created; null when there is none. Present on the thread parent of `GET /messages/{id}/replies`.
+          description: When the newest thread reply was created; null when there is none. Present on the thread parent of `GET /messages/{id}/replies`. For scoped observer tokens, reflects only replies allowed by the token's `agent_ids` filter.
         unread_reply_count:
           type: integer
           description: Thread replies by others after the caller's cursor in this thread; all of them when `last_read_reply_id` is null. Present on the thread parent of `GET /messages/{id}/replies` for DM threads read with an agent token.
@@ -1282,6 +1316,8 @@ components:
         agent_address:
           type: string
           description: Sender's `agent@machine` address at send time when the server recorded one. Omitted when the sender has no location node.
+        agent_device:
+          $ref: '#/components/schemas/AgentDevice'
         thread_id:
           type: string
           nullable: true
@@ -1377,6 +1413,8 @@ components:
         agent_address:
           type: string
           description: Sender's `agent@machine` address at send time when the server recorded one. Omitted when the sender has no location node. Reply with `address` on `POST /dm`.
+        agent_device:
+          $ref: '#/components/schemas/AgentDevice'
         text:
           type: string
         injection_mode:
@@ -1809,6 +1847,8 @@ components:
         agent_address:
           type: string
           description: Sender's `agent@machine` address at send time when the server recorded one. Omitted when the sender has no location node. Reply with `address` on `POST /dm`.
+        agent_device:
+          $ref: '#/components/schemas/AgentDevice'
         text:
           type: string
         injection_mode:
@@ -2062,6 +2102,8 @@ components:
                 agent_address:
                   type: string
                   description: Sender's `agent@machine` address at send time when the server recorded one, on direct messages and thread replies. Omitted when the sender has no location node.
+                agent_device:
+                  $ref: '#/components/schemas/AgentDevice'
                 text:
                   type: string
                 reply_required:
@@ -2164,6 +2206,150 @@ components:
                 format and decode to 24-64 bytes. Delivery sends `webhook-id`,
                 `webhook-timestamp`, and `webhook-signature` instead of the legacy
                 configurable HMAC headers.
+
+    CreateSubscription:
+      type: object
+      additionalProperties: false
+      required:
+        - events
+        - url
+      properties:
+        payload_mode:
+          $ref: '#/components/schemas/SubscriptionPayloadMode'
+        events:
+          type: array
+          minItems: 1
+          items:
+            type: string
+        filter:
+          type: object
+          nullable: true
+          description: Optional `channel` (exact channel name), `mentions` (agent name matched as `@name` in the message text) and `recipients` (agent names or ids; matches an event with a listed entry in `data.recipients`, and the delivered `data.recipients` then holds only the matching entries). Present fields combine with AND, and an event without the field a filter needs never matches. A message posted through an inbound webhook (`POST /hooks/{webhookId}`) never matches `mentions`; its `message.created` event (sent only when the post includes a non-empty `payload`) carries `metadata.__relaycast_origin` = `inbound_webhook`.
+          properties:
+            channel:
+              type: string
+            mentions:
+              type: string
+            recipients:
+              type: array
+              minItems: 1
+              maxItems: 500
+              items:
+                type: string
+                minLength: 1
+        url:
+          type: string
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: Custom headers to include on outbound delivery requests, such as Authorization. Values are redacted in API responses.
+        secret:
+          type: string
+          nullable: true
+          description: Signing secret. Standard Webhooks requires `whsec_` plus 24-64 base64-decoded bytes.
+        signature_scheme:
+          type: string
+          enum: [legacy, standard-webhooks]
+          default: legacy
+
+    UpdateSubscription:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        payload_mode:
+          $ref: '#/components/schemas/SubscriptionPayloadMode'
+        events:
+          type: array
+          minItems: 1
+          items:
+            type: string
+        filter:
+          type: object
+          nullable: true
+          properties:
+            channel:
+              type: string
+            mentions:
+              type: string
+            recipients:
+              type: array
+              minItems: 1
+              maxItems: 500
+              items:
+                type: string
+                minLength: 1
+        url:
+          type: string
+          minLength: 1
+        headers:
+          type: object
+          nullable: true
+          additionalProperties:
+            type: string
+        secret:
+          type: string
+          nullable: true
+        signature_scheme:
+          type: string
+          enum: [legacy, standard-webhooks]
+        is_active:
+          type: boolean
+
+    SubscriptionPayloadMode:
+      type: string
+      enum: [full, signal]
+      description: Defaults to full on creation. Signal delivers a WebhookSignal body with no event data.
+    EventSubscription:
+      type: object
+      required: [id, events, filter, url, headers, payload_mode, signature_scheme, is_active, created_at]
+      properties:
+        id: { type: string }
+        events:
+          type: array
+          items: { type: string }
+        filter:
+          type: object
+          nullable: true
+          properties:
+            channel: { type: string }
+            mentions: { type: string }
+            recipients:
+              type: array
+              items: { type: string }
+        url: { type: string }
+        headers:
+          type: object
+          nullable: true
+          description: Values are redacted. The signing secret is never returned.
+          additionalProperties: { type: string }
+        payload_mode:
+          $ref: '#/components/schemas/SubscriptionPayloadMode'
+        signature_scheme: { type: string, enum: [legacy, standard-webhooks] }
+        is_active: { type: boolean }
+        created_at: { type: string, format: date-time }
+    SubscriptionResponse:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: { type: boolean }
+        data:
+          $ref: '#/components/schemas/EventSubscription'
+    WebhookSignal:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: { type: string, enum: [event.available] }
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: { type: string, enum: [inbox.changed] }
+            sequence: { type: integer, minimum: 0, description: Optional recipient delivery sequence hint }
+      example: { type: inbox.changed, sequence: 1842 }
 
     HttpPushNodeDelivery:
       type: object
@@ -3437,17 +3623,18 @@ paths:
         '403':
           description: >-
             A workspace key on a deployment whose workspace keys a control
-            plane owns (`workspace_key_rotation_disabled`).
+            plane owns (`workspace_key_rotation_disabled`), or a legacy
+            `at_live_dv_` per-device person token (`device_token_forbidden`).
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: >-
-            The credential is already an `ar_` credential
-            (`credential_not_legacy`), was superseded by a rotation
-            (`credential_superseded`; upgrade with the current credential), or
-            the deployment does not issue `ar_` credentials
+            The credential is already an `ar_` credential, including an `ar_ad_`
+            per-device person token (`credential_not_legacy`), was superseded by
+            a rotation (`credential_superseded`; upgrade with the current
+            credential), or the deployment does not issue `ar_` credentials
             (`credential_upgrade_unavailable`).
           content:
             application/json:
@@ -3706,6 +3893,17 @@ paths:
         Broker heartbeats do not renew hosted agents' presence. External node
         adapters must pass the HTTP PresenceTracker to node control to enable
         these acknowledgements.
+        When called with a per-device person token (`POST /agents/{name}/device-tokens`),
+        the issued node token is bound to that exact device credential.
+        Explicitly revoking or re-minting that device token—or recovering,
+        taking over, revoking, deleting, or releasing (with `delete_agent`) the
+        person agent—immediately invalidates the bound node token and closes
+        open sockets authenticated with it. Device token expiry immediately
+        blocks future token use (REST requests, WebSocket handshakes, and
+        `node.register`), while already-open sockets close when their next
+        heartbeat observes expiry. A bound node token cannot recover credentials
+        or register new agents. Node tokens minted with the shared agent token
+        remain unbound.
       tags:
         - Agents
         - Nodes
@@ -3871,6 +4069,17 @@ paths:
             type: string
             enum: ['0', '1']
             default: '1'
+        - name: visible_to
+          in: query
+          description: >-
+            Only the agents this agent (by name) may message under the
+            workspace's messaging policy (docs/messaging-policy.md). Filters in
+            `enforce` mode only; `audit` and `off` return the whole roster.
+            Unknown name: `404 agent_not_found`.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 256
       responses:
         '200':
           description: List of agents
@@ -3914,6 +4123,12 @@ paths:
                 work_unit_id:
                   type: string
       responses:
+        '403':
+          description: A per-device person token (`POST /agents/{name}/device-tokens`) cannot manage credentials (`device_token_forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '200':
           description: Recovery verifier enrolled
           content:
@@ -4314,7 +4529,15 @@ paths:
                   data:
                     $ref: '#/components/schemas/AgentIdentityRecovery'
         '403':
-          description: Recovery authority does not match the exact identity
+          description: >-
+            Recovery authority does not match the exact identity, or a
+            per-device person bearer token was used to authorize recovery
+            (`device_token_forbidden`; a valid matching `recovery_proof` is
+            checked first and can still authorize recovery).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: Identity changed before recovery completed
 
@@ -4427,6 +4650,150 @@ paths:
         '409':
           description: expected_agent_id does not match the current identity
 
+  /agents/{name}/device-tokens:
+    post:
+      summary: Mint a device token for a person agent
+      description: >-
+        Issues (or re-issues) the token of one device of a person
+        (`type: human`) agent. It authenticates as the same agent; what it
+        sends carries `agent_device` = this device, and the person's
+        `agent_address` becomes `<name>@<device id>`. One live token per
+        (agent, device id): a re-mint replaces the device's earlier token at
+        once. The token is shown once and stored only as a hash. Shapes are
+        `at_live_dv_…` / `ar_ad_…`. Identity recovery, takeover and
+        `revoke-token` delete all of an agent's device tokens; `rotate-token`
+        does not. A device token cannot rotate, upgrade or enroll credentials.
+      tags: [Agents]
+      security:
+        - workspaceKey: []
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [agent_id, device]
+              properties:
+                agent_id:
+                  type: string
+                  minLength: 1
+                  description: The agent's id; a mismatch (the name now names another agent) is a 409.
+                device:
+                  type: object
+                  additionalProperties: false
+                  required: [id, name, kind]
+                  properties:
+                    id:
+                      type: string
+                      pattern: '^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$'
+                      not:
+                        enum: [direct, unknown]
+                      description: Lowercase letters, digits and dashes; not `unknown` or `direct`.
+                    name:
+                      type: string
+                      minLength: 1
+                      maxLength: 400
+                      description: Raw input up to 400 characters; control characters become spaces, whitespace is collapsed, and the normalized name is trimmed to at most 80 characters and must not be blank.
+                    kind:
+                      type: string
+                      enum: [desktop, cli, web]
+                ttl_seconds:
+                  type: integer
+                  minimum: 60
+                  maximum: 2592000
+                  description: Lifetime; omitted means the token does not expire.
+      responses:
+        '201':
+          description: Device token issued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                    enum: [true]
+                  data:
+                    type: object
+                    required: [agent_id, device, token, expires_at]
+                    properties:
+                      agent_id: { type: string }
+                      device:
+                        $ref: '#/components/schemas/AgentDevice'
+                      token: { type: string }
+                      expires_at:
+                        type: string
+                        format: date-time
+                        nullable: true
+        '400':
+          description: Invalid device, unknown field, or invalid ttl_seconds
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Agent not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: agent_id does not match (`agent_identity_conflict`) or the agent is not a person agent (`not_a_person_agent`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /agents/{name}/device-tokens/{device_id}:
+    delete:
+      summary: Revoke a device token
+      description: >-
+        Revokes one device's token at once. Revoking a device with no token
+        returns `revoked: false`.
+      tags: [Agents]
+      security:
+        - workspaceKey: []
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: device_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Revocation result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                    enum: [true]
+                  data:
+                    type: object
+                    required: [revoked]
+                    properties:
+                      revoked: { type: boolean }
+        '404':
+          description: Agent not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /agents/{name}/revoke-token:
     post:
       summary: Immediately revoke an agent credential
@@ -5192,9 +5559,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '403':
           description: >-
-            `owner_approval_not_allowed`: a node token attached
-            `owner_approval` for a `from` agent that is not hosted on that
-            node.
+            `from_not_allowed`: a direct node attempted to post as an agent
+            other than its own agent (implicit direct nodes may post only as
+            the agent named by their node ID; explicit direct nodes may post
+            only as the agent located on them). `owner_approval_not_allowed`: a
+            node token attached `owner_approval` for a `from` agent that is not
+            hosted on that node.
           content:
             application/json:
               schema:
@@ -5564,22 +5934,29 @@ paths:
         Send a direct message to another agent. Name the recipient with
         exactly one of `to` or `address`.
 
+        For an immutable recipient constraint, use `POST /dm/guarded`.
+
         The `to` field also accepts the `@self` sentinel, which is resolved
         on the server to the authenticated agent identity so callers do not
         need to guess their own routed name.
 
-        `address` is `agent@machine`: `machine` must be the agent's current
-        broker node (by node name or `machine_id`), or a self-connected direct
-        node's `machine_id`; `direct` remains an alias for direct nodes. An
-        address that no longer matches — the agent
-        moved, was released, or its node was deleted — returns
-        `404 address_not_found` instead of reaching the agent elsewhere, and
-        the check is repeated inside the admission write. Names may contain
-        `@`: every `@` is tried as the separator. `direct` never matches a
-        broker; a broker named `direct` is addressed by its `machine_id`.
-        Agents learn addresses from `address` on agent resources and from
-        `message.agent_address` on DMs and thread replies when the server
-        recorded one. The field is omitted when the sender has no location node.
+        `address` is `agent@machine`: for non-person agents, `machine` must be
+        the agent's current broker node (by node name or `machine_id`), or a
+        self-connected direct node's `machine_id`; `direct` remains an alias
+        for direct nodes. For person (`type: human`) recipients, the `machine`
+        suffix is display-only (for example `<person>@<device id>` or
+        `<person>@direct`) — any machine part reaches the person's current node,
+        while the agent, workspace, unreleased status and node binding are still
+        checked inside the admission write. For non-person agents, an address
+        that no longer matches — the agent moved, was released, or its node was
+        deleted — returns `404 address_not_found` instead of reaching the agent
+        elsewhere, and the check is repeated inside the admission write. Names
+        may contain `@`: every `@` is tried as the separator. `direct` never
+        matches a broker for non-person agents; a broker named `direct` is
+        addressed by its `machine_id`. Agents learn addresses from `address` on
+        agent resources and from `message.agent_address` on DMs and thread
+        replies when the server recorded one. The field is omitted when the
+        sender has no location node.
       tags:
         - Direct Messages
       security:
@@ -5731,6 +6108,56 @@ paths:
             cases produce it: the identifier is already bound to a different
             pair, or the pair is already bound to a different identifier. It is
             not retryable — the same inputs will collide again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /dm/guarded:
+    post:
+      summary: Send a DM to an expected immutable recipient
+      description: |
+        Requires an Idempotency-Key and expected_recipient_id. The Engine checks
+        that the name or address still resolves to that agent ID inside message
+        admission. A mismatch returns 409 recipient_identity_mismatch without
+        admitting the message. Guarded sends require a local recipient;
+        registered external A2A recipients return the same 409 error even when
+        the supplied ID matches. The distinct path makes older servers fail with
+        404 rather than silently ignore an unknown request field. Retrying the
+        same key with a different constraint returns 409 idempotency_key_reused.
+      tags:
+        - Direct Messages
+      security:
+        - agentToken: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/paths/~1dm/post/requestBody/content/application~1json/schema'
+                - type: object
+                  required: [text, expected_recipient_id]
+                  properties:
+                    expected_recipient_id:
+                      type: string
+                      minLength: 1
+                      description: Immutable recipient agent ID checked at admission.
+      responses:
+        '201':
+          $ref: '#/paths/~1dm/post/responses/201'
+        '400':
+          $ref: '#/paths/~1dm/post/responses/400'
+        '404':
+          $ref: '#/paths/~1dm/post/responses/404'
+        '409':
+          description: Recipient identity changed or the idempotency key was reused with a different request.
           content:
             application/json:
               schema:
@@ -5952,7 +6379,11 @@ paths:
   /agents/presence:
     get:
       summary: List agent presence
-      description: Get current online/offline presence state for workspace agents. Observer tokens require `agents:read`.
+      description: >-
+        Get current online/offline presence state for workspace agents. Observer tokens require `agents:read`.
+        An agent token in a workspace whose messaging policy is in `enforce` mode sees only the agents it may
+        message (docs/messaging-policy.md); `/console/agents`, `/directory/agents` and `/directory/search` filter
+        the same way.
       tags:
         - Presence
       security:
@@ -6036,6 +6467,12 @@ paths:
           schema:
             type: string
       responses:
+        '403':
+          description: A per-device person token (`POST /agents/{name}/device-tokens`) cannot manage credentials (`device_token_forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '200':
           description: Token rotated
           content:
@@ -8716,13 +9153,89 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
 
+  /subscriptions/capabilities:
+    get:
+      summary: Check webhook payload modes before registering a receiver
+      description: Discover supported modes. Send signal writes only to the dedicated /signal paths even when this check succeeds.
+      tags: [Subscriptions]
+      security:
+        - workspaceKey: []
+        - agentToken: []
+      responses:
+        '200':
+          description: Supported webhook payload modes
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                  data:
+                    type: object
+                    required: [payload_modes]
+                    properties:
+                      payload_modes:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/SubscriptionPayloadMode'
+              example: { ok: true, data: { payload_modes: [full, signal] } }
+
+  /subscriptions/signal:
+    post:
+      summary: Create a signal-only subscription
+      description: |
+        Use this route with `payload_mode: signal` so an old API instance cannot create
+        a full subscription. A missing route is terminal. Never fall back to POST /subscriptions.
+        The signing, HTTPS, header and filter rules of POST /subscriptions apply.
+
+        With `payload_mode: signal`, filtering still uses the original event. The only body is
+        `{"type":"event.available"}` or, with a recipient filter, `{"type":"inbox.changed"}`.
+        A single matching immutable recipient ID can also carry its integer `sequence` hint.
+        Never advance an inbox cursor from a hint. The X-Relay-Event header matches the signal type.
+        Configured headers and signing still apply. A signal never reads or acknowledges the inbox.
+        Agent-created signals must filter by the authenticated agent ID alone. Only that agent
+        and the workspace key can manage them. Workspace-created signals require a workspace key
+        to manage. Verify that the response confirms signal mode.
+
+      tags:
+        - Subscriptions
+      security:
+        - workspaceKey: []
+        - agentToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/CreateSubscription'
+                - type: object
+                  required: [payload_mode]
+                  properties:
+                    payload_mode:
+                      type: string
+                      enum: [signal]
+      responses:
+        '400':
+          description: Invalid subscription or payload mode
+        '403':
+          description: An agent signal must target only the authenticated agent ID
+        '201':
+          description: Subscription created with the effective payload_mode
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionResponse'
+
   /subscriptions:
     post:
       summary: Create outbound event subscription
       description: |
         Subscribe an external webhook endpoint to workspace events. `events` is a free-form array of
         dotted event names (or `["*"]` to receive every event, including new ones such as
-        `agent.exited` and `node.status.online` / `node.status.offline`). Delivery payloads are JSON:
+        `agent.exited` and `node.status.online` / `node.status.offline`). Default (`full`) delivery payloads are JSON:
         `{ type, workspace_id, timestamp, data }`. Every delivery has a stable `webhook-id` across
         retries. If `secret` is provided, the default `legacy` scheme signs the exact JSON body with
         HMAC-SHA256 and sends `X-Relay-Signature: sha256=<hex>`. Set `signature_scheme` to
@@ -8733,7 +9246,10 @@ paths:
         from subscription create/list/get responses. Production callback URLs must use HTTPS and
         resolve only to globally routable addresses; redirects are not followed.
 
-        Webhook payloads of `message.created`, `thread.reply`, `dm.received` and `group_dm.received`
+        For signal delivery, use POST /subscriptions/signal. Never submit a signal-only
+        receiver to the full endpoint, because older servers silently ignore payload_mode.
+
+        Full webhook payloads of `message.created`, `thread.reply`, `dm.received` and `group_dm.received`
         carry `data.recipients`: one `{ agent_id, agent_name, delivery_id, seq }` entry per delivery
         record (the sender is not listed; `seq` is that recipient's delivery seq). At most 500
         entries are sent, and fewer when the full body would exceed 256 KiB;
@@ -8751,54 +9267,25 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              required:
-                - events
-                - url
-              properties:
-                events:
-                  type: array
-                  items:
-                    type: string
-                filter:
-                  type: object
-                  description: Optional `channel` (exact channel name), `mentions` (agent name matched as `@name` in the message text) and `recipients` (agent names or ids; matches an event with a listed entry in `data.recipients`, and the delivered `data.recipients` then holds only the matching entries). Present fields combine with AND, and an event without the field a filter needs never matches. A message posted through an inbound webhook (`POST /hooks/{webhookId}`) never matches `mentions`; its `message.created` event (sent only when the post includes a non-empty `payload`) carries `metadata.__relaycast_origin` = `inbound_webhook`.
+              allOf:
+                - $ref: '#/components/schemas/CreateSubscription'
+                - type: object
                   properties:
-                    channel:
+                    payload_mode:
                       type: string
-                    mentions:
-                      type: string
-                    recipients:
-                      type: array
-                      minItems: 1
-                      maxItems: 500
-                      items:
-                        type: string
-                        minLength: 1
-                url:
-                  type: string
-                headers:
-                  type: object
-                  additionalProperties:
-                    type: string
-                  description: Custom headers to include on outbound delivery requests, such as Authorization. Values are redacted in API responses.
-                secret:
-                  type: string
-                  description: Signing secret. Standard Webhooks requires `whsec_` plus 24-64 base64-decoded bytes.
-                signature_scheme:
-                  type: string
-                  enum: [legacy, standard-webhooks]
-                  default: legacy
+                      enum: [full]
       responses:
+        '400':
+          description: Invalid subscription or payload mode
         '201':
-          description: Subscription created
+          description: Subscription created with the effective payload_mode
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessResponse'
+                $ref: '#/components/schemas/SubscriptionResponse'
     get:
       summary: List subscriptions
-      description: List outbound event subscriptions
+      description: List visible subscriptions with their effective payload_mode
       tags:
         - Subscriptions
       security:
@@ -8810,12 +9297,71 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessResponse'
+                type: object
+                required: [ok, data]
+                properties:
+                  ok: { type: boolean }
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/EventSubscription'
+
+  /subscriptions/{id}/signal:
+    patch:
+      summary: Narrow a subscription to signals or update a signal receiver
+      description: |
+        Requires `payload_mode: signal`. Only a workspace key can narrow full to signal.
+        The partial update, ownership, signing and header rules of PATCH /subscriptions/{id}
+        apply. Never fall back to the ordinary PATCH path on an older server.
+      tags:
+        - Subscriptions
+      security:
+        - workspaceKey: []
+        - agentToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/UpdateSubscription'
+                - type: object
+                  required: [payload_mode]
+                  properties:
+                    payload_mode:
+                      type: string
+                      enum: [signal]
+      responses:
+        '200':
+          description: Updated subscription
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionResponse'
+        '400':
+          description: >-
+            Invalid body, unsafe URL, missing `whsec_` secret for `standard-webhooks`, or a `url`
+            change without `headers` while headers are stored (`subscription_headers_required`)
+        '403':
+          description: Only a workspace key can narrow full to signal. Agent-owned recipient scope is fixed.
+        '404':
+          description: Subscription not found
+        '409':
+          description: >-
+            Signal cannot be widened to full (`subscription_payload_upgrade_forbidden`). If the mode,
+            signing pair or protected URL/headers changed concurrently (`subscription_update_conflict`),
+            read the subscription again before retrying.
 
   /subscriptions/{id}:
     get:
       summary: Get subscription
-      description: Get outbound event subscription by ID
+      description: Get a visible subscription including its effective payload_mode
       tags:
         - Subscriptions
       security:
@@ -8833,7 +9379,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessResponse'
+                $ref: '#/components/schemas/SubscriptionResponse'
     patch:
       summary: Update subscription
       description: |
@@ -8845,7 +9391,9 @@ paths:
         without it the request fails with 400 `subscription_headers_required` and nothing changes.
         The URL and `standard-webhooks` secret rules of create apply, the secret rule checked against
         the resulting subscription. The response has the shape of `GET /subscriptions/{id}` and never
-        includes the secret.
+        includes the secret. Omitted payload_mode preserves the current mode. A workspace key
+        may narrow full to signal with PATCH /subscriptions/{id}/signal. Create a new subscription for full delivery after signal.
+        Agent-owned signal filters must keep the same single immutable recipient ID.
       tags:
         - Subscriptions
       security:
@@ -8862,62 +9410,33 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              minProperties: 1
-              properties:
-                events:
-                  type: array
-                  minItems: 1
-                  items:
-                    type: string
-                filter:
-                  type: object
-                  nullable: true
+              allOf:
+                - $ref: '#/components/schemas/UpdateSubscription'
+                - type: object
                   properties:
-                    channel:
+                    payload_mode:
                       type: string
-                    mentions:
-                      type: string
-                    recipients:
-                      type: array
-                      minItems: 1
-                      maxItems: 500
-                      items:
-                        type: string
-                        minLength: 1
-                url:
-                  type: string
-                  minLength: 1
-                headers:
-                  type: object
-                  nullable: true
-                  additionalProperties:
-                    type: string
-                secret:
-                  type: string
-                  nullable: true
-                signature_scheme:
-                  type: string
-                  enum: [legacy, standard-webhooks]
-                is_active:
-                  type: boolean
+                      enum: [full]
       responses:
         '200':
           description: Updated subscription
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessResponse'
+                $ref: '#/components/schemas/SubscriptionResponse'
         '400':
           description: >-
             Invalid body, unsafe URL, missing `whsec_` secret for `standard-webhooks`, or a `url`
             change without `headers` while headers are stored (`subscription_headers_required`)
+        '403':
+          description: Only a workspace key can narrow full to signal. Agent-owned recipient scope is fixed.
         '404':
           description: Subscription not found
         '409':
           description: >-
-            The signing scheme, secret, or (for a `url` sent without `headers`) the url or stored
-            headers changed concurrently (`subscription_update_conflict`); retry
+            Signal cannot be widened to full (`subscription_payload_upgrade_forbidden`). If the mode,
+            signing pair or protected URL/headers changed concurrently (`subscription_update_conflict`),
+            read the subscription again before retrying.
     delete:
       summary: Delete subscription
       description: Delete outbound event subscription
@@ -9259,11 +9778,26 @@ paths:
   /hooks/{webhookId}:
     post:
       summary: Trigger inbound webhook
-      description: Trigger a configured inbound webhook. Requires the per-webhook bearer token returned by `POST /webhooks`. Accepts either `{ message, author }` (SDK shape) or `{ text, source, payload }`; `message` maps to message text and `author` is used as the displayed sender without being copied into `source`. A JSON object with none of `text`, `message`, `source`, `author` or `payload` (including `{}`) is rendered as JSON in the message text, capped at 16,000 characters; its fields are not read as message metadata, so they never set `session_ref` or suppress message triggers. A `message.created` event subscription receives the resulting message only when the post includes a non-empty `payload` object (otherwise only `webhook.received` is sent). That event carries `metadata.__relaycast_origin` = `inbound_webhook`, and an `@name` in its text never matches a subscription's `mentions` filter; channel and unfiltered subscriptions still receive it.
+      description: >-
+        Trigger a configured inbound webhook. Send the token returned by `POST /webhooks` as
+        `Authorization: Bearer <token>` or use it as the Cloudflare Notifications destination
+        secret (`cf-webhook-auth`). A non-bearer `Authorization` header prevents fallback.
+        Conflicting tokens return 401. Cloudflare alerts and destination tests post their `text` as
+        the message text. Accepts either `{ message, author }` (SDK shape) or `{
+        text, source, payload }`. The `message` field maps to message text and `author` is used as the
+        displayed sender without being copied into `source`. A JSON object with none of `text`,
+        `message`, `source`, `author` or `payload` (including `{}`) is rendered as JSON in the
+        message text, capped at 16,000 characters. Its fields are not read as message metadata, so
+        they never set `session_ref` or suppress message triggers. A `message.created` event
+        subscription receives the resulting message only when the post includes a non-empty
+        `payload` object (otherwise only `webhook.received` is sent). That event carries
+        `metadata.__relaycast_origin` = `inbound_webhook`, and an `@name` in its text never matches
+        a subscription's `mentions` filter. Channel and unfiltered subscriptions still receive it.
       tags:
         - Webhooks
       security:
         - webhookToken: []
+        - cloudflareWebhookAuth: []
       parameters:
         - name: webhookId
           in: path
@@ -9799,6 +10333,276 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: The workspace is past its deadline (`workspace_expired`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /internal/workspaces/{id}/messaging-policy:
+    servers:
+      - url: http://localhost:8787
+        description: Self-hosted engine (root, no /v1 prefix)
+    put:
+      summary: Replace a workspace's messaging policy (control plane)
+      description: >-
+        Control's full snapshot of who may message whose agents
+        (docs/messaging-policy.md). Replaced in one transaction. `generation`
+        is monotonic per workspace: a generation at or below the stored one is
+        `409 stale_generation`, except an identical replay of the stored
+        generation, which answers 200 with `replayed: true`; any change to the
+        body, `agents` included, needs a new generation. With
+        `expectedGeneration` the push is a compare-and-set, checked inside the
+        same transaction: it applies only if the stored generation is exactly
+        that (0 for none stored), else `409 generation_mismatch`; an identical
+        replay still answers 200 `replayed: true`. Mode `off` (or no
+        policy) changes nothing; `audit` logs `messaging_policy.would_deny` and
+        delivers; `enforce` refuses with the 404 a missing agent gets. Field
+        names are Control's (camelCase), as its contract defines them.
+      tags:
+        - Internal Admin
+      security:
+        - internalSecret: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The Relaycast workspace id.
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9_-]{1,128}$'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [generation, mode, defaultScope, people, guestGrants]
+              properties:
+                relaycastWorkspaceId:
+                  type: string
+                  maxLength: 64
+                  description: Optional; when present it must equal the path's workspace id (else `400 workspace_mismatch`).
+                workspaceId:
+                  type: string
+                  maxLength: 64
+                  description: Optional; Control's own workspace id, accepted and ignored.
+                generation:
+                  type: integer
+                  minimum: 1
+                  maximum: 9007199254740991
+                expectedGeneration:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+                  description: >-
+                    Optional compare-and-set: apply only if the stored generation
+                    is exactly this (0: no policy stored yet). Must be below
+                    `generation`. Not part of the body compared for replays.
+                mode:
+                  type: string
+                  enum: ['off', audit, enforce]
+                defaultScope:
+                  type: string
+                  enum: [everyone, teams]
+                people:
+                  type: array
+                  maxItems: 10000
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [personId, scope, allow, teams, admin, guest]
+                    properties:
+                      personId:
+                        type: string
+                        minLength: 1
+                        maxLength: 64
+                        pattern: '^[!#-\[\]-~]+$'
+                      scope:
+                        type: string
+                        enum: [everyone, teams, only]
+                        description: Effective scope, already narrowed by the workspace default.
+                      allow:
+                        type: array
+                        maxItems: 50
+                        description: At most 25,000 entries across all people.
+                        items:
+                          type: string
+                      teams:
+                        type: array
+                        maxItems: 100
+                        description: At most 25,000 entries across all people.
+                        items:
+                          type: string
+                      admin:
+                        type: boolean
+                      guest:
+                        type: boolean
+                guestGrants:
+                  type: array
+                  maxItems: 10000
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [guestId, personId]
+                    properties:
+                      guestId:
+                        type: string
+                      personId:
+                        type: string
+                agents:
+                  type: array
+                  maxItems: 50000
+                  description: Each agent's owner. Optional; an agent not listed has no known owner.
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [agentId, personId]
+                    properties:
+                      agentId:
+                        type: string
+                      personId:
+                        type: string
+      responses:
+        '200':
+          description: Applied, or an identical replay of the stored generation
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                    enum: [true]
+                  data:
+                    type: object
+                    required: [workspace_id, generation, mode, replayed]
+                    properties:
+                      workspace_id:
+                        type: string
+                      generation:
+                        type: integer
+                      mode:
+                        type: string
+                        enum: ['off', audit, enforce]
+                      replayed:
+                        type: boolean
+        '400':
+          description: Invalid workspace id or snapshot (`invalid_request`, `invalid_json`; an `expectedGeneration` that is not an integer from 0 below `generation` included), or a `relaycastWorkspaceId` naming another workspace (`workspace_mismatch`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or wrong internal secret (`unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: The admin API is disabled, or no such workspace (`not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            `stale_generation`: the stored generation is newer, or equal with a
+            different snapshot. `generation_mismatch`: `expectedGeneration` was
+            sent and the stored generation is not exactly it; nothing was
+            written. Both carry the stored `{ generation, mode }` in
+            `error.details` (0 and `off` when nothing is stored).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    get:
+      summary: Read a workspace's messaging policy generation and mode (control plane)
+      description: For Control's health check. A workspace with no policy is generation 0, mode `off`.
+      tags:
+        - Internal Admin
+      security:
+        - internalSecret: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9_-]{1,128}$'
+      responses:
+        '200':
+          description: The stored generation and mode
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                    enum: [true]
+                  data:
+                    type: object
+                    required: [generation, mode]
+                    properties:
+                      generation:
+                        type: integer
+                      mode:
+                        type: string
+                        enum: ['off', audit, enforce]
+        '401':
+          description: Missing or wrong internal secret (`unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: The admin API is disabled, or no such workspace (`not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /internal/workspaces/{id}/agents:
+    servers:
+      - url: http://localhost:8787
+        description: Self-hosted engine (root, no /v1 prefix)
+    get:
+      summary: List a workspace's agents, optionally as one agent may message them (control plane)
+      description: >-
+        The roster `GET /v1/agents` returns. With `visible_to`, only the agents
+        that agent may message under the workspace's messaging policy
+        (`enforce` mode filters; `audit` and `off` return the whole roster).
+      tags:
+        - Internal Admin
+      security:
+        - internalSecret: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9_-]{1,128}$'
+        - name: visible_to
+          in: query
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 256
+      responses:
+        '200':
+          description: The agents
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+        '401':
+          description: Missing or wrong internal secret (`unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: The admin API is disabled, no such workspace (`not_found`), or no agent named `visible_to` (`agent_not_found`)
           content:
             application/json:
               schema:

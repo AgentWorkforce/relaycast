@@ -10,6 +10,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Added
 
+- `AgentClient::dm_guarded` sends an expected recipient ID through the distinct guarded DM endpoint.
 - Use `AgentClient::connect_and_subscribe()` to attach a receiver before replay starts.
 - Support the purpose-specific `credential-intake:read` observer scope. This adds a public enum case; downstream exhaustive switches must handle it or include an appropriate fallback.
 
@@ -42,6 +43,8 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 ### Changed
 
 - A cached `ar_ws_…` workspace key is reused like an `rk_…` key instead of triggering a new workspace.
+
+## [11.0.0] - 2026-10-29
 
 ### Removed
 

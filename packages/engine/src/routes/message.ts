@@ -1,3 +1,4 @@
+import { codedError } from '../lib/httpError.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { and, eq } from 'drizzle-orm';
@@ -40,6 +41,7 @@ import {
   parseQueryParams,
 } from '../lib/httpResponse.js';
 import { parsePaginationQuery, positiveIntQueryParam } from '../lib/httpQuery.js';
+import { directNodeIdForAgent, IMPLICIT_DIRECT_NODE_ID_PREFIX } from '../engine/node.js';
 import {
   getMessagesBySessionRef,
   SessionRefSchema,
@@ -153,6 +155,16 @@ messageRoutes.post(
         if (!fromAgent) {
           return jsonNotFound(c, 'agent_not_found', `Agent "${from}" not found in this workspace`);
         }
+        // A direct node is one agent's own delivery host: an implicit direct
+        // node posts only as the agent whose id it names, and an explicit
+        // direct node posts only as the agent located on it. Broker nodes host
+        // many agents and keep `from` as before.
+        const isOwnDirectAgent = node.id.startsWith(IMPLICIT_DIRECT_NODE_ID_PREFIX)
+          ? node.id === directNodeIdForAgent(fromAgent.id)
+          : fromAgent.locationNodeId === node.id;
+        if (node.role === 'direct' && !isOwnDirectAgent) {
+          return jsonError(c, 'from_not_allowed', 'A direct node may post only as its own agent', 403);
+        }
         // The by-message proof names this agent as the sender, and Cloud trusts
         // that id for the delegation check. A node may attach an approval only
         // for an agent it hosts, never for any agent name in the workspace.
@@ -208,7 +220,19 @@ messageRoutes.post(
             channel.id,
             senderAgentId,
             { text, blocks, attachments, data, content_type, mode, owner_approval, ...(reply_required !== undefined ? { reply_required } : {}) },
-            { mailbox, workspaceDeliveryPolicy, workloadSender: c.get('workloadSender') },
+            // An agent posting as itself carries its token's device. A node posting
+            // as `from` carries the device its token is bound to, but only for the
+            // person whose direct node it is; otherwise the device is unknown.
+            {
+              mailbox,
+              workspaceDeliveryPolicy,
+              workloadSender: c.get('workloadSender'),
+              // A messaging policy denial on a DM-backed channel is the outsider's 404.
+              messagingNotFound: () => codedError(`Channel "${channelName}" not found`, 'channel_not_found', 404),
+              senderDevice: agent
+                ? c.get('agentDevice')
+                : node && node.id === directNodeIdForAgent(senderAgentId) ? c.get('nodeDevice') : undefined,
+            },
           );
         },
         afterOperation: async (data) => {
@@ -364,7 +388,7 @@ messageRoutes.get(
         db,
         workspace.id,
         channel.id,
-        { limit, before, after, includeWorkloadSender: c.req.query('include_workload_sender') === 'true' },
+        { limit, before, after, observer, includeWorkloadSender: c.req.query('include_workload_sender') === 'true' },
       );
       return jsonOk(c, messages.filter((message) => observerAllowsMessage(observer, message)));
     } catch (err: unknown) {
@@ -394,7 +418,7 @@ messageRoutes.get(
           return jsonNotFound(c, 'message_not_found', 'Message not found');
         }
       }
-      const message = await messageEngine.getMessage(db, workspace.id, messageId);
+      const message = await messageEngine.getMessage(db, workspace.id, messageId, { observer });
       if (!message) {
         return jsonNotFound(c, 'message_not_found', 'Message not found');
       }

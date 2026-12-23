@@ -286,6 +286,14 @@ export async function runMigrationPreflightCommand(
               AND NOT EXISTS (SELECT 1 FROM credential_upgrades u WHERE u.ar_hash = w.api_key_hash)`,
           [workspaceId, args.arSince]);
         legacy.workspace_key = Number(key.rows[0]?.n ?? 0);
+        // Live per-device person tokens minted before the ar_ switch (compare
+        // updated_at so re-mints in ar mode pass; ignore already-expired rows).
+        const deviceTokens = await client.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM agent_device_tokens d
+            WHERE d.workspace_id = $1 AND d.updated_at < $2
+              AND (d.expires_at IS NULL OR d.expires_at > $3)`,
+          [workspaceId, args.arSince, Math.floor(Date.now() / 1000)]);
+        legacy.agent_device_tokens = Number(deviceTokens.rows[0]?.n ?? 0);
         if (!args.allowLegacy && Object.values(legacy).some((n) => n > 0)) blocked = true;
         io.out(JSON.stringify({ workspace_id: workspaceId, counts, missing_files: missingFiles, legacy_principals: legacy }));
       }

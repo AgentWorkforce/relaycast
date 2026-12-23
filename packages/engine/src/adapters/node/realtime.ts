@@ -24,8 +24,10 @@ import {
   observerTokens,
 } from '../../db/tables.js';
 import { handleNodeControlMessage, handleProviderDisconnect, IMPLICIT_DIRECT_NODE_ID_PREFIX, markNodeOffline } from '../../engine/node.js';
+import { deviceTokenLive } from '../../engine/agentDevice.js';
 import { agentLivenessRefresh, RELEASED_AGENT_STATUS } from '../../engine/agent.js';
 import { serializeNodeOp } from '../../engine/nodeLock.js';
+import { deliveriesClosing, trackDelivery } from './deliveryDrain.js';
 import { sendDurableDeliveryBatch } from '../../engine/deliverySocket.js';
 import { DEFAULT_PROVIDER_NAME } from '../../engine/nodeProvider.js';
 import { providerAttachDecision } from '../../engine/placement.js';
@@ -65,6 +67,12 @@ interface NodeConn {
   socket: EngineSocket;
   workspaceId: string;
   nodeId: string;
+  /**
+   * The device-token binding of the node token that opened this socket
+   * (engine/agentDevice.ts); null for an unbound token. Kept per socket: a
+   * later mint changes the node row, never what opened this socket.
+   */
+  deviceTokenHash: string | null;
   providerName?: string;
   instanceId?: string;
   /** Null means legacy/immediate; a set means cursor-gated ready identities. */
@@ -331,13 +339,19 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     providerName: string,
     frames: readonly DurableDeliveryFrame[],
   ): Promise<DurableDeliveryBatchResult> {
+    if (deliveriesClosing(this.db)) {
+      return Promise.resolve({ sent: [], delivered: [], replied: [], interrupted: true });
+    }
     let owner: string | undefined;
-    return sendDurableDeliveryBatch(this.db, workspaceId, nodeId, providerName, frames, async ({ frame, projection }) => {
+    return trackDelivery(this.db, sendDurableDeliveryBatch(this.db, workspaceId, nodeId, providerName, frames, async ({ frame, projection }) => {
+      // The ownership query may have yielded while stop() closed the socket.
+      // ws.send during the closing handshake can silently discard the frame.
+      if (deliveriesClosing(this.db)) return false;
       const current = this.providerConnectionId(workspaceId, nodeId, providerName);
       if (!current || (owner !== undefined && owner !== current)) return false;
       owner = current;
       return this.sendToProviderUnchecked(workspaceId, nodeId, providerName, frame, projection);
-    });
+    }));
   }
 
   async sendAuthorizedActionToProvider(
@@ -929,6 +943,33 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     this.nodeQueues.delete(this.providerQueueKey(nodeKey, providerName));
   }
 
+  /** The distinct device-token bindings of this node's open sockets (unbound sockets excluded). */
+  nodeConnectionDeviceTokenHashes(workspaceId: string, nodeId: string): string[] {
+    const hashes = new Set<string>();
+    for (const conn of this.nodeConnections.values()) {
+      if (conn.workspaceId === workspaceId && conn.nodeId === nodeId && conn.deviceTokenHash) hashes.add(conn.deviceTokenHash);
+    }
+    return [...hashes];
+  }
+
+  /**
+   * Close only this node's sockets that were opened with one of these
+   * device-token bindings: a revoked device's socket goes, the person's other
+   * devices (and unbound sockets) stay.
+   */
+  async disconnectNodeDeviceSockets(workspaceId: string, nodeId: string, deviceTokenHashes: readonly string[]): Promise<void> {
+    const dead = new Set(deviceTokenHashes);
+    for (const [connId, conn] of [...this.nodeConnections]) {
+      if (conn.workspaceId !== workspaceId || conn.nodeId !== nodeId || !conn.deviceTokenHash || !dead.has(conn.deviceTokenHash)) continue;
+      try {
+        conn.socket.close(1008, 'device token revoked');
+      } catch {
+        // already closed
+      }
+      await this.onNodeConnectionClose(connId);
+    }
+  }
+
   async disconnectNode(workspaceId: string, nodeId: string): Promise<void> {
     const nodeKey = this.nodeKey(workspaceId, nodeId);
     const providers = this.providerIndex.get(nodeKey);
@@ -990,7 +1031,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     workspaceId: string,
     nodeId: string,
     socket: EngineSocket,
-    options: { connectionId?: string; earlyDrain?: boolean } = {},
+    options: { connectionId?: string; earlyDrain?: boolean; deviceTokenHash?: string | null } = {},
   ): SocketHandle {
     const connectionId = options.connectionId ?? `nconn_${++this.connectionSeq}`;
     const nodeKey = this.nodeKey(workspaceId, nodeId);
@@ -998,6 +1039,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
       socket,
       workspaceId,
       nodeId,
+      deviceTokenHash: options.deviceTokenHash ?? null,
       lastSeen: Date.now(),
       attaches: 0,
       superseded: false,
@@ -1009,12 +1051,38 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
       this.nodeConnIndex.set(nodeKey, conns);
     }
     conns.add(connectionId);
+    // Re-check a device-bound socket's opening token AFTER it is registered in
+    // `nodeConnections`: any revocation that ran before registration is caught
+    // here, and any revocation after finds this socket in the sweep. Gate both
+    // the early drain and incoming frames on this check.
+    const deviceVerified: Promise<boolean> | null = conn.deviceTokenHash && options.earlyDrain !== false
+      ? (async () => {
+        try {
+          if (await deviceTokenLive(this.db, conn.deviceTokenHash!)) return true;
+        } catch (err) {
+          console.warn('[node.realtime] post-attach device check failed; closing socket', {
+            workspaceId, nodeId, error: String(err),
+          });
+          try { socket.close(1011, 'device check failed'); } catch { /* already closed */ }
+          await this.onNodeConnectionClose(connectionId);
+          return false;
+        }
+        try { socket.close(1008, 'device token revoked'); } catch { /* already closed */ }
+        await this.onNodeConnectionClose(connectionId);
+        return false;
+      })()
+      : null;
     const handle: SocketHandle = {
       connectionId,
       handleMessage: async (raw) => {
+        if (deviceVerified && !(await deviceVerified)) return;
         conn.lastSeen = Date.now();
+        if (deliveriesClosing(this.db)) {
+          try { socket.close(1012, 'server restarting'); } catch { /* already closed */ }
+          return;
+        }
         const attachesBefore = conn.attaches;
-        await handleNodeControlMessage({
+        await trackDelivery(this.db, handleNodeControlMessage({
           db: this.db,
           registry: this,
           completionDeps: this.nodeCompletionDeps,
@@ -1023,13 +1091,14 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
           nodeId,
           socket,
           connectionId,
+          connectionDeviceTokenHash: conn.deviceTokenHash,
           // Read under the node lock from the handle's own connection object:
           // outlives the registry's marker, which goes with the close.
           connectionSuperseded: () => conn.superseded,
           supersededProviderName: conn.supersededProviderName,
           admitRegistration: createRegistrationAdmission({ db: this.db, admission: this.admission, workspace: workspaceId }),
           raw,
-        });
+        }));
         // An accepted `node.register` on an implicit direct node certifies its
         // bound agent's presence the way the node's heartbeat does: the
         // teardown of the previous socket marked the agent offline with the
@@ -1047,7 +1116,11 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     // Best-effort early flush (covers non-spawn frames that need no capacity);
     // the authoritative drain fires after node.register and after heartbeat
     // liveness/capacity transitions once the node is dispatchable. See drainNode.
-    if (options.earlyDrain !== false) this.background(this.drainNode(workspaceId, nodeId));
+    if (options.earlyDrain !== false) {
+      this.background(deviceVerified
+        ? deviceVerified.then((live) => (live ? this.drainNode(workspaceId, nodeId) : undefined))
+        : this.drainNode(workspaceId, nodeId));
+    }
     return handle;
   }
 

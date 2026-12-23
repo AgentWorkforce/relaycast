@@ -123,6 +123,21 @@ describe('bundled actor migrations', () => {
     expect(fake.statements - before).toBe(2);
   });
 
+  it.each(['0096_message_workload_sender.sql', '0096_messaging_policy.sql'])(
+    'applies only %s when the other 0096 file is already recorded',
+    (missing) => {
+      const fake = new FakeActorDatabase();
+      fake.exec(`CREATE TABLE ${ACTOR_MIGRATIONS_TABLE} (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`);
+      for (const [file, statements] of ACTOR_MIGRATIONS) {
+        if (file === missing) continue;
+        for (const statement of statements) fake.exec(statement);
+        fake.exec(`INSERT INTO ${ACTOR_MIGRATIONS_TABLE} VALUES (?, 0)`, file);
+      }
+      expect(applyActorMigrations(fake).applied).toEqual([missing]);
+      expect(actorMigrationsCurrent(fake)).toBe(true);
+    },
+  );
+
   it('are current by name, not by count', () => {
     const fake = new FakeActorDatabase();
     const { applied } = applyActorMigrations(fake);
