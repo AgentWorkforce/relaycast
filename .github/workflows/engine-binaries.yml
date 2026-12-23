@@ -2,34 +2,15 @@ name: Engine binaries
 on: workflow_dispatch
 permissions:
   contents: read
-  actions: read
 jobs:
-  smoke:
-    name: Test PR 801 x64 artifact on Blacksmith
-    runs-on: blacksmith-6vcpu-macos-15
+  swift-sdk:
+    name: Test PR 801 Swift SDK on Blacksmith
+    runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 5bee37a09cb344d9123aca32c9da9d6d83fad3f7
+          ref: d92b9059e0969d0d4757ae469d4ced0b3789a11f
           persist-credentials: false
-          sparse-checkout: packages/engine/standalone
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22.14.0"
-      - name: Verify artifact and execute the Intel smoke
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          uname -m
-          /usr/bin/arch -x86_64 /usr/bin/uname -m
-          gh api repos/AgentWorkforce/relaycast/actions/artifacts/17639587753/zip > binaries.zip
-          echo 'dc00fc227aeff6184d97f54b00597e11c31197afdf5080b110628c13fed5c5e0  binaries.zip' | shasum -a 256 -c -
-          unset GH_TOKEN
-          version=$(node -p 'require("./packages/engine/package.json").version')
-          path="relaycast-engine-${version}-darwin-x64"
-          unzip -j binaries.zip "$path"
-          chmod +x "$path"
-          test "$(lipo -archs "$path")" = x86_64
-          node packages/engine/standalone/smoke.mjs "$path" --expect-version "$version"
+      - name: Test
+        run: swift test --jobs 2
