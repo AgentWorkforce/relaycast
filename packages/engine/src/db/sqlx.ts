@@ -529,6 +529,16 @@ export function startsWith(source: DialectSource, expr: Fragment, prefix: string
   });
 }
 
+/** Nonempty ASCII token in the URL-safe base64 alphabet, without padding. */
+export function isBase64UrlToken(source: DialectSource, expr: Fragment): SQL<boolean> {
+  return pick(source, {
+    // The byte length guard also rejects strings truncated by an embedded NUL.
+    sqlite: () => sql<boolean>`(${expr} <> '' AND length(CAST(${expr} AS BLOB)) = length(${expr})
+      AND ${expr} NOT GLOB '*[^A-Za-z0-9_-]*')`,
+    pg: () => sql<boolean>`(${expr} COLLATE "C" ~ '^[A-Za-z0-9_-]+$')`,
+  });
+}
+
 /** `instr(haystack, needle) > 0`; `strpos(...) > 0` on PostgreSQL. */
 export function contains(source: DialectSource, haystack: Fragment, needle: Fragment | string): SQL<boolean> {
   return pick(source, {

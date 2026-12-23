@@ -1975,13 +1975,26 @@ components:
           type: integer
         location_type:
           type: string
+          description: >
+            Current stored route. Retrying a queued Relay Connect delivery
+            can change it from `via_node` to `self_connected` and clear the
+            node fields and adapter. Relay Connect participants pull
+            durable messages with GET /v1/deliveries. An agent with a direct
+            origin on record and all three fields (metadata.source
+            `cloud-relay-connect`, metadata.role `host` or `guest`, and a
+            metadata.connect_id of 32–64 unpadded base64url characters) gets
+            `self_connected` even after a node claim. If the original node was
+            deleted before origin records were kept, normal node routing applies.
         location_node_id:
           type: string
           nullable: true
         route_node_id:
           type: string
           nullable: true
-          description: Node chosen for this delivery dispatch, when a node binding routed it.
+          description: >
+            Node chosen for this delivery dispatch, when a node binding routed it.
+            After Relay Connect probe delivery ends, WebSocket retries use the
+            live binding and leave this field null.
         route_node_kind:
           type: string
           nullable: true
@@ -1993,7 +2006,10 @@ components:
         delivery_adapter:
           type: string
           nullable: true
-          description: Adapter selected for node delivery dispatch.
+          description: >
+            Adapter selected for node delivery dispatch, such as `ws.node.v1`.
+            Null when the row has no node route, including new Relay Connect
+            deliveries and queued rows returned to probe pull on retry.
         dispatch_attempts:
           type: integer
           description: Number of node-adapter dispatch attempts recorded for this delivery.
@@ -4133,7 +4149,10 @@ paths:
             Invalid update, including reserved_agent_metadata_key when
             metadata contains the platform-managed identity_key field
         '409':
-          description: Desktop metadata conflicts with the recovered session binding (desktop_owner_conflict)
+          description: >-
+            Desktop metadata conflicts with the recovered session binding
+            (desktop_owner_conflict), or the agent routing metadata changed
+            again during the automatic retry (agent_metadata_changed).
 
     delete:
       summary: Delete agent

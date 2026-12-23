@@ -22,6 +22,8 @@ import { getWorkspaceExpiry } from '../engine/workspace.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import { registrationAdmission } from '../middleware/admission.js';
 import * as agentEngine from '../engine/agent.js';
+import { couldLeaveConnect, nodesAfterConnectHandoff } from '../engine/connectDelivery.js';
+import { deliverPendingToNode } from '../engine/delivery.js';
 import { agentRetentionSchema, retainAgents } from '../engine/agentRetention.js';
 import * as agentIdentityEngine from '../engine/agentIdentity.js';
 import * as agentDeviceEngine from '../engine/agentDevice.js';
@@ -40,7 +42,7 @@ import { runInBackground } from './background.js';
 import { sendWebhookEvent } from './webhookOutbox.js';
 import { emitServerEvent } from '../lib/serverTelemetry.js';
 import { jsonIdempotentOk, parseIdempotencyKey } from '../middleware/idempotency.js';
-import { errorResponse } from '../lib/httpError.js';
+import { asCodedError, errorResponse } from '../lib/httpError.js';
 import { D1WriteRetryExhaustedError } from '../lib/d1Retry.js';
 import {
   jsonCreated,
@@ -890,25 +892,37 @@ agentRoutes.patch(
           400,
         );
       }
-      const nextMetadata = body.metadata !== undefined || body.skills !== undefined
-        ? {
-          ...(existing.metadata || {}),
-          ...(body.metadata || {}),
-          ...(body.skills ? { skills: body.skills } : body.skills === undefined ? {} : { skills: [] }),
-        }
+      const patch = body.metadata !== undefined || body.skills !== undefined
+        ? { ...body.metadata, ...(body.skills === undefined ? {} : { skills: body.skills ?? [] }) }
         : undefined;
-
-      // By id: the merged metadata above was built from this exact row, so a
-      // delete-and-recreate under the same name must not receive it.
-      const updated = await agentEngine.updateAgentById(db, workspace.id, existing.id, {
+      let snapshot = existing.metadata ?? {};
+      // Retry a lost route comparison against the same identity. A replacement
+      // under this name must never inherit the original request.
+      const apply = () => agentEngine.updateAgentById(db, workspace.id, existing.id, {
         status: body.status,
         persona: body.persona,
-        metadata: nextMetadata,
-        metadataPatch: body.metadata ?? {},
+        metadata: patch && { ...snapshot, ...patch },
+        metadataPatch: patch,
+        metadataSnapshot: patch && snapshot,
         capabilities: body.capabilities,
+      });
+      const updated = await apply().catch(async (err: unknown) => {
+        if (asCodedError(err).code !== 'agent_metadata_changed') throw err;
+        const fresh = await agentEngine.getAgentByName(db, workspace.id, name);
+        if (!fresh || fresh.id !== existing.id) return null;
+        snapshot = fresh.metadata ?? {};
+        return apply();
       });
       if (!updated) {
         return agentNotFound(c, name);
+      }
+      // Retry is already durable. Attempt a scoped replay immediately.
+      if (couldLeaveConnect(snapshot, patch)) {
+        const engine = c.get('engine');
+        runInBackground(c, nodesAfterConnectHandoff(db, workspace.id, updated.id, snapshot)
+          .then(([node]) => node && deliverPendingToNode(db, engine.nodeConnections, workspace.id, node.id, {
+            agentIds: [updated.id], providerName: node.providerName,
+          }, engine)), 'replay after Connect metadata handoff');
       }
       if (body.metadata !== undefined || body.skills !== undefined || body.status !== undefined) {
         await directoryEngine.syncSourceAgentDirectoryEntry(db, workspace.id, {

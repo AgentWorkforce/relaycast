@@ -991,7 +991,7 @@ own `tags` is ignored and logged server-side rather than stored; the
 registration itself still succeeds. To change or remove a `cloud:*` tag,
 re-enroll the node.
 
-Nodes are first-class delivery hosts and every agent has a node route. `kind`
+Nodes are the default delivery hosts for agents. `kind`
 describes transport (`ws`, `http_push`, or `poll`), `role` describes ownership
 (`direct` node-of-one or `broker` node-of-many), and `delivery_adapter`
 describes the wire contract. Directly connected agents are implicit
@@ -1006,6 +1006,38 @@ and the caller-addressed `action.completed`/`action.failed`/`action.denied`/`age
 `node.status.*` notifications; every other type is a best-effort `context.update`. HTTP push nodes default to one bound agent, which
 makes the common "one remote agent, one endpoint" shape explicit while still
 allowing larger broker-style endpoints with `max_agents`.
+
+Relay Connect hosts and guests pull durable messages with `GET /v1/deliveries`.
+Cloud registers them through `POST /v1/agents`, which also creates a direct node.
+Relaycast checks for `metadata.source` set to `cloud-relay-connect`, `metadata.role`
+set to `host` or `guest`, and a `metadata.connect_id` of 32–64 URL-safe base64
+characters without padding. The agent must also have a direct registration
+on record. When deleting the original direct node, Relaycast saves that origin
+in the agent identity audit so a later fleet claim keeps the probe route.
+If the node was deleted before this change and the origin is unknown, normal
+node routing applies. Recovery credentials alone cannot establish the origin.
+
+New probe deliveries record `location_type: self_connected` with a null node
+route and adapter. Node reconnects skip these deliveries. When the engine retries
+a previously queued node delivery, it clears the route and preserves
+`dispatch_attempts` and `last_dispatch_error`. If a workspace changes the
+participant metadata to end probe delivery, Relaycast schedules a replay for
+that agent on its current WebSocket node. The metadata change also schedules
+a retry for queued pull rows. If replay stops early, the next due sweep
+uses the live WebSocket binding and retries the remaining rows in sequence.
+
+Before upgrading, let the previous node finish any work it has accepted for
+these participants. If it cannot finish, stop processing those deliveries on
+the node and have the authenticated probe retrieve the active backlog with
+`GET /v1/deliveries`, including delivered but unacknowledged rows. Deduplicate
+by delivery ID. A node reconnect will no longer replay that backlog. The
+routing change leaves existing node and provider permissions intact, so a
+still-bound node can acknowledge a delivery and remove it from the active
+mailbox.
+
+If you roll back, keep the probe polling until the backlog drains or reconnect
+the bound WebSocket node on the older version and verify replay before the
+deliveries expire. Its periodic retry skips rows without a node route.
 
 Enrollment resolves an existing node by `node_id`, then `name`, then
 `machine_id`. That last step keeps the roster bounded: a fleet host that

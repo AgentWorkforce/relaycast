@@ -147,6 +147,63 @@ describe('mainline replay scope and handoff guards', () => {
     expect(f.frames.map(frame => frame.seq)).toEqual([1]);
   });
 
+  function registerConnectGuest(f: ReturnType<typeof fixture>) {
+    f.sqlite.exec(`
+      INSERT INTO nodes(id,workspace_id,name,token_hash,role,machine_id)
+        VALUES ('node_direct_agent','ws','direct-agent','direct-key','direct','cloud-agent');
+      UPDATE agents SET origin_node_id = 'node_direct_agent',
+        metadata = '{"source":"cloud-relay-connect","connect_id":"abcdefghijklmnopqrstuvwxyz0123456789","role":"guest"}'
+        WHERE id = 'agent';
+    `);
+  }
+
+  it('does not replay queued or delivered rows owned by a Relay Connect probe', async () => {
+    const f = fixture(0, 2);
+    registerConnectGuest(f);
+    f.sqlite.exec("UPDATE deliveries SET status = 'delivered' WHERE seq = 2");
+
+    expect(await deliverPendingToNode(f.db, f.registry, 'ws', 'node')).toBe(0);
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it('stops replay when an agent becomes probe-pulled during a hydrated page', async () => {
+    const f = fixture(0, 2);
+    f.send.mockImplementation(async (_ws, _node, _provider, frame) => {
+      f.frames.push(frame);
+      registerConnectGuest(f);
+      return true;
+    });
+
+    expect(await deliverPendingToNode(f.db, f.registry, 'ws', 'node')).toBe(1);
+    expect(f.frames.map(frame => frame.seq)).toEqual([1]);
+  });
+
+  it('keeps replaying a broker identity with copied Connect metadata', async () => {
+    const f = fixture(0, 1);
+    registerConnectGuest(f);
+    f.sqlite.exec("UPDATE agents SET origin_node_id = 'node' WHERE id = 'agent'");
+    expect(await deliverPendingToNode(f.db, f.registry, 'ws', 'node')).toBe(1);
+  });
+
+  it('uses an indexed origin lookup and keeps a legacy agent without proof on its node', async () => {
+    const f = fixture(0, 1);
+    registerConnectGuest(f);
+    f.sqlite.exec(`
+      UPDATE agents SET origin_node_id = NULL WHERE id = 'agent';
+      WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM history WHERE n < 2000)
+      INSERT INTO agent_identity_audit(id,workspace_id,agent_id,agent_name,action,authority,actor,reason,origin_actor)
+      SELECT 'old-' || n, 'ws', 'agent', 'recipient', 'recover', 'workspace_admin', 'test', 'test', 'test'
+      FROM history;
+      ANALYZE;
+    `);
+    expect(await deliverPendingToNode(f.db, f.registry, 'ws', 'node', { agentIds: ['agent'] })).toBe(1);
+    const roster = f.queries.find(q => q.sql.includes('from "agents"'))!;
+    const plan = f.sqlite.prepare('EXPLAIN QUERY PLAN ' + roster.sql).all(...roster.params) as { detail: string }[];
+    expect(plan.map(row => row.detail)).toContainEqual(
+      expect.stringMatching(/SEARCH agent_identity_audit USING INDEX .* \(id=\?\)/),
+    );
+  });
+
   it('bounds the roster read to the scoped agent ids instead of scanning the node', async () => {
     const f = fixture(0, 1);
     // Retained identities accumulate on a node's location_node_id forever. A

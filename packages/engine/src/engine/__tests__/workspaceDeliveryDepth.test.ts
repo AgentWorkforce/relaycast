@@ -99,6 +99,24 @@ async function send(
 }
 
 describe('workspace delivery growth guard (channel broadcast)', () => {
+  it('preserves fanout when one direct recipient has malformed legacy metadata', async () => {
+    stack = makeNodeStack();
+    const db = stack.runtime.deps.db;
+    const { ws, channel } = await seedWorkspace(db, 2);
+    stack.runtime.handle.sqlite.exec(`
+      INSERT INTO nodes(id, workspace_id, name, token_hash, role)
+        VALUES ('node_direct_agent_0', 'ws_depth', 'direct-agent_0', 'direct-key', 'direct');
+      UPDATE agents SET metadata = '{', origin_node_id = 'node_direct_agent_0',
+        location_type = 'via_node', location_node_id = 'node_direct_agent_0' WHERE id = 'agent_0';
+    `);
+    await send(db, ws, channel, 'msg_legacy');
+    const rows = await db.select({ id: deliveries.agentId, node: deliveries.routeNodeId }).from(deliveries);
+    expect(rows).toEqual(expect.arrayContaining([
+      { id: 'agent_0', node: 'node_direct_agent_0' },
+      { id: 'agent_1', node: null },
+    ]));
+  });
+
   it('RED: without a workspace policy, two broadcasts overshoot the cap', async () => {
     stack = makeNodeStack();
     const db = stack.runtime.deps.db;

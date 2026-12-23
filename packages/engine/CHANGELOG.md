@@ -20,6 +20,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- Durable messages for directly registered Relay Connect hosts and guests stay on probe pull through node claims, reconnects and replay. A retry clears stale node routing on queued deliveries while retaining the last error and attempt count. A metadata update that ends probe delivery triggers replay on the current WebSocket node. If replay stops early, the scheduled sweep retries queued messages in order.
 - PostgreSQL groups concurrent socket delivery updates and consecutive single-message acknowledgments within each workspace to reduce contention during channel fanout.
 - PostgreSQL now commits the last page of a cumulative delivery acknowledgment and its replay cursor together. A failed final commit leaves that page available for retry.
 - PostgreSQL now groups concurrent sender delivery receipts per workspace to reduce connection pool contention during channel fanout.
