@@ -9,6 +9,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased - Minor]
 
+### Changed
+
+- `POST /v1/agents/spawn` accepts harness IDs advertised as `spawn:<id>`. Malformed IDs return `400` before dispatch. Fleet placement returns `503 handler_unavailable` when no live node offers the requested harness.
+
 ### Added
 
 - Outbound subscriptions accept `payload_mode: signal` on the new `/signal` write paths with recipient-scoped hints, signed delivery, retries and replay. `GET /v1/subscriptions/capabilities` advertises supported modes. Apply SQLite 0097 or PostgreSQL 0025 and upgrade all API servers and webhook workers before enabling signals.

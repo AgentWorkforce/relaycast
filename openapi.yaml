@@ -4838,8 +4838,14 @@ paths:
                   description: Unique name for the new agent
                 cli:
                   type: string
-                  enum: [claude, codex, gemini, aider, goose, opencode, grok, muse, devin]
-                  description: Which AI CLI tool to use
+                  pattern: '^[a-z0-9][a-z0-9-]{0,31}$(?![\s\S])'
+                  maxLength: 32
+                  example: droid
+                  description: >-
+                    Harness ID using 1–32 lowercase ASCII letters, digits or hyphens,
+                    starting with a letter or digit. Send the ID alone. Unless the
+                    workspace defines a global `spawn` action, placement selects a
+                    node advertising `spawn:<cli>`.
                 task:
                   type: string
                   description: The task description for the spawned agent
@@ -4870,6 +4876,16 @@ paths:
                     $ref: '#/components/schemas/LifecycleActionInvocation'
         '400':
           description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: >-
+            `handler_unavailable` means the active workspace-global `spawn` action
+            has a missing or unbound handler, or its handler is offline with
+            queuing disabled. Without a global action, no live node offers
+            `spawn:<cli>`.
           content:
             application/json:
               schema:

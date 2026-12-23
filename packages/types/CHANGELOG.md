@@ -13,6 +13,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Added subscription payload modes and strict `WebhookSignalSchema` for content-free webhook bodies.
 
+### Changed
+
+- `SpawnAgentRequestSchema` validates `cli` with the new `HarnessIdSchema`. IDs use 1–32 lowercase ASCII letters, digits or hyphens and start with a letter or digit. `CliTypeSchema` and `CliType` retain the legacy enum for existing callers.
+
 ## [15.0.0] - 2026-12-21
 
 ### Added

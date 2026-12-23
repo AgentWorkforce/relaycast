@@ -8,7 +8,8 @@ import {
   AgentSkillsInputSchema,
   AgentTypeSchema,
   canonicalizeAgentName,
-  CliTypeSchema,
+  HARNESS_ID_ERROR,
+  SpawnAgentRequestSchema,
 } from '@relaycast/types';
 import type { AppEnv } from '../env.js';
 import { refuseAgentDeviceToken, requireWorkspaceKey, requireAuth, requireAgentToken, requireSender, requireWorkspaceRead } from '../middleware/auth.js';
@@ -171,14 +172,9 @@ const sessionEventSchema = z.object({
   payload: z.record(z.string(), z.unknown()).default({}),
 });
 
-const spawnAgentSchema = z.object({
+const spawnAgentSchema = SpawnAgentRequestSchema.extend({
   name: z.string().min(1),
-  cli: CliTypeSchema,
   task: z.string().min(1),
-  channel: z.string().nullable().optional(),
-  persona: z.string().nullable().optional(),
-  model: z.string().nullable().optional(),
-  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 
 const releaseAgentSchema = z.object({
@@ -1058,7 +1054,7 @@ agentRoutes.post(
         return hasNameIssue
           ? 'name is required'
           : hasCliIssue
-            ? `cli must be one of: ${CliTypeSchema.options.join(', ')}`
+            ? HARNESS_ID_ERROR
             : hasTaskIssue
               ? 'task is required'
               : 'invalid spawn request';

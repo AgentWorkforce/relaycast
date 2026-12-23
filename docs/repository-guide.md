@@ -1709,8 +1709,15 @@ expired deliveries become inspectable dead letters, not acted-on receipts.
 Operators must drain/retry the DLQ before declaring an event matrix complete.
 
 `POST /v1/agents/spawn`, TypeScript `relay.agents.spawn()`, and MCP `agent.add`
-accept `cli`: `claude`, `codex`, `gemini`, `aider`, `goose`, `opencode`, `grok`,
-`muse`, or `devin`. Dispatch requires a host offering the matching spawn capability.
+take a harness ID in `cli`. For a node advertising `spawn:droid`, send `"cli": "droid"`.
+Use 1–32 lowercase ASCII letters, digits or hyphens, starting with a letter or
+digit. The HTTP route returns `400` for malformed IDs. In `@relaycast/types`,
+use `HarnessIdSchema` to validate spawn IDs. The legacy `CliTypeSchema` enum
+remains available to callers that rely on its original list.
+
+The typed spawn route invokes a workspace-global `spawn` action if one exists.
+Otherwise, fleet placement selects a node advertising `spawn:<cli>` and returns
+`503 handler_unavailable` if no live node offers the requested harness.
 
 Explicit `target_node` on built-in spawn honors fleet placement even when a
 legacy workspace-global node action named `spawn` exists; its caller allowlist

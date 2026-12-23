@@ -199,12 +199,18 @@ export type AgentPresenceInfo = z.infer<typeof AgentPresenceInfoSchema>;
 
 // === Spawn/Release (Agent Lifecycle) ===
 
+/** Legacy enum for callers that need the original CLI list. Use HarnessIdSchema for spawn. */
 export const CliTypeSchema = z.enum(['claude', 'codex', 'gemini', 'aider', 'goose', 'opencode', 'grok', 'muse', 'devin']);
 export type CliType = z.infer<typeof CliTypeSchema>;
 
+/** A node advertises each harness it can run as a separate `spawn:<id>` capability. */
+export const HARNESS_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$(?![\s\S])/;
+export const HARNESS_ID_ERROR = 'cli must be a harness id (1–32 lowercase letters, digits or hyphens, starting with a letter or digit)';
+export const HarnessIdSchema = z.string().regex(HARNESS_ID_PATTERN, HARNESS_ID_ERROR);
+
 export const SpawnAgentRequestSchema = z.object({
   name: z.string(),
-  cli: CliTypeSchema,
+  cli: HarnessIdSchema,
   task: z.string(),
   channel: z.string().nullable().optional(),
   persona: z.string().nullable().optional(),
