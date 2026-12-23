@@ -12,6 +12,24 @@ sed -i 's/signal: AbortSignal.timeout(timeoutMs),/redirect: "error", signal: Abo
 sed -i "s/}).listen(PORT);/}).listen(PORT, '127.0.0.1');/" harness/sink.mjs
 grep -q "listen(PORT, '127.0.0.1')" harness/sink.mjs
 grep -q 'redirect: "error"' harness/lib.mjs
+python3 - "$TIMING" <<'PYTHON'
+import sys
+from pathlib import Path
+p = Path("harness/sink.mjs")
+s = p.read_text()
+before = 'setInterval(() => { for (const c of conns) c.heartbeat(); }, HEARTBEAT_MS).unref();'
+assert s.count(before)==1
+if sys.argv[1]=="stagger":
+    after = '''conns.forEach((c,i) => {
+      setTimeout(() => {
+        c.heartbeat();
+        setInterval(() => c.heartbeat(), HEARTBEAT_MS).unref();
+      }, Math.round(HEARTBEAT_MS*(i+1)/conns.length)).unref();
+    });'''
+else:
+    after = before.replace('for (const c of conns)', "console.log('pulse',Date.now()); for (const c of conns)")
+p.write_text(s.replace(before,after))
+PYTHON
 here=$PWD
 cd "$(mktemp -d /tmp/rc-probe-XXXXXXXX)"
 cp "$here/setup-ab.sh" .
@@ -82,6 +100,9 @@ for phase in Triple Five Seven Burst; do
   wait "$quiet" || failed=1
   jq -c '{phase,errors,missing,reorders,dups,foreignOnCold,foreignOnHot,send,delivery}' "tiny$phase.json"
   jq -c '{run,offered,done,err,halt,missing,reorders,dups,send:.latency.send,delivery}' "busy$phase.json"
+  if [[ "$TIMING" = sync ]]; then
+    awk -v ms="$BEGIN_MS" '$1=="pulse" {last=$2} END{if(last)print "Last pulse offset ms",last-ms}' sink.log
+  fi
   after=$(awk '{print $14+$15}' "/proc/$engine_pid/stat")
   jq -c --argjson ticks "$((after-before))" --argjson hz "$(getconf CLK_TCK)" '{stage:.run,cpu_ms:($ticks*1000/$hz),elapsed,maxActive,latency:(.latency|map_values(.p95))}' "busy$phase.json"
   node "$here/drain.mjs" "$phase"

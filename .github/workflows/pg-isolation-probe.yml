@@ -11,10 +11,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        broadcasts: [0, 4]
+        timing: [sync, stagger]
     env:
       RELAYCAST_DATABASE_POOL_MAX: '40'
-      BROADCASTS: ${{ matrix.broadcasts }}
+      BROADCASTS: '4'
+      TIMING: ${{ matrix.timing }}
 
     steps:
       - uses: actions/checkout@v4
