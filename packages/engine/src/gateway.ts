@@ -60,4 +60,5 @@ export async function deriveKeyedWorkspaceId(bootstrapSecret: string, idempotenc
 
 /** The migration import protocol the gateway forwards to workspace actors. */
 export { MAX_IMPORT_BODY_BYTES, WORKSPACE_IMPORTING_CODE } from './adapters/migration/protocol.js';
+export { MESSAGING_POLICY_LIMITS, MESSAGING_POLICY_MAX_BODY_BYTES } from './engine/messagingPolicyLimits.js';
 export { SEALING, blockPlace, exportKey, openBlock } from './adapters/migration/sealing.js';

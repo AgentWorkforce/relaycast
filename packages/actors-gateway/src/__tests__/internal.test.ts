@@ -211,6 +211,30 @@ describe('internal admin API', () => {
     expect(harness.controlPlane.invocations.map((call) => [call.method, call.actorId])).toEqual([['handle', WORKSPACE_ID], ['handle', WORKSPACE_ID], ['handle', WORKSPACE_ID], ['handle', WORKSPACE_ID]]);
   });
 
+  it('forwards the messaging policy push, its health read and the visible_to roster to the workspace actor', async () => {
+    harness = await startHarness({ workspace: adminWorkspace, env: { RELAYCAST_INTERNAL_SECRET: INTERNAL_SECRET } });
+    const policyUrl = `${harness.baseUrl}/internal/workspaces/${WORKSPACE_ID}/messaging-policy`;
+    // Larger than the 64 KiB admin body cap: a snapshot can name 50k agents.
+    const snapshot = JSON.stringify({ generation: 1, mode: 'audit', defaultScope: 'everyone', people: [], guestGrants: [], padding: 'x'.repeat(100_000) });
+    const pushed = await fetch(policyUrl, {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${INTERNAL_SECRET}`, 'content-type': 'application/json' },
+      body: snapshot,
+    });
+    expect(pushed.status).toBe(200);
+    expect((await readJson(pushed)).data).toMatchObject({ method: 'PUT', url: policyUrl, authorization: `Bearer ${INTERNAL_SECRET}`, body: snapshot });
+    const status = await fetch(policyUrl, { headers: { authorization: `Bearer ${INTERNAL_SECRET}` } });
+    expect(status.status).toBe(200);
+    expect((await readJson(status)).data).toMatchObject({ method: 'GET', url: policyUrl, body: null });
+    const rosterUrl = `${harness.baseUrl}/internal/workspaces/${WORKSPACE_ID}/agents?visible_to=alice`;
+    const roster = await fetch(rosterUrl, { headers: { authorization: `Bearer ${INTERNAL_SECRET}` } });
+    expect(roster.status).toBe(200);
+    expect((await readJson(roster)).data).toMatchObject({ method: 'GET', url: rosterUrl });
+    // Other methods are not forwarded.
+    expect((await fetch(policyUrl, { method: 'POST', headers: { authorization: `Bearer ${INTERNAL_SECRET}` } })).status).toBe(404);
+    expect(harness.controlPlane.invocations.map((call) => [call.method, call.actorId])).toEqual([['handle', WORKSPACE_ID], ['handle', WORKSPACE_ID], ['handle', WORKSPACE_ID]]);
+  });
+
   it('answers 400 for a workspace id segment whose percent-encoding is malformed', async () => {
     harness = await startHarness({ workspace: adminWorkspace, env: { RELAYCAST_INTERNAL_SECRET: INTERNAL_SECRET } });
     const response = await fetch(`${harness.baseUrl}/internal/workspaces/%ZZ`, { method: 'DELETE', headers: { authorization: `Bearer ${INTERNAL_SECRET}` } });

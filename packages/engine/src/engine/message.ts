@@ -1,3 +1,5 @@
+import { codedError } from '../lib/httpError.js';
+import { assertMayPostToChannel, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 import { prepareAuthorityFanout } from './deliveryWrites.js';
 import { parseMessageMentions } from './mentions.js';
 import { eq, and, sql, isNull, inArray } from 'drizzle-orm';
@@ -42,9 +44,21 @@ export async function postMessage(
     /** Validated by the route; stored in its own immutable column. */
     owner_approval?: OwnerApproval | null;
   },
-  options: { mailbox?: MailboxConfig; workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy; senderDevice?: AgentDeviceStamp | null } = {},
+  options: {
+    mailbox?: MailboxConfig;
+    workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy;
+    senderDevice?: AgentDeviceStamp | null;
+    /** The not-found a messaging policy denial answers with (the route's own for this channel). */
+    messagingNotFound?: () => Error;
+  } = {},
 ) {
   const startedAtMs = Date.now();
+  // Messaging policy: a channel backing a DM or group DM is that conversation.
+  // Ordinary channels are out of scope; mode off returns before any query.
+  const { gate: messagingGate, recipientIds, conversationId: messagingConversationId } = await assertMayPostToChannel(db, workspaceId, channelId, agentId, {
+    surface: 'channel.dm_post',
+    notFound: options.messagingNotFound ?? (() => codedError('Channel not found', 'channel_not_found', 404)),
+  });
   const messageId = generateId();
 
   const mentionedHandles = new Set(parseMessageMentions(data.text));
@@ -148,8 +162,11 @@ export async function postMessage(
       }),
     );
 
+    writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds, messagingConversationId));
+
     return writes;
   }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy) || data.reply_required !== undefined });
+  noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds, messagingConversationId);
   const [message] = results[0] as (typeof messages.$inferSelect)[];
   const deliveryOutcomes: DeliveryOutcomeRecords = await fetchChannelDeliveryOutcomes(db, {
     messageId,

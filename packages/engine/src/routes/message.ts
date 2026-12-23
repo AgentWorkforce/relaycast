@@ -1,3 +1,4 @@
+import { codedError } from '../lib/httpError.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { and, eq } from 'drizzle-orm';
@@ -221,6 +222,8 @@ messageRoutes.post(
             {
               mailbox,
               workspaceDeliveryPolicy,
+              // A messaging policy denial on a DM-backed channel is the outsider's 404.
+              messagingNotFound: () => codedError(`Channel "${channelName}" not found`, 'channel_not_found', 404),
               senderDevice: agent
                 ? c.get('agentDevice')
                 : node && node.id === directNodeIdForAgent(senderAgentId) ? c.get('nodeDevice') : undefined,

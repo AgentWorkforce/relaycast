@@ -1504,6 +1504,7 @@ accepted; a wrong secret is `401`).
 | `POST /internal/workspaces/:id/api-key` | Push a control-plane-minted key (`{ api_key, key_generation?, grace_ms? }`, upserts a missing workspace with `201`) or omit `api_key` to have the engine mint and return one. Generation-fenced: stale pushes are `409 stale_key_generation`, generationless key changes on a fenced workspace are `409 key_generation_required`, and a key that is live in another workspace (current, or previous within its grace window) is `409 api_key_conflict`. After an internal delete claims this ID, same-process pushes are `410 workspace_deleted`; deleted IDs are not reusable without restarting the engine. |
 | `POST /internal/workspaces/:id/messages/:messageId/owner-approval/redact-quote` | Cloud's quote redaction: sets the stored `owner_approval.quote` to `null` and records `quote_redacted_at`, the only change the immutability trigger allows → `{ message_id, quote_redacted_at, already_redacted }`. Idempotent (a repeat returns the first redaction); no approval or unknown ID is `404 owner_approval_not_found`. Served by the hosted gateway too. |
 | `POST /internal/workspaces/:id/expiry` | Move a live workspace's deadline (`{ expires_in_seconds: 60..7776000 }`, counted from now) or clear it (`{ expires_in_seconds: null }`) → `{ workspace_id, expires_at }`. A workspace already past its deadline, or being deleted, is never revived (`409 workspace_expired`); unknown IDs are `404`. Served by the hosted gateway too. |
+| `PUT /internal/workspaces/:id/messaging-policy` | Control's full snapshot of who may message whose agents; `GET` returns `{ generation, mode }`. Dark until a push sets mode `audit` or `enforce`. See [messaging policy](messaging-policy.md). |
 
 Workspace IDs match `^[A-Za-z0-9_-]{1,128}$`. A deployment that mints `ar_` credentials
 (`RELAYCAST_CREDENTIAL_FORMAT=ar`) carries the workspace in every credential as a 64-bit snowflake,
@@ -1660,10 +1661,13 @@ configured. No key is bundled. Disable capture with `DO_NOT_TRACK=1` or
 - **Server** (`packages/engine`, `docker`, `packages/actors-gateway`,
   `packages/actors-workspace`, `packages/observer-dashboard`,
   `packages/observer-router`): [BUSL-1.1](https://mariadb.com/bsl11/) from the
-  first release after this change. Free for non-production use and internal
-  production use up to 10 active agents across your organization; you can't
-  offer it as a competing hosted service, and production use over 10 active
-  agents requires a commercial license. Each release becomes Apache-2.0 four
+  first release after this change. Free for non-production use at any scale and
+  internal production use up to 5 active human seats and 10 active agents across
+  your organization and its affiliates (whichever limit is reached first).
+  Production use exceeding either limit, any other production use outside
+  internal business purposes, or offering it as a competing commercial, managed,
+  or hosted service in production requires a commercial license
+  (`founders@agentrelay.com`). Each release becomes Apache-2.0 four
   years after it ships.
 - **Everything else** (SDKs, CLI, MCP server, types, React, A2A, OpenClaw):
   Apache-2.0.

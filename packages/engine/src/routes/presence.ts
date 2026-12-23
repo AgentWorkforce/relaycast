@@ -10,6 +10,7 @@ import {
   observerAllowsAgent,
 } from '../engine/observerToken.js';
 import { emitServerEvent } from '../lib/serverTelemetry.js';
+import { filterMessageableAgents } from '../engine/messagingPolicy.js';
 import { errorResponse } from '../lib/httpError.js';
 import { jsonOk, jsonSuccess, parseOptionalJsonBody } from '../lib/httpResponse.js';
 
@@ -24,8 +25,13 @@ presenceRoutes.get('/agents/presence', requireWorkspaceRead('agents:read'), rate
     const db = c.get('db');
     const workspace = c.get('workspace');
     const observer = getObserverTokenFromContext(c);
-    const result = (await presenceEngine.getPresence(db, c.get('engine').presence, workspace.id))
-      .filter((presence) => observerAllowsAgent(observer, presence.agent_id));
+    const presence = (await presenceEngine.getPresence(db, c.get('engine').presence, workspace.id))
+      .filter((entry) => observerAllowsAgent(observer, entry.agent_id));
+    // Messaging policy: an agent caller sees only agents it may message.
+    const caller = c.get('agent');
+    const result = caller
+      ? await filterMessageableAgents(db, workspace.id, caller.id, presence, (entry) => entry.agent_id, 'agents.presence')
+      : presence;
     return jsonOk(c, result);
   } catch (err: unknown) {
     return errorResponse(c, err);
