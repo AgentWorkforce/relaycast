@@ -122,10 +122,15 @@ threadRoutes.post(
         ? { ...idempotent, replayed: true } : idempotent;
       const notificationsDurable = Boolean((idempotent.data as { _notifications_durable?: boolean })._notifications_durable);
       if (!effectiveIdempotent.replayed && capturedReplyEvent) {
-        const event = capturedReplyEvent;
-        runInBackground(c, c.get('engine').realtime.publishToWorkspaceStream({ workspaceId: workspace.id, event: { ...event.payload, seq: event.seq } }), 'publish committed reply');
-        if (event.webhookData && event.outboxId) {
-          runInBackground(c, c.get('engine').webhookQueue.send({ type: 'thread.reply', workspaceId: workspace.id, data: event.webhookData, outboxId: event.outboxId }), 'queue committed reply');
+        const { payload, seq, webhookData, outboxId } = capturedReplyEvent;
+        // Defer each transport so even synchronous adapter errors stay in its background task.
+        runInBackground(c, Promise.resolve().then(() => c.get('engine').realtime.publishToWorkspaceStream({
+          workspaceId: workspace.id, event: { ...payload, seq },
+        })), 'publish committed reply');
+        if (webhookData && outboxId) {
+          runInBackground(c, Promise.resolve().then(() => c.get('engine').webhookQueue.send({
+            type: 'thread.reply', workspaceId: workspace.id, data: webhookData, outboxId,
+          })), 'queue committed reply');
         }
       }
       if (protectedResult && !protectedResult.replayed && !notificationsDurable) await sendWebhookEvent(c, { type: 'thread.reply', workspaceId: workspace.id, data: toThreadReplyEventData(protectedResult.data) }, protectedResult.data._deliveries);

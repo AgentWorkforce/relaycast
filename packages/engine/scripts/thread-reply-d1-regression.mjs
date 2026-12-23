@@ -71,6 +71,7 @@ try {
       delete: async (k) => { kvMap.delete(k); },
     };
     const queued = []; const published = [];
+    let throwSync;
     let webhookSends = 0; let realtimePublishes = 0; const background = [];
     let denyMessages = false; // host admission refuses fresh sends, never replays
     const config = {
@@ -83,8 +84,22 @@ try {
       ...runtime.deps, db, config, kv,
       admission: { admit: async ({ action }) => denyMessages && action === 'message' ? { status: 429, code: 'message_quota_exceeded', message: 'fixture quota' } : null },
       rateLimiter: { check: async () => ({ allowed: true, remaining: 10000, resetAt: Date.now() + 1000 }) },
-      webhookQueue: { send: async (event) => { webhookSends++; if (event.type === 'thread.reply') queued.push(event); } },
-      realtime: { ...runtime.deps.realtime, publishToWorkspaceStream: async (...a) => { realtimePublishes++; if (a[0].event.type === 'thread.reply') published.push(a[0]); return runtime.deps.realtime.publishToWorkspaceStream(...a); } },
+      webhookQueue: { send: (event) => {
+        webhookSends++;
+        if (event.type === 'thread.reply') {
+          if (throwSync === 'webhook') throw new Error('fixture synchronous webhook failure');
+          queued.push(event);
+        }
+        return Promise.resolve();
+      } },
+      realtime: { ...runtime.deps.realtime, publishToWorkspaceStream: (input) => {
+        realtimePublishes++;
+        if (input.event.type === 'thread.reply') {
+          if (throwSync === 'stream') throw new Error('fixture synchronous stream failure');
+          published.push(input);
+        }
+        return runtime.deps.realtime.publishToWorkspaceStream(input);
+      } },
     });
     const post = async (ws, path, body, { key, as = 'sender' } = {}) => {
       const response = await app.fetch(new Request('http://fixture' + path, {
@@ -214,6 +229,30 @@ try {
         assert.equal(stored.id, raced[0].body.data.id);
         assert.deepEqual(sent(ws), [{ type: 'thread.reply', workspaceId: ws, outboxId: stored.id, data: JSON.parse(stored.payload) }]);
         record('8 concurrent same-key replies without a KV fence commit once', { racers: raced.length });
+      }
+      for (const transport of ['stream', 'webhook']) {
+        const { ws, parentId } = await seed('throw-' + transport);
+        throwSync = transport;
+        const first = await reply(ws, parentId, 'committed', 'k-throw');
+        await settle();
+        throwSync = undefined;
+        expectStatus(first, 201);
+        assert.equal(first.replayed, false);
+        assert.equal(live(ws).length, transport === 'stream' ? 0 : 1);
+        assert.equal(sent(ws).length, transport === 'webhook' ? 0 : 1);
+        const before = await effects(ws, parentId);
+        assert.equal(before.events, 1);
+        assert.equal(before.stream, 1);
+        assert.equal((await frames(ws))[0].payload.message.id, first.body.data.id);
+        assert.equal(await scalar('SELECT id FROM pending_events WHERE workspace_id=?', ws), first.body.data.id);
+        kvMap.clear();
+        const replay = await reply(ws, parentId, 'committed', 'k-throw');
+        await settle();
+        expectStatus(replay, 201);
+        assert.equal(replay.replayed, true);
+        assert.deepEqual(replay.body, first.body);
+        assert.deepEqual(await effects(ws, parentId), before);
+        record('synchronous transport failure preserves the receipt and independent send', { transport });
       }
       for (const table of ['deliveries', 'pending_events', 'workspace_events']) {
         const { ws, parentId } = await seed('rollback-' + table);
