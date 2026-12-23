@@ -177,6 +177,38 @@ describe('admission hooks', () => {
     expect(hooks.messagesCommitted()).toBe(2);
   });
 
+  it('replays a durable reply receipt after a denial when the cached result is gone', async () => {
+    const hooks = new MessageLimitHooks(2);
+    stack = makeNodeStack({
+      admission: hooks,
+      senderIncarnations: { audience: 'https://engine.example', resolveEnrollment: async () => { throw new Error('unused'); } },
+    });
+    const { alice } = await seedConversation(stack, 'durable-replay-ws');
+    // The KV forgets every idempotency record: only the durable claim holds the receipt.
+    const kv = stack.runtime.deps.kv, get = kv.get.bind(kv), put = kv.put.bind(kv);
+    kv.get = async (key) => key.startsWith('idem:v1:') ? null : get(key);
+    kv.put = async (key, value, options) => { if (!key.startsWith('idem:v1:')) await put(key, value, options); };
+
+    const parent = await stack.app.request('/v1/channels/team/messages', json(alice.token, { text: 'parent' }));
+    expect(parent.status).toBe(201);
+    const path = `/v1/messages/${((await parent.json()) as { data: { id: string } }).data.id}/replies`;
+    const first = await stack.app.request(path, json(alice.token, { text: 'reply' }, 'reply-key'));
+    expect(first.status).toBe(201);
+    const firstBody = await first.json();
+    await stack.settle();
+    expect(hooks.messagesCommitted()).toBe(2);
+
+    const retry = await stack.app.request(path, json(alice.token, { text: 'reply' }, 'reply-key'));
+    expect(retry.status).toBe(201);
+    expect(retry.headers.get('Idempotency-Replayed')).toBe('true');
+    await expect(retry.json()).resolves.toEqual(firstBody);
+    expect((await stack.app.request(path, json(alice.token, { text: 'fresh' }, 'fresh-key'))).status).toBe(429);
+    await stack.settle();
+    expect(hooks.messagesCommitted()).toBe(2);
+    const thread = await stack.app.request(path, { headers: { authorization: `Bearer ${alice.token}` } });
+    expect(((await thread.json()) as { data: { replies: unknown[] } }).data.replies).toHaveLength(1);
+  });
+
   it('admits and commits group-DM messages', async () => {
     const hooks = new MessageLimitHooks(1);
     stack = makeNodeStack({ admission: hooks });

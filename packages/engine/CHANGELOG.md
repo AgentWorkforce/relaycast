@@ -25,6 +25,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `GET /v1/channels/:name/messages` and `GET /v1/messages/:id` now scope `reply_count` for observer tokens using `fetchThreadReplyStats`, matching `GET /v1/messages/:id/replies`.
 - `GET /v1/messages/:id/replies` applies an observer token's `agent_ids` filter in SQL before `limit` pagination so disallowed replies cannot hide allowed ones behind an empty page.
 - On Cloudflare D1, `POST /v1/messages/:id/replies` with an `Idempotency-Key` stores the key's receipt in the same atomic batch as the reply. A retry within 24 hours returns the original reply even if the first request failed after the commit or KV lost the cached result. Concurrent requests with the same key create one reply. A different payload under the same key still returns `409 idempotency_key_reused`.
+- A keyed thread reply whose receipt survives only in the database (the D1 receipt above, or the unsigned-reply claim kept when sender incarnations are enabled) is replayed while host admission refuses new sends, instead of returning the host's denial.
 
 ## [15.0.0] - 2026-12-21
 

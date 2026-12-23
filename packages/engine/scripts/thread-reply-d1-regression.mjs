@@ -68,6 +68,7 @@ try {
       delete: async (k) => { kvMap.delete(k); },
     };
     let webhookSends = 0; let realtimePublishes = 0; const background = [];
+    let denyMessages = false; // host admission refuses fresh sends, never replays
     const config = {
       environment: 'test',
       ...(adapter === 'workerd-d1-incarnations'
@@ -76,6 +77,7 @@ try {
     };
     const app = createEngine({
       ...runtime.deps, db, config, kv,
+      admission: { admit: async ({ action }) => denyMessages && action === 'message' ? { status: 429, code: 'message_quota_exceeded', message: 'fixture quota' } : null },
       rateLimiter: { check: async () => ({ allowed: true, remaining: 10000, resetAt: Date.now() + 1000 }) },
       webhookQueue: { send: async () => { webhookSends++; } },
       realtime: { ...runtime.deps.realtime, publishToWorkspaceStream: async (...a) => { realtimePublishes++; return runtime.deps.realtime.publishToWorkspaceStream(...a); } },
@@ -249,6 +251,27 @@ try {
         assert.equal(await replies(ws, parentId), 0);
         assert.equal(await claims(ws), 0);
         record('protected sender claim still rejects an unsigned reply with the same key');
+      }
+      {
+        const { ws, parentId } = await seed('admission');
+        const first = await reply(ws, parentId, 'admitted', 'k-admitted');
+        await settle();
+        expectStatus(first, 201);
+        const before = await effects(ws, parentId);
+        denyMessages = true;
+        kvMap.clear(); // only the D1 claim still holds the receipt
+        const replay = await reply(ws, parentId, 'admitted', 'k-admitted');
+        const fresh = await reply(ws, parentId, 'refused', 'k-refused');
+        denyMessages = false;
+        await settle();
+        expectStatus(replay, 201);
+        assert.equal(replay.replayed, true);
+        assert.deepEqual(replay.body, first.body, 'a refused workspace still replays its committed reply');
+        expectStatus(fresh, 429);
+        assert.equal(fresh.body.error.code, 'message_quota_exceeded');
+        assert.deepEqual(await effects(ws, parentId), before);
+        assert.equal(await claims(ws), 1, 'the refused send left no claim');
+        record('host admission denial replays the D1 claim and refuses only a fresh keyed reply');
       }
       if (adapter === 'workerd-d1-incarnations') {
         const { ws } = await seed('namespace');

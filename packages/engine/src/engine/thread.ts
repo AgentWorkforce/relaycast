@@ -146,6 +146,8 @@ export async function postReply(
     senderDevice?: AgentDeviceStamp | null;
     /** D1 keyed reply receipt: replayed when committed, else written in the reply's batch. */
     claim?: UnsignedReplyClaim;
+    /** Runs once the reply is known to be a new send, never for a claim replay (the route's admission refusal). */
+    beforeFresh?: () => void;
   } = {},
 ): Promise<PostReplyResult> {
   const { claim } = options;
@@ -155,6 +157,7 @@ export async function postReply(
     const prior = await replayReplyClaim(db, workspaceId, claim);
     if (prior) return prior;
   }
+  options.beforeFresh?.();
   // Get the parent message
   const [parent] = await db
     .select()

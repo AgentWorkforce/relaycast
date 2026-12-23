@@ -93,17 +93,16 @@ threadRoutes.post(
         ttlSecondsForResult: (result) => (result as { _idempotency_ttl_seconds?: number })._idempotency_ttl_seconds,
         fingerprint,
         kv: c.get('engine').kv,
-        operation: () => {
-          assertMessageAdmitted(c);
-          return unqualifiedSenderReply(db, workspace.id, agentId, idempotencyKey, c.req.path, fingerprint, (tx, claim) => threadEngine.postReply(
-            tx,
-            workspace.id,
-            parentId,
-            agentId,
-            { text, blocks, data },
-            { mailbox, workspaceDeliveryPolicy, senderDevice: c.get('agentDevice'), claim },
-          ), Boolean(c.get('engine').config.senderIncarnations));
-        },
+        // Admission refuses only a fresh send: a durable receipt (the D1 claim,
+        // or the transactional claim checked before this callback) replays first.
+        operation: () => unqualifiedSenderReply(db, workspace.id, agentId, idempotencyKey, c.req.path, fingerprint, (tx, claim) => threadEngine.postReply(
+          tx,
+          workspace.id,
+          parentId,
+          agentId,
+          { text, blocks, data },
+          { mailbox, workspaceDeliveryPolicy, senderDevice: c.get('agentDevice'), claim, beforeFresh: () => assertMessageAdmitted(c) },
+        ), Boolean(c.get('engine').config.senderIncarnations)),
         afterOperation: async (data) => {
           if ((data as { _idempotency_replayed?: boolean })._idempotency_replayed) return;
           await sendWebhookEvent(c, {
