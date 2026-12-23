@@ -203,7 +203,13 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
         };
       }
       if (table.name === 'event_subscriptions') {
-        table = { ...table, sql: table.sql.replace(", signature_scheme TEXT NOT NULL DEFAULT 'legacy'", '') };
+        table = {
+          ...table,
+          sql: table.sql
+            .replace(", signature_scheme TEXT NOT NULL DEFAULT 'legacy'", '')
+            .replace(", payload_mode TEXT NOT NULL DEFAULT 'full'", '')
+            .replace(', signal_agent_id TEXT', ''),
+        };
       }
       if (table.name === 'pending_events') {
         table = { ...table, sql: table.sql.replace(', webhook_initialized INTEGER NOT NULL DEFAULT 0', '') };

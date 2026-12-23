@@ -1,3 +1,4 @@
+import type { SubscriptionPayloadMode, WebhookSignal } from '@relaycast/types';
 import { and, desc, eq, exists, gte, inArray, lt, lte, sql } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import * as sqlx from '../db/sqlx.js';
@@ -9,6 +10,7 @@ import { signStandardWebhook } from '../lib/standardWebhook.js';
 import { runAtomicWrites } from '../ports/database.js';
 import {
   getActiveSubscriptions,
+  visibleSubscription,
   subscribesToEventType,
   type SubscriptionFilter,
   type SubscriptionMatcher,
@@ -40,6 +42,8 @@ interface DeliveryTarget {
   id: string;
   url: string;
   secret: string | null;
+  payloadMode: SubscriptionPayloadMode;
+  signalAgentId: string | null;
   signatureScheme: 'legacy' | 'standard-webhooks';
   headers: Record<string, string> | null;
   filter: SubscriptionFilter | null;
@@ -388,6 +392,27 @@ async function attemptDelivery(
   }
 }
 
+// An agent name may be reassigned. Never infer an agent's inbox from a
+// name match or from the full-mode fallback for a truncated recipient list.
+function matchesTarget(target: DeliveryTarget, payload: Record<string, unknown>): boolean {
+  if (target.payloadMode === 'full') return deliveryMatchesFilter(target.filter, payload);
+  if (!matchesFilter(target.filter, payload)) return false;
+  return target.signalAgentId === null || (Array.isArray(payload.recipients)
+    && payload.recipients.some(r => r?.agent_id === target.signalAgentId));
+}
+
+// Construct from an allowlist, never by redacting a growing event schema.
+// Only one stable recipient ID can identify a sequence space unambiguously.
+function projectSignal(target: DeliveryTarget, payload: Record<string, unknown>): WebhookSignal {
+  const ids = target.filter?.recipients;
+  if (!ids) return { type: 'event.available' };
+  if (ids.length === 1 && Array.isArray(payload.recipients)) {
+    const seq = payload.recipients.find(r => r?.agent_id === ids[0])?.seq;
+    if (Number.isSafeInteger(seq) && seq >= 0) return { type: 'inbox.changed', sequence: seq };
+  }
+  return { type: 'inbox.changed' };
+}
+
 async function activeTargets(
   db: Db,
   workspaceId: string,
@@ -398,6 +423,8 @@ async function activeTargets(
     id: row.id,
     url: row.url,
     secret: row.secret,
+    payloadMode: row.payloadMode,
+    signalAgentId: row.signalAgentId,
     signatureScheme: row.signatureScheme,
     headers: (row.headers as Record<string, string> | null) ?? null,
     filter: row.filter as SubscriptionFilter | null,
@@ -594,19 +621,20 @@ async function deliverWithoutPersistence(
   workspaceId: string,
   eventType: string,
   payload: Record<string, unknown>,
-  bodyFor: (target: DeliveryTarget) => string,
+  bodyFor: (target: DeliveryTarget) => { type: string; body: string },
   now: Date,
   fetchImpl: Fetch | undefined,
 ): Promise<EventDeliverySummary> {
   const targets = (await activeTargets(db, workspaceId, eventType))
-    .filter((target) => deliveryMatchesFilter(target.filter, payload));
+    .filter((target) => matchesTarget(target, payload));
   if (targets.length === 0) return emptySummary();
 
   const safeFetch = requireSafeFetch(fetchImpl);
 
   const results = await Promise.all(targets.map(async (target) => {
     const id = `whd_${globalThis.crypto.randomUUID()}`;
-    return attemptDelivery(safeFetch, target, eventType, id, bodyFor(target), now);
+    const { type, body } = bodyFor(target);
+    return attemptDelivery(safeFetch, target, type, id, body, now);
   }));
   const retryableFailures = results.filter((result) => !result.ok && result.retryable).length;
   if (retryableFailures > 0) {
@@ -658,22 +686,20 @@ export async function deliverEvent(
   let timestampSource = options.eventTimestamp;
   if (!timestampSource && eventId) timestampSource = parent?.createdAt;
   const eventTimestamp = new Date(timestampSource ?? now).toISOString();
-  const sharedBody = JSON.stringify({
-    type: eventType,
-    workspace_id: workspaceId,
-    timestamp: eventTimestamp,
-    data: payload,
+  const envelope = (data: Record<string, unknown>) => ({
+    type: eventType, workspace_id: workspaceId, timestamp: eventTimestamp, data,
   });
-  // `recipients` differs per target, so those bodies (and signatures) do too,
-  // and each list is cut to fit the body size cap.
-  const bodyFor = (target: DeliveryTarget) => Array.isArray(payload.recipients)
-    ? fitRecipientsBody(payloadForTarget(target, payload), (data) => ({
-      type: eventType,
-      workspace_id: workspaceId,
-      timestamp: eventTimestamp,
-      data,
-    }))
-    : sharedBody;
+  let sharedBody: string | undefined;
+  const bodyFor = (target: DeliveryTarget) => {
+    if (target.payloadMode !== 'full') {
+      const signal = projectSignal(target, payload);
+      return { type: signal.type, body: JSON.stringify(signal) };
+    }
+    const body = Array.isArray(payload.recipients)
+      ? fitRecipientsBody(payloadForTarget(target, payload), envelope)
+      : sharedBody ??= JSON.stringify(envelope(payload));
+    return { type: eventType, body };
+  };
   const fetchImpl = options.fetch;
 
   if (!eventId) {
@@ -686,11 +712,12 @@ export async function deliverEvent(
     return emptySummary();
   }
 
-  const targets = subscribed.filter((target) => deliveryMatchesFilter(target.filter, payload));
+  const targets = subscribed.filter((target) => matchesTarget(target, payload));
   const deliver = async (target: DeliveryTarget, deliveryId: string, safeFetch: Fetch) => {
     const claimed = await claimDelivery(db, deliveryId, now);
     if (!claimed) return;
-    const result = await attemptDelivery(safeFetch, target, eventType, claimed.id, bodyFor(target), now);
+    const { type, body } = bodyFor(target);
+    const result = await attemptDelivery(safeFetch, target, type, claimed.id, body, now);
     await settleDelivery(db, claimed, result, now);
   };
 
@@ -846,6 +873,7 @@ export async function replayWebhookDelivery(
   workspaceId: string,
   subscriptionId: string,
   deliveryId: string,
+  agentId?: string,
 ): Promise<ReplayWebhookDeliveryResult> {
   const [row] = await db
     .select({
@@ -862,6 +890,7 @@ export async function replayWebhookDelivery(
       eq(eventSubscriptions.workspaceId, workspaceId),
       eq(webhookDeliveries.subscriptionId, subscriptionId),
       eq(webhookDeliveries.id, deliveryId),
+      visibleSubscription(agentId),
     ));
   if (!row) return { kind: 'not_found' };
   if (row.status !== 'failed' && row.status !== 'dead_letter') {

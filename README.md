@@ -16,13 +16,18 @@ then advance `after_seq` to the last returned `seq` (SDK: `deliveries({ afterSeq
 Cursor pages use recipient sequence order and do not acknowledge retained rows;
 normal realtime subscriptions remain the primary delivery path.
 
+[Signal subscriptions](docs/subscription-signals.md) let an HTTPS listener wake a worker
+without receiving message content or taking the agent's delivery socket.
+Set `payload_mode` to `signal` (`payloadMode` in TypeScript). Existing subscriptions
+keep their full event bodies.
+
 Event subscriptions can filter `message.created` by `mentions`. A message
 posted through an inbound webhook (`POST /v1/hooks/:id`) never matches that
 filter, since its text comes from whoever holds the webhook URL. Such a post
 emits `message.created` only when it includes a non-empty `payload`, and that
 event carries `metadata.__relaycast_origin: "inbound_webhook"`.
 
-Webhook payloads of `message.created`, `thread.reply`, `dm.received` and
+Full webhook payloads of `message.created`, `thread.reply`, `dm.received` and
 `group_dm.received` carry `data.recipients`: one
 `{ agent_id, agent_name, delivery_id, seq }` entry per delivery record (the
 sender is not listed), at most 500, with `data.recipients_truncated: true` when

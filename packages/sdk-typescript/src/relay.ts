@@ -28,6 +28,8 @@ import type {
   WebhookTriggerRequest,
   WebhookTriggerResponse,
   CreateSubscriptionRequest,
+  UpdateSubscriptionRequest,
+  SubscriptionPayloadMode,
   CreateSubscriptionResponse,
   EventSubscription,
   WebhookDelivery,
@@ -1017,9 +1019,28 @@ export class RelayCast {
     },
   };
 
+  private async requireSignalSupport(): Promise<void> {
+    // Fail before disclosing the receiver URL to older servers, which
+    // silently discard unknown fields and would send full event bodies.
+    const capabilities = await this.subscriptions.capabilities();
+    if (!capabilities.payloadModes?.includes('signal')) {
+      throw new Error('This server does not support signal subscriptions');
+    }
+  }
+
   subscriptions = {
-    create: (data: CreateSubscriptionRequest): Promise<CreateSubscriptionResponse> =>
-      this.client.post('/v1/subscriptions', data),
+    capabilities: (): Promise<{ payloadModes: SubscriptionPayloadMode[] }> =>
+      this.client.get('/v1/subscriptions/capabilities'),
+
+    create: async (data: CreateSubscriptionRequest): Promise<CreateSubscriptionResponse> => {
+      if (data.payloadMode === 'signal') await this.requireSignalSupport();
+      return this.client.post('/v1/subscriptions', data);
+    },
+
+    update: async (id: string, data: UpdateSubscriptionRequest): Promise<EventSubscription> => {
+      if (data.payloadMode === 'signal') await this.requireSignalSupport();
+      return this.client.patch(`/v1/subscriptions/${encodeURIComponent(id)}`, data);
+    },
 
     list: (): Promise<EventSubscription[]> =>
       this.client.get('/v1/subscriptions'),

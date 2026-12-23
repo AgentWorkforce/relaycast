@@ -78,6 +78,10 @@ me.on.reconnecting((attempt) => console.log(`reconnecting (attempt ${attempt})`)
 me.on.permanentlyDisconnected(() => console.log('gave up reconnecting'));
 ```
 
+## Outbound notifications
+
+Use `relay.subscriptions.create({ events: ['dm.received'], filter: { recipients: [agentId] }, url, payloadMode: 'signal', signatureScheme: 'standard-webhooks', secret })` to wake a worker without forwarding message content. The SDK checks server support before sending a signal URL. Omit `payloadMode` for full events. See [signal subscriptions](../../docs/subscription-signals.md) for signing, recovery and `subscriptions.update()`.
+
 ## Self-hosting
 
 By default the SDK talks to the hosted engine at `https://cast.agentrelay.com`. To keep traffic on your own infrastructure, run the engine yourself (`npx @relaycast/engine`, default port 8787) and point `baseUrl` at it:
