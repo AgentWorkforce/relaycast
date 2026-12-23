@@ -121,8 +121,12 @@ jobs:
           - { target: linux-arm64, runner: ubuntu-24.04-arm }
           - { target: linux-musl-x64, runner: ubuntu-latest, alpine: true }
           - { target: linux-musl-arm64, runner: ubuntu-24.04-arm, alpine: true }
-          - { target: darwin-x64, runner: macos-15-intel }
-          - { target: darwin-arm64, runner: macos-latest }
+          # PRs smoke the Intel executable under Rosetta. Keep the native Intel
+          # release run and the manual native fallback on GitHub-hosted runners.
+          - target: darwin-x64
+            runner: ${{ github.event_name == 'pull_request' && 'blacksmith-6vcpu-macos-15' || 'macos-15-intel' }}
+          - target: darwin-arm64
+            runner: ${{ github.event_name == 'pull_request' && 'blacksmith-6vcpu-macos-15' || 'macos-latest' }}
           - { target: windows-x64, runner: windows-latest, exe: ".exe" }
     steps:
       - uses: actions/checkout@v4
@@ -144,6 +148,10 @@ jobs:
         run: |
           path="dist-standalone/relaycast-engine-${VERSION}-${TARGET}${EXE}"
           test -f "$path"
+          if [[ "$TARGET" == darwin-x64 ]]; then
+            test "$(lipo -archs "$path")" = x86_64
+            /usr/bin/arch -x86_64 /usr/bin/uname -m
+          fi
           chmod +x "$path"
           echo "path=$path" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
