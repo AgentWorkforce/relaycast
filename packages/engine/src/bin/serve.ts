@@ -189,6 +189,7 @@ async function main(): Promise<void> {
     baseUrl,
     config: {
       environment: opts.environment,
+      subscriptionSignalsEnabled: process.env.RELAYCAST_SUBSCRIPTION_SIGNALS_ENABLED === 'true',
       ...credentials,
       ...(workspaceBootstrapSecret ? { workspaceBootstrapSecret } : {}),
       ...(process.env.RELAYCAST_WORKSPACE_BOOTSTRAP_PROOF_REQUIRED === 'true'

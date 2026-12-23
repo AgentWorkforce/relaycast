@@ -38,7 +38,7 @@ async function subscriptionMatchers(
   if (cached !== undefined) return cached;
   let matchers: SubscriptionMatcher[] | null;
   try {
-    matchers = await listActiveSubscriptionMatchers(c.get('db'), workspaceId);
+    matchers = await listActiveSubscriptionMatchers(c.get('db'), workspaceId, c.get('engine').config?.subscriptionSignalsEnabled);
   } catch (error) {
     // Fail open: a broken read must not drop events for subscribed workspaces.
     // Cached too, so a failing read is not retried for every event of the request.

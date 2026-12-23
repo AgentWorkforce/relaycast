@@ -15,6 +15,7 @@ opening a node socket, replacing an SDK client, or competing for acknowledgments
 
 ## Subscribe
 
+Signals are off by default. Operators should complete the [rollout](#self-hosted-rollout) first.
 The TypeScript SDK checks the server's capabilities before submitting a signal
 URL. Use a different secret for each receiver. For Standard Webhooks, supply
 `whsec_` followed by 24–64 random bytes encoded as base64.
@@ -39,8 +40,8 @@ credentials. Proceed only if the response includes `signal` in
 `data.payload_modes`. Older servers can silently ignore unknown fields and
 register the URL for full delivery. A load balancer may send the write to a
 different instance. **Always use the signal-specific paths below**, even after
-a successful capability check. Legacy servers have no matching handler. A 404
-or an unconfirmed mode means stop. Never retry on the ordinary path.
+a successful capability check. Legacy servers have no matching handler. A 404,
+409 `subscription_signals_disabled` or an unconfirmed mode means stop. Never retry on the ordinary path.
 
 ```http
 POST /v1/subscriptions/signal HTTP/1.1
@@ -59,6 +60,9 @@ Content-Type: application/json
 
 Use snake_case in HTTP requests. The server rejects unknown top-level fields
 on create and PATCH to catch misspellings that might otherwise send a full body.
+The MCP tool also requires snake_case fields. The TypeScript SDK requires camelCase.
+Both reject unknown top-level fields before sending the URL. Upgrade the MCP
+server and SDK before use. Older versions can silently discard the mode.
 
 The response is HTTP 201. Record `data.id` and verify `data.payload_mode`.
 GET, list and PATCH also report the effective mode. The MCP tool
@@ -135,25 +139,45 @@ re-read the subscription and retry the intended change.
 
 ## Self-hosted rollout
 
-Block signal creation and conversion at ingress during rollout. Apply SQLite
-migration 0097 (included in the actor bundle) or PostgreSQL migration 0025.
-Upgrade **all API servers and webhook delivery workers** before enabling the two
-signal routes. Old APIs allow workspace-wide management of signal rows, and old
-workers can deliver full bodies. The capabilities endpoint describes only the
-instance that answered. It cannot certify the rest of the fleet.
+1. Keep signal writes and replay blocked at ingress. If signal rows already
+   exist, quiesce webhook dispatch and drain in-flight sends before migration.
+   Before this upgrade, a legacy worker may send a full event to a signal URL.
+2. Migrate through SQLite 0098 (also in the actor bundle) or PostgreSQL 0027.
+   Hosted D1 deployments need the equivalent migration and engine update.
+   Existing signals are paused. Full subscriptions retain their activity.
+   The database reserves `is_active` for full subscriptions and rejects attempts
+   to set it on a signal. Only upgraded workers can select `signal_active`.
+3. Upgrade every API, queue consumer, retry worker and replay handler. Leave
+   signals off until the whole fleet is upgraded. The capabilities endpoint
+   reports only the configuration of the instance answering the request.
+4. Set `RELAYCAST_SUBSCRIPTION_SIGNALS_ENABLED=true` for the self-hosted CLI.
+   Embedded hosts set `EngineConfig.subscriptionSignalsEnabled: true`. Node
+   propagates that flag to its queue. Hosts calling `deliverEvent` directly
+   must also pass `subscriptionSignalsEnabled: true` in the delivery options.
+   Enable workers first, then APIs. Confirm that capabilities includes
+   `signal` on every API before opening ingress.
+5. Verify each paused receiver, its ownership and its filters. Resume intended
+   signals with `PATCH /v1/subscriptions/{id}/signal` and
+   `{"payload_mode":"signal","is_active":true}`. Reconcile from durable cursors.
 
 ### Rollback
 
-Keep the upgraded API and workers in place while blocking subscription changes
-and replay at ingress. Stop dispatch and drain in-flight requests and sends.
-Pausing signal subscriptions alone is unsafe. An older API can reactivate,
-modify or delete them, even when the API and worker run in the same process.
+Disable the flag on APIs and workers and drain in-flight sends. Capabilities
+will list only `full`. Signal creation, conversion, reactivation, edits and
+replay return 409 `subscription_signals_disabled`. Authorized reads, deletion
+and an ordinary PATCH containing only `{"is_active":false}` remain available.
+GET reports the stored activation preference. Disabling the flag suspends
+dispatch without changing that preference. Pause signals explicitly to
+prevent automatic resumption when the flag is restored.
 
-Keep every legacy process away from a database containing signal subscriptions.
-Prefer rolling forward with a compatible build. If rollback is required, use a
-compatible pre-signal backup or isolate the signal rows and their delivery
-history in a protected backup through your approved database procedure. Verify
-that **no** signal rows remain accessible before starting any legacy API or
-worker. PostgreSQL migration 0025 also requires engine generation 26 or later.
-Do not bypass the migration compatibility check. Restore signal state only
-after every process is upgraded, then reconcile inboxes from durable cursors.
+Disabled workers skip signals. Due retries can be marked failed and new
+events can be missed. Review failed deliveries and reconcile from durable
+inbox cursors after re-enabling. Full subscriptions remain operational.
+
+Keep the migration and upgraded processes in place during rollback. The
+database constraint protects the legacy worker query, but older APIs may
+still expose or modify signal configuration. Keep legacy processes away
+from databases containing signal rows. If a binary downgrade is unavoidable,
+restore a compatible pre-signal backup under your approved database procedure.
+PostgreSQL migration 0027 requires engine generation 28 or later. Keep the
+migration compatibility check enabled.

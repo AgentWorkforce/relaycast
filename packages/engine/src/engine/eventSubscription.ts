@@ -34,6 +34,12 @@ function requireOwnInbox(agentId: string, filter: SubscriptionFilter | null | un
   }
 }
 
+export function requireSubscriptionSignals(enabled?: boolean) {
+  if (enabled !== true) {
+    throw codedError('Signal subscriptions are disabled', 'subscription_signals_disabled', 409);
+  }
+}
+
 export async function createSubscription(
   db: Db,
   workspaceId: string,
@@ -47,7 +53,9 @@ export async function createSubscription(
     signatureScheme?: 'legacy' | 'standard-webhooks';
   },
   agentId?: string,
+  subscriptionSignalsEnabled?: boolean,
 ) {
+  if (data.payloadMode === 'signal') requireSubscriptionSignals(subscriptionSignalsEnabled);
   const signalAgentId = data.payloadMode === 'signal' ? agentId ?? null : null;
   if (signalAgentId !== null) requireOwnInbox(signalAgentId, data.filter);
   const id = `sub_${generateId()}`;
@@ -60,6 +68,7 @@ export async function createSubscription(
       events: data.events,
       payloadMode: data.payloadMode ?? 'full',
       signalAgentId,
+      ...(data.payloadMode === 'signal' ? { isActive: false, signalActive: true } : {}),
       filter: data.filter || null,
       url: data.url,
       headers: data.headers ?? null,
@@ -89,7 +98,7 @@ function toPublicSubscription(r: typeof eventSubscriptions.$inferSelect) {
     headers: redactHeaders(r.headers as Record<string, string> | null),
     payload_mode: r.payloadMode,
     signature_scheme: r.signatureScheme,
-    is_active: r.isActive,
+    is_active: r.payloadMode === 'signal' ? r.signalActive === true : r.isActive,
     created_at: r.createdAt.toISOString(),
   };
 }
@@ -148,8 +157,16 @@ export async function updateSubscription(
     url?: string;
     noHeaders?: boolean;
   },
+  subscriptionSignalsEnabled?: boolean,
 ) {
   const mode = expected.payloadMode ?? 'full';
+  const converting = mode === 'full' && data.payloadMode === 'signal';
+  if (mode === 'signal' || converting) {
+    // Allow an operator to pause an existing signal even during rollback.
+    const pauseOnly = mode === 'signal' && data.isActive === false
+      && Object.entries(data).every(([key, value]) => key === 'isActive' || value === undefined);
+    if (!pauseOnly) requireSubscriptionSignals(subscriptionSignalsEnabled);
+  }
   // Retries and dead-letter replays re-read the current target. Never let a
   // signal-only receiver start receiving old event bodies via a later PATCH.
   if (mode === 'signal' && data.payloadMode === 'full') {
@@ -166,7 +183,10 @@ export async function updateSubscription(
       ...(data.headers !== undefined ? { headers: data.headers } : {}),
       ...(data.secret !== undefined ? { secret: data.secret || null } : {}),
       ...(data.signatureScheme !== undefined ? { signatureScheme: data.signatureScheme } : {}),
-      ...(data.isActive !== undefined ? { isActive: data.isActive } : {}),
+      // Copy the old activity inside this UPDATE so concurrent pauses survive conversion.
+      ...(converting
+        ? { isActive: false, signalActive: data.isActive ?? eventSubscriptions.isActive }
+        : mode === 'signal' ? { signalActive: data.isActive } : { isActive: data.isActive }),
     })
     .where(
       and(
@@ -205,6 +225,15 @@ export async function deleteSubscription(db: Db, workspaceId: string, subId: str
   return result.length > 0;
 }
 
+// is_active is reserved for full subscriptions, including in legacy readers.
+// Never select an unknown mode or silently treat a signal as a full target.
+function activeSubscription(subscriptionSignalsEnabled?: boolean) {
+  const full = and(eq(eventSubscriptions.payloadMode, 'full'), eq(eventSubscriptions.isActive, true));
+  return subscriptionSignalsEnabled === true
+    ? or(full, and(eq(eventSubscriptions.payloadMode, 'signal'), eq(eventSubscriptions.signalActive, true)))
+    : full;
+}
+
 /** Read bound for {@link listActiveSubscriptionMatchers}. */
 export const MAX_SUBSCRIPTION_MATCHERS = 100;
 
@@ -219,6 +248,7 @@ export type SubscriptionMatcher = { events: string[]; filter: SubscriptionFilter
 export async function listActiveSubscriptionMatchers(
   db: Db,
   workspaceId: string,
+  subscriptionSignalsEnabled?: boolean,
 ): Promise<SubscriptionMatcher[] | null> {
   const rows = await db
     .select({ events: eventSubscriptions.events, filter: eventSubscriptions.filter })
@@ -226,7 +256,7 @@ export async function listActiveSubscriptionMatchers(
     .where(
       and(
         eq(eventSubscriptions.workspaceId, workspaceId),
-        eq(eventSubscriptions.isActive, true),
+        activeSubscription(subscriptionSignalsEnabled),
       ),
     )
     .limit(MAX_SUBSCRIPTION_MATCHERS + 1);
@@ -239,6 +269,7 @@ export async function getActiveSubscriptions(
   db: Db,
   workspaceId: string,
   eventType: string,
+  subscriptionSignalsEnabled?: boolean,
 ) {
   const rows = await db
     .select()
@@ -246,7 +277,7 @@ export async function getActiveSubscriptions(
     .where(
       and(
         eq(eventSubscriptions.workspaceId, workspaceId),
-        eq(eventSubscriptions.isActive, true),
+        activeSubscription(subscriptionSignalsEnabled),
       ),
     );
 

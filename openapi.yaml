@@ -9119,7 +9119,10 @@ paths:
   /subscriptions/capabilities:
     get:
       summary: Check webhook payload modes before registering a receiver
-      description: Discover supported modes. Send signal writes only to the dedicated /signal paths even when this check succeeds.
+      description: |
+        Reports [full] by default. Operators may enable signal after upgrading every API and worker.
+        Send signal writes only to the dedicated /signal paths even when this check succeeds.
+        A disabled or unsupported signal write must never be retried as a full subscription.
       tags: [Subscriptions]
       security:
         - workspaceKey: []
@@ -9143,7 +9146,7 @@ paths:
                         type: array
                         items:
                           $ref: '#/components/schemas/SubscriptionPayloadMode'
-              example: { ok: true, data: { payload_modes: [full, signal] } }
+              example: { ok: true, data: { payload_modes: [full] } }
 
   /subscriptions/signal:
     post:
@@ -9185,6 +9188,8 @@ paths:
           description: Invalid subscription or payload mode
         '403':
           description: An agent signal must target only the authenticated agent ID
+        '409':
+          description: Signal subscriptions are disabled (`subscription_signals_disabled`).
         '201':
           description: Subscription created with the effective payload_mode
           content:
@@ -9317,7 +9322,9 @@ paths:
           description: Subscription not found
         '409':
           description: >-
-            Signal cannot be widened to full (`subscription_payload_upgrade_forbidden`). If the mode,
+            With signals disabled, signal mutations except a pause-only ordinary PATCH return
+            `subscription_signals_disabled`. Signal cannot be widened to full
+            (`subscription_payload_upgrade_forbidden`). If the mode,
             signing pair or protected URL/headers changed concurrently (`subscription_update_conflict`),
             read the subscription again before retrying.
 
@@ -9397,7 +9404,9 @@ paths:
           description: Subscription not found
         '409':
           description: >-
-            Signal cannot be widened to full (`subscription_payload_upgrade_forbidden`). If the mode,
+            With signals disabled, signal mutations except a pause-only ordinary PATCH return
+            `subscription_signals_disabled`. Signal cannot be widened to full
+            (`subscription_payload_upgrade_forbidden`). If the mode,
             signing pair or protected URL/headers changed concurrently (`subscription_update_conflict`),
             read the subscription again before retrying.
     delete:
@@ -9489,7 +9498,7 @@ paths:
         '404':
           description: Delivery not found
         '409':
-          description: Delivery is pending or already succeeded and cannot be replayed
+          description: Delivery is pending or already succeeded, or signal replay is disabled (`subscription_signals_disabled`).
 
   /integrations/relayfile/inbound-target:
     post:

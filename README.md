@@ -19,8 +19,8 @@ normal realtime subscriptions remain the primary delivery path.
 [Signal subscriptions](docs/subscription-signals.md) let an HTTPS listener wake a worker
 without receiving message content or taking the agent's delivery socket.
 Use `payloadMode: "signal"` in TypeScript or `POST /v1/subscriptions/signal`
-with `payload_mode: "signal"` over HTTP. Existing subscriptions
-keep their full event bodies.
+with `payload_mode: "signal"` over HTTP. Operators must enable signals after
+upgrading all APIs and delivery workers. Full subscriptions keep their event bodies.
 
 Event subscriptions can filter `message.created` by `mentions`. A message
 posted through an inbound webhook (`POST /v1/hooks/:id`) never matches that

@@ -276,7 +276,11 @@ function assembleRuntime(
   const webhookQueue = new DurableEventQueue(
     db,
     (err, ctx) => telemetry.captureException(err, ctx),
-    { ...options.eventQueue, fetch: options.eventQueue?.fetch ?? outboundWebhookFetch },
+    {
+      ...options.eventQueue,
+      fetch: options.eventQueue?.fetch ?? outboundWebhookFetch,
+      subscriptionSignalsEnabled: options.config?.subscriptionSignalsEnabled,
+    },
   );
   // Resume any deliveries left over from a previous process (the outbox's point).
   webhookQueue.start();

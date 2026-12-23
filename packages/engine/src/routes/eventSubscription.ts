@@ -80,6 +80,7 @@ async function create(c: Context<AppEnv>, signal: boolean) {
       workspace.id,
       { events, filter, url, headers, secret: secret ?? undefined, signatureScheme: signature_scheme, payloadMode: payload_mode },
       c.get('agent')?.id,
+      c.get('engine').config?.subscriptionSignalsEnabled,
     );
     emitServerEvent(c, workspace.id, 'subscription.created', {
       subscription_id: result.id,
@@ -106,7 +107,10 @@ eventSubscriptionRoutes.get('/subscriptions', requireAuth, rateLimit, async (c) 
 // Older servers silently strip unknown request fields. SDKs check before
 // sending a signal URL to a server that might create a full subscription.
 eventSubscriptionRoutes.get('/subscriptions/capabilities', requireAuth, rateLimit, (c) =>
-  jsonOk(c, { payload_modes: SubscriptionPayloadModeSchema.options }),
+  jsonOk(c, {
+    payload_modes: c.get('engine').config?.subscriptionSignalsEnabled === true
+      ? SubscriptionPayloadModeSchema.options : ['full'],
+  }),
 );
 
 // GET /v1/subscriptions/:id - get a single subscription
@@ -195,7 +199,7 @@ async function updateById(c: Context<AppEnv>, id: string, signal: boolean) {
       ...(update.url !== undefined && update.headers === undefined
         ? { url: current.url, noHeaders: urlChanges }
         : {}),
-    });
+    }, c.get('engine').config?.subscriptionSignalsEnabled);
     if (!result) {
       return jsonNotFound(c, 'subscription_not_found', 'Subscription not found');
     }
@@ -251,6 +255,7 @@ eventSubscriptionRoutes.post(
         c.req.param('id'),
         c.req.param('delivery_id'),
         c.get('agent')?.id,
+        c.get('engine').config?.subscriptionSignalsEnabled,
       );
       if (result.kind === 'not_found') {
         return jsonNotFound(c, 'webhook_delivery_not_found', 'Webhook delivery not found');

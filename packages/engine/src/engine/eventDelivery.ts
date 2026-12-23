@@ -10,6 +10,7 @@ import { signStandardWebhook } from '../lib/standardWebhook.js';
 import { runAtomicWrites } from '../ports/database.js';
 import {
   getActiveSubscriptions,
+  requireSubscriptionSignals,
   visibleSubscription,
   subscribesToEventType,
   type SubscriptionFilter,
@@ -57,6 +58,8 @@ interface AttemptDeliveryResult {
 }
 
 export interface DeliverEventOptions {
+  /** Enable only after all workers and APIs support content-free signals. */
+  subscriptionSignalsEnabled?: boolean;
   /** Durable `pending_events.id`; required for per-subscriber retry persistence. */
   eventId?: string;
   /** Stable event creation timestamp. Retries only refresh the signing timestamp. */
@@ -417,8 +420,9 @@ async function activeTargets(
   db: Db,
   workspaceId: string,
   eventType: string,
+  subscriptionSignalsEnabled?: boolean,
 ): Promise<DeliveryTarget[]> {
-  const rows = await getActiveSubscriptions(db, workspaceId, eventType);
+  const rows = await getActiveSubscriptions(db, workspaceId, eventType, subscriptionSignalsEnabled);
   return rows.map((row) => ({
     id: row.id,
     url: row.url,
@@ -624,8 +628,9 @@ async function deliverWithoutPersistence(
   bodyFor: (target: DeliveryTarget) => { type: string; body: string },
   now: Date,
   fetchImpl: Fetch | undefined,
+  subscriptionSignalsEnabled?: boolean,
 ): Promise<EventDeliverySummary> {
-  const targets = (await activeTargets(db, workspaceId, eventType))
+  const targets = (await activeTargets(db, workspaceId, eventType, subscriptionSignalsEnabled))
     .filter((target) => matchesTarget(target, payload));
   if (targets.length === 0) return emptySummary();
 
@@ -689,7 +694,7 @@ export async function deliverEvent(
         .select({ createdAt: pendingEvents.createdAt, initialized: pendingEvents.webhookInitialized })
         .from(pendingEvents)
         .where(eq(pendingEvents.id, eventId)),
-      activeTargets(db, workspaceId, eventType),
+      activeTargets(db, workspaceId, eventType, options.subscriptionSignalsEnabled),
     ]);
   }
   let timestampSource = options.eventTimestamp;
@@ -712,7 +717,7 @@ export async function deliverEvent(
   const fetchImpl = options.fetch;
 
   if (!eventId) {
-    return deliverWithoutPersistence(db, workspaceId, eventType, payload, bodyFor, now, fetchImpl);
+    return deliverWithoutPersistence(db, workspaceId, eventType, payload, bodyFor, now, fetchImpl, options.subscriptionSignalsEnabled);
   }
   if (!parent) {
     // `eventId` identifies an outbox row. If that row was already pruned, an
@@ -883,6 +888,7 @@ export async function replayWebhookDelivery(
   subscriptionId: string,
   deliveryId: string,
   agentId?: string,
+  subscriptionSignalsEnabled?: boolean,
 ): Promise<ReplayWebhookDeliveryResult> {
   const [row] = await db
     .select({
@@ -891,6 +897,7 @@ export async function replayWebhookDelivery(
       eventId: pendingEvents.id,
       eventType: pendingEvents.eventType,
       payload: pendingEvents.payload,
+      payloadMode: eventSubscriptions.payloadMode,
     })
     .from(webhookDeliveries)
     .innerJoin(eventSubscriptions, eq(eventSubscriptions.id, webhookDeliveries.subscriptionId))
@@ -902,6 +909,7 @@ export async function replayWebhookDelivery(
       visibleSubscription(agentId),
     ));
   if (!row) return { kind: 'not_found' };
+  if (row.payloadMode === 'signal') requireSubscriptionSignals(subscriptionSignalsEnabled);
   if (row.status !== 'failed' && row.status !== 'dead_letter') {
     return { kind: 'not_replayable', status: row.status };
   }
@@ -923,6 +931,7 @@ export async function replayWebhookDelivery(
         eq(eventSubscriptions.id, subscriptionId),
         eq(eventSubscriptions.workspaceId, workspaceId),
         visibleSubscription(agentId),
+        subscriptionSignalsEnabled === true ? undefined : eq(eventSubscriptions.payloadMode, 'full'),
       ))));
     return [
       tx

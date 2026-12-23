@@ -208,7 +208,8 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
           sql: table.sql
             .replace(", signature_scheme TEXT NOT NULL DEFAULT 'legacy'", '')
             .replace(", payload_mode TEXT NOT NULL DEFAULT 'full'", '')
-            .replace(', signal_agent_id TEXT', ''),
+            .replace(', signal_agent_id TEXT', '')
+            .replace(/, signal_active INTEGER\s+CONSTRAINT event_subscriptions_activation CHECK \([\s\S]*?\n  \)/, ''),
         };
       }
       if (table.name === 'pending_events') {

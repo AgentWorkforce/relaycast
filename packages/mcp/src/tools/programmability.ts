@@ -103,7 +103,7 @@ export function registerProgrammabilityTools(
   server.registerTool('integration.subscription.create', {
     title: 'Create Event Subscription',
     description: 'Create an outbound event subscription that POSTs real-time webhook notifications to an external URL when matching events occur. Supported events include message.created, message.reacted, agent.status.active, and more. Optionally filter events by channel or agent mentions, attach delivery headers, and provide a secret for HMAC signature verification of payloads.',
-    inputSchema: {
+    inputSchema: z.strictObject({
       events: z.array(SubscribableEventTypeSchema).describe('Array of event types to subscribe to (e.g. ["message.created", "message.reacted", "agent.status.active"])'),
       url: z.string().describe('HTTPS endpoint URL that will receive POST requests with event payloads'),
       headers: z.record(z.string(), z.string()).optional().describe('Optional custom headers to include on outbound delivery requests'),
@@ -112,7 +112,7 @@ export function registerProgrammabilityTools(
       filter_recipients: z.array(z.string().min(1)).min(1).max(500).optional().describe('Filter by recipient IDs or names. Use one immutable agent ID for an inbox sequence hint.'),
       filter_mentions: z.string().optional().describe('Only fire events where this agent name is @mentioned in the message'),
       secret: z.string().optional().describe('Shared secret used to generate HMAC-SHA256 signatures for payload verification'),
-    },
+    }),
     outputSchema: jsonResult,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, async ({ events, url, headers, filter_channel, filter_mentions, filter_recipients, payload_mode, secret }) => {

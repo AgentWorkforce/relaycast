@@ -78,6 +78,7 @@ export function makeNodeStack(options?: {
   dbPath?: string;
   mailbox?: EngineConfig['mailbox'];
   workspaceDelivery?: EngineConfig['workspaceDelivery'];
+  subscriptionSignalsEnabled?: boolean;
   senderIncarnations?: EngineConfig['senderIncarnations'];
   environment?: string;
   httpPushProxy?: EngineConfig['httpPushProxy'];
@@ -112,6 +113,7 @@ export function makeNodeStack(options?: {
       fileDir,
       baseUrl: 'http://localhost:0',
       config: {
+        subscriptionSignalsEnabled: options?.subscriptionSignalsEnabled,
         senderIncarnations: options?.senderIncarnations,
         environment: options?.environment ?? 'test',
         mailbox: options?.mailbox,

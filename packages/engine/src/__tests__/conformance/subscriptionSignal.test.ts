@@ -1,8 +1,9 @@
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { requireTransactionCapability } from '../../ports/database.js';
-import { pendingEvents, webhookDeliveries } from '../../db/tables.js';
+import { eventSubscriptions, pendingEvents, webhookDeliveries } from '../../db/tables.js';
 import { deliverEvent, replayWebhookDelivery, signPayload } from '../../engine/eventDelivery.js';
+import { listActiveSubscriptionMatchers } from '../../engine/eventSubscription.js';
 import { verifyStandardWebhook } from '../../lib/standardWebhook.js';
 import { createWorkspace, makeNodeStack, registerAgent, type TestStack } from './harness.js';
 
@@ -11,7 +12,7 @@ describe('subscription payload modes', () => {
   let key: string;
   let workspaceId: string;
   beforeEach(async () => {
-    stack = makeNodeStack();
+    stack = makeNodeStack({ subscriptionSignalsEnabled: true });
     ({ workspaceKey: key, workspaceId } = await createWorkspace(stack.app, 'signals'));
   });
   afterEach(() => stack.close());
@@ -43,6 +44,87 @@ describe('subscription payload modes', () => {
     return { posts, fetch };
   };
 
+  async function expectDisabled(response: Response) {
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: { code: 'subscription_signals_disabled' } });
+  }
+
+  it('defaults to full only and refuses signal writes even when a different server advertised support', async () => {
+    delete stack.runtime.deps.config!.subscriptionSignalsEnabled;
+    expect(await (await request('GET', '/capabilities')).json()).toEqual({
+      ok: true, data: { payload_modes: ['full'] },
+    });
+    const signal = { payload_mode: 'signal' };
+    await expectDisabled(await request('POST', '/signal', { ...base, ...signal }));
+    const full = await create({ url: 'https://example.com/full' });
+    const path = '/' + full.id;
+    await expectDisabled(await request('PATCH', path + '/signal', { ...signal, url: base.url }));
+    expect((await request('PATCH', path, { is_active: false })).status).toBe(200);
+    expect((await request('PATCH', path, { is_active: true })).status).toBe(200);
+    expect(await (await request('GET')).json()).toMatchObject({ data: [
+      { id: full.id, payload_mode: 'full', url: 'https://example.com/full', is_active: true },
+    ] });
+    const { fetch, posts } = record();
+    await deliverEvent(stack.runtime.deps.db, workspaceId, 'dm.received', payload, { fetch });
+    expect(posts).toHaveLength(1);
+    expect(JSON.parse(posts[0]!.body).data).toEqual(payload);
+  });
+
+  it('keeps new and converted signals out of legacy worker queries, including after reactivation', async () => {
+    const db = stack.runtime.deps.db;
+    const fresh = await create({ payload_mode: 'signal' });
+    const full = await create({});
+    const legacyActive = () => db.select({ id: eventSubscriptions.id }).from(eventSubscriptions)
+      .where(and(eq(eventSubscriptions.workspaceId, workspaceId), eq(eventSubscriptions.isActive, true)));
+    expect(await legacyActive()).toEqual([{ id: full.id }]);
+    const path = '/' + full.id;
+    await request('PATCH', path, { is_active: false });
+    const converted = await request('PATCH', path + '/signal', { payload_mode: 'signal' });
+    expect(await converted.json()).toMatchObject({ data: { is_active: false, payload_mode: 'signal' } });
+    expect((await request('PATCH', path, { is_active: true })).status).toBe(200);
+    expect(await listActiveSubscriptionMatchers(db, workspaceId, true)).toHaveLength(2);
+    expect(await legacyActive()).toEqual([]);
+    // A legacy API's PATCH only writes is_active. The DB must reject that write.
+    await expect(async () => {
+      await db.update(eventSubscriptions).set({ isActive: true }).where(eq(eventSubscriptions.id, fresh.id));
+    }).rejects.toThrow();
+    expect(await legacyActive()).toEqual([]);
+  });
+
+  it('blocks dispatch, reactivation, retargeting and replay during rollback while allowing pause and removal', async () => {
+    const db = stack.runtime.deps.db;
+    const signal = await create({ payload_mode: 'signal' });
+    const path = '/' + signal.id;
+    const eventId = 'evt_rollback';
+    await db.insert(pendingEvents).values({ id: eventId, workspaceId, eventType: 'dm.received', payload });
+    const { fetch, posts } = record([503]);
+    const now = new Date();
+    await expect(deliverEvent(db, workspaceId, 'dm.received', payload, {
+      fetch, eventId, now, subscriptionSignalsEnabled: true,
+    })).rejects.toMatchObject({ code: 'event_delivery_retryable_failure' });
+    stack.runtime.deps.config!.subscriptionSignalsEnabled = false;
+    expect(await listActiveSubscriptionMatchers(db, workspaceId)).toEqual([]);
+    await deliverEvent(db, workspaceId, 'dm.received', payload, { fetch });
+    const retry = await deliverEvent(db, workspaceId, 'dm.received', payload, {
+      fetch, eventId, now: new Date(now.getTime() + 31_000),
+    });
+    expect(retry.failed).toBe(1);
+    expect(posts).toHaveLength(1);
+    const id = posts[0]!.headers.get('webhook-id')!;
+    await expectDisabled(await request('POST', path + '/deliveries/' + id + '/replay'));
+    const [delivery] = await db.select().from(webhookDeliveries).where(eq(webhookDeliveries.id, id));
+    expect(delivery).toMatchObject({ status: 'failed', attempts: 1 });
+    expect((await request('PATCH', path, { is_active: false })).status).toBe(200);
+    for (const body of [{ is_active: true }, { url: 'https://example.com/other' }, { payload_mode: 'full' }]) {
+      await expectDisabled(await request('PATCH', path, body));
+    }
+    await expectDisabled(await request('PATCH', path + '/signal', { payload_mode: 'signal', is_active: true }));
+    expect(await (await request('GET', path)).json()).toMatchObject({
+      data: { is_active: false, payload_mode: 'signal', url: base.url },
+    });
+    expect((await request('DELETE', path)).status).toBe(204);
+  });
+
   it('advertises support, preserves full by default, and never promotes queued signals to full', async () => {
     expect(await (await request('GET', '/capabilities')).json()).toEqual({
       ok: true, data: { payload_modes: ['full', 'signal'] },
@@ -50,7 +132,7 @@ describe('subscription payload modes', () => {
     const sub = await create({});
     expect(sub.payload_mode).toBe('full');
     const path = '/' + sub.id;
-    for (const bad of [{ payload_mode: null }, { payload_mode: 'summary' }, { payloadMode: 'signal' }]) {
+    for (const bad of [{ payload_mode: null }, { payload_mode: 'summary' }, { payloadMode: 'signal' }, { paylod_mode: 'signal' }]) {
       expect((await request('POST', '', { ...base, ...bad })).status).toBe(400);
       expect((await request('PATCH', path, bad)).status).toBe(400);
     }
@@ -74,7 +156,7 @@ describe('subscription payload modes', () => {
     await create({ payload_mode: 'signal', filter: { recipients: ['agent-1'], channel: 'other' } });
     await create({ payload_mode: 'signal', url: 'https://example.com/generic' });
     const { fetch, posts } = record();
-    await deliverEvent(stack.runtime.deps.db, workspaceId, 'dm.received', payload, { fetch });
+    await deliverEvent(stack.runtime.deps.db, workspaceId, 'dm.received', payload, { fetch, subscriptionSignalsEnabled: true });
     expect(posts).toHaveLength(3);
     const post = (path: string) => posts.find(p => p.url.endsWith(path))!;
     expect(JSON.parse(post('/full').body)).toMatchObject({ type: 'dm.received', workspace_id: workspaceId, data: payload });
@@ -94,7 +176,7 @@ describe('subscription payload modes', () => {
     const { fetch, posts } = record();
     await deliverEvent(stack.runtime.deps.db, workspaceId, 'message.created', {
       recipients: [...payload.recipients, { agent_id: 'no-seq' }], recipients_truncated: true,
-    }, { fetch });
+    }, { fetch, subscriptionSignalsEnabled: true });
     expect(posts).toHaveLength(3);
     for (const post of posts) expect(JSON.parse(post.body)).toEqual({ type: 'inbox.changed' });
   });
@@ -120,7 +202,7 @@ describe('subscription payload modes', () => {
       { agent_id: b.agentId, agent_name: a.agentId, seq: 99 },
       { agent_id: a.agentId, agent_name: 'renamed', seq: 4 },
     ]) {
-      await deliverEvent(stack.runtime.deps.db, workspaceId, 'dm.received', { recipients: [recipient] }, { fetch });
+      await deliverEvent(stack.runtime.deps.db, workspaceId, 'dm.received', { recipients: [recipient] }, { fetch, subscriptionSignalsEnabled: true });
     }
     expect(posts.map(p => JSON.parse(p.body))).toEqual([{ type: 'inbox.changed', sequence: 4 }]);
   });
@@ -149,7 +231,7 @@ describe('subscription payload modes', () => {
     const [event] = await db.select().from(pendingEvents).where(eq(pendingEvents.id, message.id));
     const { fetch, posts } = record();
     await deliverEvent(db, workspaceId, event!.eventType, event!.payload as Record<string, unknown>, {
-      eventId: event!.id, fetch,
+      eventId: event!.id, fetch, subscriptionSignalsEnabled: true,
     });
     const inbox = await stack.app.request('/v1/deliveries', { headers: { authorization: 'Bearer ' + bob.token } });
     const { data } = await inbox.json() as { data: { message_id: string; seq: number }[] };
@@ -177,7 +259,7 @@ describe('subscription payload modes', () => {
       return original(fn);
     });
     try {
-      const result = await replayWebhookDelivery(db, workspaceId, sub.id, 'whd', agent.agentId);
+      const result = await replayWebhookDelivery(db, workspaceId, sub.id, 'whd', agent.agentId, true);
       expect(result.kind).toBe('not_found');
       expect(hook).toHaveBeenCalled();
     } finally { hook.mockRestore(); }
@@ -185,7 +267,7 @@ describe('subscription payload modes', () => {
     const [delivery] = await db.select().from(webhookDeliveries).where(eq(webhookDeliveries.id, 'whd'));
     expect(parent).toMatchObject({ status: 'completed', attempts: 3 });
     expect(delivery).toMatchObject({ status: 'failed', attempts: 3, lastStatus: 400 });
-    expect((await replayWebhookDelivery(db, workspaceId, sub.id, 'whd')).kind).toBe('replayed');
+    expect((await replayWebhookDelivery(db, workspaceId, sub.id, 'whd', undefined, true)).kind).toBe('replayed');
   });
 
   it('keeps the stable webhook ID and signed signal on retry and manual replay', async () => {
@@ -196,13 +278,13 @@ describe('subscription payload modes', () => {
     const data = { text: 'x'.repeat(300_000) };
     await db.insert(pendingEvents).values({ id: eventId, workspaceId, eventType: 'custom.event', payload: data });
     const { fetch, posts } = record([503, 400, 202]);
-    const deliver = (now: Date) => deliverEvent(db, workspaceId, 'custom.event', data, { fetch, eventId, now });
+    const deliver = (now: Date) => deliverEvent(db, workspaceId, 'custom.event', data, { fetch, eventId, now, subscriptionSignalsEnabled: true });
     const now = Date.now();
     await expect(deliver(new Date(now))).rejects.toMatchObject({ code: 'event_delivery_retryable_failure' });
     await deliver(new Date(now + 31_000));
     const id = posts[0]!.headers.get('webhook-id')!;
     expect((await replayWebhookDelivery(db, workspaceId, sub.id, id, 'other')).kind).toBe('not_found');
-    expect((await replayWebhookDelivery(db, workspaceId, sub.id, id)).kind).toBe('replayed');
+    expect((await replayWebhookDelivery(db, workspaceId, sub.id, id, undefined, true)).kind).toBe('replayed');
     await deliver(new Date(now + 32_000));
     expect(posts).toHaveLength(3);
     for (const { headers, body } of posts) {
