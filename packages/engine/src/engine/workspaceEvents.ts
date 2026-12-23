@@ -105,16 +105,33 @@ export async function appendWorkspaceEventBatch(
   db: EngineDb,
   inputs: readonly ScopedWorkspaceEventInput[],
 ): Promise<Array<number | null>> {
+  return appendEventBatches(db, inputs);
+}
+
+// Encode each caller's payload before it can enter a shared statement. A
+// serialization error must reject only its own caller. Never share observer
+// filters, publishers or error callbacks between dispatches.
+function prepareEvent({ workspaceId, input }: ScopedWorkspaceEventInput) {
+  return { workspaceId, type: input.type, channelId: input.channelId ?? null, payload: JSON.stringify(input.payload) };
+}
+
+type PreparedEvent = ReturnType<typeof prepareEvent>;
+
+async function appendEventBatches(
+  db: EngineDb,
+  inputs: readonly (ScopedWorkspaceEventInput | PreparedEvent)[],
+): Promise<Array<number | null>> {
   const assigned: Array<number | null> = [];
 
   for (let offset = 0; offset < inputs.length; offset += WORKSPACE_EVENT_APPEND_BATCH_SIZE) {
-    const batch = inputs.slice(offset, offset + WORKSPACE_EVENT_APPEND_BATCH_SIZE);
+    const batch = inputs.slice(offset, offset + WORKSPACE_EVENT_APPEND_BATCH_SIZE)
+      .map(event => 'input' in event ? prepareEvent(event) : event);
     const values = sql.join(batch.map((event, index) => sql`(
       ${sql.raw(String(index))},
       ${event.workspaceId},
-      ${event.input.type},
-      ${event.input.channelId ?? null},
-      ${JSON.stringify(event.input.payload)}
+      ${event.type},
+      ${event.channelId},
+      ${event.payload}
     )`), sql`, `);
 
     try {
@@ -336,13 +353,74 @@ export async function appendAndPublishWorkspaceEvents(
   );
 }
 
+interface ReceiptBatch {
+  events: PreparedEvent[] | null;
+  started: boolean;
+  result: Promise<Array<number | null>>;
+}
+
+const receiptTails = new WeakMap<EngineDb, Map<string, ReceiptBatch>>();
+
+/**
+ * Concurrent ACKs for a hot workspace otherwise occupy a pool connection each
+ * waiting for the same sequence lock. Keep one append in flight per handle and
+ * workspace. Collect arrivals until their turn, with no timer or background
+ * work after callers settle. A large existing dispatch keeps its own SQL
+ * chunks and callers never straddle two coalesced groups.
+ */
+async function appendReceiptEvents(
+  db: EngineDb,
+  workspaceId: string,
+  inputs: readonly ScopedWorkspaceEventInput[],
+): Promise<Array<number | null>> {
+  // Only merge singleton ACKs. Already batched calls wait their turn but
+  // retain their own chunk boundaries and sequential publication loop.
+  const events = inputs.length === 1 ? inputs.map(prepareEvent) : null;
+  let tails = receiptTails.get(db);
+  if (!tails) {
+    tails = new Map();
+    receiptTails.set(db, tails);
+  }
+  const tail = tails.get(workspaceId);
+  if (events && tail?.events && !tail.started && tail.events.length < WORKSPACE_EVENT_APPEND_BATCH_SIZE) {
+    const offset = tail.events.length;
+    tail.events.push(...events);
+    return (await tail.result).slice(offset, offset + events.length);
+  }
+
+  const flush = async () => {
+    batch.started = true;
+    try {
+      return await appendEventBatches(db, events ?? inputs);
+    } finally {
+      if (tails.get(workspaceId) === batch) tails.delete(workspaceId);
+    }
+  };
+  // A previous failure must not poison the next batch. Never retry an
+  // ambiguous commit. The normal append path already returns nulls on error.
+  const previous = tail?.result ?? Promise.resolve();
+  const batch: ReceiptBatch = { events, started: false, result: previous.then(flush, flush) };
+  tails.set(workspaceId, batch);
+  return (await batch.result).slice(0, inputs.length);
+}
+
+function isSenderReceipt(type: string): boolean {
+  return type === 'delivery.acked' || type === 'delivery.delivered' || type === 'delivery.replied';
+}
+
 /** Batch form that can append and publish events across several workspaces. */
 export async function appendAndPublishWorkspaceEventBatch(
   deps: { db: EngineDb; realtime: WorkspaceStreamPublisher },
   events: readonly ScopedWorkspaceEventInput[],
   onPublishError?: (err: unknown) => void,
 ): Promise<void> {
-  const seqs = await appendWorkspaceEventBatch(deps.db, events);
+  const receiptWorkspace = events[0]?.workspaceId;
+  const coalesce = receiptWorkspace !== undefined && deps.db.engineDialect === 'pg'
+    && !sqlx.inPgTransaction(deps.db)
+    && events.every((e) => e.workspaceId === receiptWorkspace && isSenderReceipt(e.input.type));
+  const seqs = coalesce
+    ? await appendReceiptEvents(deps.db, receiptWorkspace, events)
+    : await appendWorkspaceEventBatch(deps.db, events);
   for (let index = 0; index < events.length; index++) {
     const { workspaceId, input, observerMessage } = events[index];
     const seq = seqs[index];
