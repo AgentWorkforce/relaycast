@@ -243,6 +243,109 @@ describe('messaging policy internal API', () => {
     expect(await count(messagingPolicyPeople, other.workspaceId)).toBe(0);
   });
 
+  describe('compare-and-set (expectedGeneration)', () => {
+    const path = (w: World) => `/workspaces/${w.workspaceId}/messaging-policy`;
+    const put = (w: World, body: unknown) => internal(w.stack, path(w), { method: 'PUT', body });
+    const stored = async (w: World) => (await json(await internal(w.stack, path(w)))).data;
+    const bobScope = async (w: World) => {
+      const [row] = await w.stack.runtime.deps.db.select({ scope: messagingPolicyPeople.scope }).from(messagingPolicyPeople)
+        .where(and(eq(messagingPolicyPeople.workspaceId, w.workspaceId), eq(messagingPolicyPeople.personId, 'bob')));
+      return row?.scope;
+    };
+    const withBob = (w: World, mode: Mode, generation: number, scope: 'everyone' | 'teams' | 'only', expectedGeneration?: number) => {
+      const body = policyBody(w, mode, generation);
+      body.people = body.people.map((person) => person.personId === 'bob' ? { ...person, scope } : person);
+      return expectedGeneration === undefined ? body : { ...body, expectedGeneration };
+    };
+    async function expectMismatch(res: Response, generation: number, mode: Mode) {
+      expect(res.status).toBe(409);
+      expect(await json(res)).toEqual({
+        ok: false,
+        error: { code: 'generation_mismatch', message: expect.stringContaining(`stored generation is ${generation}`), details: { generation, mode } },
+      });
+    }
+
+    it('applies when the stored generation matches; 0 means nothing stored yet', async () => {
+      w = await world(null);
+      expect(await push(w, withBob(w, 'audit', 1, 'only', 0))).toEqual({ workspace_id: w.workspaceId, generation: 1, mode: 'audit', replayed: false });
+      expect(await push(w, withBob(w, 'enforce', 4, 'teams', 1))).toEqual({ workspace_id: w.workspaceId, generation: 4, mode: 'enforce', replayed: false });
+      expect(await stored(w)).toEqual({ generation: 4, mode: 'enforce' });
+      expect(await bobScope(w)).toBe('teams');
+    });
+
+    it('a mismatch is 409 generation_mismatch with the stored generation and mode, and changes nothing', async () => {
+      w = await world(null);
+      // Nothing stored: only 0 matches.
+      await expectMismatch(await put(w, withBob(w, 'enforce', 2, 'everyone', 1)), 0, 'off');
+      expect(await stored(w)).toEqual({ generation: 0, mode: 'off' });
+      expect(await bobScope(w)).toBeUndefined();
+
+      await push(w, withBob(w, 'audit', 1, 'only'));
+      // Another writer lands between Control's read (generation 1) and its push.
+      await push(w, withBob(w, 'audit', 2, 'teams'));
+      await expectMismatch(await put(w, withBob(w, 'enforce', 3, 'everyone', 1)), 2, 'audit');
+      await expectMismatch(await put(w, withBob(w, 'enforce', 3, 'everyone', 0)), 2, 'audit');
+      // A mismatch wins over a generation that is not newer either.
+      await expectMismatch(await put(w, withBob(w, 'enforce', 2, 'everyone', 1)), 2, 'audit');
+      expect(await stored(w)).toEqual({ generation: 2, mode: 'audit' });
+      expect(await bobScope(w)).toBe('teams');
+      // The other writer's body is intact, and a push expecting it applies.
+      expect(await push(w, withBob(w, 'enforce', 3, 'everyone', 2))).toMatchObject({ generation: 3, mode: 'enforce', replayed: false });
+      expect(await bobScope(w)).toBe('everyone');
+    });
+
+    it('an identical replay answers 200 replayed whatever expectedGeneration says, and writes nothing', async () => {
+      w = await world(null);
+      await push(w, withBob(w, 'audit', 1, 'only'));
+      const body = withBob(w, 'enforce', 2, 'teams', 1);
+      expect(await push(w, body)).toMatchObject({ generation: 2, replayed: false });
+      const db = w.stack.runtime.deps.db;
+      const [before] = await db.select({ updatedAt: messagingPolicies.updatedAt }).from(messagingPolicies).where(eq(messagingPolicies.workspaceId, w.workspaceId));
+      // A retry after a timeout carries the same expectedGeneration; the
+      // stored state is exactly what it asks for, so nothing is overwritten.
+      expect(await push(w, body)).toEqual({ workspace_id: w.workspaceId, generation: 2, mode: 'enforce', replayed: true });
+      expect(await push(w, { ...body, expectedGeneration: 0 })).toMatchObject({ replayed: true });
+      const { expectedGeneration: _expected, ...bare } = body;
+      expect(await push(w, bare)).toMatchObject({ replayed: true });
+      const [after] = await db.select({ updatedAt: messagingPolicies.updatedAt }).from(messagingPolicies).where(eq(messagingPolicies.workspaceId, w.workspaceId));
+      expect(after).toEqual(before);
+      // The same generation with another body is no replay: the mismatch answers.
+      await expectMismatch(await put(w, withBob(w, 'enforce', 2, 'everyone', 1)), 2, 'enforce');
+      expect(await bobScope(w)).toBe('teams');
+    });
+
+    it('without expectedGeneration a newer generation still overwrites, as before', async () => {
+      w = await world(null);
+      await push(w, withBob(w, 'audit', 1, 'only'));
+      await push(w, withBob(w, 'audit', 2, 'teams'));
+      expect(await push(w, withBob(w, 'enforce', 3, 'everyone'))).toMatchObject({ generation: 3, replayed: false });
+      const older = await put(w, withBob(w, 'enforce', 2, 'only'));
+      expect(older.status).toBe(409);
+      expect(await json(older)).toMatchObject({ error: { code: 'stale_generation', details: { generation: 3, mode: 'enforce' } } });
+    });
+
+    it('refuses an invalid expectedGeneration with 400 and stores nothing', async () => {
+      w = await world(null);
+      const max = Number.MAX_SAFE_INTEGER;
+      for (const [body, message] of [
+        [withBob(w, 'enforce', 2, 'only', -1), /expectedGeneration/],
+        [{ ...withBob(w, 'enforce', 2, 'only'), expectedGeneration: 0.5 }, /expectedGeneration/],
+        [{ ...withBob(w, 'enforce', 2, 'only'), expectedGeneration: '1' }, /expectedGeneration/],
+        [{ ...withBob(w, 'enforce', 2, 'only'), expectedGeneration: null }, /expectedGeneration/],
+        [{ ...withBob(w, 'enforce', max, 'only'), expectedGeneration: max + 1 }, /expectedGeneration/],
+        [withBob(w, 'enforce', 2, 'only', 2), /expectedGeneration must be less than generation/],
+        [withBob(w, 'enforce', 2, 'only', 3), /expectedGeneration must be less than generation/],
+      ] as const) {
+        const res = await put(w, body);
+        expect(res.status).toBe(400);
+        expect(await json(res)).toMatchObject({ ok: false, error: { code: 'invalid_request', message: expect.stringMatching(message) } });
+      }
+      expect(await stored(w)).toEqual({ generation: 0, mode: 'off' });
+      // The upper bound itself is a valid precondition (it just does not match).
+      await expectMismatch(await put(w, withBob(w, 'enforce', max, 'only', max - 1)), 0, 'off');
+    });
+  });
+
   it('rechecks the stored generation at most every few seconds', async () => {
     w = await world('enforce');
     const db = w.stack.runtime.deps.db;
@@ -833,6 +936,41 @@ describe('messaging policy push races', () => {
     }
   });
 
+  it('of several pushes expecting the same generation, exactly one applies; the rest are mismatches', async () => {
+    w = await world(null);
+    const db = w.stack.runtime.deps.db;
+    expect((await putMessagingPolicy(db, w.workspaceId, withBob(w, 1, 'only'))).status).toBe('applied');
+    // Without the compare-and-set the highest generation would always win.
+    const bodies = ([[2, 'teams'], [3, 'everyone'], [4, 'teams']] as const)
+      .map(([generation, scope]) => ({ ...withBob(w, generation, scope), expectedGeneration: 1 }));
+    holdPreReads(db, bodies.length);
+    const results = await Promise.all(bodies.map((body) => putMessagingPolicy(db, w.workspaceId, body)));
+    vi.restoreAllMocks();
+    expect(results.map((result) => result.status).sort()).toEqual(['applied', 'generation_mismatch', 'generation_mismatch']);
+    const winner = bodies[results.findIndex((result) => result.status === 'applied')];
+    for (const result of results) {
+      if (result.status === 'generation_mismatch') expect(result).toEqual({ status: 'generation_mismatch', generation: winner.generation, mode: 'enforce' });
+    }
+    expect(await getMessagingPolicyStatus(db, w.workspaceId)).toEqual({ generation: winner.generation, mode: 'enforce' });
+    expect(await bobScope(w)).toBe(winner.people.find((person) => person.personId === 'bob')!.scope);
+    // Only the winner was written through to this process's cache.
+    expect(peekMessagingPolicyCache(db, w.workspaceId)).toMatchObject({ generation: winner.generation, mode: 'enforce' });
+  });
+
+  it('of two first pushes expecting nothing stored (0), exactly one applies', async () => {
+    w = await world(null);
+    const db = w.stack.runtime.deps.db;
+    const bodies = [{ ...withBob(w, 1, 'only'), expectedGeneration: 0 }, { ...withBob(w, 2, 'everyone'), expectedGeneration: 0 }];
+    holdPreReads(db, bodies.length);
+    const results = await Promise.all(bodies.map((body) => putMessagingPolicy(db, w.workspaceId, body)));
+    vi.restoreAllMocks();
+    expect(results.map((result) => result.status).sort()).toEqual(['applied', 'generation_mismatch']);
+    const winner = bodies[results.findIndex((result) => result.status === 'applied')];
+    expect(results.find((result) => result.status === 'generation_mismatch')).toMatchObject({ generation: winner.generation });
+    expect(await getMessagingPolicyStatus(db, w.workspaceId)).toEqual({ generation: winner.generation, mode: 'enforce' });
+    expect(await bobScope(w)).toBe(winner.people.find((person) => person.personId === 'bob')!.scope);
+  });
+
   it('a newer generation is never overwritten by an older one in flight', async () => {
     w = await world(null);
     const db = w.stack.runtime.deps.db;
@@ -1285,6 +1423,19 @@ describe('messaging policy cache write-through and eviction', () => {
     expect((await dm(w, w.alice, 'bob-agent')).status).toBe(404);
     expect((await call(w.stack, w.alice.token, '/dm/group', { participants: ['bob-agent'] })).status).toBe(404);
     expect((await dm(w, w.bob, 'alice-agent')).status).toBe(201);
+  });
+
+  it('a refused compare-and-set writes nothing through and leaves the cached policy as it was', async () => {
+    w = await world('enforce');
+    const db = w.stack.runtime.deps.db;
+    const held = peekMessagingPolicyCache(db, w.workspaceId);
+    expect(held).toMatchObject({ generation: 1, mode: 'enforce' });
+    expect(await putMessagingPolicy(db, w.workspaceId, { ...policyBody(w, 'off', 2), expectedGeneration: 0 }))
+      .toEqual({ status: 'generation_mismatch', generation: 1, mode: 'enforce' });
+    expect(peekMessagingPolicyCache(db, w.workspaceId)).toBe(held);
+    // One that matches is written through.
+    expect((await putMessagingPolicy(db, w.workspaceId, { ...policyBody(w, 'audit', 2), expectedGeneration: 1 })).status).toBe('applied');
+    expect(peekMessagingPolicyCache(db, w.workspaceId)).toMatchObject({ generation: 2, mode: 'audit' });
   });
 
   it('a push that is not applied here (a lost race) keeps the cached policy for a failed reread', async () => {
