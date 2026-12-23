@@ -140,6 +140,7 @@ Authorization: Bearer <RELAYCAST_INTERNAL_SECRET>
 { "relaycastWorkspaceId": str,   (optional; must equal :workspaceId)
   "workspaceId": str,            (optional; Control's own id, accepted and ignored)
   "generation": <positive int, monotonic per workspace>,
+  "expectedGeneration": <int >= 0, below generation>,  (optional; compare-and-set)
   "mode": "off" | "audit" | "enforce",
   "defaultScope": "everyone" | "teams",
   "people": [{ "personId": str, "scope": "everyone" | "teams" | "only",
@@ -160,14 +161,79 @@ Authorization: Bearer <RELAYCAST_INTERNAL_SECRET>
   or PostgreSQL transaction). Concurrent pushes cannot interleave: the transaction is
   fenced on the stored generation **and** body fingerprint, so of two pushes at the same
   generation with different bodies exactly one is applied whole and the other is
-  `409 stale_generation`.
+  `409 stale_generation`. Of identical concurrent pushes one is applied and the rest are
+  replays.
 - **Any change to the body needs a new generation**, a change to `agents` (an agent's
   owner) included: the same generation with a different body is `409 stale_generation`
   (`error.details` carries the stored `{ generation, mode }`), as is any lower generation.
   An identical replay of the stored generation is `200` with `replayed: true` and writes
-  nothing. `relaycastWorkspaceId` and `workspaceId` are labels, not part of the body
-  compared.
+  nothing. `relaycastWorkspaceId`, `workspaceId` and `expectedGeneration` are not part of
+  the body compared.
 - `200` → `{ workspace_id, generation, mode, replayed }`.
+
+### Compare-and-set (`expectedGeneration`)
+
+Without `expectedGeneration`, any newer generation replaces whatever is stored. With it,
+the push applies only if the stored generation is **exactly** `expectedGeneration`
+(`0`: no policy stored yet). Otherwise it is `409 generation_mismatch` and nothing is
+written:
+
+```
+409 { "ok": false,
+      "error": { "code": "generation_mismatch",
+                 "message": "Expected stored generation 4, but the stored generation is 5",
+                 "details": { "generation": <stored>, "mode": <stored> } } }
+```
+
+`details` has the same shape as for `stale_generation`: the stored generation and mode
+(`0` and `off` when nothing is stored).
+
+- **Atomic.** The comparison is part of the write itself: the upsert of the policy row
+  replaces it only `WHERE generation = expectedGeneration` (and the generation is newer),
+  and the fence after it rolls the whole transaction back unless the row then holds
+  exactly this push. With `expectedGeneration` above 0 a fresh insert can never apply
+  (it carries a placeholder fingerprint the fence refuses), so a row removed after the
+  pre-read (a workspace drain) is a mismatch at generation 0, never recreated. The
+  pre-read only answers early; a write landing between it and the transaction is caught
+  inside the transaction (SQLite, D1 batch and PostgreSQL alike).
+  Of concurrent pushes expecting the same generation, exactly one applies and the others
+  are `generation_mismatch`, whatever their generations. An identical copy of the winning
+  push is a replay (`200`, `replayed: true`) and writes nothing: the fence admits only the
+  transaction whose own upsert wrote the row (it carries a per-push mark until the same
+  transaction restores the body's fingerprint).
+- **Validation.** An integer from 0 to 2^53 - 1, and below `generation` (a push expecting
+  its own generation or a higher one could never apply). Anything else, `null` included,
+  is `400 invalid_request`.
+- **Replays.** An identical replay of the stored generation (same generation, same body)
+  answers `200` with `replayed: true` **whatever `expectedGeneration` says**, and writes
+  nothing: the stored policy is already exactly what the push asks for, so nothing would
+  be overwritten. A retry after a timeout whose first attempt did apply is therefore a
+  replay, not a mismatch.
+- **Order.** With `expectedGeneration`: a replay is `200`; then a stored generation other
+  than `expectedGeneration` is `409 generation_mismatch`, even when the pushed generation
+  is not newer either; then the write. (A matching push always has a newer generation, so
+  it is never `stale_generation`.)
+- **Cache.** Only an applied push is written through to the serving process's cache. A
+  mismatch leaves the cached policy as it was.
+
+**How Control uses it.** Send `ours`, the generation Control knows it stored last (`0` if
+it never stored one), as `expectedGeneration` on every push. That closes the two
+overwrite races of the sync worker (relay-control#663):
+
+1. *Read-then-PUT window.* Another writer that lands after Control's read, at a generation
+   above `ours` and below the push's own, is no longer overwritten: the push is
+   `generation_mismatch` and carries the writer's generation and mode.
+2. *Stale sent record.* Whether the engine stored a push is decided by the engine, not by
+   Control's record. After a crash, timeout or non-409 error, retry the same body with the
+   same `expectedGeneration`: `200 replayed: true` means it had applied, and Control may
+   set `ours` to that generation; `generation_mismatch` means someone else wrote (or,
+   with `details.generation` equal to the push's own, a different body at that
+   generation), and the record must not count it as Control's.
+
+On `generation_mismatch`, Control treats `details.generation` as a foreign write and
+reconciles it (adopt it, or decide to replace it) rather than retrying blindly. Retrying
+with `expectedGeneration` set to `details.generation` is a deliberate overwrite of that
+write.
 
 ```
 GET /internal/workspaces/:workspaceId/messaging-policy   → { generation, mode }
@@ -194,6 +260,7 @@ actor; the policy body may be up to 16 MiB there (`MESSAGING_POLICY_MAX_BODY_BYT
 | id length (`personId`, team ids, `guestId`, `agentId`, both workspace ids) | 1 to 64 characters |
 | id characters | printable ASCII (`!` to `~`) without `"` or `\` |
 | `generation` | 1 to 2^53 - 1 |
+| `expectedGeneration` (optional) | 0 to 2^53 - 1, below `generation` |
 
 With every list full and every id at 64 characters the body is about 13.6 MiB, under the
 16 MiB gateway cap. A body over a limit is `400 invalid_request`.

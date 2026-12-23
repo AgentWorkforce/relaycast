@@ -1,3 +1,5 @@
+import { inPgTransaction } from '../db/sqlx.js';
+import { workspaceBatch } from './pgWorkspaceBatch.js';
 import { and, eq, gt, inArray, lte, not, or, sql } from 'drizzle-orm';
 import { agents, deliveries } from '../db/tables.js';
 import type { EngineDb } from '../ports/database.js';
@@ -5,6 +7,23 @@ import type { DurableDeliveryBatchResult, DurableDeliveryFrame } from '../ports/
 import { markDeliveriesDelivered } from './delivery.js';
 import { isRelayConnectProbePullSql } from './connectDelivery.js';
 import { serializeNodeDeliveryOp } from './deliveryLock.js';
+
+// Channel fanout writes one frame per node. Share the existing atomic
+// transition, retaining the same 50-row bound as markDeliveriesDelivered.
+const markSocketPage = workspaceBatch<string, boolean>(50, 2, async (db, workspace, ids) => {
+  const { delivered, replied } = await markDeliveriesDelivered(db, workspace, ids);
+  const replies = new Set(replied);
+  return new Map(delivered.map(id => [id, replies.has(id)]));
+});
+
+async function markSent(db: EngineDb, workspace: string, ids: string[]) {
+  if (db.engineDialect !== 'pg' || ids.length !== 1 || inPgTransaction(db)) {
+    return markDeliveriesDelivered(db, workspace, ids);
+  }
+  const id = ids[0]!;
+  const replied = await markSocketPage(db, workspace, id, id);
+  return { delivered: replied === undefined ? [] : [id], replied: replied ? [id] : [] };
+}
 
 /** Shared owner implementation for local adapters and out-of-process owners. */
 export function sendDurableDeliveryBatch(
@@ -79,7 +98,7 @@ export function sendDurableDeliveryBatch(
     }
     // Keep the barrier until this commit settles. An exception preserves the
     // existing sent-but-uncommitted replay uncertainty; it is not a success.
-    const changed = await markDeliveriesDelivered(db, workspaceId, sent);
+    const changed = await markSent(db, workspaceId, sent);
     return { sent, delivered: changed.delivered, replied: changed.replied, interrupted };
   });
 }

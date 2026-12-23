@@ -1024,6 +1024,19 @@ a previously queued node delivery, it clears the route and preserves
 participant metadata to end probe delivery, Relaycast schedules a replay for
 that agent on its current WebSocket node.
 
+Before upgrading, let the previous node finish any work it has accepted for
+these participants. If it cannot finish, stop processing those deliveries on
+the node and have the authenticated probe retrieve the active backlog with
+`GET /v1/deliveries`, including delivered but unacknowledged rows. Deduplicate
+by delivery ID. A node reconnect will no longer replay that backlog. The
+routing change leaves existing node and provider permissions intact, so a
+still-bound node can acknowledge a delivery and remove it from the active
+mailbox.
+
+If you roll back, keep the probe polling until the backlog drains or reconnect
+the bound WebSocket node on the older version and verify replay before the
+deliveries expire. Its periodic retry skips rows without a node route.
+
 Enrollment resolves an existing node by `node_id`, then `name`, then
 `machine_id`. That last step keeps the roster bounded: a fleet host that
 persists no `node_id` enrolls under a fresh name on every boot, and matching on
