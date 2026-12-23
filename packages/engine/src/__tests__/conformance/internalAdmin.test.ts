@@ -619,17 +619,17 @@ describe('internal admin API', () => {
       expect(await stack.runtime.deps.db.select().from(workspaceCreateIdempotency)).toHaveLength(0);
     });
 
-    it('creates afresh on every request without a key, as before', async () => {
-      for (const workspaceBootstrapSecret of ['', BOOTSTRAP]) {
-        stack = makeNodeStack({ internalSecret: SECRET, workspaceBootstrapSecret });
-        const a = await createViaAdmin('same');
-        const b = await createViaAdmin('same');
-        expect(a.workspace_id).not.toBe(b.workspace_id);
-        expect(a.api_key).not.toBe(b.api_key);
-        expect(await workspaceCount()).toBe(2);
-        expect(await stack.runtime.deps.db.select().from(workspaceCreateIdempotency)).toHaveLength(0);
-        stack.close();
-      }
+    it.each([
+      { mode: 'without', workspaceBootstrapSecret: '' },
+      { mode: 'with', workspaceBootstrapSecret: BOOTSTRAP },
+    ])('creates afresh on every request without a key, $mode a bootstrap secret', async ({ workspaceBootstrapSecret }) => {
+      stack = makeNodeStack({ internalSecret: SECRET, workspaceBootstrapSecret });
+      const a = await createViaAdmin('same');
+      const b = await createViaAdmin('same');
+      expect(a.workspace_id).not.toBe(b.workspace_id);
+      expect(a.api_key).not.toBe(b.api_key);
+      expect(await workspaceCount()).toBe(2);
+      expect(await stack.runtime.deps.db.select().from(workspaceCreateIdempotency)).toHaveLength(0);
     });
 
     it('asks no length floor or bootstrap proof of the internal caller and refuses a malformed key', async () => {
