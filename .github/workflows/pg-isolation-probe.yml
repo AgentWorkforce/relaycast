@@ -1,0 +1,46 @@
+name: PostgreSQL fanout isolation probe
+on:
+  push:
+    branches: [ci/pg-804-1223]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [original, resolved]
+    env:
+      RELAYCAST_DATABASE_POOL_MAX: '20'
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 5
+      - if: matrix.variant == 'original'
+        run: git restore --source=e6a787521635382e64f025b2a3e19e8c7de9c702 -- packages/engine
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.23.0'
+      - run: npm ci && npx turbo build --filter=@relaycast/engine...
+      - uses: actions/checkout@v4
+        with:
+          repository: AgentWorkforce/infra
+          ref: 23a0b64e94a4bc136efffe8543e37a0f0d9f33e1
+          sparse-checkout: bench/relaycast/harness
+          path: bench/pg-isolation/upstream
+          persist-credentials: false
+      - name: Use PostgreSQL 17
+        run: |
+          if ! test -x /usr/lib/postgresql/17/bin/initdb; then
+            sudo apt-get update -qq
+            sudo apt-get install -y postgresql-common
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+            sudo apt-get install -y postgresql-17
+          fi
+          echo /usr/lib/postgresql/17/bin >> "$GITHUB_PATH"
+      - name: Loopback workload
+        run: bash bench/pg-isolation/run.sh

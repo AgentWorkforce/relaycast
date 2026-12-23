@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+test "${GITHUB_ACTIONS:-}" = true
+engine=$PWD/packages/engine/dist/bin/serve.js
+entry=$PWD/packages/engine/dist/entrypoints/node.js
+sed -i "s/serve({ fetch: app.fetch, port });/serve({ fetch: app.fetch, port, hostname: '127.0.0.1' });/" "$entry"
+grep -q "hostname: '127.0.0.1'" "$entry"
+cd "$(dirname "$0")"
+cp -R upstream/bench/relaycast/harness .
+sed -i 's/signal: AbortSignal.timeout(timeoutMs),/redirect: "error", signal: AbortSignal.timeout(timeoutMs),/' harness/lib.mjs
+sed -i "s/}).listen(PORT);/}).listen(PORT, '127.0.0.1');/" harness/sink.mjs
+grep -q "listen(PORT, '127.0.0.1')" harness/sink.mjs
+grep -q 'redirect: "error"' harness/lib.mjs
+here=$PWD
+cd "$(mktemp -d /tmp/rc-probe-XXXXXXXX)"
+cp "$here/setup-ab.sh" .
+children=()
+cleanup() {
+  for pid in "${children[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+  if test -f db/postmaster.pid; then pg_ctl -D "$PWD/db" -m fast stop; fi
+}
+trap cleanup EXIT
+echo 'Setting up scratch database'
+bash setup-ab.sh >setup.log 2>&1
+PGHOST=$PWD PGPORT=57863 psql -X -d relaycast -v ON_ERROR_STOP=1 -c 'create schema monitor; create extension pg_stat_statements with schema monitor;'
+export RELAYCAST_DATABASE_CA_FILE=$PWD/db/server.crt
+export RELAYCAST_INTERNAL_SECRET_FILE=$PWD/internal RELAYCAST_WORKSPACE_BOOTSTRAP_SECRET_FILE=$PWD/bootstrap
+export RELAYCAST_PUBLIC_WORKSPACE_CREATE=false RELAYCAST_TELEMETRY_DISABLED=true DO_NOT_TRACK=1
+echo 'Migrating scratch database'
+RELAYCAST_DATABASE_URL_FILE=$PWD/owner-url node "$engine" migrate >migrate.log 2>&1
+sed 's/127.0.0.1:57863/127.0.0.1:57864/' runtime-url >proxied
+python3 "$here/proxy.py" >proxy.log 2>&1 &
+children+=($!)
+sleep 1
+export RELAYCAST_DATABASE_URL_FILE=$PWD/proxied
+node "$engine" verify-db >verify.log 2>&1
+source "$here/fixture.sh"
+test "$RCB_BASE_URL" = http://127.0.0.1:57971
+node --max-old-space-size=768 "$engine" --port 57971 --base-url "$RCB_BASE_URL" >server.log 2>&1 &
+children+=($!)
+ready() {
+  for i in {1..80}; do
+    if curl --noproxy '*' -fs --max-time 2 "http://127.0.0.1:$1" | grep -q "$2"; then return; fi
+    sleep 1
+  done
+  echo "Readiness timeout $1"
+  return 1
+}
+ready 57971/health/ready '"database":"ok"'
+echo 'Provisioning 168 sockets and quiet pair'
+export RCB_CONNECT_CONCURRENCY=8
+RCB_OUT=$PWD/provision.json node "$here/harness/provision.mjs" >provision.log 2>&1
+node "$here/harness/sink.mjs" >sink.log 2>&1 &
+children+=($!)
+ready 57972/ready '"connected":168'
+(
+  export RCB_RUN=singlejob RCB_WORKSPACES=1 RCB_RECEIVERS=1 RCB_CHANNELS=1 RCB_CHANNEL_MEMBERS=1 RCB_FANOUT_MEMBERS=0 RCB_PORT=57973 RCB_FIXTURE=$PWD/tiny.json
+  node "$here/harness/provision.mjs" >tinyp.log 2>&1
+  exec node "$here/harness/sink.mjs" >tinys.log 2>&1
+) &
+children+=($!)
+ready 57973/ready '"connected":2'
+failed=0
+for phase in Reads Hot Triple Repeat Burst; do
+  sends=4; rate=82
+  if test "$phase" = Reads; then sends=0; fi
+  if test "$phase" = Triple || test "$phase" = Repeat; then rate=246; fi
+  if test "$phase" = Burst; then rate=822; fi
+  echo "Running $phase"
+  export BEGIN_MS=$(node -p 'Date.now()+800')
+  node "$here/cold.mjs" "tiny$phase" >cold.log 2>&1 &
+  quiet=$!
+  node "$here/hot.mjs" "busy$phase" "$rate" 20 "$sends" >hot.log 2>&1 || failed=1
+  wait "$quiet" || failed=1
+  jq -c '{phase,errors,missing,reorders,dups,foreignOnCold,foreignOnHot,send,delivery}' "tiny$phase.json"
+  jq -c '{run,offered,done,err,halt,missing,reorders,dups,send:.latency.send,delivery}' "busy$phase.json"
+  node "$here/drain.mjs" "$phase"
+  node "$here/count.mjs" "tiny$phase" caught
+  jq -c '{first:.samples[0],last:.samples[-1],advisory}' "$phase-drain.json"
+  if ! jq -e '.halt=="" and .err==0' "busy$phase.json" >/dev/null; then exit 1; fi
+  sleep 2
+done
+exit "$failed"
