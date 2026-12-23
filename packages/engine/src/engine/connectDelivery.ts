@@ -1,6 +1,6 @@
-import { and, eq, inArray, not, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
+import { and, eq, exists, inArray, isNull, not, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import * as sqlx from '../db/sqlx.js';
-import { agentIdentityAudit, agents, nodes } from '../db/tables.js';
+import { agentIdentityAudit, agents, deliveries, nodes } from '../db/tables.js';
 import type { EngineDb } from '../ports/database.js';
 
 // The audit key is unique per engine-issued identity. Keep the lookup a primary
@@ -65,18 +65,42 @@ export function isRelayConnectProbePullSql(db: sqlx.DialectSource, metadata: SQL
 }
 
 /** Use the same predicate on the pre-PATCH fields and the current row. */
-export async function nodeAfterConnectHandoff(
+export function nodesAfterConnectHandoff(
   db: EngineDb, workspaceId: string, agentId: string, previous: Record<string, unknown>,
+  updateGuard?: SQL,
 ) {
   const { source, role, connect_id } = previous;
   const before = sql`${JSON.stringify({ source, role, connect_id })}`;
-  const [node] = await db.select({ id: nodes.id, providerName: agents.providerName })
+  return db.select({ id: nodes.id, providerName: agents.providerName })
     .from(agents)
     .innerJoin(nodes, and(eq(nodes.id, agents.locationNodeId), eq(nodes.workspaceId, workspaceId)))
     .where(and(
       eq(agents.workspaceId, workspaceId), eq(agents.id, agentId),
       eq(agents.locationType, 'via_node'), inArray(nodes.kind, ['ws', 'fleet_ws', 'direct_ws']),
-      isRelayConnectProbePullSql(db, before), not(isRelayConnectProbePullSql(db)),
+      updateGuard, isRelayConnectProbePullSql(db, before), not(isRelayConnectProbePullSql(db)),
     ));
-  return node;
+}
+
+/**
+ * Commit the retry with the metadata change, before attempting socket I/O.
+ * Queue a WebSocket transport without pinning a node ID. A recorded route
+ * would let the old node receive the retry after a provider handoff. Instead
+ * the ordered sweep resolves and rechecks the live binding at socket write.
+ */
+export function scheduleConnectHandoffRetry(
+  db: EngineDb, workspaceId: string, agentId: string, previous: Record<string, unknown>,
+  updateGuard?: SQL,
+) {
+  return db.update(deliveries).set({
+    locationType: 'via_node',
+    routeNodeKind: 'ws',
+    deliveryAdapter: 'ws.node.v1',
+    nextAttemptAt: new Date(Date.now() + 30_000),
+    updatedAt: new Date(),
+  }).where(and(
+    eq(deliveries.workspaceId, workspaceId), eq(deliveries.agentId, agentId),
+    eq(deliveries.status, 'queued'), eq(deliveries.locationType, 'self_connected'),
+    isNull(deliveries.locationNodeId), isNull(deliveries.routeNodeId), isNull(deliveries.routeNodeKind),
+    exists(nodesAfterConnectHandoff(db, workspaceId, agentId, previous, updateGuard)),
+  ));
 }

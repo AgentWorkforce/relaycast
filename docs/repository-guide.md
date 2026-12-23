@@ -1022,7 +1022,9 @@ route and adapter. Node reconnects skip these deliveries. When the engine retrie
 a previously queued node delivery, it clears the route and preserves
 `dispatch_attempts` and `last_dispatch_error`. If a workspace changes the
 participant metadata to end probe delivery, Relaycast schedules a replay for
-that agent on its current WebSocket node.
+that agent on its current WebSocket node. The metadata change also schedules
+a retry for queued pull rows. If replay stops early, the next due sweep
+uses the live WebSocket binding and retries the remaining rows in sequence.
 
 Before upgrading, let the previous node finish any work it has accepted for
 these participants. If it cannot finish, stop processing those deliveries on

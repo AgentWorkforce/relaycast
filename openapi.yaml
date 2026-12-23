@@ -1991,7 +1991,10 @@ components:
         route_node_id:
           type: string
           nullable: true
-          description: Node chosen for this delivery dispatch, when a node binding routed it.
+          description: >
+            Node chosen for this delivery dispatch, when a node binding routed it.
+            After Relay Connect probe delivery ends, WebSocket retries use the
+            live binding and leave this field null.
         route_node_kind:
           type: string
           nullable: true

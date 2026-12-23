@@ -10,6 +10,7 @@ import { queryInChunks } from '../lib/queryChunks.js';
 import { codedError } from '../lib/httpError.js';
 import type { RegistrationAdmission } from './registrationAdmission.js';
 import { directNodeIdForAgent, isOnlineCandidate } from './node.js';
+import { scheduleConnectHandoffRetry } from './connectDelivery.js';
 import { addressNodeSelection, formatAgentAddress } from './address.js';
 import { deleteAgentDeviceTokens, forgetDeviceLiveness } from './agentDevice.js';
 import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
@@ -747,6 +748,8 @@ export async function updateAgentById(
     metadata?: Record<string, unknown>;
     /** Fields the HTTP caller supplied, before merging the stored snapshot. */
     metadataPatch?: Record<string, unknown>;
+    /** Previous metadata when a PATCH could return probe delivery to a node. */
+    connectHandoffFrom?: Record<string, unknown>;
     capabilities?: Record<string, unknown> | null;
   },
 ) {
@@ -804,11 +807,14 @@ export async function updateAgentById(
     eq(agents.id, agentId),
     ne(agents.status, RELEASED_AGENT_STATUS),
   );
-  const [updated] = await db
-    .update(agents)
-    .set(setClause)
-    .where(and(liveAgent, recoveredBindingGuard))
-    .returning();
+  const updateGuard = and(liveAgent, recoveredBindingGuard);
+  const update = (tx: Db) => tx.update(agents).set(setClause).where(updateGuard).returning();
+  const previous = updates.connectHandoffFrom;
+  const [updated] = previous
+    ? (await runAtomicWrites(db, tx => [
+      update(tx), scheduleConnectHandoffRetry(tx, workspaceId, agentId, previous, updateGuard),
+    ], { requireAtomic: true }))[0] as (typeof agents.$inferSelect)[]
+    : await update(db);
 
   if (!updated) {
     if (recoveredBindingGuard) {

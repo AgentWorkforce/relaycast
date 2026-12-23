@@ -22,7 +22,7 @@ import { getWorkspaceExpiry } from '../engine/workspace.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import { registrationAdmission } from '../middleware/admission.js';
 import * as agentEngine from '../engine/agent.js';
-import { nodeAfterConnectHandoff } from '../engine/connectDelivery.js';
+import { nodesAfterConnectHandoff } from '../engine/connectDelivery.js';
 import { deliverPendingToNode } from '../engine/delivery.js';
 import { agentRetentionSchema, retainAgents } from '../engine/agentRetention.js';
 import * as agentIdentityEngine from '../engine/agentIdentity.js';
@@ -900,6 +900,9 @@ agentRoutes.patch(
         }
         : undefined;
 
+      const connectHandoffFrom = existing.metadata?.source === 'cloud-relay-connect' && body.metadata
+        && ['source', 'role', 'connect_id'].some(key => Object.hasOwn(body.metadata!, key))
+        ? existing.metadata : undefined;
       // By id: the merged metadata above was built from this exact row, so a
       // delete-and-recreate under the same name must not receive it.
       const updated = await agentEngine.updateAgentById(db, workspace.id, existing.id, {
@@ -907,18 +910,17 @@ agentRoutes.patch(
         persona: body.persona,
         metadata: nextMetadata,
         metadataPatch: body.metadata ?? {},
+        connectHandoffFrom,
         capabilities: body.capabilities,
       });
       if (!updated) {
         return agentNotFound(c, name);
       }
-      // Pull rows have no node retry deadline. A handoff needs the same
-      // bounded, readiness-checked replay as a reconnect on this agent only.
-      if (existing.metadata?.source === 'cloud-relay-connect' && body.metadata
-        && ['source', 'role', 'connect_id'].some(key => Object.hasOwn(body.metadata!, key))) {
+      // Retry is already durable. Attempt a scoped replay immediately.
+      if (connectHandoffFrom) {
         const engine = c.get('engine');
-        runInBackground(c, nodeAfterConnectHandoff(db, workspace.id, updated.id, existing.metadata)
-          .then(node => node && deliverPendingToNode(db, engine.nodeConnections, workspace.id, node.id, {
+        runInBackground(c, nodesAfterConnectHandoff(db, workspace.id, updated.id, connectHandoffFrom)
+          .then(([node]) => node && deliverPendingToNode(db, engine.nodeConnections, workspace.id, node.id, {
             agentIds: [updated.id], providerName: node.providerName,
           }, engine)), 'replay after Connect metadata handoff');
       }

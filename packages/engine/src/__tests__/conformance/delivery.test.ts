@@ -1,8 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { and, eq, inArray } from 'drizzle-orm';
 import { FLEET_DELIVERY_CURSOR_CAPABILITY } from '@relaycast/types';
 import {
   makeNodeStack,
+  attachFakeBatch,
+  injectUpdateFailure,
   createWorkspace,
   registerAgent,
   FakeSocket,
@@ -11,6 +13,7 @@ import {
   contextUpdatesOfType,
   type TestStack,
 } from './harness.js';
+import { conformancePgDb } from './pgMode.js';
 import { agents, deliveries, messages, nodeProviders } from '../../db/tables.js';
 import * as messageEngine from '../../engine/message.js';
 import * as deliveryEngine from '../../engine/delivery.js';
@@ -1713,7 +1716,27 @@ describe('durable delivery api', () => {
     expect(await deliverPendingToNode(stack.runtime.deps.db, stack.runtime.realtime, ws.workspaceId, fleet.id)).toBe(1);
   });
 
-  it('replays normalized and new probe rows after a Connect metadata handoff to a live node', async () => {
+  it.skipIf(!!conformancePgDb())('rolls back a Connect metadata handoff when scheduling the retry fails on D1', async () => {
+    const ws = await createWorkspace(stack.app, 'connect-batch');
+    const host = await registerHosted(ws.workspaceKey, 'connect-host', connectMetadata);
+    const { db } = stack.runtime.deps;
+    attachFakeBatch(stack, db);
+    const restore = injectUpdateFailure(db, deliveries, 'cannot schedule retry');
+    try {
+      const res = await stack.app.request('/v1/agents/connect-host', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${ws.workspaceKey}` },
+        body: JSON.stringify({ metadata: { source: 'ordinary' } }),
+      });
+      expect(res.status).toBe(500);
+    } finally {
+      restore();
+    }
+    const [agent] = await db.select({ metadata: agents.metadata }).from(agents).where(eq(agents.id, host.agentId));
+    expect(agent.metadata).toMatchObject(connectMetadata);
+  });
+
+  it.each(['live', 'interrupted', 'partial', 'rebound', 'probe returns'])('replays normalized and new probe rows after a Connect metadata handoff (%s)', async scenario => {
     const ws = await createWorkspace(stack.app, 'connect-handoff');
     const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
     const host = await registerHosted(ws.workspaceKey, 'connect-host', connectMetadata);
@@ -1747,7 +1770,46 @@ describe('durable delivery api', () => {
     }
     await patch({ role: 'guest' });
     expect(node.sock.ofType('deliver')).toHaveLength(0);
+    // Interrupt replay before or after the first write, without a reconnect.
+    const registry = stack.runtime.realtime;
+    const write = registry.sendDurableDeliveryBatchToProvider.bind(registry);
+    const send = vi.spyOn(registry, 'sendDurableDeliveryBatchToProvider');
+    if (scenario === 'partial') {
+      send.mockImplementationOnce(async (workspace, id, provider, frames) => ({
+        ...await write(workspace, id, provider, frames.slice(0, 1)), interrupted: true,
+      }));
+    } else if (scenario !== 'live') {
+      send.mockResolvedValueOnce({ sent: [], delivered: [], replied: [], interrupted: true });
+    }
     await patch({ source: 'ordinary' });
+    expect(send).toHaveBeenCalledOnce();
+    send.mockRestore();
+    if (scenario !== 'live') {
+      expect(node.sock.ofType('deliver')).toHaveLength(scenario === 'partial' ? 1 : 0);
+      if (scenario === 'probe returns') await patch(connectMetadata);
+      const replacement = scenario === 'rebound' ? await enrollAndAttachNode(ws) : undefined;
+      if (replacement) {
+        // Simulate a binding change without its own replay.
+        await stack.runtime.deps.db.update(agents).set({ locationNodeId: replacement.id })
+          .where(eq(agents.id, host.agentId));
+      }
+      const now = new Date(Date.now() + 31_000);
+      const sweep = () => sweepDueNodeDeliveries(stack.runtime.deps, { now, workspaceId: ws.workspaceId });
+      expect(await sweep()).toBe(scenario === 'partial' ? 1 : 2);
+      if (replacement) {
+        expect(node.sock.ofType('deliver')).toHaveLength(0);
+        expect(replacement.sock.ofType('deliver').map(frame => frame.seq)).toEqual([1, 2]);
+        return;
+      }
+      if (scenario === 'probe returns') {
+        expect(node.sock.ofType('deliver')).toHaveLength(0);
+        expect(await listDeliveries(host.token)).toMatchObject([1, 2].map(seq => ({
+          seq, status: 'queued', location_type: 'self_connected', route_node_kind: null, next_attempt_at: null,
+        })));
+        expect(await sweep()).toBe(0);
+        return;
+      }
+    }
     expect(node.sock.ofType('deliver').map(frame => frame.seq)).toEqual([1, 2]);
     await patch({ role: 'host' });
     expect(node.sock.ofType('deliver')).toHaveLength(2);

@@ -548,6 +548,12 @@ async function routeOneDeliveryOutcome(
   const nodeKind = target?.nodeKind ?? (locationNodeId ? 'ws' : null);
   const deliveryAdapter = normalizeDeliveryAdapter(target?.deliveryAdapter ?? delivery.deliveryAdapter, nodeKind);
 
+  // A Connect handoff requests live WebSocket replay. Never turn that
+  // request into an HTTP push if the binding changed before the retry.
+  const liveWsRetry = delivery.routeNodeKind === 'ws' && delivery.deliveryAdapter === 'ws.node.v1'
+    && !delivery.routeNodeId && !delivery.locationNodeId && !delivery.routeNodeRole;
+  if (liveWsRetry && nodeKind === 'http_push') return 'noop';
+
   if (locationType === 'via_node' && locationNodeId && deliveryAdapter === 'ws.node.v1') {
     const providerName = liveLocation?.providerName ?? recordedTarget?.providerName ?? 'default';
     if (!isProviderAgentDeliveryReady(
@@ -572,7 +578,7 @@ async function routeOneDeliveryOutcome(
       });
       return 'deferred';
     }
-    const result = await ctx.engine.nodeConnections.sendDurableDeliveryBatchToProvider?.(ctx.workspaceId, locationNodeId, providerName, [{ frame: buildDeliverFrame({
+    const frame = buildDeliverFrame({
       delivery_id: delivery.id,
       agent_id: delivery.agentId,
       agent: delivery.agentName,
@@ -580,7 +586,14 @@ async function routeOneDeliveryOutcome(
       seq: delivery.seq,
       mode: wireMode(delivery.mode),
       payload: buildDeliverPayload(eventType, eventData),
-    }), projection: { replyRequired }, ...(delivery.routeNodeId ? { route: 'recorded' as const } : {}) }]);
+    });
+    const result = await ctx.engine.nodeConnections.sendDurableDeliveryBatchToProvider?.(
+      ctx.workspaceId, locationNodeId, providerName, [{
+        frame, projection: { replyRequired },
+        ...(delivery.routeNodeId ? { route: 'recorded' as const } : {}),
+        ...(liveWsRetry ? { replay: true as const } : {}),
+      }],
+    );
     if (result?.sent.includes(delivery.id)) {
       repliedIds.push(...result.replied);
       return result.delivered.includes(delivery.id) ? 'delivered' : 'resent';
