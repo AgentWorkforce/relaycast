@@ -1,3 +1,4 @@
+import { trackDelivery } from './deliveryDrain.js';
 import type { EventQueue, QueuedEvent } from '../../ports/event-queue.js';
 import type { EngineDb } from '../../ports/database.js';
 import { deliverEvent } from '../../engine/eventDelivery.js';
@@ -130,17 +131,28 @@ export class DurableEventQueue implements EventQueue {
    * into the in-flight pass.
    */
   async poll(): Promise<void> {
-    if (this.polling) return;
+    if (this.polling || this.stopped) return;
+    // Finish already claimed rows before the PostgreSQL pool closes.
+    await trackDelivery(this.db, this.runPoll());
+  }
+
+  private async runPoll(): Promise<void> {
     this.polling = true;
     try {
-      for (;;) {
+      while (!this.stopped) {
         await failExhaustedDueEvents(this.db);
+        if (this.stopped) break;
         const claimed = await claimDueEvents(this.db, {
           limit: this.batchSize,
           leaseMs: this.leaseMs,
         });
         if (claimed.length === 0) break;
-        await Promise.all(claimed.map((event) => this.process(event)));
+        // A failed status write must not release the drain while sibling
+        // webhook attempts still need the pool to record their outcomes.
+        const outcomes = await Promise.allSettled(claimed.map((event) => this.process(event)));
+        for (const outcome of outcomes) {
+          if (outcome.status === 'rejected') throw outcome.reason;
+        }
         if (claimed.length < this.batchSize) break;
       }
       await this.maybeCleanup();

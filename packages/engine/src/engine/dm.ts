@@ -277,6 +277,26 @@ async function resolveConversation(
   const conversationId = `dm_${pairKey}`;
   const channelId = `dmch_${pairKey}`;
 
+  // PostgreSQL autocommit pays a synchronous commit for each no-op upsert.
+  // Resolve a complete, exactly reserved pair in one snapshot. Never infer the
+  // participants from the digest, or reuse a stale, partial or legacy roster.
+  // Explicit transactions retain the original row-locking behavior.
+  if (db.engineDialect === 'pg' && !sqlx.inPgTransaction(db)) {
+    const [existing] = await sqlx.all<{ id: string }>(db, sql`
+      SELECT c.id FROM dm_conversation_reservations r
+      JOIN dm_conversations c ON c.id = r.conversation_id AND c.workspace_id = r.workspace_id
+      JOIN channels ch ON ch.id = c.channel_id AND ch.workspace_id = r.workspace_id
+      JOIN dm_participants p ON p.conversation_id = c.id AND p.agent_id = r.participant_one_id
+      JOIN dm_participants q ON q.conversation_id = c.id AND q.agent_id = r.participant_two_id
+      WHERE r.workspace_id = ${workspaceId} AND r.conversation_id = ${conversationId}
+        AND r.participant_one_id = ${sortedPair[0]} AND r.participant_two_id = ${sortedPair[1]}
+        AND c.dm_type = '1:1' AND c.channel_id = ${channelId} AND ch.channel_type = 1
+        AND p.left_at IS NULL AND q.left_at IS NULL
+      LIMIT 1
+    `);
+    if (existing) return { id: existing.id, channelId };
+  }
+
   // This is the mandatory resolution seam. It must happen before any metadata
   // creation so exactly one tuple can win a digest collision.
   await resolveOrReserveConversation(db, conversationId, workspaceId, sortedPair);
