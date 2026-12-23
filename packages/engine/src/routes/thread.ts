@@ -95,13 +95,13 @@ threadRoutes.post(
         kv: c.get('engine').kv,
         operation: () => {
           assertMessageAdmitted(c);
-          return unqualifiedSenderReply(db, workspace.id, agentId, idempotencyKey, c.req.path, fingerprint, (tx) => threadEngine.postReply(
+          return unqualifiedSenderReply(db, workspace.id, agentId, idempotencyKey, c.req.path, fingerprint, (tx, claim) => threadEngine.postReply(
             tx,
             workspace.id,
             parentId,
             agentId,
             { text, blocks, data },
-            { mailbox, workspaceDeliveryPolicy, senderDevice: c.get('agentDevice') },
+            { mailbox, workspaceDeliveryPolicy, senderDevice: c.get('agentDevice'), claim },
           ), Boolean(c.get('engine').config.senderIncarnations));
         },
         afterOperation: async (data) => {
