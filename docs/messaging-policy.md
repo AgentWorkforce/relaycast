@@ -190,8 +190,11 @@ written:
 - **Atomic.** The comparison is part of the write itself: the upsert of the policy row
   replaces it only `WHERE generation = expectedGeneration` (and the generation is newer),
   and the fence after it rolls the whole transaction back unless the row then holds
-  exactly this push. The pre-read only answers early; a write landing between it and the
-  transaction is caught inside the transaction (SQLite, D1 batch and PostgreSQL alike).
+  exactly this push. With `expectedGeneration` above 0 a fresh insert can never apply
+  (it carries a placeholder fingerprint the fence refuses), so a row removed after the
+  pre-read (a workspace drain) is a mismatch at generation 0, never recreated. The
+  pre-read only answers early; a write landing between it and the transaction is caught
+  inside the transaction (SQLite, D1 batch and PostgreSQL alike).
   Of concurrent pushes expecting the same generation, exactly one applies and the others
   are `generation_mismatch`, whatever their generations (an identical copy of the winning
   push answers `200` too: it stores the same policy).

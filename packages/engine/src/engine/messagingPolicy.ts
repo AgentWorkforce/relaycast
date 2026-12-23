@@ -865,6 +865,13 @@ export type PutMessagingPolicyResult =
   | { status: 'stale' | 'generation_mismatch'; generation: number; mode: MessagingPolicyMode }
   | { status: 'workspace_not_found' };
 
+/**
+ * The fingerprint a compare-and-set push expecting a stored row inserts: never
+ * a sha256, so a row that vanished before the write (a workspace drain) and was
+ * inserted afresh fails the fence instead of applying.
+ */
+const ROW_EXPECTED_FINGERPRINT = 'expected-generation-row-missing';
+
 function rowsPerStatement(db: Db, columns: number): number {
   // D1 binds at most 100 parameters per statement; PostgreSQL has no such cap.
   return sqlx.dialectOf(db) === 'pg' ? 2_000 : Math.max(1, Math.floor(90 / columns));
@@ -935,13 +942,23 @@ export async function putMessagingPolicy(
     await runAtomicWrites(db, (writeDb) => {
       const writes: AtomicWrite[] = [
         writeDb.insert(messagingPolicies)
-          .values({ workspaceId, generation, mode: snapshot.mode, defaultScope: snapshot.defaultScope, fingerprint, updatedAt })
+          .values({
+            workspaceId,
+            generation,
+            mode: snapshot.mode,
+            defaultScope: snapshot.defaultScope,
+            // Expecting a stored row (expectedGeneration > 0): a fresh insert
+            // means it is gone, and the fence below rolls this back.
+            fingerprint: expectedGeneration ? ROW_EXPECTED_FINGERPRINT : fingerprint,
+            updatedAt,
+          })
           .onConflictDoUpdate({
             target: messagingPolicies.workspaceId,
             set: { generation, mode: snapshot.mode, defaultScope: snapshot.defaultScope, fingerprint, updatedAt },
             // Compare-and-set in the same statement: an existing row is
             // replaced only while it holds the expected generation. With 0
-            // (nothing stored) only the insert can apply.
+            // (nothing stored) only the insert can apply; with more, only
+            // this update.
             setWhere: and(
               lt(messagingPolicies.generation, generation),
               expectedGeneration === undefined ? undefined : eq(messagingPolicies.generation, expectedGeneration),
@@ -989,8 +1006,8 @@ export async function putMessagingPolicy(
     // Lost a race to a concurrent push: answer from what it stored
     // (replayed when it stored this very body, else a generation mismatch
     // or stale). Nothing is written through.
-    const after = await storedPolicy(db, workspaceId);
-    const raced = after ? storedOutcome(after, generation, fingerprint, expectedGeneration) : null;
+    // With expectedGeneration > 0 and no row left, that is a mismatch at 0.
+    const raced = storedOutcome(await storedPolicy(db, workspaceId), generation, fingerprint, expectedGeneration);
     if (raced) return raced;
     throw error;
   } finally {

@@ -971,6 +971,36 @@ describe('messaging policy push races', () => {
     expect(await bobScope(w)).toBe(winner.people.find((person) => person.personId === 'bob')!.scope);
   });
 
+  it('a compare-and-set never recreates a policy row removed after its pre-read', async () => {
+    w = await world(null);
+    const db = w.stack.runtime.deps.db;
+    expect((await putMessagingPolicy(db, w.workspaceId, withBob(w, 5, 'only'))).status).toBe('applied');
+    // The pre-read sees generation 5; then the row goes (as a workspace drain removes it).
+    const select = db.select.bind(db);
+    let held = false;
+    vi.spyOn(db, 'select').mockImplementation(((...args: Parameters<typeof db.select>) => {
+      const builder = select(...args) as unknown as { from: (table: unknown, ...rest: unknown[]) => { then: PromiseLike<unknown>['then'] } };
+      const from = builder.from.bind(builder);
+      builder.from = (table: unknown, ...rest: unknown[]) => {
+        const query = from(table, ...rest);
+        if (table !== messagingPolicies || held) return query;
+        held = true;
+        const then = query.then.bind(query);
+        query.then = ((resolve, reject) => then(async (rows: unknown) => {
+          await db.delete(messagingPolicies).where(eq(messagingPolicies.workspaceId, w.workspaceId));
+          return rows;
+        }).then(resolve, reject)) as typeof query.then;
+        return query;
+      };
+      return builder;
+    }) as unknown as typeof db.select);
+    const result = await putMessagingPolicy(db, w.workspaceId, { ...withBob(w, 6, 'everyone'), expectedGeneration: 5 });
+    vi.restoreAllMocks();
+    expect(held).toBe(true);
+    expect(result).toEqual({ status: 'generation_mismatch', generation: 0, mode: 'off' });
+    expect(await getMessagingPolicyStatus(db, w.workspaceId)).toEqual({ generation: 0, mode: 'off' });
+  });
+
   it('a newer generation is never overwritten by an older one in flight', async () => {
     w = await world(null);
     const db = w.stack.runtime.deps.db;
