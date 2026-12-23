@@ -20,6 +20,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- SQLite and D1 now look up fanout recipients by channel or group DM membership and attachments by message ID, avoiding scans of unrelated workspace agents and files.
 - PostgreSQL groups concurrent socket delivery updates and consecutive single-message acknowledgments within each workspace to reduce contention during channel fanout.
 - PostgreSQL now commits the last page of a cumulative delivery acknowledgment and its replay cursor together. A failed final commit leaves that page available for retry.
 - PostgreSQL now groups concurrent sender delivery receipts per workspace to reduce connection pool contention during channel fanout.

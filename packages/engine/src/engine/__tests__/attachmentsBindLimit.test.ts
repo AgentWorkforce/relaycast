@@ -49,17 +49,19 @@ describe('fetchAttachmentsBatch D1 bind limit', () => {
         }).run();
       }
 
+      await db.insert(workspaces).values({ id: 'other', name: 'other', apiKeyHash: 'other-hash' }).run();
       const attachmentSpecs = [
+        { messageId: messageIds[1], fileId: 'foreign', position: 0, workspaceId: 'other' },
         { messageId: messageIds[0], fileId: 'file-0-a', position: 1 },
         { messageId: messageIds[0], fileId: 'file-0-b', position: 0 },
         { messageId: messageIds[89], fileId: 'file-89', position: 0 },
         { messageId: messageIds[90], fileId: 'file-90', position: 0 },
         { messageId: messageIds[99], fileId: 'file-99', position: 0 },
       ];
-      for (const { fileId } of attachmentSpecs) {
+      for (const { fileId, workspaceId = 'ws' } of attachmentSpecs) {
         await db.insert(files).values({
           id: fileId,
-          workspaceId: 'ws',
+          workspaceId,
           uploadedBy: 'agent',
           filename: `${fileId}.txt`,
           contentType: 'text/plain',
@@ -67,8 +69,8 @@ describe('fetchAttachmentsBatch D1 bind limit', () => {
           storageKey: fileId,
         }).run();
       }
-      for (const attachment of attachmentSpecs) {
-        await db.insert(messageAttachments).values(attachment).run();
+      for (const { messageId, fileId, position } of attachmentSpecs) {
+        await db.insert(messageAttachments).values({ messageId, fileId, position }).run();
       }
 
       const bindCounts = recordBindCounts(handle);
@@ -78,6 +80,7 @@ describe('fetchAttachmentsBatch D1 bind limit', () => {
       expect(Math.max(...bindCounts)).toBeLessThanOrEqual(D1_MAX_BIND_PARAMETERS);
       // Every chunk includes the workspace predicate in addition to its message ids.
       expect(bindCounts.reduce((sum, count) => sum + count, 0)).toBe(messageIds.length + bindCounts.length);
+      expect(result.has(messageIds[1])).toBe(false);
       expect(result.size).toBe(4);
       expect(result.get(messageIds[0])).toEqual([
         { file_id: 'file-0-b', filename: 'file-0-b.txt', content_type: 'text/plain', size_bytes: 1 },
