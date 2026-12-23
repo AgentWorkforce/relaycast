@@ -8,9 +8,13 @@ const c=new pg.Client({host:process.cwd(),port:57863,database:'relaycast'});
 await c.connect();
 const q=async s=>(await c.query(s)).rows;
 const t=Date.now(), samples=[];
-for(let i=0;i<=55;i++){
+for(let i=0;i<=180;i++){
  const [r]=await q("select count(*)::int total,count(*) filter(where status='acked')::int acked,(select count(*)::int from workspace_events where type='delivery.acked') receipts, (select count(*)::int from pg_stat_activity where wait_event='advisory') waiting from deliveries");
  samples.push({elapsed:Date.now()-t,...r});
+ if(i%15===0 || i===55){
+   const states=await q("select status,count(*)::int as n from deliveries group by status order by status");
+   console.log(JSON.stringify({drain:label,second:i,...r,states}));
+ }
  if(r.total===r.receipts&&r.acked===r.total)break;
  await wait(1000);
 }

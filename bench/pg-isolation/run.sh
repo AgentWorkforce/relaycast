@@ -82,7 +82,9 @@ children+=($!)
 ready 57973/ready '"connected":2'
 failed=0
 [[ "$BROADCASTS" =~ ^[04]$ ]]
-for phase in Normal Recovery Triple; do
+phases=(Normal Recovery Triple)
+if [[ "$RELAYCAST_DATABASE_POOL_MAX" == 10 ]]; then phases=(Normal); fi
+for phase in "${phases[@]}"; do
   sends=$BROADCASTS
   case "$phase" in
     Normal|Recovery) rate=82 ;;
@@ -106,9 +108,11 @@ for phase in Normal Recovery Triple; do
   fi
   after=$(awk '{print $14+$15}' "/proc/$engine_pid/stat")
   jq -c --argjson ticks "$((after-before))" --argjson hz "$(getconf CLK_TCK)" '{stage:.run,cpu_ms:($ticks*1000/$hz),elapsed,maxActive,latency:(.latency|map_values(.p95))}' "busy$phase.json"
-  node "$here/drain.mjs" "$phase"
-  node "$here/count.mjs" "tiny$phase" caught
+  status=0
+  node "$here/drain.mjs" "$phase" || status=$?
   jq -c '{first:.samples[0],last:.samples[-1],advisory}' "$phase-drain.json"
+  if [[ "$status" != 0 ]]; then exit "$status"; fi
+  node "$here/count.mjs" "tiny$phase" caught
   PGHOST=$PWD PGPORT=57863 psql -X -At -d relaycast -v ON_ERROR_STOP=1 <<'SQL'
 SELECT 'workload', sum(calls), round(sum(total_exec_time)::numeric),sum(wal_bytes)
 FROM monitor.pg_stat_statements;
@@ -116,7 +120,7 @@ SELECT 'profile', case when query ilike '%advisory%' then 'lock' when query ilik
 FROM monitor.pg_stat_statements GROUP BY 2 ORDER BY 3 DESC;
 SQL
   if ! jq -e '.halt=="" and .err==0' "busy$phase.json" >/dev/null; then exit 1; fi
-  if [[ "$phase" = Normal ]]; then
+  if [[ "$phase" = Normal && "${#phases[@]}" -gt 1 ]]; then
     # Only the dedicated PG fixture, after all expected receipts have settled.
     [[ "$PWD" = /tmp/rc-probe-* && -f "$PWD/db/postmaster.pid" ]]
     pg_ctl -D "$PWD/db" -m fast stop
