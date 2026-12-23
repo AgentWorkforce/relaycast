@@ -89,9 +89,14 @@ export async function fetchAttachmentsBatch(
       contentType: files.contentType,
       sizeBytes: files.sizeBytes,
     })
+    // For page-sized lists, keep SQLite from probing every workspace file.
     .from(messageAttachments)
-    .innerJoin(files, eq(messageAttachments.fileId, files.id))
-    .where(and(inArray(messageAttachments.messageId, chunk), eq(files.workspaceId, workspaceId)))
+    .crossJoin(files)
+    .where(and(
+      inArray(messageAttachments.messageId, chunk),
+      eq(files.id, messageAttachments.fileId),
+      eq(files.workspaceId, workspaceId),
+    ))
     .orderBy(asc(messageAttachments.messageId), asc(messageAttachments.position)));
 
   for (const row of rows) {
