@@ -4,7 +4,7 @@ import { and, eq } from 'drizzle-orm';
 import { createEngine } from '../../engine.js';
 import { createNodeRuntime, type NodeRuntime } from '../../adapters/node/index.js';
 import { createWorkspace, registerAgent } from '../../__tests__/conformance/harness.js';
-import { deliveries, messages as messageRows, pendingEvents } from '../../db/tables.js';
+import { deliveries, dmConversations, messages as messageRows, pendingEvents } from '../../db/tables.js';
 import type { KeyValueStore } from '../../ports/kv.js';
 import {
   boundRelayfileRecord,
@@ -20,6 +20,7 @@ interface Stack {
 }
 
 const stacks: Stack[] = [];
+const INTERNAL_SECRET = 'relayfile-inbound-internal-secret-0123456789';
 
 /** Create an isolated SQLite engine and register its cleanup for the current test. */
 function makeStack(opts: { kv?: KeyValueStore; depthCap?: number; recordMaxBytes?: unknown } = {}): Stack {
@@ -31,6 +32,7 @@ function makeStack(opts: { kv?: KeyValueStore; depthCap?: number; recordMaxBytes
       environment: 'test',
       ...(opts.depthCap ? { mailbox: { depthCap: opts.depthCap } } : {}),
       relayfileInboundSecret: 'relaycast-master',
+      internalSecret: INTERNAL_SECRET,
       ...('recordMaxBytes' in opts ? { relayfileRecordMetadataMaxBytes: opts.recordMaxBytes as number } : {}),
     },
     presence: { sweepIntervalMs: 0 },
@@ -879,6 +881,62 @@ describe('relayfile inbound bridge', () => {
       expect(await storedMetadata('invalid_over', paddedRecord(limit + 1))).toMatchObject({
         record: null, record_omitted: { reason: 'too_large', bytes: limit + 1, limit },
       });
+    });
+  });
+
+  describe('messaging policy', () => {
+    /** A DM between two agents, and a signed poster for an inbound target bound to its backing channel. */
+    async function dmTarget(stack: Stack) {
+      const ws = await createWorkspace(stack.app, 'relayfile-policy');
+      const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice-agent');
+      const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob-agent');
+      const sent = await stack.app.request('/v1/dm', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}` },
+        body: JSON.stringify({ to: 'bob-agent', text: 'hi' }),
+      });
+      expect(sent.status).toBe(201);
+      const conversationId = (await sent.json() as { data: { conversation_id: string } }).data.conversation_id;
+      const [{ channelId }] = await stack.runtime.deps.db.select({ channelId: dmConversations.channelId }).from(dmConversations)
+        .where(eq(dmConversations.id, conversationId));
+      const pathGlob = '/linear/issues/**';
+      const secret = await deriveRelayfileInboundSecret('relaycast-master', { workspaceId: ws.workspaceId, channelId, provider: 'linear', pathGlob });
+      const url = `/v1/integrations/relayfile/inbound/${ws.workspaceId}/${channelId}?provider=linear&path_glob=${encodeURIComponent(pathGlob)}`;
+      const post = (eventId: string) => {
+        const body = JSON.stringify({
+          eventId, type: 'file.updated', provider: 'linear', origin: 'provider_sync',
+          path: `/linear/issues/${eventId}.json`, revision: `rev_${eventId}`, contentHash: `hash_${eventId}`,
+        });
+        return stack.app.request(url, { method: 'POST', body, headers: { ...signedHeaders(secret, body), 'X-Relay-Event-Id': eventId } });
+      };
+      const setPolicy = async (mode: 'off' | 'enforce', generation: number) => {
+        const person = (personId: string, scope: 'everyone' | 'only') => ({ personId, scope, allow: [], teams: [], admin: false, guest: false });
+        const res = await stack.app.request(`/internal/workspaces/${ws.workspaceId}/messaging-policy`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${INTERNAL_SECRET}` },
+          body: JSON.stringify({
+            generation, mode, defaultScope: 'everyone',
+            people: [person('alice', 'everyone'), person('bob', 'only')],
+            guestGrants: [],
+            agents: [{ agentId: alice.agentId, personId: 'alice' }, { agentId: bob.agentId, personId: 'bob' }],
+          }),
+        });
+        expect(res.status).toBe(200);
+      };
+      return { post, setPolicy, channelId };
+    }
+
+    it('skips an event into a DM channel the policy refuses, as a missing channel', async () => {
+      const stack = makeStack();
+      const target = await dmTarget(stack);
+      await target.setPolicy('enforce', 1);
+      const denied = await target.post('evt_denied');
+      expect(denied.status).toBe(200);
+      expect(await denied.json()).toMatchObject({ data: { skipped: 'channel_not_found' } });
+      const stored = await stack.runtime.deps.db.select({ id: messageRows.id }).from(messageRows).where(eq(messageRows.channelId, target.channelId));
+      expect(stored).toHaveLength(1);
+      await target.setPolicy('off', 2);
+      expect((await target.post('evt_admitted')).status).toBe(201);
     });
   });
 });

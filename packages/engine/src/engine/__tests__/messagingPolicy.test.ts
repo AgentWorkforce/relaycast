@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   buildMessagingPolicySnapshot,
   decide,
+  MESSAGING_POLICY_LIMITS,
+  MESSAGING_POLICY_MAX_BODY_BYTES,
   messagingPolicySnapshotSchema,
   type MessagingPolicySnapshotInput,
 } from '../messagingPolicy.js';
@@ -174,7 +176,62 @@ describe('messaging policy snapshot validation', () => {
     const allow = Array.from({ length: 51 }, (_, index) => `p${index}`);
     expect(issue({ ...valid, people: [{ ...valid.people[0], allow }, ...valid.people.slice(1)] })).toBeTruthy();
     expect(issue({ ...valid, agents: Array.from({ length: 50_001 }, (_, index) => ({ agentId: `a${index}`, personId: 'p1' })) })).toBeTruthy();
-    expect(issue({ ...valid, people: [{ ...valid.people[0], personId: 'x'.repeat(257) }] })).toBeTruthy();
+    expect(issue({ ...valid, people: [{ ...valid.people[0], personId: 'x'.repeat(65) }] })).toBeTruthy();
     expect(issue({ ...valid, people: [{ ...valid.people[0], personId: 'has space' }] })).toBeTruthy();
+    expect(issue({ ...valid, people: [{ ...valid.people[0], personId: 'quo"te' }] })).toBeTruthy();
+  });
+
+  /** The largest body the limits admit, every id at the maximum length. */
+  function largestBody() {
+    const L = MESSAGING_POLICY_LIMITS;
+    const id = (prefix: string, index: number) => `${prefix}${index}`.padEnd(L.idLength, 'x');
+    let allowLeft = L.allowTotal;
+    let teamsLeft = L.teamsTotal;
+    const people = Array.from({ length: L.people }, (_, index) => {
+      const allowCount = Math.min(L.allowPerPerson, allowLeft, L.people - 1);
+      const teamsCount = Math.min(L.teamsPerPerson, teamsLeft);
+      allowLeft -= allowCount;
+      teamsLeft -= teamsCount;
+      return {
+        personId: id('p', index),
+        scope: 'everyone' as const,
+        // Allowed people must exist; any others than this one do.
+        allow: Array.from({ length: allowCount }, (_, k) => id('p', (index + 1 + k) % L.people)),
+        teams: Array.from({ length: teamsCount }, (_, k) => id('t', k)),
+        admin: false,
+        guest: index < L.guestGrants,
+      };
+    });
+    return {
+      relaycastWorkspaceId: '9'.repeat(L.idLength),
+      workspaceId: 'w'.repeat(L.idLength),
+      generation: Number.MAX_SAFE_INTEGER,
+      mode: 'enforce' as const,
+      defaultScope: 'everyone' as const,
+      people,
+      // Each guest is granted to a person who is not a guest.
+      guestGrants: Array.from({ length: L.guestGrants }, (_, index) => ({ guestId: id('p', index), personId: id('p', L.people - 1 - (index % 10)) })),
+      agents: Array.from({ length: L.agents }, (_, index) => ({ agentId: id('a', index), personId: id('p', index % L.people) })),
+    };
+  }
+
+  it('fits the largest valid snapshot under the actors gateway body cap', () => {
+    const body = largestBody();
+    const parsed = messagingPolicySnapshotSchema.safeParse(body);
+    expect(parsed.success ? null : parsed.error.issues.slice(0, 3)).toBeNull();
+    const bytes = new TextEncoder().encode(JSON.stringify(body)).byteLength;
+    expect(bytes).toBeGreaterThan(12 * 1024 * 1024);
+    expect(bytes).toBeLessThan(MESSAGING_POLICY_MAX_BODY_BYTES);
+    expect(MESSAGING_POLICY_MAX_BODY_BYTES).toBe(16 * 1024 * 1024);
+  });
+
+  it('bounds allow and teams entries across all people', () => {
+    const many = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => `${prefix}${index}`);
+    const people = many('p', 600).map((personId) => ({ personId, scope: 'everyone' as const, allow: [] as string[], teams: many('t', 50), admin: false, guest: false }));
+    expect(issue({ ...valid, people })).toMatch(/teams entries in all/);
+    const allowing = many('p', 600).map((personId, index) => ({
+      personId, scope: 'only' as const, allow: many('p', 600).filter((other) => other !== personId).slice(index % 500, (index % 500) + 50), teams: [] as string[], admin: false, guest: false,
+    }));
+    expect(issue({ ...valid, people: allowing })).toMatch(/allow entries in all/);
   });
 });

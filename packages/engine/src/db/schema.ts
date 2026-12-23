@@ -1737,8 +1737,10 @@ export const messagingReplyGrants = sqliteTable('messaging_reply_grants', {
   workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
   fromAgentId: text('from_agent_id').notNull(),
   toAgentId: text('to_agent_id').notNull(),
+  /** The DM or group DM (dm_conversations.id) the grant answers in; it admits replies there only. */
+  conversationId: text('conversation_id').notNull(),
   grantedAt: integer('granted_at', { mode: 'timestamp' }).notNull(),
 }, (table) => [
-  primaryKey({ columns: [table.workspaceId, table.fromAgentId, table.toAgentId] }),
+  primaryKey({ columns: [table.workspaceId, table.fromAgentId, table.toAgentId, table.conversationId] }),
   index('idx_messaging_reply_grants_granted').on(table.workspaceId, table.grantedAt),
 ]);

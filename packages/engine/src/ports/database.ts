@@ -441,7 +441,7 @@ export const PG_UNIQUE_CONSTRAINTS: Readonly<Record<string, readonly [table: str
   messaging_policy_people_rowid_unique: ['messaging_policy_people', ['rowid']],
   messaging_policy_people_workspace_id_person_id_pk: ['messaging_policy_people', ['workspace_id', 'person_id']],
   messaging_reply_grants_rowid_unique: ['messaging_reply_grants', ['rowid']],
-  messaging_reply_grants_pk: ['messaging_reply_grants', ['workspace_id', 'from_agent_id', 'to_agent_id']],
+  messaging_reply_grants_pk: ['messaging_reply_grants', ['workspace_id', 'from_agent_id', 'to_agent_id', 'conversation_id']],
   messages_pkey: ['messages', ['id']],
   messages_rowid_unique: ['messages', ['rowid']],
   node_providers_node_name_unique: ['node_providers', ['workspace_id', 'node_id', 'name']],

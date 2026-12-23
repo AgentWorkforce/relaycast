@@ -1,4 +1,4 @@
-import { and, eq, gt, isNull, lt, ne, sql } from 'drizzle-orm';
+import { and, eq, gt, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { getDb } from '../db/index.js';
 import * as sqlx from '../db/sqlx.js';
@@ -18,6 +18,7 @@ import { sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
 import { rootHandleOf, runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import { canonicalJson } from './messageMetadata.js';
+import { MESSAGING_POLICY_LIMITS } from './messagingPolicyLimits.js';
 
 /**
  * Who may message whose agents (docs/messaging-policy.md).
@@ -41,30 +42,29 @@ export type MessagingDefaultScope = (typeof MESSAGING_DEFAULT_SCOPES)[number];
 export const MESSAGING_SCOPES = ['everyone', 'teams', 'only'] as const;
 export type MessagingScope = (typeof MESSAGING_SCOPES)[number];
 
-export const MESSAGING_POLICY_LIMITS = Object.freeze({
-  people: 10_000,
-  allowPerPerson: 50,
-  teamsPerPerson: 100,
-  guestGrants: 50_000,
-  agents: 50_000,
-  idLength: 256,
-});
+export { MESSAGING_POLICY_LIMITS, MESSAGING_POLICY_MAX_BODY_BYTES } from './messagingPolicyLimits.js';
 
 /** How long a stored generation is trusted before it is read again. */
 export const POLICY_RECHECK_MS = 5_000;
+/** After a failed policy read, how long the cached policy is used before the next try. */
+export const POLICY_READ_RETRY_MS = 1_000;
 /** A reply grant is ignored this long after the message that created it. */
 export const REPLY_GRANT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 /** A grant refreshed this recently by this process is not written again. */
 const REPLY_GRANT_REFRESH_MS = 60 * 60 * 1000;
 const MAX_CACHED_WORKSPACES = 1_000;
+/** Policy reads per refresh before an unstable answer is used uncached. */
+export const POLICY_READ_ATTEMPTS = 3;
 const MAX_REPLY_WRITE_MEMO = 10_000;
 
 // ---------------------------------------------------------------------------
 // Wire contract
 // ---------------------------------------------------------------------------
 
-// Printable ASCII without spaces: ids are opaque to the engine.
-const policyId = z.string().min(1).max(MESSAGING_POLICY_LIMITS.idLength).regex(/^[\x21-\x7e]+$/, 'ids are 1-256 printable ASCII characters');
+// Printable ASCII without spaces, quotes or backslashes (one JSON byte per
+// character, which keeps the size bound exact): ids are opaque to the engine.
+const policyId = z.string().min(1).max(MESSAGING_POLICY_LIMITS.idLength)
+  .regex(/^[\x21\x23-\x5b\x5d-\x7e]+$/, `ids are 1-${MESSAGING_POLICY_LIMITS.idLength} printable ASCII characters, without '"' or '\\'`);
 
 const personSchema = z.object({
   personId: policyId,
@@ -76,12 +76,16 @@ const personSchema = z.object({
 }).strict();
 
 export const messagingPolicySnapshotSchema = z.object({
+  /** The Relaycast workspace this snapshot is for; when present it must be the path's. */
+  relaycastWorkspaceId: z.string().min(1).max(MESSAGING_POLICY_LIMITS.idLength).optional(),
+  /** Control's own workspace id: accepted for its logs, never read. */
+  workspaceId: z.string().min(1).max(MESSAGING_POLICY_LIMITS.idLength).optional(),
   generation: z.number().int().min(1, 'generation must be a positive integer').max(Number.MAX_SAFE_INTEGER),
   mode: z.enum(MESSAGING_POLICY_MODES),
   defaultScope: z.enum(MESSAGING_DEFAULT_SCOPES),
   people: z.array(personSchema).max(MESSAGING_POLICY_LIMITS.people),
   guestGrants: z.array(z.object({ guestId: policyId, personId: policyId }).strict()).max(MESSAGING_POLICY_LIMITS.guestGrants),
-  // Control adds `agents` in a follow-up; until then no agent has an owner.
+  // Absent means no agent has a known owner. Any change to it needs a new generation.
   agents: z.array(z.object({ agentId: policyId, personId: policyId }).strict()).max(MESSAGING_POLICY_LIMITS.agents).optional(),
 }).strict().superRefine((body, ctx) => {
   const people = new Map<string, z.infer<typeof personSchema>>();
@@ -94,6 +98,14 @@ export const messagingPolicySnapshotSchema = z.object({
     }
     people.set(person.personId, person);
   });
+  const allowTotal = body.people.reduce((sum, person) => sum + person.allow.length, 0);
+  if (allowTotal > MESSAGING_POLICY_LIMITS.allowTotal) {
+    ctx.addIssue({ code: 'custom', path: ['people'], message: `at most ${MESSAGING_POLICY_LIMITS.allowTotal} allow entries in all` });
+  }
+  const teamsTotal = body.people.reduce((sum, person) => sum + person.teams.length, 0);
+  if (teamsTotal > MESSAGING_POLICY_LIMITS.teamsTotal) {
+    ctx.addIssue({ code: 'custom', path: ['people'], message: `at most ${MESSAGING_POLICY_LIMITS.teamsTotal} teams entries in all` });
+  }
   body.people.forEach((person, index) => {
     if (new Set(person.allow).size !== person.allow.length) {
       ctx.addIssue({ code: 'custom', path: ['people', index, 'allow'], message: 'allow has duplicate entries' });
@@ -357,11 +369,43 @@ export async function loadMessagingPolicy(db: Db, workspaceId: string, now = Dat
   }
   const pending = inflight.get(workspaceId);
   if (pending) return pending;
-  const load: Promise<PolicyCacheEntry> = refreshPolicy(db, cache, workspaceId, cached, now).finally(() => {
+  const load: Promise<PolicyCacheEntry> = refreshPolicy(db, cache, workspaceId, cached, now)
+    .catch((error: unknown) => policyReadFailed(cache, workspaceId, cached, now, error))
+    .finally(() => {
     if (inflight.get(workspaceId) === load) inflight.delete(workspaceId);
   });
   inflight.set(workspaceId, load);
   return load;
+}
+
+/**
+ * A failed policy read never fails the send it was for. With a cached
+ * policy, keep using it (in `enforce` too) and retry after
+ * {@link POLICY_READ_RETRY_MS}; with none, answer `off` without caching it, so
+ * the dark rollout cannot break messaging.
+ */
+function policyReadFailed(
+  cache: Map<string, PolicyCacheEntry>,
+  workspaceId: string,
+  cached: PolicyCacheEntry | undefined,
+  now: number,
+  error: unknown,
+): PolicyCacheEntry {
+  logPolicyLine('messaging_policy.read_failed', {
+    workspace_id: workspaceId,
+    using: cached ? `cached_${cached.mode}` : 'off',
+    error: errorName(error),
+  });
+  if (!cached) return OFF_ENTRY(now);
+  const retained = { ...cached, checkedAt: now - POLICY_RECHECK_MS + POLICY_READ_RETRY_MS };
+  cache.set(workspaceId, retained);
+  return retained;
+}
+
+function errorName(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code === 'string' && code.length <= 64) return code;
+  return error instanceof Error ? error.name : 'unknown';
 }
 
 async function refreshPolicy(
@@ -374,26 +418,28 @@ async function refreshPolicy(
   const invalidations = invalidationsFor(db);
   const inflightEpoch = invalidations.get(workspaceId);
   let entry: PolicyCacheEntry = OFF_ENTRY(now);
+  let stable = false;
   // A push between the row read and the table reads would mix generations:
   // read until the generation is stable (a push is rare; bounded retries).
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < POLICY_READ_ATTEMPTS && !stable; attempt += 1) {
     const row = await readPolicyRow(db, workspaceId);
     if (!row || !isMode(row.mode) || row.mode === 'off') {
       entry = row && isMode(row.mode) ? { generation: row.generation, mode: 'off', checkedAt: now, snapshot: null } : OFF_ENTRY(now);
-      break;
-    }
-    if (cached?.snapshot && cached.generation === row.generation && cached.mode === row.mode) {
+      stable = true;
+    } else if (cached?.snapshot && cached.generation === row.generation && cached.mode === row.mode) {
       entry = { ...cached, checkedAt: now };
-      break;
+      stable = true;
+    } else {
+      const snapshot = await loadSnapshot(db, workspaceId, row.generation, row.mode, row.defaultScope);
+      const after = await readPolicyRow(db, workspaceId);
+      entry = { generation: row.generation, mode: row.mode, checkedAt: now, snapshot };
+      stable = after !== undefined && after.generation === row.generation && after.mode === row.mode;
     }
-    const snapshot = await loadSnapshot(db, workspaceId, row.generation, row.mode, row.defaultScope);
-    const after = await readPolicyRow(db, workspaceId);
-    entry = { generation: row.generation, mode: row.mode, checkedAt: now, snapshot };
-    if (after && after.generation === row.generation) break;
   }
-  // A push this process served while the read ran invalidated it: answer,
-  // but leave the cache to the next caller's fresh read.
-  if (inflightEpoch !== invalidations.get(workspaceId)) return entry;
+  // Still moving after every attempt: answer from the last read, but never
+  // cache a snapshot that may mix two generations. A push this process served
+  // while the read ran invalidated it: leave the cache to a fresh read too.
+  if (!stable || inflightEpoch !== invalidations.get(workspaceId)) return entry;
   if (cache.size >= MAX_CACHED_WORKSPACES && !cache.has(workspaceId)) {
     const oldest = cache.keys().next().value;
     if (oldest !== undefined) cache.delete(oldest);
@@ -421,14 +467,32 @@ export async function assertMayMessageEach(
   recipients: () => Promise<Array<{ id: string; name: string }>>,
   ctx: Omit<MessagingCheckContext, 'recipientName'>,
 ): Promise<{ gate: MessagingGate | null; recipientIds: string[] }> {
-  if (!(await messagingPolicyActive(db, workspaceId))) return { gate: null, recipientIds: [] };
-  const rows = await recipients();
+  const policy = await loadMessagingPolicy(db, workspaceId);
+  if (policy.mode === 'off' || !policy.snapshot) return { gate: null, recipientIds: [] };
+  let rows: Array<{ id: string; name: string }>;
+  try {
+    rows = await recipients();
+  } catch (error) {
+    // Audit never fails a send over its own reads.
+    if (policy.mode === 'enforce') throw error;
+    logPolicyLine('messaging_policy.check_failed', { workspace_id: workspaceId, from_agent_id: fromAgentId, surface: ctx.surface, error: errorName(error) });
+    return { gate: null, recipientIds: [] };
+  }
   let gate: MessagingGate | null = null;
   for (const recipient of rows) {
     if (recipient.id === fromAgentId) continue;
     gate = await assertMayMessage(db, workspaceId, fromAgentId, recipient.id, { ...ctx, recipientName: recipient.name });
   }
-  return { gate: gate ?? { mode: 'audit', recordReplies: false }, recipientIds: rows.map((row) => row.id) };
+  return { gate: gate ?? { mode: policy.mode, recordReplies: false }, recipientIds: rows.map((row) => row.id) };
+}
+
+/** The agents still in a DM or group DM (`left_at` unset). */
+export async function activeConversationParticipants(db: Db, conversationId: string): Promise<Array<{ id: string; name: string }>> {
+  return db
+    .select({ id: agents.id, name: agents.name })
+    .from(dmParticipants)
+    .innerJoin(agents, eq(agents.id, dmParticipants.agentId))
+    .where(and(eq(dmParticipants.conversationId, conversationId), isNull(dmParticipants.leftAt)));
 }
 
 /**
@@ -443,14 +507,19 @@ export async function assertMayPostToChannel(
   workspaceId: string,
   channelId: string,
   fromAgentId: string,
-  ctx: Omit<MessagingCheckContext, 'recipientName'>,
-): Promise<{ gate: MessagingGate | null; recipientIds: string[] }> {
-  return assertMayMessageEach(db, workspaceId, fromAgentId, async () => db
-    .select({ id: agents.id, name: agents.name })
+  ctx: Omit<MessagingCheckContext, 'recipientName' | 'conversationId'>,
+): Promise<{ gate: MessagingGate | null; recipientIds: string[]; conversationId: string | null }> {
+  if (!(await messagingPolicyActive(db, workspaceId))) return { gate: null, recipientIds: [], conversationId: null };
+  const [conversation] = await db
+    .select({ id: dmConversations.id })
     .from(dmConversations)
-    .innerJoin(dmParticipants, and(eq(dmParticipants.conversationId, dmConversations.id), isNull(dmParticipants.leftAt)))
-    .innerJoin(agents, eq(agents.id, dmParticipants.agentId))
-    .where(and(eq(dmConversations.channelId, channelId), eq(dmConversations.workspaceId, workspaceId))), ctx);
+    .where(and(eq(dmConversations.channelId, channelId), eq(dmConversations.workspaceId, workspaceId)));
+  if (!conversation) return { gate: null, recipientIds: [], conversationId: null };
+  const result = await assertMayMessageEach(db, workspaceId, fromAgentId, () => activeConversationParticipants(db, conversation.id), {
+    ...ctx,
+    conversationId: conversation.id,
+  });
+  return { ...result, conversationId: conversation.id };
 }
 
 // ---------------------------------------------------------------------------
@@ -460,7 +529,14 @@ export async function assertMayPostToChannel(
 export interface MessagingCheckContext {
   /** Which admission path asked, for the log line (`dm`, `group_dm.post`, ...). */
   surface: string;
-  /** A message the sender says it answers; honoured when the recipient sent it to the sender. */
+  /**
+   * The DM or group DM (dm_conversations.id) this message goes into. Replies
+   * are recognised only inside it: a reply grant written in it, or
+   * `replyToMessageId` naming a message posted in it. None (an action, a new
+   * group) means no reply exception.
+   */
+  conversationId?: string;
+  /** A message the sender says it answers; honoured when the recipient posted it in this conversation within the grant TTL. */
   replyToMessageId?: string;
   /** The error a denial throws in enforce mode. Defaults to 404 agent_not_found. */
   notFound?: () => Error;
@@ -481,7 +557,14 @@ function logPolicyLine(event: string, fields: Record<string, unknown>): void {
   console.warn(JSON.stringify({ event, ...fields }));
 }
 
-async function hasReplyGrant(db: Db, workspaceId: string, fromAgentId: string, toAgentId: string, now: number): Promise<boolean> {
+async function hasReplyGrant(
+  db: Db,
+  workspaceId: string,
+  fromAgentId: string,
+  toAgentId: string,
+  conversationId: string,
+  now: number,
+): Promise<boolean> {
   const [row] = await db
     .select({ toAgentId: messagingReplyGrants.toAgentId })
     .from(messagingReplyGrants)
@@ -489,23 +572,40 @@ async function hasReplyGrant(db: Db, workspaceId: string, fromAgentId: string, t
       eq(messagingReplyGrants.workspaceId, workspaceId),
       eq(messagingReplyGrants.fromAgentId, fromAgentId),
       eq(messagingReplyGrants.toAgentId, toAgentId),
+      eq(messagingReplyGrants.conversationId, conversationId),
       gt(messagingReplyGrants.grantedAt, new Date(now - REPLY_GRANT_TTL_MS)),
     ));
   return Boolean(row);
 }
 
-/** `messageId` was sent by `toAgentId` into a DM conversation `fromAgentId` is in. */
-async function answersRecipientMessage(db: Db, workspaceId: string, fromAgentId: string, toAgentId: string, messageId: string): Promise<boolean> {
+/**
+ * `messageId` was posted by `toAgentId`, within the grant TTL, into
+ * conversation `conversationId`, which `fromAgentId` is still in.
+ */
+async function answersRecipientMessage(
+  db: Db,
+  workspaceId: string,
+  fromAgentId: string,
+  toAgentId: string,
+  messageId: string,
+  conversationId: string,
+  now: number,
+): Promise<boolean> {
   const [row] = await db
     .select({ id: messages.id })
     .from(messages)
-    .innerJoin(dmConversations, eq(dmConversations.channelId, messages.channelId))
+    .innerJoin(dmConversations, and(eq(dmConversations.channelId, messages.channelId), eq(dmConversations.id, conversationId)))
     .innerJoin(dmParticipants, and(
       eq(dmParticipants.conversationId, dmConversations.id),
       eq(dmParticipants.agentId, fromAgentId),
       isNull(dmParticipants.leftAt),
     ))
-    .where(and(eq(messages.id, messageId), eq(messages.workspaceId, workspaceId), eq(messages.agentId, toAgentId)));
+    .where(and(
+      eq(messages.id, messageId),
+      eq(messages.workspaceId, workspaceId),
+      eq(messages.agentId, toAgentId),
+      gt(messages.createdAt, new Date(now - REPLY_GRANT_TTL_MS)),
+    ));
   return Boolean(row);
 }
 
@@ -518,16 +618,17 @@ export async function evaluateMessaging(
   workspaceId: string,
   fromAgentId: string,
   toAgentId: string,
-  options: { replyToMessageId?: string; now?: number } = {},
+  options: { conversationId?: string; replyToMessageId?: string; now?: number } = {},
 ): Promise<{ mode: MessagingPolicyMode; decision: MessagingDecision }> {
   const now = options.now ?? Date.now();
   const policy = await loadMessagingPolicy(db, workspaceId, now);
   if (policy.mode === 'off' || !policy.snapshot) return { mode: 'off', decision: allow('mode_off') };
   let decision = decide(policy.snapshot, fromAgentId, toAgentId);
-  if (!decision.allow) {
-    const replied = await hasReplyGrant(db, workspaceId, fromAgentId, toAgentId, now)
+  const conversationId = options.conversationId;
+  if (!decision.allow && conversationId !== undefined) {
+    const replied = await hasReplyGrant(db, workspaceId, fromAgentId, toAgentId, conversationId, now)
       || (options.replyToMessageId !== undefined
-        && await answersRecipientMessage(db, workspaceId, fromAgentId, toAgentId, options.replyToMessageId));
+        && await answersRecipientMessage(db, workspaceId, fromAgentId, toAgentId, options.replyToMessageId, conversationId, now));
     if (replied) decision = decide(policy.snapshot, fromAgentId, toAgentId, { replyGranted: true });
   }
   return { mode: policy.mode, decision };
@@ -547,7 +648,21 @@ export async function assertMayMessage(
 ): Promise<MessagingGate> {
   const policy = await loadMessagingPolicy(db, workspaceId);
   if (policy.mode === 'off' || !policy.snapshot) return GATE_OFF;
-  const { mode, decision } = await evaluateMessaging(db, workspaceId, fromAgentId, toAgentId, { replyToMessageId: ctx.replyToMessageId });
+  let evaluated: Awaited<ReturnType<typeof evaluateMessaging>>;
+  try {
+    evaluated = await evaluateMessaging(db, workspaceId, fromAgentId, toAgentId, {
+      conversationId: ctx.conversationId,
+      replyToMessageId: ctx.replyToMessageId,
+    });
+  } catch (error) {
+    // Audit never fails a send over its own reads; enforce cannot decide.
+    if (policy.mode === 'enforce') throw error;
+    logPolicyLine('messaging_policy.check_failed', {
+      workspace_id: workspaceId, from_agent_id: fromAgentId, to_agent_id: toAgentId, surface: ctx.surface, error: errorName(error),
+    });
+    return { mode: policy.mode, recordReplies: false };
+  }
+  const { mode, decision } = evaluated;
   const fields = { workspace_id: workspaceId, from_agent_id: fromAgentId, to_agent_id: toAgentId, reason: decision.reason, surface: ctx.surface };
   if (!decision.allow) {
     if (mode === 'enforce') {
@@ -571,14 +686,15 @@ function replyMemo(db: Db): Map<string, number> {
   return memo;
 }
 
-const replyMemoKey = (workspaceId: string, fromAgentId: string, toAgentId: string) =>
-  `${workspaceId}\u0000${fromAgentId}\u0000${toAgentId}`;
+const replyMemoKey = (workspaceId: string, fromAgentId: string, toAgentId: string, conversationId: string) =>
+  `${workspaceId}\u0000${fromAgentId}\u0000${toAgentId}\u0000${conversationId}`;
 
 /**
- * The writes recording that each recipient may answer `senderAgentId`, for
- * the admission batch of a message from the sender to them. None in mode
- * `off`, for a self-message, or for a pair this process refreshed within the
- * hour. Call {@link noteReplyGrants} once the batch commits.
+ * The writes recording that each recipient may answer `senderAgentId` in
+ * `conversationId`, the DM or group DM the sender's message went into, for
+ * that message's admission batch. None in mode `off`, without a
+ * conversation, for a self-message, or for a grant this process refreshed
+ * within the hour. Call {@link noteReplyGrants} once the batch commits.
  */
 export function replyGrantWrites(
   writeDb: Db,
@@ -586,21 +702,22 @@ export function replyGrantWrites(
   gate: MessagingGate | null,
   senderAgentId: string,
   recipientAgentIds: readonly string[],
+  conversationId: string | null | undefined,
 ): AtomicWrite[] {
-  if (!gate?.recordReplies) return [];
+  if (!gate?.recordReplies || !conversationId) return [];
   const now = Date.now();
   const memo = replyMemo(writeDb);
   const due = [...new Set(recipientAgentIds)].filter((recipient) => {
     if (recipient === senderAgentId) return false;
-    const last = memo.get(replyMemoKey(workspaceId, recipient, senderAgentId));
+    const last = memo.get(replyMemoKey(workspaceId, recipient, senderAgentId, conversationId));
     return last === undefined || now - last >= REPLY_GRANT_REFRESH_MS;
   });
   const grantedAt = new Date(now);
-  return chunk(due, rowsPerStatement(writeDb, 4)).map((recipients) => writeDb
+  return chunk(due, rowsPerStatement(writeDb, 5)).map((recipients) => writeDb
     .insert(messagingReplyGrants)
-    .values(recipients.map((recipient) => ({ workspaceId, fromAgentId: recipient, toAgentId: senderAgentId, grantedAt })))
+    .values(recipients.map((recipient) => ({ workspaceId, fromAgentId: recipient, toAgentId: senderAgentId, conversationId, grantedAt })))
     .onConflictDoUpdate({
-      target: [messagingReplyGrants.workspaceId, messagingReplyGrants.fromAgentId, messagingReplyGrants.toAgentId],
+      target: [messagingReplyGrants.workspaceId, messagingReplyGrants.fromAgentId, messagingReplyGrants.toAgentId, messagingReplyGrants.conversationId],
       set: { grantedAt: sql`excluded.granted_at` },
     }));
 }
@@ -612,13 +729,14 @@ export function noteReplyGrants(
   gate: MessagingGate | null,
   senderAgentId: string,
   recipientAgentIds: readonly string[],
+  conversationId: string | null | undefined,
 ): void {
-  if (!gate?.recordReplies) return;
+  if (!gate?.recordReplies || !conversationId) return;
   const memo = replyMemo(db);
   if (memo.size >= MAX_REPLY_WRITE_MEMO) memo.clear();
   const now = Date.now();
   for (const recipient of recipientAgentIds) {
-    if (recipient !== senderAgentId) memo.set(replyMemoKey(workspaceId, recipient, senderAgentId), now);
+    if (recipient !== senderAgentId) memo.set(replyMemoKey(workspaceId, recipient, senderAgentId, conversationId), now);
   }
 }
 
@@ -743,7 +861,9 @@ export async function putMessagingPolicy(
 ): Promise<PutMessagingPolicyResult> {
   const [workspace] = await db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, workspaceId));
   if (!workspace) return { status: 'workspace_not_found' };
-  const normalized = { ...snapshot, agents: snapshot.agents ?? [] };
+  // The fingerprint covers the policy only: Control's own ids are labels.
+  const { relaycastWorkspaceId: _relaycastWorkspaceId, workspaceId: _controlWorkspaceId, ...policy } = snapshot;
+  const normalized = { ...policy, agents: policy.agents ?? [] };
   const fingerprint = await sha256Hex(canonicalJson(normalized));
   const generation = snapshot.generation;
 
@@ -763,12 +883,16 @@ export async function putMessagingPolicy(
             set: { generation, mode: snapshot.mode, defaultScope: snapshot.defaultScope, fingerprint, updatedAt },
             setWhere: lt(messagingPolicies.generation, generation),
           }),
-        // Fence: a concurrent push that stored a newer generation first
-        // leaves the row on another generation, and this NOT NULL violation
+        // Fence: unless the row now holds exactly this push (generation and
+        // fingerprint), a concurrent push won (a newer generation, or the
+        // same generation with another body), and this NOT NULL violation
         // rolls the whole replacement back (a D1 batch cannot branch).
         writeDb.update(messagingPolicies)
           .set({ mode: sql`NULL` })
-          .where(and(eq(messagingPolicies.workspaceId, workspaceId), ne(messagingPolicies.generation, generation))),
+          .where(and(
+            eq(messagingPolicies.workspaceId, workspaceId),
+            or(ne(messagingPolicies.generation, generation), ne(messagingPolicies.fingerprint, fingerprint)),
+          )),
         writeDb.delete(messagingPolicyPeople).where(eq(messagingPolicyPeople.workspaceId, workspaceId)),
         writeDb.delete(messagingPolicyGuestGrants).where(eq(messagingPolicyGuestGrants.workspaceId, workspaceId)),
         writeDb.delete(messagingPolicyAgents).where(eq(messagingPolicyAgents.workspaceId, workspaceId)),
@@ -797,7 +921,8 @@ export async function putMessagingPolicy(
       return writes;
     }, { requireAtomic: true });
   } catch (error) {
-    // Lost a race to a concurrent push: answer from what it stored.
+    // Lost a race to a concurrent push: answer from what it stored
+    // (replayed when it stored this very body, else stale).
     const after = await storedPolicy(db, workspaceId);
     const raced = after ? storedOutcome(after, generation, fingerprint) : null;
     if (raced) return raced;

@@ -1958,9 +1958,11 @@ export const messagingReplyGrants = pgTable('messaging_reply_grants', {
   workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
   fromAgentId: text('from_agent_id').notNull(),
   toAgentId: text('to_agent_id').notNull(),
+  /** The DM or group DM (dm_conversations.id) the grant answers in; it admits replies there only. */
+  conversationId: text('conversation_id').notNull(),
   grantedAt: epochSeconds('granted_at').notNull(),
 }, (table) => [
   uniqueIndex('messaging_reply_grants_rowid_unique').on(table.rowid),
-  primaryKey({ name: 'messaging_reply_grants_pk', columns: [table.workspaceId, table.fromAgentId, table.toAgentId] }),
+  primaryKey({ name: 'messaging_reply_grants_pk', columns: [table.workspaceId, table.fromAgentId, table.toAgentId, table.conversationId] }),
   index('idx_messaging_reply_grants_granted').on(table.workspaceId, table.grantedAt),
 ]);

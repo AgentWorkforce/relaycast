@@ -10,7 +10,7 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
-import { INTERNAL_CAPABILITIES, generateWorkspaceId, parseArCredential } from '@relaycast/engine/gateway';
+import { INTERNAL_CAPABILITIES, MESSAGING_POLICY_MAX_BODY_BYTES, generateWorkspaceId, parseArCredential } from '@relaycast/engine/gateway';
 import { WorkspaceMetadataSchema, isArWorkspaceId } from '@relaycast/types';
 import type { GatewayContext } from './context.js';
 import { REQUEST_ID_HEADER, bearerToken, constantTimeEqual, readBody, sendActorResponse, sendError, sendJson, toActorRequest } from './http.js';
@@ -25,8 +25,8 @@ const WORKSPACE_ROUTE = /^\/internal\/workspaces\/([^/]+)(\/api-key|\/expiry|\/m
 const IMPORT_ROUTE = /^\/internal\/workspaces\/([^/]+)\/import$/;
 /** Admin bodies are small; this is not the upload cap. */
 const MAX_INTERNAL_BODY_BYTES = 64 * 1024;
-/** A messaging policy snapshot holds up to 10k people and 50k agents. */
-const MAX_MESSAGING_POLICY_BODY_BYTES = 16 * 1024 * 1024;
+/** The engine's cap: every valid messaging policy snapshot fits (MESSAGING_POLICY_LIMITS). */
+const MAX_MESSAGING_POLICY_BODY_BYTES = MESSAGING_POLICY_MAX_BODY_BYTES;
 
 const createWorkspaceSchema = z.object({
   name: z.string().trim().min(1).max(128),

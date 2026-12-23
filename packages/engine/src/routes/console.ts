@@ -1,4 +1,4 @@
-import { filterMessageableAgents } from '../engine/messagingPolicy.js';
+import { filterMessageableAgents, messagingPolicyActive } from '../engine/messagingPolicy.js';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppEnv } from '../env.js';
@@ -114,6 +114,13 @@ consoleRoutes.get('/console/stats', requireWorkspaceRead('activity:read'), rateL
         days,
       )
       : await consoleEngine.getConsoleOverview(db, workspace.id, days);
+    // Messaging policy: an agent caller counts only the agents it may message.
+    const caller = c.get('agent');
+    if (!observer && caller && await messagingPolicyActive(db, workspace.id)) {
+      const ids = await consoleEngine.listConsoleAgentIds(db, workspace.id, days);
+      const visible = await filterMessageableAgents(db, workspace.id, caller.id, ids, (id) => id, 'console.stats');
+      data.unique_agents = visible.length;
+    }
     return jsonOk(c, data);
   } catch (err: unknown) {
     return errorResponse(c, err);

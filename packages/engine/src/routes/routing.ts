@@ -74,6 +74,7 @@ routingRoutes.post('/route', requireAuth, rateLimit, async (c) => {
       workspace.id,
       parsed.data.skill,
       parsed.data.message || '',
+      { viewerAgentId: c.get('agent')?.id },
     );
 
     emitServerEvent(c, workspace.id, 'route.resolved', {

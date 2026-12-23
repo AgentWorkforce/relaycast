@@ -55,7 +55,7 @@ export async function postMessage(
   const startedAtMs = Date.now();
   // Messaging policy: a channel backing a DM or group DM is that conversation.
   // Ordinary channels are out of scope; mode off returns before any query.
-  const { gate: messagingGate, recipientIds } = await assertMayPostToChannel(db, workspaceId, channelId, agentId, {
+  const { gate: messagingGate, recipientIds, conversationId: messagingConversationId } = await assertMayPostToChannel(db, workspaceId, channelId, agentId, {
     surface: 'channel.dm_post',
     notFound: options.messagingNotFound ?? (() => codedError('Channel not found', 'channel_not_found', 404)),
   });
@@ -162,11 +162,11 @@ export async function postMessage(
       }),
     );
 
-    writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds));
+    writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds, messagingConversationId));
 
     return writes;
   }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy) || data.reply_required !== undefined });
-  noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds);
+  noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds, messagingConversationId);
   const [message] = results[0] as (typeof messages.$inferSelect)[];
   const deliveryOutcomes: DeliveryOutcomeRecords = await fetchChannelDeliveryOutcomes(db, {
     messageId,

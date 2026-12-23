@@ -61,7 +61,7 @@ import { APPROVAL_NOTICE_AGENT_NAME, APPROVAL_NOTICE_ORIGIN, canonicalJson, cano
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
 import { newestSnowflakePage } from './snowflakePage.js';
 import { queryInChunks } from '../lib/queryChunks.js';
-import { assertMayMessage, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
+import { assertMayMessage, messagingPolicyActive, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 
 type Db = ReturnType<typeof getDb>;
 const DIRECT_DM_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
@@ -256,6 +256,12 @@ async function resolveOrReserveConversation(
       409,
     );
   }
+}
+
+/** The id {@link resolveConversation} gives the 1:1 DM between two agents. */
+async function directConversationId(workspaceId: string, agentA: string, agentB: string): Promise<string> {
+  const [first, second] = [agentA, agentB].sort() as [string, string];
+  return `dm_${await deriveDmPairKey(workspaceId, first, second)}`;
 }
 
 async function resolveConversation(
@@ -768,10 +774,12 @@ export async function sendDm(
   }
   // Messaging policy: a denial is the same 404 as a missing agent. The
   // owner-approval notice is a server-selected system message, never policy-gated.
-  const messagingGate = options.systemNotice === true
+  const messagingGate = options.systemNotice === true || !(await messagingPolicyActive(db, workspaceId))
     ? null
     : await assertMayMessage(db, workspaceId, fromAgentId, toAgent.id, {
       surface: 'dm',
+      // The 1:1 conversation id is derived from the pair: replies count only in it.
+      conversationId: await directConversationId(workspaceId, fromAgentId, toAgent.id),
       replyToMessageId: data.reply_to_message_id,
       notFound: () => codedError(`Agent "${data.to}" not found`, 'agent_not_found', 404),
     });
@@ -1010,7 +1018,7 @@ export async function sendDm(
       }
     }
     // Reply exception (mode not off): the recipient may answer this sender.
-    if (deliveryId) writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, fromAgentId, [toAgent.id]));
+    if (deliveryId) writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, fromAgentId, [toAgent.id], conv.id));
     if (persistWebhookOutbox) {
       // `recipients` is read from the delivery row written earlier in this
       // batch, so the stored copy carries its SQL-assigned `seq`; no row
@@ -1093,7 +1101,7 @@ export async function sendDm(
     }
     return sendDm(db, workspaceId, fromAgentId, data, options);
   }
-  noteReplyGrants(db, workspaceId, messagingGate, fromAgentId, [toAgent.id]);
+  noteReplyGrants(db, workspaceId, messagingGate, fromAgentId, [toAgent.id], conv.id);
   const deliveryOutcomes: DeliveryOutcomeRecords = deliveryId
     ? await fetchDirectDeliveryOutcomes(db, { messageId, recipientAgentId: toAgent.id })
     : { deliveries: [], rejections: [] };

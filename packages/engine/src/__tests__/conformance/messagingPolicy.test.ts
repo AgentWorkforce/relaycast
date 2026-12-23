@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import {
   attachDirectNodeSocket,
   createWorkspace,
@@ -8,9 +8,12 @@ import {
   type TestStack,
 } from './harness.js';
 import {
+  actionInvocations,
   agents,
+  channelMembers,
   channels,
   dmConversations,
+  dmParticipants,
   messageAttachments,
   messages,
   messagingPolicies,
@@ -18,7 +21,15 @@ import {
   messagingPolicyPeople,
   messagingReplyGrants,
 } from '../../db/tables.js';
-import { loadMessagingPolicy, POLICY_RECHECK_MS } from '../../engine/messagingPolicy.js';
+import {
+  assertMayMessage,
+  evaluateMessaging,
+  getMessagingPolicyStatus,
+  loadMessagingPolicy,
+  POLICY_RECHECK_MS,
+  putMessagingPolicy,
+  resetMessagingPolicyCache,
+} from '../../engine/messagingPolicy.js';
 import { triggerIntegrationMessage } from '../../engine/inboundWebhook.js';
 import { conformancePgDb } from './pgMode.js';
 
@@ -750,5 +761,538 @@ describe('messaging policy discovery', () => {
     expect(names(presence.data)).toEqual(['alice-agent', 'bob-agent', 'carol-agent']);
     const visible = await json<{ data: Array<{ name: string }> }>(await call(w.stack, w.workspaceKey, '/agents?visible_to=alice-agent'));
     expect(names(visible.data)).toEqual(['alice-agent', 'bob-agent', 'carol-agent']);
+  });
+});
+
+describe('messaging policy push races', () => {
+  let w: World;
+  afterEach(() => {
+    vi.restoreAllMocks();
+    return w?.stack.close();
+  });
+
+  /**
+   * Holds every push's pre-read of the stored policy row until `count` pushes
+   * have made it, so they all go on to write: the race is decided inside the
+   * transaction (upsert guard and fence), never by the pre-read. Real
+   * concurrency on PostgreSQL; a forced interleaving on SQLite.
+   */
+  function holdPreReads(db: TestStack['runtime']['deps']['db'], count: number) {
+    const select = db.select.bind(db);
+    let arrived = 0;
+    let release!: () => void;
+    const allArrived = new Promise<void>((resolve) => { release = resolve; });
+    vi.spyOn(db, 'select').mockImplementation(((...args: Parameters<typeof db.select>) => {
+      const builder = select(...args) as unknown as { from: (table: unknown, ...rest: unknown[]) => { then: PromiseLike<unknown>['then'] } };
+      const from = builder.from.bind(builder);
+      builder.from = (table: unknown, ...rest: unknown[]) => {
+        const query = from(table, ...rest);
+        if (table !== messagingPolicies || arrived >= count) return query;
+        arrived += 1;
+        if (arrived === count) release();
+        const then = query.then.bind(query);
+        query.then = ((resolve, reject) => allArrived.then(() => then(resolve, reject))) as typeof query.then;
+        return query;
+      };
+      return builder;
+    }) as unknown as typeof db.select);
+  }
+
+  async function bobScope(w: World): Promise<string | undefined> {
+    const [row] = await w.stack.runtime.deps.db.select({ scope: messagingPolicyPeople.scope }).from(messagingPolicyPeople)
+      .where(and(eq(messagingPolicyPeople.workspaceId, w.workspaceId), eq(messagingPolicyPeople.personId, 'bob')));
+    return row?.scope;
+  }
+
+  function withBob(w: World, generation: number, scope: 'everyone' | 'teams' | 'only') {
+    const body = policyBody(w, 'enforce', generation);
+    body.people = body.people.map((person) => person.personId === 'bob' ? { ...person, scope } : person);
+    return body;
+  }
+
+  it('one of several same-generation pushes with different bodies wins whole; the rest are stale', async () => {
+    w = await world(null);
+    const db = w.stack.runtime.deps.db;
+    const bodies = (['only', 'everyone', 'teams'] as const).map((scope) => withBob(w, 2, scope));
+    holdPreReads(db, bodies.length);
+    const results = await Promise.all(bodies.map((body) => putMessagingPolicy(db, w.workspaceId, body)));
+    vi.restoreAllMocks();
+    expect(results.map((result) => result.status).sort()).toEqual(['applied', 'stale', 'stale']);
+    const winner = bodies[results.findIndex((result) => result.status === 'applied')];
+    // The stored rows are the winner's, never a mix.
+    expect(await bobScope(w)).toBe(winner.people.find((person) => person.personId === 'bob')!.scope);
+    for (const [index, body] of bodies.entries()) {
+      expect((await putMessagingPolicy(db, w.workspaceId, body)).status).toBe(body === winner ? 'replayed' : 'stale');
+      expect(results[index].status === 'applied').toBe(body === winner);
+    }
+  });
+
+  it('a newer generation is never overwritten by an older one in flight', async () => {
+    w = await world(null);
+    const db = w.stack.runtime.deps.db;
+    holdPreReads(db, 2);
+    const [newer, older] = await Promise.all([
+      putMessagingPolicy(db, w.workspaceId, withBob(w, 3, 'everyone')),
+      putMessagingPolicy(db, w.workspaceId, withBob(w, 2, 'teams')),
+    ]);
+    vi.restoreAllMocks();
+    expect(newer.status).toBe('applied');
+    expect(['applied', 'stale']).toContain(older.status);
+    expect(await getMessagingPolicyStatus(db, w.workspaceId)).toEqual({ generation: 3, mode: 'enforce' });
+    expect(await bobScope(w)).toBe('everyone');
+  });
+});
+
+describe('messaging policy body contract', () => {
+  let w: World;
+  afterEach(() => w?.stack.close());
+
+  it('accepts Control\'s ids, refuses a snapshot for another workspace, and checks ids and totals', async () => {
+    w = await world(null);
+    const path = `/workspaces/${w.workspaceId}/messaging-policy`;
+    const mismatch = await internal(w.stack, path, { method: 'PUT', body: { ...policyBody(w, 'enforce'), relaycastWorkspaceId: 'ws_other' } });
+    expect(mismatch.status).toBe(400);
+    expect(await json(mismatch)).toMatchObject({ ok: false, error: { code: 'workspace_mismatch' } });
+    expect((await json(await internal(w.stack, path))).data).toEqual({ generation: 0, mode: 'off' });
+
+    const labelled = { ...policyBody(w, 'enforce'), relaycastWorkspaceId: w.workspaceId, workspaceId: '0f8fad5b-d9cb-469f-a165-70867728950e' };
+    expect(await push(w, labelled)).toMatchObject({ generation: 1, replayed: false });
+    // Control's labels are not part of the policy: the bare body is a replay.
+    expect(await push(w, policyBody(w, 'enforce'))).toMatchObject({ generation: 1, replayed: true });
+
+    const valid = policyBody(w, 'enforce', 2);
+    const person = (personId: string, extra: Partial<(typeof valid.people)[number]> = {}) =>
+      ({ personId, scope: 'only' as const, allow: [] as string[], teams: [] as string[], admin: false, guest: false, ...extra });
+    for (const body of [
+      { ...valid, people: [...valid.people, person('quote"d')] },
+      { ...valid, people: [...valid.people, person('back\\slash')] },
+      { ...valid, people: [...valid.people, person('x'.repeat(65))] },
+      { ...valid, relaycastWorkspaceId: '' },
+    ]) {
+      const res = await internal(w.stack, path, { method: 'PUT', body });
+      expect(res.status).toBe(400);
+    }
+  });
+});
+
+describe('messaging policy release and guarded DM oracles', () => {
+  let w: World;
+  afterEach(() => w?.stack.close());
+
+  function release(w: World, token: string, path: string, body: unknown, key?: string) {
+    return w.stack.app.request(`/v1${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, ...(key ? { 'idempotency-key': key } : {}) },
+      body: JSON.stringify(body),
+    });
+  }
+
+  async function outcome(res: Response) {
+    return { status: res.status, error: (await json<{ error?: unknown }>(res)).error };
+  }
+
+  it('enforce: a denied exact release is the absent 409 whatever id it expected, and fails its invocation', async () => {
+    w = await world('enforce');
+    const missing = await outcome(await release(w, w.alice.token, '/agents/release-exact', { name: 'nobody-agent', expected_agent_id: 'bogus' }, 'k-missing'));
+    expect(missing).toEqual({ status: 409, error: { code: 'agent_identity_mismatch', message: 'Agent "nobody-agent" with expected identity is absent' } });
+    const absent = { status: 409, error: { code: 'agent_identity_mismatch', message: 'Agent "bob-agent" with expected identity is absent' } };
+    expect(await outcome(await release(w, w.alice.token, '/agents/release-exact', { name: 'bob-agent', expected_agent_id: w.bob.agentId }, 'k-right'))).toEqual(absent);
+    expect(await outcome(await release(w, w.alice.token, '/agents/release-exact', { name: 'bob-agent', expected_agent_id: 'bogus' }, 'k-wrong'))).toEqual(absent);
+
+    const invocations = await w.stack.runtime.deps.db.select({ status: actionInvocations.status, error: actionInvocations.error })
+      .from(actionInvocations)
+      .where(and(eq(actionInvocations.workspaceId, w.workspaceId), eq(actionInvocations.actionName, 'release')));
+    expect(invocations).toHaveLength(3);
+    expect(invocations.every((row) => row.status === 'failed' && row.error === 'agent_identity_mismatch')).toBe(true);
+    // A replay answers the settled failure.
+    expect((await release(w, w.alice.token, '/agents/release-exact', { name: 'bob-agent', expected_agent_id: w.bob.agentId }, 'k-right')).status).not.toBe(201);
+    const [bob] = await w.stack.runtime.deps.db.select({ status: agents.status }).from(agents).where(eq(agents.id, w.bob.agentId));
+    expect(bob.status).not.toBe('released');
+  });
+
+  it('enforce: a denied legacy release is the 404 a missing agent gets, with any token hash', async () => {
+    w = await world('enforce');
+    const hash = 'a'.repeat(64);
+    const missing = await outcome(await release(w, w.alice.token, '/agents/release', { name: 'nobody-agent', expected_token_hash: hash }));
+    expect(missing).toEqual({ status: 404, error: { code: 'agent_not_found', message: 'Agent "nobody-agent" not found' } });
+    const denied = { status: 404, error: { code: 'agent_not_found', message: 'Agent "bob-agent" not found' } };
+    expect(await outcome(await release(w, w.alice.token, '/agents/release', { name: 'bob-agent', expected_token_hash: hash }))).toEqual(denied);
+    expect(await outcome(await release(w, w.alice.token, '/agents/release', { name: 'bob-agent' }))).toEqual(denied);
+    // An admitted caller still meets the generation guard.
+    expect((await outcome(await release(w, w.bob.token, '/agents/release', { name: 'alice-agent', expected_token_hash: hash }))).status).toBe(409);
+  });
+
+  it('enforce: a guarded DM with the wrong id is the 409 a missing agent gets; with the right id, a 404', async () => {
+    w = await world('enforce');
+    const guarded = (to: string, expected: string, key: string) => w.stack.app.request('/v1/dm/guarded', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${w.alice.token}`, 'idempotency-key': key },
+      body: JSON.stringify({ to, text: 'x', expected_recipient_id: expected }),
+    });
+    const missing = await outcome(await guarded('nobody-agent', 'bogus', 'g-missing'));
+    expect(missing.status).toBe(409);
+    expect(await outcome(await guarded('bob-agent', 'bogus', 'g-wrong'))).toEqual(missing);
+    expect(await outcome(await guarded('bob-agent', w.bob.agentId, 'g-right')))
+      .toEqual({ status: 404, error: { code: 'agent_not_found', message: 'Agent "bob-agent" not found' } });
+  });
+});
+
+describe('messaging policy reply grants are per conversation', () => {
+  let w: World;
+  afterEach(() => w?.stack.close());
+
+  async function groupOf(w: World, creator: { token: string }, participants: string[]): Promise<string> {
+    const created = await call(w.stack, creator.token, '/dm/group', { participants });
+    expect(created.status).toBe(201);
+    return (await json<{ data: { id: string } }>(created)).data.id;
+  }
+
+  it('a post in a group lets the others answer in that group, not open a DM', async () => {
+    w = await world(null);
+    const body = policyBody(w, 'enforce');
+    body.people = body.people.map((person) => person.personId === 'bob' ? { ...person, allow: ['carol'] } : person);
+    await push(w, body);
+    const group = await groupOf(w, w.carol, ['alice-agent', 'bob-agent']);
+    expect((await dm(w, w.alice, 'bob-agent')).status).toBe(404);
+    expect((await call(w.stack, w.bob.token, `/dm/${group}/messages`, { text: 'hello group' })).status).toBe(201);
+    const [grant] = await w.stack.runtime.deps.db.select().from(messagingReplyGrants)
+      .where(and(eq(messagingReplyGrants.workspaceId, w.workspaceId), eq(messagingReplyGrants.fromAgentId, w.alice.agentId)));
+    expect(grant).toMatchObject({ toAgentId: w.bob.agentId, conversationId: group });
+    // Still no DM, but alice may answer in the group.
+    expect((await dm(w, w.alice, 'bob-agent')).status).toBe(404);
+    expect((await call(w.stack, w.alice.token, `/dm/${group}/messages`, { text: 'hi bob' })).status).toBe(201);
+  });
+
+  it('a DM lets the other side answer in that DM only', async () => {
+    w = await world(null);
+    const body = policyBody(w, 'enforce');
+    body.people = body.people.map((person) => person.personId === 'bob' ? { ...person, allow: ['carol'] } : person);
+    await push(w, body);
+    expect((await dm(w, w.bob, 'alice-agent')).status).toBe(201);
+    expect((await dm(w, w.alice, 'bob-agent')).status).toBe(201);
+    // A group carol opens with both is a conversation bob has not written in.
+    const group = await groupOf(w, w.carol, ['alice-agent', 'bob-agent']);
+    expect((await call(w.stack, w.alice.token, `/dm/${group}/messages`, { text: 'hi' })).status).toBe(404);
+  });
+
+  it('reply_to must name a message in this conversation, sent within the grant TTL', async () => {
+    w = await world(null);
+    const group = await groupOf(w, w.carol, ['alice-agent', 'bob-agent']);
+    const groupPost = await call(w.stack, w.bob.token, `/dm/${group}/messages`, { text: 'in the group' });
+    const groupMessageId = (await json<{ data: { id: string } }>(groupPost)).data.id;
+    const direct = await dm(w, w.bob, 'alice-agent');
+    const directMessageId = (await json<{ data: { id: string } }>(direct)).data.id;
+    await push(w, policyBody(w, 'enforce'));
+    // Off mode wrote no grants; only reply_to can admit alice.
+    expect(await replyGrantCount(w)).toBe(0);
+    // The policy runs before the reply_to validation: a message elsewhere is no reply.
+    expect((await dm(w, w.alice, 'bob-agent', { reply_to_message_id: groupMessageId })).status).toBe(404);
+    expect((await call(w.stack, w.alice.token, `/dm/${group}/messages`, { text: 'x' })).status).toBe(404);
+    // Expired: older than the grant TTL.
+    await w.stack.runtime.deps.db.update(messages)
+      .set({ createdAt: new Date(Date.now() - 31 * 24 * 60 * 60 * 1000) })
+      .where(eq(messages.id, directMessageId));
+    expect((await dm(w, w.alice, 'bob-agent', { reply_to_message_id: directMessageId })).status).toBe(404);
+    await w.stack.runtime.deps.db.update(messages).set({ createdAt: new Date() }).where(eq(messages.id, directMessageId));
+    expect((await dm(w, w.alice, 'bob-agent', { reply_to_message_id: directMessageId })).status).toBe(201);
+  });
+
+  it('the reply_to check needs the sender still in the conversation', async () => {
+    w = await world(null);
+    const group = await groupOf(w, w.carol, ['alice-agent', 'bob-agent']);
+    const posted = await call(w.stack, w.bob.token, `/dm/${group}/messages`, { text: 'in the group' });
+    const bobMessageId = (await json<{ data: { id: string } }>(posted)).data.id;
+    await push(w, policyBody(w, 'enforce'));
+    const db = w.stack.runtime.deps.db;
+    const check = () => evaluateMessaging(db, w.workspaceId, w.alice.agentId, w.bob.agentId, { conversationId: group, replyToMessageId: bobMessageId });
+    expect((await check()).decision).toEqual({ allow: true, reason: 'reply' });
+    expect((await call(w.stack, w.alice.token, `/dm/${group}/participants/alice-agent`, undefined, 'DELETE')).status).toBeLessThan(300);
+    expect((await check()).decision).toEqual({ allow: false, reason: 'not_in_allow_list' });
+    // Another conversation, or none, never counts.
+    expect((await evaluateMessaging(db, w.workspaceId, w.alice.agentId, w.bob.agentId, { replyToMessageId: bobMessageId })).decision.allow).toBe(false);
+  });
+
+  it('a DM thread reply answering the recipient\'s message is a reply; answering one\'s own is not', async () => {
+    w = await world(null);
+    const bobParent = (await json<{ data: { id: string } }>(await dm(w, w.bob, 'alice-agent'))).data.id;
+    const aliceParent = (await json<{ data: { id: string } }>(await dm(w, w.alice, 'bob-agent'))).data.id;
+    await push(w, policyBody(w, 'enforce'));
+    expect(await replyGrantCount(w)).toBe(0);
+    expect((await call(w.stack, w.alice.token, `/messages/${aliceParent}/replies`, { text: 'more' })).status).toBe(404);
+    expect((await call(w.stack, w.alice.token, `/messages/${bobParent}/replies`, { text: 'answer' })).status).toBe(201);
+  });
+});
+
+describe('messaging policy and participants who left', () => {
+  let w: World;
+  afterEach(() => w?.stack.close());
+
+  it('a participant who left is no longer a recipient of group or channel posts', async () => {
+    w = await world(null);
+    const created = await call(w.stack, w.alice.token, '/dm/group', { participants: ['bob-agent', 'carol-agent'] });
+    const group = (await json<{ data: { id: string } }>(created)).data.id;
+    const [channel] = await w.stack.runtime.deps.db.select({ name: channels.name }).from(dmConversations)
+      .innerJoin(channels, eq(channels.id, dmConversations.channelId)).where(eq(dmConversations.id, group));
+    await push(w, policyBody(w, 'enforce'));
+    // carol may message alice but not bob.
+    expect((await call(w.stack, w.carol.token, `/dm/${group}/messages`, { text: 'x' })).status).toBe(404);
+    expect((await call(w.stack, w.carol.token, `/channels/${channel.name}/messages`, { text: 'x' })).status).toBe(404);
+    expect((await call(w.stack, w.bob.token, `/dm/${group}/participants/bob-agent`, undefined, 'DELETE')).status).toBeLessThan(300);
+    expect((await call(w.stack, w.carol.token, `/dm/${group}/messages`, { text: 'x' })).status).toBe(201);
+    expect((await call(w.stack, w.carol.token, `/channels/${channel.name}/messages`, { text: 'x' })).status).toBe(201);
+  });
+});
+
+describe('messaging policy across two workspaces', () => {
+  let stack: TestStack;
+  afterEach(() => stack?.close());
+
+  it('keeps each workspace\'s policy, grants and viewers to itself', async () => {
+    stack = makeNodeStack({ internalSecret: SECRET });
+    // The other workspace is created first, so an unscoped lookup by name finds its agents first.
+    const otherWs = await createWorkspace(stack.app, 'policy-two-b');
+    const otherBob = await registerAgent(stack.app, otherWs.workspaceKey, 'bob-agent');
+    const otherAlice = await registerAgent(stack.app, otherWs.workspaceKey, 'alice-agent');
+    const ws = await createWorkspace(stack.app, 'policy-two-a');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice-agent');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob-agent');
+    const carol = await registerAgent(stack.app, ws.workspaceKey, 'carol-agent');
+    const w = { stack, workspaceId: ws.workspaceId, workspaceKey: ws.workspaceKey, alice, bob, carol };
+    await push(w, policyBody(w, 'enforce'));
+    // The other workspace: bob is open to everyone, and names this workspace's agents.
+    const other = { stack, workspaceId: otherWs.workspaceId };
+    const otherBody = policyBody({ alice: otherAlice, bob: otherBob, carol: otherAlice }, 'enforce');
+    otherBody.people = otherBody.people.map((person) => person.personId === 'bob' ? { ...person, scope: 'everyone' as const } : person);
+    otherBody.agents = [
+      { agentId: otherAlice.agentId, personId: 'alice' },
+      { agentId: otherBob.agentId, personId: 'bob' },
+      { agentId: alice.agentId, personId: 'bob' },
+    ];
+    await push(other, otherBody);
+    const db = stack.runtime.deps.db;
+    resetMessagingPolicyCache(db);
+
+    // Load and push-delete stay in their workspace.
+    expect((await dm(w as World, alice, 'bob-agent')).status).toBe(404);
+    expect((await db.select().from(messagingPolicyPeople).where(eq(messagingPolicyPeople.workspaceId, ws.workspaceId))).length).toBe(3);
+    expect((await db.select().from(messagingPolicyAgents).where(eq(messagingPolicyAgents.workspaceId, ws.workspaceId))).length).toBe(3);
+
+    // A reply grant stored for the other workspace admits nothing here.
+    const fakeConversation = 'dm_cross_workspace_grant';
+    await db.insert(messagingReplyGrants).values({
+      workspaceId: otherWs.workspaceId, fromAgentId: alice.agentId, toAgentId: bob.agentId, conversationId: fakeConversation, grantedAt: new Date(),
+    });
+    expect((await evaluateMessaging(db, ws.workspaceId, alice.agentId, bob.agentId, { conversationId: fakeConversation })).decision.allow).toBe(false);
+    const presence = await json<{ data: Array<{ agent_name: string }> }>(await call(stack, alice.token, '/agents/presence'));
+    expect(presence.data.map((row) => row.agent_name).sort()).toEqual(['alice-agent', 'carol-agent']);
+
+    // visible_to names an agent of this workspace.
+    const visible = await json<{ data: Array<{ name: string }> }>(await call(stack, ws.workspaceKey, '/agents?visible_to=bob-agent'));
+    expect(visible.data.map((row) => row.name).sort()).toEqual(['alice-agent', 'bob-agent', 'carol-agent']);
+
+    // A conversation row of the other workspace never makes an ordinary channel here a DM.
+    const [general] = await db.select({ id: channels.id }).from(channels)
+      .where(and(eq(channels.workspaceId, ws.workspaceId), eq(channels.name, 'general')));
+    await db.insert(dmConversations).values({ id: 'dm_cross_workspace_probe', workspaceId: otherWs.workspaceId, channelId: general.id, dmType: 'group' });
+    await db.insert(dmParticipants).values({ conversationId: 'dm_cross_workspace_probe', agentId: bob.agentId });
+    expect((await call(stack, alice.token, '/channels/general/messages', { text: 'hello' })).status).toBe(201);
+  });
+});
+
+describe('messaging policy cache', () => {
+  let w: World;
+  afterEach(() => {
+    vi.restoreAllMocks();
+    return w?.stack.close();
+  });
+
+  it('rechecks the stored generation after exactly 5 seconds', async () => {
+    w = await world('enforce');
+    const db = w.stack.runtime.deps.db;
+    const start = Date.now();
+    expect((await loadMessagingPolicy(db, w.workspaceId, start)).mode).toBe('enforce');
+    await db.update(messagingPolicies).set({ mode: 'off', generation: 99 }).where(eq(messagingPolicies.workspaceId, w.workspaceId));
+    expect((await loadMessagingPolicy(db, w.workspaceId, start + 4_999)).mode).toBe('enforce');
+    expect((await loadMessagingPolicy(db, w.workspaceId, start + 5_000)).mode).toBe('off');
+  });
+
+  /** Runs `after` once the `index`-th select built on `db` has executed. */
+  function afterSelect(db: TestStack['runtime']['deps']['db'], index: number, after: () => Promise<void>) {
+    const select = db.select.bind(db);
+    let calls = 0;
+    vi.spyOn(db, 'select').mockImplementation(((...args: Parameters<typeof db.select>) => {
+      calls += 1;
+      const builder = select(...args) as unknown as { from: (...from: unknown[]) => { then: PromiseLike<unknown>['then'] } };
+      if (calls !== index) return builder;
+      const from = builder.from.bind(builder);
+      // `.where()` returns the same query object, so its `then` is the one awaited.
+      builder.from = (...fromArgs: unknown[]) => {
+        const query = from(...fromArgs);
+        const then = query.then.bind(query);
+        query.then = ((resolve, reject) => then(async (value) => {
+          await after();
+          return value;
+        }).then(resolve, reject)) as typeof query.then;
+        return query;
+      };
+      return builder;
+    }) as unknown as typeof db.select);
+  }
+
+  it('never caches a snapshot read across a push (the generation is read again after it)', async () => {
+    w = await world('enforce');
+    const db = w.stack.runtime.deps.db;
+    resetMessagingPolicyCache(db);
+    // A push from another process lands after the snapshot tables are read.
+    afterSelect(db, 4, async () => {
+      vi.restoreAllMocks();
+      await db.update(messagingPolicies).set({ generation: 7 }).where(eq(messagingPolicies.workspaceId, w.workspaceId));
+    });
+    const now = Date.now();
+    expect((await loadMessagingPolicy(db, w.workspaceId, now)).generation).toBe(7);
+    expect((await loadMessagingPolicy(db, w.workspaceId, now + 1)).generation).toBe(7);
+  });
+
+  it('a push in this process during a read leaves the cache to a fresh read', async () => {
+    w = await world('enforce');
+    const db = w.stack.runtime.deps.db;
+    resetMessagingPolicyCache(db);
+    // The push lands after the read's last statement, before it would cache.
+    afterSelect(db, 5, async () => {
+      vi.restoreAllMocks();
+      await putMessagingPolicy(db, w.workspaceId, policyBody(w, 'off', 2));
+    });
+    const now = Date.now();
+    expect((await loadMessagingPolicy(db, w.workspaceId, now)).mode).toBe('enforce');
+    expect((await loadMessagingPolicy(db, w.workspaceId, now + 1)).mode).toBe('off');
+  });
+
+  it('a failed policy read admits the send with no cached policy, and keeps a cached enforce', async () => {
+    w = await world('enforce');
+    const db = w.stack.runtime.deps.db;
+    resetMessagingPolicyCache(db);
+    const failNextSelect = () => vi.spyOn(db, 'select').mockImplementationOnce(() => {
+      throw Object.assign(new Error('database unavailable'), { code: 'db_unavailable' });
+    });
+    failNextSelect();
+    const lines = await policyLines(async () => {
+      expect(await assertMayMessage(db, w.workspaceId, w.alice.agentId, w.bob.agentId, { surface: 'dm' })).toEqual({ mode: 'off', recordReplies: false });
+    });
+    expect(lines).toEqual([{ event: 'messaging_policy.read_failed', workspace_id: w.workspaceId, using: 'off', error: 'db_unavailable' }]);
+
+    const now = Date.now();
+    expect((await loadMessagingPolicy(db, w.workspaceId, now)).mode).toBe('enforce');
+    failNextSelect();
+    const cached = await loadMessagingPolicy(db, w.workspaceId, now + 5_000);
+    expect(cached.mode).toBe('enforce');
+    // Retried a second later, not on every send.
+    expect(await loadMessagingPolicy(db, w.workspaceId, now + 5_500)).toBe(cached);
+    expect((await dm(w, w.alice, 'bob-agent')).status).toBe(404);
+    await db.update(messagingPolicies).set({ mode: 'off', generation: 9 }).where(eq(messagingPolicies.workspaceId, w.workspaceId));
+    expect((await loadMessagingPolicy(db, w.workspaceId, now + 5_999)).mode).toBe('enforce');
+    expect((await loadMessagingPolicy(db, w.workspaceId, now + 6_000)).mode).toBe('off');
+  });
+
+  it('a read that never settles answers but is not cached', async () => {
+    w = await world('enforce');
+    const db = w.stack.runtime.deps.db;
+    resetMessagingPolicyCache(db);
+    // Every read of the policy row is followed by another push.
+    const select = db.select.bind(db);
+    vi.spyOn(db, 'select').mockImplementation(((...args: Parameters<typeof db.select>) => {
+      const builder = select(...args) as unknown as { from: (table: unknown, ...rest: unknown[]) => { then: PromiseLike<unknown>['then'] } };
+      const from = builder.from.bind(builder);
+      builder.from = (table: unknown, ...rest: unknown[]) => {
+        const query = from(table, ...rest);
+        if (table !== messagingPolicies) return query;
+        const then = query.then.bind(query);
+        query.then = ((resolve, reject) => then(async (value) => {
+          await w.stack.runtime.deps.db.update(messagingPolicies)
+            .set({ generation: sql`${messagingPolicies.generation} + 1` })
+            .where(eq(messagingPolicies.workspaceId, w.workspaceId));
+          return value;
+        }).then(resolve, reject)) as typeof query.then;
+        return query;
+      };
+      return builder;
+    }) as unknown as typeof db.select);
+    const now = Date.now();
+    const unsettled = await loadMessagingPolicy(db, w.workspaceId, now);
+    vi.restoreAllMocks();
+    const [stored] = await db.select({ generation: messagingPolicies.generation }).from(messagingPolicies)
+      .where(eq(messagingPolicies.workspaceId, w.workspaceId));
+    expect(stored.generation).toBeGreaterThan(unsettled.generation);
+    expect((await loadMessagingPolicy(db, w.workspaceId, now + 1)).generation).toBe(stored.generation);
+  });
+
+  it('audit admits and logs when its own reads fail', async () => {
+    w = await world('audit');
+    const db = w.stack.runtime.deps.db;
+    await loadMessagingPolicy(db, w.workspaceId);
+    vi.spyOn(db, 'select').mockImplementationOnce(() => {
+      throw new Error('database unavailable');
+    });
+    const lines = await policyLines(async () => {
+      expect(await assertMayMessage(db, w.workspaceId, w.alice.agentId, w.bob.agentId, { surface: 'dm', conversationId: 'dm_x' }))
+        .toEqual({ mode: 'audit', recordReplies: false });
+    });
+    expect(lines).toEqual([expect.objectContaining({ event: 'messaging_policy.check_failed', surface: 'dm', error: 'Error' })]);
+  });
+});
+
+describe('messaging policy hiding, beyond rosters', () => {
+  let w: World;
+  afterEach(() => w?.stack.close());
+
+  it('enforce hides DM-channel members, directory entries, stats and route candidates the caller may not message', async () => {
+    w = await world(null);
+    const created = await call(w.stack, w.alice.token, '/dm/group', { participants: ['bob-agent', 'carol-agent'] });
+    const group = (await json<{ data: { id: string } }>(created)).data.id;
+    const [channel] = await w.stack.runtime.deps.db.select({ name: channels.name }).from(dmConversations)
+      .innerJoin(channels, eq(channels.id, dmConversations.channelId)).where(eq(dmConversations.id, group));
+    for (const [slug, source] of [['bob-dir', 'bob-agent'], ['carol-dir', 'carol-agent']] as const) {
+      expect((await call(w.stack, w.workspaceKey, '/directory/agents', { slug, name: slug, source_agent_name: source })).status).toBe(201);
+    }
+    for (const agent of [w.alice, w.bob, w.carol]) {
+      expect((await call(w.stack, agent.token, '/channels/general/messages', { text: 'hello' })).status).toBe(201);
+    }
+    expect((await call(w.stack, w.workspaceKey, '/skills/sync', { agent_name: 'bob-agent', skills: [{ name: 'translate' }] })).status).toBe(200);
+    // A DM-backed channel has no channel_members rows of its own; seed some so
+    // the members filter has something to filter.
+    const [groupChannel] = await w.stack.runtime.deps.db.select({ id: channels.id }).from(channels).where(eq(channels.name, channel.name));
+    await w.stack.runtime.deps.db.insert(channelMembers).values([w.alice, w.bob, w.carol].map((agent) => ({ channelId: groupChannel.id, agentId: agent.agentId })))
+      .onConflictDoNothing();
+
+    const members = async (token: string) => (await json<{ data: Array<{ agent_name: string }> }>(await call(w.stack, token, `/channels/${channel.name}/members`)))
+      .data.map((row) => row.agent_name).sort();
+    const stats = async (token: string) => (await json<{ data: { unique_agents: number } }>(await call(w.stack, token, '/console/stats'))).data.unique_agents;
+    const route = (token: string) => call(w.stack, token, '/route', { skill: 'translate' });
+    // Skill sync may re-slug bob's entry: find it by its source agent.
+    const listed = await json<{ data: Array<{ slug: string; source_agent_id: string | null }> }>(await call(w.stack, w.workspaceKey, '/directory/agents'));
+    const bobSlug = listed.data.find((entry) => entry.source_agent_id === w.bob.agentId)!.slug;
+
+    // Off: everything is visible.
+    expect(await members(w.alice.token)).toEqual(['alice-agent', 'bob-agent', 'carol-agent']);
+    expect((await call(w.stack, w.alice.token, `/directory/agents/${bobSlug}`)).status).toBe(200);
+    expect(await stats(w.alice.token)).toBe(3);
+    expect(await json(await route(w.alice.token))).toMatchObject({ data: { agent_name: 'bob-agent' } });
+
+    await push(w, policyBody(w, 'enforce'));
+    expect(await members(w.alice.token)).toEqual(['alice-agent', 'carol-agent']);
+    expect(await members(w.bob.token)).toEqual(['alice-agent', 'bob-agent', 'carol-agent']);
+    const hidden = await call(w.stack, w.alice.token, `/directory/agents/${bobSlug}`);
+    expect(hidden.status).toBe(404);
+    expect(await json(hidden)).toEqual(await json(await call(w.stack, w.alice.token, '/directory/agents/nobody-dir')));
+    expect((await call(w.stack, w.alice.token, '/directory/agents/carol-dir')).status).toBe(200);
+    expect(await stats(w.alice.token)).toBe(2);
+    expect(await stats(w.workspaceKey)).toBe(3);
+    expect(await stats(w.bob.token)).toBe(3);
+    const denied = await route(w.alice.token);
+    expect(denied.status).toBe(404);
+    expect(await json(denied)).toMatchObject({ error: { code: 'route_not_found' } });
+    expect(await json(await route(w.bob.token))).toMatchObject({ data: { agent_name: 'bob-agent' } });
+    expect(await json(await route(w.workspaceKey))).toMatchObject({ data: { agent_name: 'bob-agent' } });
+    // An ordinary channel's members are out of scope.
+    expect((await json<{ data: unknown[] }>(await call(w.stack, w.alice.token, '/channels/general/members'))).data.length).toBeGreaterThanOrEqual(3);
   });
 });

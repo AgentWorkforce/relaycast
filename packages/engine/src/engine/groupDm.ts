@@ -17,7 +17,7 @@ import { publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMet
 import { senderFields, senderStampMetadata } from './address.js';
 import type { AgentDeviceStamp } from '../ports/auth.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
-import { assertMayMessage, assertMayMessageEach, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
+import { activeConversationParticipants, assertMayMessage, assertMayMessageEach, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -142,11 +142,8 @@ export async function postGroupMessage(
   }
 
   // Messaging policy: every active participant is a recipient of this post.
-  const { gate: messagingGate, recipientIds } = await assertMayMessageEach(db, workspaceId, agentId, async () => db
-    .select({ id: agents.id, name: agents.name })
-    .from(dmParticipants)
-    .innerJoin(agents, eq(agents.id, dmParticipants.agentId))
-    .where(and(eq(dmParticipants.conversationId, conversationId), isNull(dmParticipants.leftAt))), { surface: 'group_dm.post' });
+  const { gate: messagingGate, recipientIds } = await assertMayMessageEach(db, workspaceId, agentId,
+    () => activeConversationParticipants(db, conversationId), { surface: 'group_dm.post', conversationId });
 
   const attachments = await resolveSendAttachments(db, workspaceId, data.attachments);
   const messageId = generateId();
@@ -218,11 +215,11 @@ export async function postGroupMessage(
         workspacePolicy: options.workspaceDeliveryPolicy,
       }),
     );
-    writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds));
+    writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds, conversationId));
 
     return writes;
   }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy) });
-  noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds);
+  noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds, conversationId);
   const [message] = results[0] as (typeof messages.$inferSelect)[];
   const deliveryOutcomes: DeliveryOutcomeRecords = await fetchGroupDeliveryOutcomes(db, {
     messageId,
@@ -294,7 +291,7 @@ export async function addParticipant(
   if (!invitee) {
     throw codedError(`Agent "${inviteeAgentName}" not found`, 'agent_not_found', 404);
   }
-  await assertMayMessage(db, workspaceId, agentId, invitee.id, { surface: 'group_dm.add_participant', recipientName: inviteeAgentName });
+  await assertMayMessage(db, workspaceId, agentId, invitee.id, { surface: 'group_dm.add_participant', recipientName: inviteeAgentName, conversationId });
 
   // Check if already a participant
   const [existing] = await db

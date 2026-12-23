@@ -168,7 +168,8 @@ directoryRoutes.get('/directory/agents/:slug', requireAuth, rateLimit, async (c)
   try {
     const workspace = c.get('workspace');
     const result = await directoryEngine.getDirectoryAgent(c.get('db'), workspace.id, c.req.param('slug'));
-    if (!result) {
+    // Messaging policy: an entry the agent caller may not message is not found.
+    if (!result || (await messageableEntries(c, [result], 'directory.agent')).length === 0) {
       return jsonNotFound(c, 'directory_agent_not_found', 'Directory agent not found');
     }
     return jsonOk(c, result);

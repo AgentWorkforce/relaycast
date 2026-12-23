@@ -10062,7 +10062,8 @@ paths:
         (docs/messaging-policy.md). Replaced in one transaction. `generation`
         is monotonic per workspace: a generation at or below the stored one is
         `409 stale_generation`, except an identical replay of the stored
-        generation, which answers 200 with `replayed: true`. Mode `off` (or no
+        generation, which answers 200 with `replayed: true`; any change to the
+        body, `agents` included, needs a new generation. Mode `off` (or no
         policy) changes nothing; `audit` logs `messaging_policy.would_deny` and
         delivers; `enforce` refuses with the 404 a missing agent gets. Field
         names are Control's (camelCase), as its contract defines them.
@@ -10087,9 +10088,18 @@ paths:
               additionalProperties: false
               required: [generation, mode, defaultScope, people, guestGrants]
               properties:
+                relaycastWorkspaceId:
+                  type: string
+                  maxLength: 64
+                  description: Optional; when present it must equal the path's workspace id (else `400 workspace_mismatch`).
+                workspaceId:
+                  type: string
+                  maxLength: 64
+                  description: Optional; Control's own workspace id, accepted and ignored.
                 generation:
                   type: integer
                   minimum: 1
+                  maximum: 9007199254740991
                 mode:
                   type: string
                   enum: ['off', audit, enforce]
@@ -10106,6 +10116,9 @@ paths:
                     properties:
                       personId:
                         type: string
+                        minLength: 1
+                        maxLength: 64
+                        pattern: '^[!#-\[\]-~]+$'
                       scope:
                         type: string
                         enum: [everyone, teams, only]
@@ -10113,11 +10126,13 @@ paths:
                       allow:
                         type: array
                         maxItems: 50
+                        description: At most 25,000 entries across all people.
                         items:
                           type: string
                       teams:
                         type: array
                         maxItems: 100
+                        description: At most 25,000 entries across all people.
                         items:
                           type: string
                       admin:
@@ -10126,7 +10141,7 @@ paths:
                         type: boolean
                 guestGrants:
                   type: array
-                  maxItems: 50000
+                  maxItems: 10000
                   items:
                     type: object
                     additionalProperties: false
@@ -10174,7 +10189,7 @@ paths:
                       replayed:
                         type: boolean
         '400':
-          description: Invalid workspace id or snapshot (`invalid_request`, `invalid_json`)
+          description: Invalid workspace id or snapshot (`invalid_request`, `invalid_json`), or a `relaycastWorkspaceId` naming another workspace (`workspace_mismatch`)
           content:
             application/json:
               schema:

@@ -41,8 +41,9 @@ CREATE TABLE "messaging_reply_grants" (
 	"workspace_id" text NOT NULL,
 	"from_agent_id" text NOT NULL,
 	"to_agent_id" text NOT NULL,
+	"conversation_id" text NOT NULL,
 	"granted_at" bigint NOT NULL,
-	CONSTRAINT "messaging_reply_grants_pk" PRIMARY KEY("workspace_id","from_agent_id","to_agent_id")
+	CONSTRAINT "messaging_reply_grants_pk" PRIMARY KEY("workspace_id","from_agent_id","to_agent_id","conversation_id")
 );
 --> statement-breakpoint
 ALTER TABLE "messaging_policies" ADD CONSTRAINT "messaging_policies_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint

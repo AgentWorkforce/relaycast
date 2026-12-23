@@ -306,6 +306,11 @@ internalRoutes.put('/workspaces/:id/messaging-policy', async (c) => {
     if (foreignWorkspace(c, workspaceId)) return jsonNotFound(c, 'not_found', 'Workspace not found');
     const parsed = await parseJsonBody(c, messagingPolicySnapshotSchema, (result) => firstIssue(result.error));
     if (!parsed.ok) return parsed.response;
+    // A snapshot that names its Relaycast workspace must name this one: a
+    // wrong-workspace push is refused before anything is read or written.
+    if (parsed.data.relaycastWorkspaceId !== undefined && parsed.data.relaycastWorkspaceId !== workspaceId) {
+      return jsonError(c, 'workspace_mismatch', 'relaycastWorkspaceId does not match the workspace in the path', 400);
+    }
     const result = await putMessagingPolicy(c.get('db'), workspaceId, parsed.data);
     if (result.status === 'workspace_not_found') return jsonNotFound(c, 'not_found', 'Workspace not found');
     if (result.status === 'stale') {

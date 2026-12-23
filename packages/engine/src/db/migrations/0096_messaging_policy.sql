@@ -45,8 +45,9 @@ CREATE TABLE messaging_reply_grants (
   workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   from_agent_id TEXT NOT NULL,
   to_agent_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
   granted_at INTEGER NOT NULL,
-  PRIMARY KEY (workspace_id, from_agent_id, to_agent_id)
+  PRIMARY KEY (workspace_id, from_agent_id, to_agent_id, conversation_id)
 );
 
 CREATE INDEX idx_messaging_reply_grants_granted ON messaging_reply_grants(workspace_id, granted_at);

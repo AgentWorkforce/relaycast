@@ -1,5 +1,5 @@
 {
-  "id": "74e9d91a-6b4d-4b0a-9549-89f4003d0bb3",
+  "id": "781957c4-abd0-46bc-8b2f-d6cd201193b6",
   "prevId": "2e5dac9f-cb16-4cf9-8002-b43d99842470",
   "version": "7",
   "dialect": "postgresql",
@@ -7452,6 +7452,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "conversation_id": {
+          "name": "conversation_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
         "granted_at": {
           "name": "granted_at",
           "type": "bigint",
@@ -7518,7 +7524,8 @@
           "columns": [
             "workspace_id",
             "from_agent_id",
-            "to_agent_id"
+            "to_agent_id",
+            "conversation_id"
           ]
         }
       },
