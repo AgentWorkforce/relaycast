@@ -185,6 +185,25 @@ describe('mainline replay scope and handoff guards', () => {
     expect(await deliverPendingToNode(f.db, f.registry, 'ws', 'node')).toBe(1);
   });
 
+  it('uses an indexed origin lookup and keeps a legacy agent without proof on its node', async () => {
+    const f = fixture(0, 1);
+    registerConnectGuest(f);
+    f.sqlite.exec(`
+      UPDATE agents SET origin_node_id = NULL WHERE id = 'agent';
+      WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM history WHERE n < 2000)
+      INSERT INTO agent_identity_audit(id,workspace_id,agent_id,agent_name,action,authority,actor,reason,origin_actor)
+      SELECT 'old-' || n, 'ws', 'agent', 'recipient', 'recover', 'workspace_admin', 'test', 'test', 'test'
+      FROM history;
+      ANALYZE;
+    `);
+    expect(await deliverPendingToNode(f.db, f.registry, 'ws', 'node', { agentIds: ['agent'] })).toBe(1);
+    const roster = f.queries.find(q => q.sql.includes('from "agents"'))!;
+    const plan = f.sqlite.prepare('EXPLAIN QUERY PLAN ' + roster.sql).all(...roster.params) as { detail: string }[];
+    expect(plan.map(row => row.detail)).toContainEqual(
+      expect.stringMatching(/SEARCH agent_identity_audit USING INDEX .* \(id=\?\)/),
+    );
+  });
+
   it('bounds the roster read to the scoped agent ids instead of scanning the node', async () => {
     const f = fixture(0, 1);
     // Retained identities accumulate on a node's location_node_id forever. A

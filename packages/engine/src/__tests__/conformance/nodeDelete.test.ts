@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { makeNodeStack, createWorkspace, registerAgent, FakeSocket, type TestStack } from './harness.js';
-import { actionInvocations, actions, agentNodeBindings, agents, nodes, workspaceEvents } from '../../db/tables.js';
-import { claimNodeOffline, deleteNode as deleteNodeById } from '../../engine/node.js';
+import { actionInvocations, actions, agentIdentityAudit, agentNodeBindings, agents, nodes, workspaceEvents } from '../../db/tables.js';
+import { claimNodeOffline, deleteNode as deleteNodeById, ensureDirectNodeForAgent } from '../../engine/node.js';
 import { emitNodeStatusEffects } from '../../engine/invocationCompletion.js';
 import { NODE_LIVENESS_TTL_MS } from '../../engine/placement.js';
 
@@ -293,15 +293,30 @@ describe('DELETE /v1/nodes/:name', () => {
     expect(after).toMatchObject({ status: 'offline', locationNodeId: null });
   });
 
-  it('leaves agents and invocations untouched when the delete no longer matches', async () => {
-    await enroll('node_kept', 'kept');
+  it('archives a direct origin once across repeated deletion of its implicit node', async () => {
+    const agent = await registerAgent(stack.app, ws.workspaceKey, 'direct-worker');
+    const nodeId = 'node_direct_' + agent.agentId;
+    expect((await deleteNode(nodeId)).status).toBe(200);
+    await ensureDirectNodeForAgent(db(), ws.workspaceId, {
+      id: agent.agentId, name: agent.name, locationNodeId: null,
+    });
+    await db().update(agents).set({ originNodeId: nodeId }).where(eq(agents.id, agent.agentId));
+    expect((await deleteNode(nodeId)).status).toBe(200);
+    expect(await db().select().from(agentIdentityAudit)).toMatchObject([{
+      workspaceId: ws.workspaceId, agentId: agent.agentId, nodeId, action: 'direct_origin_preserved',
+    }]);
+  });
+
+  it.each(['broker', 'direct'])('keeps agents, invocations and origin audit untouched on a lost %s delete', async kind => {
     const agent = await registerAgent(stack.app, ws.workspaceKey, 'kept-worker');
+    const nodeId = kind === 'direct' ? 'node_direct_' + agent.agentId : 'node_kept';
+    if (kind === 'broker') await enroll(nodeId, 'kept');
     await db().update(agents)
-      .set({ status: 'active', locationNodeId: 'node_kept' })
+      .set({ status: 'active', locationNodeId: nodeId })
       .where(eq(agents.id, agent.agentId));
     await db().insert(actionInvocations).values({
       id: 'inv_kept', workspaceId: ws.workspaceId, actionName: 'echo', status: 'dispatched',
-      handlerNodeId: 'node_kept', dispatchedNodeId: 'node_kept',
+      handlerNodeId: nodeId, dispatchedNodeId: nodeId,
     });
     // An action registered after the checks: the guarded group must not run.
     const realDb = db();
@@ -313,7 +328,7 @@ describe('DELETE /v1/nodes/:name', () => {
           return async (...args: unknown[]) => {
             registered = true;
             await target.insert(actions).values({
-              id: 'action_late', workspaceId: ws.workspaceId, name: 'late', description: 'late', handlerNodeId: 'node_kept',
+              id: 'action_late', workspaceId: ws.workspaceId, name: 'late', description: 'late', handlerNodeId: nodeId,
             });
             return (value as (...a: unknown[]) => unknown).apply(target, args);
           };
@@ -322,14 +337,15 @@ describe('DELETE /v1/nodes/:name', () => {
       },
     });
 
-    const result = await deleteNodeById(racingDb, stack.runtime.deps, ws.workspaceId, 'node_kept');
+    const result = await deleteNodeById(racingDb, stack.runtime.deps, ws.workspaceId, nodeId);
     expect(registered).toBe(true);
     expect(result).toEqual({ ok: false, code: 'node_delete_conflict' });
-    expect(await nodeRow('node_kept')).toBeDefined();
+    expect(await nodeRow(nodeId)).toBeDefined();
     const [kept] = await db().select().from(agents).where(eq(agents.id, agent.agentId));
-    expect(kept).toMatchObject({ status: 'active', locationNodeId: 'node_kept' });
+    expect(kept).toMatchObject({ status: 'active', locationNodeId: nodeId });
     const [inv] = await db().select().from(actionInvocations).where(eq(actionInvocations.id, 'inv_kept'));
     expect(inv.status).toBe('dispatched');
+    expect(await db().select().from(agentIdentityAudit)).toEqual([]);
   });
 
   it('fails an accepted task and an unsent native spawn pinned to the node', async () => {

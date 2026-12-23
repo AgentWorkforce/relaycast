@@ -22,6 +22,8 @@ import { getWorkspaceExpiry } from '../engine/workspace.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import { registrationAdmission } from '../middleware/admission.js';
 import * as agentEngine from '../engine/agent.js';
+import { nodeAfterConnectHandoff } from '../engine/connectDelivery.js';
+import { deliverPendingToNode } from '../engine/delivery.js';
 import { agentRetentionSchema, retainAgents } from '../engine/agentRetention.js';
 import * as agentIdentityEngine from '../engine/agentIdentity.js';
 import * as agentDeviceEngine from '../engine/agentDevice.js';
@@ -909,6 +911,16 @@ agentRoutes.patch(
       });
       if (!updated) {
         return agentNotFound(c, name);
+      }
+      // Pull rows have no node retry deadline. A handoff needs the same
+      // bounded, readiness-checked replay as a reconnect on this agent only.
+      if (existing.metadata?.source === 'cloud-relay-connect' && body.metadata
+        && ['source', 'role', 'connect_id'].some(key => Object.hasOwn(body.metadata!, key))) {
+        const engine = c.get('engine');
+        runInBackground(c, nodeAfterConnectHandoff(db, workspace.id, updated.id, existing.metadata)
+          .then(node => node && deliverPendingToNode(db, engine.nodeConnections, workspace.id, node.id, {
+            agentIds: [updated.id], providerName: node.providerName,
+          }, engine)), 'replay after Connect metadata handoff');
       }
       if (body.metadata !== undefined || body.skills !== undefined || body.status !== undefined) {
         await directoryEngine.syncSourceAgentDirectoryEntry(db, workspace.id, {

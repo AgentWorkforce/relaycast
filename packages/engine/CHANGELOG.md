@@ -18,7 +18,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
-- Durable messages for directly registered Relay Connect hosts and guests stay on probe pull through node claims, reconnects and replay. A retry clears stale node routing on queued deliveries while retaining the last error and attempt count.
+- Durable messages for directly registered Relay Connect hosts and guests stay on probe pull through node claims, reconnects and replay. A retry clears stale node routing on queued deliveries while retaining the last error and attempt count. A metadata update that ends probe delivery triggers replay on the current WebSocket node.
 - `GET /v1/channels/:name/messages` and `GET /v1/messages/:id` now scope `reply_count` for observer tokens using `fetchThreadReplyStats`, matching `GET /v1/messages/:id/replies`.
 - `GET /v1/messages/:id/replies` applies an observer token's `agent_ids` filter in SQL before `limit` pagination so disallowed replies cannot hide allowed ones behind an empty page.
 

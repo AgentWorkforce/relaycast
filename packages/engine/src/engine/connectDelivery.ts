@@ -1,6 +1,36 @@
-import { sql, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, not, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import * as sqlx from '../db/sqlx.js';
-import { agentRecoveryCredentials, agents } from '../db/tables.js';
+import { agentIdentityAudit, agents, nodes } from '../db/tables.js';
+import type { EngineDb } from '../ports/database.js';
+
+// The audit key is unique per engine-issued identity. Keep the lookup a primary
+// key seek, independent of how many recovery/rotation events the agent has.
+function directOriginAuditId() {
+  return sql<string>`'aid_direct_origin_' || ${agents.id}`;
+}
+
+/** Archive only the agent's own direct origin before the FK clears it. */
+export function preserveDirectOrigin(
+  db: EngineDb, workspaceId: string, agentId: string, nodeId: string, nodeStillDeletable: SQL,
+) {
+  return sqlx.insertSelect(db, agentIdentityAudit, db.select({
+    id: directOriginAuditId(),
+    workspaceId: agents.workspaceId,
+    agentId: agents.id,
+    agentName: agents.name,
+    action: sql<string>`'direct_origin_preserved'`,
+    authority: sql<string>`'workspace_admin'`,
+    actor: sql<string>`'workspace'`,
+    reason: sql<string>`'implicit direct node deletion'`,
+    sessionRef: sql<null>`NULL`,
+    nodeId: agents.originNodeId,
+    originActor: sql<string>`'engine'`,
+    createdAt: sql<Date>`${sqlx.now(db)}`,
+  }).from(agents).where(and(
+    eq(agents.workspaceId, workspaceId), eq(agents.id, agentId),
+    eq(agents.originNodeId, nodeId), nodeStillDeletable,
+  )), { onConflictDoNothing: true });
+}
 
 /**
  * Match Cloud's Connect host/guest registration and parseConnectId contract.
@@ -8,8 +38,7 @@ import { agentRecoveryCredentials, agents } from '../db/tables.js';
  * routing hint only, never proof of ownership. Use one predicate for writes,
  * live dispatch and socket revalidation so those decisions cannot diverge.
  */
-export function isRelayConnectProbePullSql(db: sqlx.DialectSource): SQL<boolean> {
-  const metadata = agents.metadata;
+export function isRelayConnectProbePullSql(db: sqlx.DialectSource, metadata: SQLWrapper = agents.metadata): SQL<boolean> {
   const id = sqlx.jsonGet(db, metadata, '$.connect_id');
   const pg = sqlx.dialectOf(db) === 'pg';
   // PostgreSQL stores jsonb. On SQLite invalid legacy text must not abort
@@ -17,12 +46,14 @@ export function isRelayConnectProbePullSql(db: sqlx.DialectSource): SQL<boolean>
   const invalid = pg ? sql.empty() : sql`WHEN NOT ${sqlx.jsonValid(db, metadata)} THEN FALSE`;
   // A fleet claim can outlive its implicit direct node. Deleting that node
   // clears the origin FK and a later claim can replace it with a broker id.
-  // Cloud registers a recovery credential in the same transaction as the
-  // participant. Its enrollment belongs to the agent, independent of nodes.
+  // A recovery credential proves nothing about where the agent registered.
   const registered = sql`CASE WHEN ${agents.originNodeId} = 'node_direct_' || ${agents.id} THEN TRUE
-    ELSE EXISTS (SELECT 1 FROM ${agentRecoveryCredentials}
-      WHERE ${agentRecoveryCredentials.workspaceId} = ${agents.workspaceId}
-        AND ${agentRecoveryCredentials.agentId} = ${agents.id}) END`;
+    ELSE EXISTS (SELECT 1 FROM ${agentIdentityAudit}
+      WHERE ${agentIdentityAudit.id} = ${directOriginAuditId()}
+        AND ${agentIdentityAudit.workspaceId} = ${agents.workspaceId}
+        AND ${agentIdentityAudit.agentId} = ${agents.id}
+        AND ${agentIdentityAudit.nodeId} = 'node_direct_' || ${agents.id}
+        AND ${agentIdentityAudit.action} = 'direct_origin_preserved') END`;
   return sql<boolean>`CASE
     ${invalid}
     WHEN ${sqlx.jsonGet(db, metadata, '$.source')} = 'cloud-relay-connect'
@@ -31,4 +62,21 @@ export function isRelayConnectProbePullSql(db: sqlx.DialectSource): SQL<boolean>
       AND length(${id}) BETWEEN 32 AND 64
       AND ${sqlx.isBase64UrlToken(db, id)}
     THEN ${registered} ELSE FALSE END`;
+}
+
+/** Use the same predicate on the pre-PATCH fields and the current row. */
+export async function nodeAfterConnectHandoff(
+  db: EngineDb, workspaceId: string, agentId: string, previous: Record<string, unknown>,
+) {
+  const { source, role, connect_id } = previous;
+  const before = sql`${JSON.stringify({ source, role, connect_id })}`;
+  const [node] = await db.select({ id: nodes.id, providerName: agents.providerName })
+    .from(agents)
+    .innerJoin(nodes, and(eq(nodes.id, agents.locationNodeId), eq(nodes.workspaceId, workspaceId)))
+    .where(and(
+      eq(agents.workspaceId, workspaceId), eq(agents.id, agentId),
+      eq(agents.locationType, 'via_node'), inArray(nodes.kind, ['ws', 'fleet_ws', 'direct_ws']),
+      isRelayConnectProbePullSql(db, before), not(isRelayConnectProbePullSql(db)),
+    ));
+  return node;
 }

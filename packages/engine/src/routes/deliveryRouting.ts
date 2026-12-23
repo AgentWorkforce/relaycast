@@ -9,6 +9,7 @@ import type {
   DeliveryFanoutRecord,
   DeliveryRejectionRecord,
 } from '../engine/deliveryWrites.js';
+import { isNotDistinct } from '../db/sqlx.js';
 import { agents, agentNodeBindings, deliveries as deliveryRows, nodes, messages } from '../db/tables.js';
 import { buildHttpPushHeaders, postHttpPush, resolveHttpPushProxy } from '../engine/httpPushDispatch.js';
 import { isSafeExternalUrl } from '../lib/ssrf.js';
@@ -214,9 +215,22 @@ function normalizeDeliveryAdapter(adapter: string | null | undefined, nodeKind: 
   return null;
 }
 
+// A concurrent sweep may have cleared this snapshot while a send was in
+// flight. Neither a late failure nor an HTTP claim may restore its deadline.
+function sameDispatchRoute(db: EngineDb, delivery: DeliveryFanoutRecord) {
+  return and(
+    eq(deliveryRows.locationType, delivery.locationType),
+    isNotDistinct(db, deliveryRows.locationNodeId, sql`${delivery.locationNodeId}`),
+    isNotDistinct(db, deliveryRows.routeNodeId, sql`${delivery.routeNodeId}`),
+    isNotDistinct(db, deliveryRows.routeNodeKind, sql`${delivery.routeNodeKind}`),
+    isNotDistinct(db, deliveryRows.routeNodeRole, sql`${delivery.routeNodeRole}`),
+    isNotDistinct(db, deliveryRows.deliveryAdapter, sql`${delivery.deliveryAdapter}`),
+  )!;
+}
+
 async function recordDispatchRetry(
   ctx: RoutingContext,
-  deliveryId: string,
+  delivery: DeliveryFanoutRecord,
   error: string,
   opts: { incrementAttempts?: boolean } = {},
 ): Promise<void> {
@@ -230,7 +244,8 @@ async function recordDispatchRetry(
     })
     .where(and(
       eq(deliveryRows.workspaceId, ctx.workspaceId),
-      eq(deliveryRows.id, deliveryId),
+      eq(deliveryRows.id, delivery.id),
+      sameDispatchRoute(ctx.db, delivery),
       eq(deliveryRows.status, 'queued'),
     ));
 }
@@ -283,12 +298,12 @@ async function dispatchHttpPush(args: {
   const config = args.target.deliveryConfig ?? {};
   const url = typeof config.url === 'string' ? config.url : null;
   if (!url) {
-    await recordDispatchRetry(args.ctx, args.delivery.id, 'invalid http_push delivery config: missing url', { incrementAttempts: true });
+    await recordDispatchRetry(args.ctx, args.delivery, 'invalid http_push delivery config: missing url', { incrementAttempts: true });
     return 'failed';
   }
   const strict = strictExternalUrl(args.ctx.engine);
   if (!isSafeExternalUrl(url, { strict, requireHttps: strict })) {
-    await recordDispatchRetry(args.ctx, args.delivery.id, 'unsafe http_push delivery url', { incrementAttempts: true });
+    await recordDispatchRetry(args.ctx, args.delivery, 'unsafe http_push delivery url', { incrementAttempts: true });
     return 'failed';
   }
 
@@ -300,7 +315,7 @@ async function dispatchHttpPush(args: {
   // above; the proxy requires both a url and a secret.
   const proxied = resolveHttpPushProxy(url, config, args.ctx.engine.config?.httpPushProxy);
   if (!proxied.ok) {
-    await recordDispatchRetry(args.ctx, args.delivery.id, proxied.reason, { incrementAttempts: true });
+    await recordDispatchRetry(args.ctx, args.delivery, proxied.reason, { incrementAttempts: true });
     return 'failed';
   }
   const requestUrl = proxied.requestUrl;
@@ -328,6 +343,7 @@ async function dispatchHttpPush(args: {
     const claimConditions = [
       eq(deliveryRows.workspaceId, args.ctx.workspaceId),
       eq(deliveryRows.id, args.delivery.id),
+      sameDispatchRoute(args.ctx.db, args.delivery),
       eq(deliveryRows.status, 'queued'),
     ];
     if (args.delivery.nextAttemptAt) {
@@ -369,12 +385,12 @@ async function dispatchHttpPush(args: {
     // `redirect: 'manual'` surfaces a redirect as a 3xx status (or an
     // opaqueredirect response with status 0); treat both as a hard failure.
     if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
-      await recordDispatchRetry(args.ctx, args.delivery.id, `redirect not allowed (HTTP ${response.status})`);
+      await recordDispatchRetry(args.ctx, args.delivery, `redirect not allowed (HTTP ${response.status})`);
       return 'failed';
     }
 
     if (!response.ok) {
-      await recordDispatchRetry(args.ctx, args.delivery.id, `HTTP ${response.status}`);
+      await recordDispatchRetry(args.ctx, args.delivery, `HTTP ${response.status}`);
       return 'failed';
     }
 
@@ -414,13 +430,13 @@ async function dispatchHttpPush(args: {
           return 'acked';
         }
       }
-      await recordDispatchRetry(args.ctx, args.delivery.id, 'response ack not signaled');
+      await recordDispatchRetry(args.ctx, args.delivery, 'response ack not signaled');
       return 'failed';
     }
 
     return 'delivered';
   } catch (err) {
-    await recordDispatchRetry(args.ctx, args.delivery.id, err instanceof Error ? err.message : 'HTTP delivery failed');
+    await recordDispatchRetry(args.ctx, args.delivery, err instanceof Error ? err.message : 'HTTP delivery failed');
     return 'failed';
   }
 }
@@ -546,7 +562,7 @@ async function routeOneDeliveryOutcome(
       // skip is observable and a later sweep retries it, instead of the row
       // silently sitting until its mailbox TTL dead-letters it. This is a skip,
       // not a dispatch attempt, so dispatch_attempts is not incremented.
-      await recordDispatchRetry(ctx, delivery.id, 'provider connection not delivery-ready for agent');
+      await recordDispatchRetry(ctx, delivery, 'provider connection not delivery-ready for agent');
       console.warn('[delivery.route] provider not delivery-ready; delivery deferred', {
         workspace_id: ctx.workspaceId,
         node_id: locationNodeId,
@@ -575,7 +591,7 @@ async function routeOneDeliveryOutcome(
     // spacing, instead of the row sitting silently until its mailbox TTL
     // dead-letters it. Unlike the readiness skip above this is a real dispatch
     // attempt, so it counts toward dispatch_attempts.
-    await recordDispatchRetry(ctx, delivery.id, 'node socket send failed', { incrementAttempts: true });
+    await recordDispatchRetry(ctx, delivery, 'node socket send failed', { incrementAttempts: true });
     console.warn('[delivery.route] node send failed; delivery deferred', {
       workspace_id: ctx.workspaceId,
       node_id: locationNodeId,

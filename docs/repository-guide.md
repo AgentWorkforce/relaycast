@@ -1011,13 +1011,18 @@ Relay Connect hosts and guests pull durable messages with `GET /v1/deliveries`.
 Cloud registers them through `POST /v1/agents`, which also creates a direct node.
 Relaycast checks for `metadata.source` set to `cloud-relay-connect`, `metadata.role`
 set to `host` or `guest`, and a `metadata.connect_id` of 32–64 URL-safe base64
-characters without padding. Routing also checks for the original direct node
-or an agent recovery enrollment. Cloud registers both. The enrollment survives
-a fleet claim and deletion of the offline direct node, so the probe keeps its
-delivery route. New deliveries record `location_type: self_connected` with a null node
+characters without padding. The agent must also have a direct registration
+on record. When deleting the original direct node, Relaycast saves that origin
+in the agent identity audit so a later fleet claim keeps the probe route.
+If the node was deleted before this change and the origin is unknown, normal
+node routing applies. Recovery credentials alone cannot establish the origin.
+
+New probe deliveries record `location_type: self_connected` with a null node
 route and adapter. Node reconnects skip these deliveries. When the engine retries
 a previously queued node delivery, it clears the route and preserves
-`dispatch_attempts` and `last_dispatch_error`.
+`dispatch_attempts` and `last_dispatch_error`. If a workspace changes the
+participant metadata to end probe delivery, Relaycast schedules a replay for
+that agent on its current WebSocket node.
 
 Enrollment resolves an existing node by `node_id`, then `name`, then
 `machine_id`. That last step keeps the roster bounded: a fleet host that
