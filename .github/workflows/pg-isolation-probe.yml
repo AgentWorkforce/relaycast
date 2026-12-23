@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pool: [10, 20, 40]
+        pool: [20, 32, 40]
     env:
       RELAYCAST_DATABASE_POOL_MAX: ${{ matrix.pool }}
 
