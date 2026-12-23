@@ -23,6 +23,8 @@ const DEFAULT_BATCH_SIZE = 25;
 const DEFAULT_CLEANUP_INTERVAL_MS = 60 * 60_000;
 
 export interface DurableEventQueueOptions {
+  /** Read the API rollout flag at dispatch, including retries. Omission skips signals. */
+  subscriptionSignalsEnabled?: boolean | (() => boolean);
   /** Poll cadence for due rows. 0 disables the timer (tests drive `poll()` directly). Default 5s. */
   pollIntervalMs?: number;
   /** Delay before the first retry; doubles per attempt. Default 30s. */
@@ -65,6 +67,7 @@ export class DurableEventQueue implements EventQueue {
   private readonly batchSize: number;
   private readonly cleanupIntervalMs: number;
   private readonly retention: PruneOptions | false;
+  private readonly subscriptionSignalsEnabled: () => boolean;
   private readonly fetchImpl: typeof globalThis.fetch;
   private timer: ReturnType<typeof setInterval> | undefined;
   private polling = false;
@@ -86,6 +89,8 @@ export class DurableEventQueue implements EventQueue {
     if (!options.fetch) {
       throw new Error('DurableEventQueue requires an SSRF-safe fetch implementation');
     }
+    const enabled = options.subscriptionSignalsEnabled;
+    this.subscriptionSignalsEnabled = typeof enabled === 'function' ? enabled : () => enabled === true;
     this.fetchImpl = options.fetch;
   }
 
@@ -169,6 +174,7 @@ export class DurableEventQueue implements EventQueue {
         eventId: event.id,
         eventTimestamp: event.createdAt,
         fetch: this.fetchImpl,
+        subscriptionSignalsEnabled: this.subscriptionSignalsEnabled(),
       });
       if (summary.failed > 0) {
         // deliverEvent resolved with failures and no retryables — terminal

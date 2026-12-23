@@ -11,7 +11,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- Added `subscriptions.capabilities()`, `subscriptions.update()` and `payloadMode` on subscription creation. Signal writes use dedicated paths and require explicit confirmation. Legacy responses default to full.
+- Added `subscriptions.capabilities()`, `subscriptions.update()` and `payloadMode` on subscription creation. Create and update reject unknown top-level fields before making a request. Signal writes use dedicated paths and require explicit confirmation. Legacy responses default to full.
 
 ## [15.0.0] - 2026-12-21
 

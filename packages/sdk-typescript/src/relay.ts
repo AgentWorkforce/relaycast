@@ -140,12 +140,14 @@ import type {
 } from './types.js';
 import {
   ApiResponseSchema,
+  CreateSubscriptionRequestSchema,
+  UpdateSubscriptionRequestSchema,
   CreateWorkspaceResponseSchema,
   SessionMessagesResultSchema,
   WorkspaceDmConversationSchema,
   WorkspaceLookupSchema,
 } from '@relaycast/types';
-import { ZodError } from 'zod';
+import { z, ZodError } from 'zod';
 import { AgentClient, type AgentClientOptions } from './agent.js';
 import { HttpClient, type RetryPolicyInput } from './client.js';
 import { WsClient, type WsClientOptions, withInternalWsOrigin } from './ws.js';
@@ -384,6 +386,22 @@ function validateWorkspaceBootstrapOptions(options: WorkspaceBootstrapOptions): 
     }
   }
 }
+
+// Validate caller keys before casing conversion or capability negotiation.
+// A misspelled mode must never reach a legacy server's full-payload endpoint.
+const { payload_mode, signature_scheme, ...createFields } = CreateSubscriptionRequestSchema.shape;
+const createSubscriptionInput = z.strictObject({
+  ...createFields,
+  payloadMode: payload_mode,
+  signatureScheme: signature_scheme,
+});
+const { is_active, payload_mode: updateMode, signature_scheme: updateScheme, ...updateFields } = UpdateSubscriptionRequestSchema.shape;
+const updateSubscriptionInput = z.strictObject({
+  ...updateFields,
+  payloadMode: updateMode,
+  signatureScheme: updateScheme,
+  isActive: is_active,
+});
 
 // Older engines omit the mode on full subscriptions. A signal mutation must
 // receive explicit confirmation, even when the API advertises support.
@@ -1032,7 +1050,7 @@ export class RelayCast {
     // Fail before disclosing the receiver URL to older servers, which
     // silently discard unknown fields and would send full event bodies.
     const capabilities = await this.subscriptions.capabilities();
-    if (!capabilities.payloadModes?.includes('signal')) {
+    if (!Array.isArray(capabilities.payloadModes) || !capabilities.payloadModes.includes('signal')) {
       throw new Error('This server does not support signal subscriptions');
     }
   }
@@ -1041,7 +1059,8 @@ export class RelayCast {
     capabilities: (): Promise<{ payloadModes: SubscriptionPayloadMode[] }> =>
       this.client.get('/v1/subscriptions/capabilities'),
 
-    create: async (data: CreateSubscriptionRequest): Promise<CreateSubscriptionResponse> => {
+    create: async (input: CreateSubscriptionRequest): Promise<CreateSubscriptionResponse> => {
+      const data = createSubscriptionInput.parse(input);
       const signal = data.payloadMode === 'signal';
       if (signal) await this.requireSignalSupport();
       // The write can land on a different instance. Legacy handlers cannot
@@ -1050,7 +1069,8 @@ export class RelayCast {
       return subscriptionResult(await this.client.post<EventSubscription>(path, data), signal);
     },
 
-    update: async (id: string, data: UpdateSubscriptionRequest): Promise<EventSubscription> => {
+    update: async (id: string, input: UpdateSubscriptionRequest): Promise<EventSubscription> => {
+      const data = updateSubscriptionInput.parse(input);
       const signal = data.payloadMode === 'signal';
       if (signal) await this.requireSignalSupport();
       const path = signal

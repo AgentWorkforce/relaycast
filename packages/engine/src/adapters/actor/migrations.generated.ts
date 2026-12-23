@@ -979,6 +979,13 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
       "ALTER TABLE event_subscriptions ADD COLUMN payload_mode TEXT NOT NULL DEFAULT 'full'",
       "ALTER TABLE event_subscriptions ADD COLUMN signal_agent_id TEXT"
     ]
+  ],
+  [
+    "0098_subscription_signal_activation.sql",
+    [
+      "UPDATE event_subscriptions SET is_active = 0 WHERE payload_mode = 'signal'",
+      "ALTER TABLE event_subscriptions ADD COLUMN signal_active INTEGER\n  CONSTRAINT event_subscriptions_activation CHECK (\n    (payload_mode = 'full' AND signal_active IS NULL)\n    OR (payload_mode = 'signal' AND NOT is_active)\n  )"
+    ]
   ]
 ];
 

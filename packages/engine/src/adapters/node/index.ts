@@ -276,11 +276,12 @@ function assembleRuntime(
   const webhookQueue = new DurableEventQueue(
     db,
     (err, ctx) => telemetry.captureException(err, ctx),
-    { ...options.eventQueue, fetch: options.eventQueue?.fetch ?? outboundWebhookFetch },
+    {
+      ...options.eventQueue,
+      fetch: options.eventQueue?.fetch ?? outboundWebhookFetch,
+      subscriptionSignalsEnabled: () => deps.config?.subscriptionSignalsEnabled === true,
+    },
   );
-  // Resume any deliveries left over from a previous process (the outbox's point).
-  webhookQueue.start();
-
   const auth = options.auth ?? new SqliteApiKeyAuthProvider();
 
   // An explicit host-provided boundary is authoritative (the host may prune
@@ -314,6 +315,8 @@ function assembleRuntime(
     config,
   };
 
+  // Start only after the queue can read the same live config as the API.
+  webhookQueue.start();
   realtime.setNodeCompletionDeps(deps);
   realtime.setAdmission(options.admission);
 

@@ -1355,7 +1355,8 @@ third party's own event envelope, or `{}`) is rendered as JSON in the message te
 or suppress message triggers.
 
 Use [signal subscriptions](subscription-signals.md) to wake a worker without forwarding
-event data. `payload_mode` defaults to `full`. Check `GET /v1/subscriptions/capabilities`
+event data. Operators must opt in after upgrading all APIs and workers.
+`payload_mode` defaults to `full`. Check `GET /v1/subscriptions/capabilities`
 before configuring a signal-only receiver. Always use `POST /v1/subscriptions/signal`
 or `PATCH /v1/subscriptions/{id}/signal` with `payload_mode: "signal"`.
 

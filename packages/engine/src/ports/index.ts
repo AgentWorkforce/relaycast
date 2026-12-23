@@ -139,6 +139,8 @@ export interface EngineDeps extends EnginePorts, EngineProviders {
 }
 
 export interface EngineConfig {
+  /** Default off. Enable only after every API and webhook worker is signal-aware. */
+  subscriptionSignalsEnabled?: boolean;
   /** Disabled without an explicit canonical enrollment authority. */
   senderIncarnations?: SenderIncarnationConfig;
   environment?: string;

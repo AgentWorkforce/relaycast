@@ -207,6 +207,15 @@ describe('Programmability SDK', () => {
       expect(JSON.parse(init.body)).toMatchObject({ signature_scheme: 'standard-webhooks' });
     });
 
+    it.each(['payload_mode', 'paylodMode', 'paylod_mode'])('rejects %s before sending the receiver URL', async field => {
+      const { RelayCast } = await import('../relay.js');
+      const relay = new RelayCast({ apiKey: 'rk_live_test' });
+      const data = { events: ['*'], url: 'https://example.com/wake', [field]: 'signal' };
+      await expect(relay.subscriptions.create(data)).rejects.toThrow(/Unrecognized key/);
+      await expect(relay.subscriptions.update('sub_1', data)).rejects.toThrow(/Unrecognized key/);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
     it('negotiates signals before sending create or PATCH and maps payload_mode', async () => {
       const { RelayCast } = await import('../relay.js');
       const relay = new RelayCast({ apiKey: 'rk_live_test123' });

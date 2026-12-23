@@ -1368,6 +1368,8 @@ export const eventSubscriptions = pgTable(
     payloadMode: text('payload_mode').$type<'full' | 'signal'>().notNull().default('full'),
     // Agent-created signals remain pinned to this immutable inbox ID.
     signalAgentId: text('signal_agent_id'),
+    // Legacy delivery workers select is_active. Signals must never match.
+    signalActive: boolean('signal_active'),
     signatureScheme: text('signature_scheme')
       .$type<'legacy' | 'standard-webhooks'>()
       .notNull()
@@ -1377,6 +1379,10 @@ export const eventSubscriptions = pgTable(
   },
   (table) => [
     uniqueIndex('event_subscriptions_rowid_unique').on(table.rowid),
+    check('event_subscriptions_activation', sql`
+      (${table.payloadMode} = 'full' AND ${table.signalActive} IS NULL)
+      OR (${table.payloadMode} = 'signal' AND NOT ${table.isActive})
+    `),
     index('idx_event_subscriptions_workspace').on(table.workspaceId),
   ],
 );

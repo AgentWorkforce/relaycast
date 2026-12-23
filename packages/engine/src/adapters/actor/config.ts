@@ -26,6 +26,7 @@ const ActorEnvSchema = z.object({
   RELAYCAST_MAILBOX_TTL_MS: positiveNumber,
   RELAYCAST_MAILBOX_DEPTH_CAP: positiveInt,
   RELAYCAST_RATE_LIMIT_PER_MINUTE: positiveInt,
+  RELAYCAST_SUBSCRIPTION_SIGNALS_ENABLED: z.preprocess(unsetIfBlank, z.enum(['true', 'false']).optional()),
   /** Enables `/internal/*`; at least 32 characters once trimmed, blank is unset (as `bin/serve.ts` reads it). */
   RELAYCAST_INTERNAL_SECRET: z.preprocess(
     unsetIfBlank,
@@ -74,6 +75,7 @@ export function actorConfigFromEnv(env: Record<string, string | undefined>): Act
   const ttlDays = values.RELAYCAST_MESSAGE_TTL_DAYS;
   return {
     environment: values.RELAYCAST_ENV ?? 'production',
+    ...(values.RELAYCAST_SUBSCRIPTION_SIGNALS_ENABLED === 'true' ? { subscriptionSignalsEnabled: true } : {}),
     maxUploadBytes: values.RELAYCAST_MAX_UPLOAD_BYTES ?? DEFAULT_ACTOR_MAX_UPLOAD_BYTES,
     retention: { messageTtlDays: ttlDays !== undefined && ttlDays > 0 ? ttlDays : null },
     ...(values.RELAYCAST_INTERNAL_SECRET !== undefined ? { internalSecret: values.RELAYCAST_INTERNAL_SECRET } : {}),
