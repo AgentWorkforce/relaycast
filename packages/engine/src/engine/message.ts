@@ -1,3 +1,4 @@
+import type { WorkloadSenderRef } from '@relaycast/types';
 import { codedError } from '../lib/httpError.js';
 import { assertMayPostToChannel, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 import { prepareAuthorityFanout } from './deliveryWrites.js';
@@ -23,6 +24,7 @@ import type { WorkspaceDeliveryPolicy } from './workspaceDeliveryPolicy.js';
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
+import { workloadSenderField } from '../auth/workload.js';
 import { fetchThreadReplyStats } from './thread.js';
 import type { ObserverToken } from './observerToken.js';
 
@@ -47,6 +49,7 @@ export async function postMessage(
   options: {
     mailbox?: MailboxConfig;
     workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy;
+    workloadSender?: WorkloadSenderRef;
     senderDevice?: AgentDeviceStamp | null;
     /** The not-found a messaging policy denial answers with (the route's own for this channel). */
     messagingNotFound?: () => Error;
@@ -103,6 +106,7 @@ export async function postMessage(
           sessionRef,
           hasAttachments,
           ownerApproval: data.owner_approval ?? null,
+          workloadSender: options.workloadSender,
           replyRequired: data.reply_required ?? null,
           createdAt,
         })
@@ -203,7 +207,7 @@ export async function getMessages(
   db: Db,
   workspaceId: string,
   channelId: string,
-  opts: { limit?: number; before?: string; after?: string; observer?: Pick<ObserverToken, 'filters'> } = {},
+  opts: { limit?: number; before?: string; after?: string; includeWorkloadSender?: boolean; observer?: Pick<ObserverToken, 'filters'> } = {},
 ) {
   const limit = Math.min(Math.max(opts.limit || 50, 1), 100);
 
@@ -229,6 +233,7 @@ export async function getMessages(
         body: sql`${messages.body}`.mapWith(messages.body),
         blocks: sql`${messages.blocks}`.mapWith(messages.blocks),
         metadata: sql`${messages.metadata}`.mapWith(messages.metadata),
+        workloadSender: sql`${messages.workloadSender}`.mapWith(messages.workloadSender),
         hasAttachments: sql`${messages.hasAttachments}`.mapWith(messages.hasAttachments),
         createdAt: sql`${messages.createdAt}`.mapWith(messages.createdAt),
         updatedAt: sql`${messages.updatedAt}`.mapWith(messages.updatedAt),
@@ -302,6 +307,7 @@ export async function getMessages(
     agent_id: row.agentId,
     agent_name: displayAgentName(row.metadata, row.agentName),
     ...senderFields(row.metadata),
+    ...workloadSenderField(opts.includeWorkloadSender ? row.workloadSender : undefined),
     text: row.body,
     blocks: (row.blocks as unknown[] | null) || null,
     metadata: publicMessageMetadata(row.metadata),

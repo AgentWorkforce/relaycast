@@ -59,6 +59,7 @@ it('upgrades existing actions and results additively, preserving rows and every 
       '0093_op_sender_incarnation.sql',
       '0094_dm_thread_reads.sql',
       '0095_agent_device_tokens.sql',
+      '0096_message_workload_sender.sql',
       '0096_messaging_policy.sql',
       '0097_subscription_payload_mode.sql',
     ]);

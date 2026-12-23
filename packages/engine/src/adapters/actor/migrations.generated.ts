@@ -963,6 +963,13 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
     ]
   ],
   [
+    "0096_message_workload_sender.sql",
+    [
+      "ALTER TABLE messages ADD COLUMN workload_sender TEXT",
+      "CREATE TRIGGER messages_workload_sender_immutable\nBEFORE UPDATE OF workload_sender ON messages\nWHEN NEW.workload_sender IS NOT OLD.workload_sender\nBEGIN\n  SELECT RAISE(ABORT, 'workload_sender is immutable');\nEND"
+    ]
+  ],
+  [
     "0096_messaging_policy.sql",
     [
       "CREATE TABLE messaging_policies (\n  workspace_id TEXT PRIMARY KEY NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,\n  generation INTEGER NOT NULL,\n  mode TEXT NOT NULL,\n  default_scope TEXT NOT NULL,\n  fingerprint TEXT NOT NULL,\n  updated_at INTEGER NOT NULL DEFAULT (unixepoch())\n)",

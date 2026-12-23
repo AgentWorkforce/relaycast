@@ -79,6 +79,8 @@ export function makeNodeStack(options?: {
   mailbox?: EngineConfig['mailbox'];
   workspaceDelivery?: EngineConfig['workspaceDelivery'];
   senderIncarnations?: EngineConfig['senderIncarnations'];
+  workloadIntrospector?: EngineConfig['workloadIntrospector'];
+  workloadWriteAdmission?: EngineConfig['workloadWriteAdmission'];
   environment?: string;
   httpPushProxy?: EngineConfig['httpPushProxy'];
   workspaceBootstrapSecret?: string;
@@ -113,6 +115,8 @@ export function makeNodeStack(options?: {
       baseUrl: 'http://localhost:0',
       config: {
         senderIncarnations: options?.senderIncarnations,
+        workloadIntrospector: options?.workloadIntrospector,
+        workloadWriteAdmission: options?.workloadWriteAdmission,
         environment: options?.environment ?? 'test',
         mailbox: options?.mailbox,
         workspaceDelivery: options?.workspaceDelivery,

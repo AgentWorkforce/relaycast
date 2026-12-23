@@ -5,7 +5,7 @@ import { parseMessageMentions } from './mentions.js';
 import { eq, and, asc, exists, isNull, isNotNull, inArray, lt, ne, not, notInArray, lte, gt, sql, getTableColumns, type AnyColumn, type SQL } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { deliveries, messages, agents, nodes, readReceipts, channelMembers, channels, dmConversations } from '../db/tables.js';
-import type { DeliveryEvidenceRequest, DeliveryState, DeliveryStatus, RecordedDeliveryEvidence } from '@relaycast/types';
+import type { DeliveryEvidenceRequest, DeliveryState, DeliveryStatus, RecordedDeliveryEvidence, WorkloadSenderRef } from '@relaycast/types';
 import { requireTransactionCapability, runAtomic, runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import type { EngineUpdateSet } from '../ports/engineDb.js';
 import type { DurableDeliveryFrame, NodeConnectionRegistry } from '../ports/realtime.js';
@@ -14,6 +14,7 @@ import { buildDeliverFrame, buildDeliverPayload, buildMessageCreatedEventData, b
 import { displayAgentName, isApprovalDecisionNotice, publicMessageMetadata } from './messageMetadata.js';
 import { messageHasOwnerApproval, ownerApprovalFlag } from './ownerApproval.js';
 import { senderDeviceField, senderFields } from './address.js';
+import { workloadSenderField } from '../auth/workload.js';
 import { toIso } from '../lib/serialize.js';
 import { readNodeRedriveCandidates } from './nodeRedriveCandidates.js';
 import { fetchAttachmentsBatch, type AttachmentRow } from './attachments.js';
@@ -138,11 +139,19 @@ function serializeDelivery(row: DeliveryRow & { channelId?: string }) {
  * missed on reconnect, oldest first (FIFO). Each item carries the message
  * payload so the consumer does not need a second round-trip.
  */
+type DeliveryListOptions = {
+  status?: DeliveryStatus;
+  limit?: number;
+  after_seq?: number;
+  include_reply_intent?: boolean;
+  include_workload_sender?: boolean;
+};
+
 export async function listDeliveries(
   db: Db,
   workspaceId: string,
   agentId: string,
-  opts: { status?: DeliveryStatus; limit?: number; after_seq?: number; include_reply_intent?: boolean } = {},
+  opts: DeliveryListOptions = {},
 ) {
   return withEngineOperation('deliveries.list', workspaceId, () => listDeliveriesUnlabeled(db, workspaceId, agentId, opts));
 }
@@ -151,7 +160,7 @@ async function listDeliveriesUnlabeled(
   db: Db,
   workspaceId: string,
   agentId: string,
-  opts: { status?: DeliveryStatus; limit?: number; after_seq?: number; include_reply_intent?: boolean },
+  opts: DeliveryListOptions,
 ) {
   const limit = Math.min(Math.max(opts.limit ?? 100, 1), 200);
   const statusFilter = opts.status
@@ -199,6 +208,7 @@ async function listDeliveriesUnlabeled(
       hasAttachments: messages.hasAttachments,
       hasOwnerApproval: messageHasOwnerApproval(),
       replyRequired: messages.replyRequired,
+      workloadSender: messages.workloadSender,
       conversationId: dmConversations.id,
     })
     .from(messages)
@@ -234,6 +244,7 @@ async function listDeliveriesUnlabeled(
           attachments: attachmentsByMessageId.get(msg.id) ?? [],
           ...ownerApprovalFlag(msg.hasOwnerApproval),
           ...replyIntentField(msg.replyRequired, opts.include_reply_intent === true),
+          ...workloadSenderField(opts.include_workload_sender ? msg.workloadSender : undefined),
         }
         : null,
     };
@@ -245,13 +256,15 @@ async function listDeliveriesUnlabeled(
  */
 export async function pendingDeliveryForMessage(
   db: Db, workspaceId: string, recipientAgentId: string, messageId: string,
+  includeWorkloadSender = false,
 ): Promise<{
   message_id: string; sender_agent_id: string | null; workspace_id: string; channel_id: string;
   delivery_reason: string | null; owner_approval: Record<string, unknown> | null;
+  workload_sender?: WorkloadSenderRef;
 } | null> {
   const [row] = await db.select({ messageId: deliveries.messageId, senderAgentId: messages.agentId,
     workspaceId: deliveries.workspaceId, channelId: messages.channelId, reason: deliveries.reason,
-    ownerApproval: messages.ownerApproval })
+    ownerApproval: messages.ownerApproval, workloadSender: messages.workloadSender })
     .from(deliveries)
     .innerJoin(messages, and(eq(messages.id, deliveries.messageId), eq(messages.workspaceId, deliveries.workspaceId)))
     .where(and(
@@ -265,7 +278,8 @@ export async function pendingDeliveryForMessage(
   return row ? { message_id: row.messageId, sender_agent_id: row.senderAgentId,
     workspace_id: row.workspaceId, channel_id: row.channelId, delivery_reason: row.reason,
     // The stored server-side object, read from this column only (never metadata).
-    owner_approval: row.ownerApproval ?? null } : null;
+    owner_approval: row.ownerApproval ?? null,
+    ...workloadSenderField(includeWorkloadSender ? row.workloadSender : undefined) } : null;
 }
 
 /**

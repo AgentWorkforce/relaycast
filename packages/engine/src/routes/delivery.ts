@@ -131,6 +131,7 @@ deliveryRoutes.get(
     try {
       const result = await deliveryEngine.pendingDeliveryForMessage(
         c.get('db'), c.get('workspace').id, c.get('agent')!.id, c.req.param('messageId'),
+        c.req.query('include_workload_sender') === 'true',
       );
       return result ? jsonOk(c, result) : jsonNotFound(c, 'delivery_not_found', 'Delivery not found');
     } catch (err: unknown) {
