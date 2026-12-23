@@ -76,6 +76,7 @@ try {
     let denyMessages = false; // host admission refuses fresh sends, never replays
     const config = {
       environment: 'test',
+      subscriptionSignalsEnabled: true,
       ...(adapter === 'workerd-d1-incarnations'
         ? { senderIncarnations: { audience: 'http://fixture', resolveEnrollment: async () => { throw new Error('unused'); } } }
         : {}),
@@ -315,8 +316,11 @@ try {
         const { ws, parentId } = await seed('filtered');
         await run('UPDATE channel_members SET is_muted=1 WHERE agent_id=?', ws + 'r2');
         const filter = { channel: 'general', recipients: [ws + 'r2'] };
-        await run("UPDATE event_subscriptions SET filter=?, payload_mode='signal', signal_agent_id=? WHERE workspace_id=?",
-          JSON.stringify(filter), ws + 'r2', ws);
+        // Exercise signal registration without relying on internal activation columns.
+        await run('DELETE FROM event_subscriptions WHERE workspace_id=?', ws);
+        expectStatus(await post(ws, '/v1/subscriptions/signal', {
+          events: ['thread.reply'], filter, payload_mode: 'signal', url: 'https://example.com/thread',
+        }, { as: 'r2' }), 201);
         expectStatus(await reply(ws, parentId, 'muted', 'k-muted'), 201);
         await settle();
         assert.equal(await replyEvents(ws), 0, 'a muted member receives no delivery or signal');
@@ -332,6 +336,7 @@ try {
         assert.deepEqual(event.data.recipients, actual);
         const bodies = [];
         const options = {
+          subscriptionSignalsEnabled: true,
           eventId: event.outboxId,
           fetch: async (_url, init) => { bodies.push(JSON.parse(init.body)); return new Response(null, { status: 202 }); },
         };
