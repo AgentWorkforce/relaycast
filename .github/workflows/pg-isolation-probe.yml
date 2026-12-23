@@ -11,10 +11,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [deployed, candidate]
+        pool: [10, 40]
     env:
-      RELAYCAST_DATABASE_POOL_MAX: '10'
-      VERSION: ${{ matrix.version }}
+      RELAYCAST_DATABASE_POOL_MAX: ${{ matrix.pool }}
       BROADCASTS: '4'
       TIMING: sync
 
@@ -31,9 +30,6 @@ jobs:
         run: |
           set -euo pipefail
           ref="ghcr.io/agentworkforce/relaycast-self-host@sha256:7400851bf564316599b0bf34d159eb5f61384e1be9fd37b595f8aa2d0314fb88"
-          if test "$VERSION" = deployed; then
-            ref="ghcr.io/agentworkforce/relaycast-self-host@sha256:ded129117d737891bfb8080d470d4b6760b10ab82cf3745ef744a53fac49d14b"
-          fi
           docker pull "$ref"
           cid=$(docker create "$ref")
           trap 'docker rm -v "$cid" >/dev/null' EXIT

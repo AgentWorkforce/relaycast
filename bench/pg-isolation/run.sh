@@ -82,10 +82,10 @@ children+=($!)
 ready 57973/ready '"connected":2'
 failed=0
 [[ "$BROADCASTS" =~ ^[04]$ ]]
-for phase in Normal Triple Five Seven Burst; do
+for phase in Normal Recovery Triple; do
   sends=$BROADCASTS
   case "$phase" in
-    Normal) rate=82 ;;
+    Normal|Recovery) rate=82 ;;
     Triple) rate=246 ;;
     Five) rate=411 ;;
     Seven) rate=575 ;;
@@ -97,7 +97,7 @@ for phase in Normal Triple Five Seven Burst; do
   export BEGIN_MS=$(node -p 'Date.now()+800')
   node "$here/cold.mjs" "tiny$phase" >cold.log 2>&1 &
   quiet=$!
-  node "$here/hot.mjs" "busy$phase" "$rate" 20 "$sends" >hot.log 2>&1 || failed=1
+  node "$here/hot.mjs" "busy$phase" "$rate" 120 "$sends" >hot.log 2>&1 || failed=1
   wait "$quiet" || failed=1
   jq -c '{phase,errors,missing,reorders,dups,foreignOnCold,foreignOnHot,send,delivery}' "tiny$phase.json"
   jq -c '{run,offered,done,err,halt,missing,reorders,dups,send:.latency.send,delivery}' "busy$phase.json"
@@ -116,6 +116,17 @@ SELECT 'profile', case when query ilike '%advisory%' then 'lock' when query ilik
 FROM monitor.pg_stat_statements GROUP BY 2 ORDER BY 3 DESC;
 SQL
   if ! jq -e '.halt=="" and .err==0' "busy$phase.json" >/dev/null; then exit 1; fi
+  if [[ "$phase" = Normal ]]; then
+    # Only the dedicated PG fixture, after all expected receipts have settled.
+    [[ "$PWD" = /tmp/rc-probe-* && -f "$PWD/db/postmaster.pid" ]]
+    pg_ctl -D "$PWD/db" -m fast stop
+    sleep 3
+    pg_ctl -D "$PWD/db" -l "$PWD/pg.log" -o "-k $PWD -h 127.0.0.1 -p 57863 -c ssl=on -c max_connections=96 -c shared_buffers=96MB -c log_statement=none -c shared_preload_libraries=pg_stat_statements" start
+    ready 57971/health/ready '"database":"ok"'
+    ready 57972/ready '"connected":168'
+    ready 57973/ready '"connected":2'
+    echo "Scratch PG restarted and all clients ready"
+  fi
   sleep 2
 done
 exit "$failed"

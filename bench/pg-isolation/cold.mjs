@@ -8,7 +8,7 @@ assert(other.workspaces.length===3 && other.workspaces.every(v=>v.id!==w.id));
 const call=httpClient(f.baseUrl,{timeoutMs:4000});
 const phase=process.argv[2];
 assert(/^tiny[A-Za-z]+$/.test(phase));
-const rate=3, seconds=20,count=rate*seconds;
+const rate=3, seconds=120,count=rate*seconds;
 const start=Number(process.env.BEGIN_MS);
 assert(Math.abs(Date.now()-start)<2000);
 const sink=async(port)=>await(await fetch('http://127.0.0.1:'+port+'/stats',{signal:AbortSignal.timeout(4000),redirect:'error'})).json();

@@ -22,5 +22,5 @@ console.log(label,process.argv[3],result);
 await client.end();
 if(process.argv[3]==='caught'){
  assert.equal(snapshot.total,snapshot.settled);assert.equal(snapshot.total,snapshot.receipts);
- for(const n of Object.values(counts))assert.equal(n,60);
+ for(const n of Object.values(counts))assert.equal(n,360);
 }
