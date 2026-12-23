@@ -15,6 +15,7 @@ import {
 } from './harness.js';
 import { conformancePgDb } from './pgMode.js';
 import { agents, deliveries, messages, nodeProviders } from '../../db/tables.js';
+import * as agentEngine from '../../engine/agent.js';
 import * as messageEngine from '../../engine/message.js';
 import * as deliveryEngine from '../../engine/delivery.js';
 import { ensureDirectNodeForAgent } from '../../engine/node.js';
@@ -1736,7 +1737,45 @@ describe('durable delivery api', () => {
     expect(agent.metadata).toMatchObject(connectMetadata);
   });
 
-  it.each(['live', 'interrupted', 'partial', 'rebound', 'probe returns'])('replays normalized and new probe rows after a Connect metadata handoff (%s)', async scenario => {
+  it.each(['source', 'unrelated'])('rechecks the Connect route when an overlapping PATCH wins (%s)', async change => {
+    const ws = await createWorkspace(stack.app, 'connect-overlap');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const host = await registerHosted(ws.workspaceKey, 'connect-host', { source: 'ordinary' });
+    const node = await attachDirectNodeSocket(stack, ws.workspaceId, host);
+    const { db } = stack.runtime.deps;
+    const stale = await agentEngine.getAgentByName(db, ws.workspaceId, host.name);
+    const patch = (metadata: Record<string, unknown>) => stack.app.request('/v1/agents/connect-host', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ws.workspaceKey}` },
+      body: JSON.stringify({ metadata }),
+    });
+    expect((await patch(connectMetadata)).status).toBe(200);
+    const dm = await stack.app.request('/v1/dm', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}` },
+      body: JSON.stringify({ to: host.name, text: 'queued during PATCH' }),
+    });
+    expect(dm.status).toBe(201);
+    await stack.settle();
+    expect(node.sock.ofType('deliver')).toHaveLength(0);
+
+    // Resume the request that had already read the ordinary agent.
+    const read = vi.spyOn(agentEngine, 'getAgentByName').mockResolvedValueOnce(stale);
+    try {
+      const result = await patch(change === 'source' ? { source: 'ordinary' } : { objective: 'keep route' });
+      expect(result.status).toBe(200);
+      await stack.settle();
+    } finally {
+      read.mockRestore();
+    }
+    const [row] = await db.select().from(deliveries).where(eq(deliveries.agentId, host.agentId));
+    expect(row).toMatchObject(change === 'source'
+      ? { status: 'delivered', routeNodeKind: 'ws' }
+      : { status: 'queued', locationType: 'self_connected', routeNodeKind: null });
+    expect(node.sock.ofType('deliver')).toHaveLength(change === 'source' ? 1 : 0);
+  });
+
+  it.each(['live', 'interrupted', 'partial', 'rebound', 'probe returns', 'HTTP binding', 'late ACK'])('replays normalized and new probe rows after a Connect metadata handoff (%s)', async scenario => {
     const ws = await createWorkspace(stack.app, 'connect-handoff');
     const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
     const host = await registerHosted(ws.workspaceKey, 'connect-host', connectMetadata);
@@ -1795,6 +1834,55 @@ describe('durable delivery api', () => {
       }
       const now = new Date(Date.now() + 31_000);
       const sweep = () => sweepDueNodeDeliveries(stack.runtime.deps, { now, workspaceId: ws.workspaceId });
+      const { db } = stack.runtime.deps;
+      if (scenario === 'HTTP binding') {
+        const response = await stack.app.request('/v1/nodes', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${ws.workspaceKey}` },
+          body: JSON.stringify({
+            name: 'http-node', kind: 'http_push',
+            delivery: { url: 'https://receiver.example.test/relaycast', ack_mode: 'manual' },
+          }),
+        });
+        expect(response.status).toBe(201);
+        const { data } = await response.json() as { data: { id: string } };
+        await db.update(agents).set({ locationNodeId: data.id }).where(eq(agents.id, host.agentId));
+        await db.update(deliveries).set({ nextAttemptAt: strandedAt() }).where(eq(deliveries.agentId, host.agentId));
+        const http = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected HTTP push'));
+        try {
+          expect(await sweepDueNodeDeliveries(stack.runtime.deps)).toBe(2);
+          expect(http).not.toHaveBeenCalled();
+        } finally {
+          http.mockRestore();
+        }
+        const [first, second] = await db.select().from(deliveries)
+          .where(eq(deliveries.agentId, host.agentId)).orderBy(deliveries.seq);
+        expect(first).toMatchObject({
+          status: 'queued', dispatchAttempts: 0, lastDispatchError: expect.stringContaining('http_push'),
+        });
+        expect(first.nextAttemptAt!.getTime()).toBeGreaterThan(Date.now());
+        expect(second).toMatchObject({ status: 'queued', dispatchAttempts: 0, lastDispatchError: null });
+        expect(node.sock.ofType('deliver')).toHaveLength(0);
+        await db.update(agents).set({ locationNodeId: node.nodeId }).where(eq(agents.id, host.agentId));
+      }
+      if (scenario === 'late ACK') {
+        const late = vi.spyOn(registry, 'sendDurableDeliveryBatchToProvider')
+          .mockImplementationOnce(async (workspace, id, provider, frames) => {
+            const ack = await stack.app.request(`/v1/deliveries/${frames[0].frame.delivery_id}/ack`, {
+              method: 'POST', headers: { authorization: `Bearer ${host.token}` },
+            });
+            expect(ack.status).toBe(200);
+            return write(workspace, id, provider, frames);
+          });
+        try {
+          expect(await sweep()).toBe(2);
+          expect(node.sock.ofType('deliver').map(frame => frame.seq)).toEqual([2]);
+          expect(late).toHaveBeenCalledTimes(2);
+        } finally {
+          late.mockRestore();
+        }
+        return;
+      }
       expect(await sweep()).toBe(scenario === 'partial' ? 1 : 2);
       if (replacement) {
         expect(node.sock.ofType('deliver')).toHaveLength(0);

@@ -64,20 +64,48 @@ export function isRelayConnectProbePullSql(db: sqlx.DialectSource, metadata: SQL
     THEN ${registered} ELSE FALSE END`;
 }
 
-/** Use the same predicate on the pre-PATCH fields and the current row. */
+function routingFields(metadata: Record<string, unknown>) {
+  const { source, role, connect_id } = metadata;
+  return sql`${JSON.stringify({ source, role, connect_id })}`;
+}
+
+const routeKeys = ['source', 'role', 'connect_id'] as const;
+
+export function couldLeaveConnect(snapshot?: Record<string, unknown>, patch?: Record<string, unknown>) {
+  return snapshot?.source === 'cloud-relay-connect' && patch !== undefined
+    && routeKeys.some(key => Object.hasOwn(patch, key) && patch[key] !== snapshot[key]);
+}
+
+/** Even a skills-only PATCH merges a snapshot containing the route fields. */
+export function sameConnectMetadata(db: EngineDb, snapshot: Record<string, unknown>) {
+  const previous = routingFields(snapshot);
+  return and(...routeKeys.flatMap(key => {
+    const path = { bind: `$.${key}` };
+    // PostgreSQL text extraction alone conflates a numeric ID with a string.
+    return [
+      sqlx.isNotDistinct(db, sqlx.jsonType(db, agents.metadata, path), sqlx.jsonType(db, previous, path)),
+      sqlx.isNotDistinct(db, sqlx.jsonGet(db, agents.metadata, path), sqlx.jsonGet(db, previous, path)),
+    ];
+  }));
+}
+
+/** Compare the same fields before the write and again before immediate replay. */
 export function nodesAfterConnectHandoff(
   db: EngineDb, workspaceId: string, agentId: string, previous: Record<string, unknown>,
-  updateGuard?: SQL,
 ) {
-  const { source, role, connect_id } = previous;
-  const before = sql`${JSON.stringify({ source, role, connect_id })}`;
+  return handoffNodes(db, workspaceId, agentId, routingFields(previous), agents.metadata);
+}
+
+function handoffNodes(
+  db: EngineDb, workspaceId: string, agentId: string, before: SQLWrapper, after: SQLWrapper, updateGuard?: SQL,
+) {
   return db.select({ id: nodes.id, providerName: agents.providerName })
     .from(agents)
     .innerJoin(nodes, and(eq(nodes.id, agents.locationNodeId), eq(nodes.workspaceId, workspaceId)))
     .where(and(
       eq(agents.workspaceId, workspaceId), eq(agents.id, agentId),
       eq(agents.locationType, 'via_node'), inArray(nodes.kind, ['ws', 'fleet_ws', 'direct_ws']),
-      updateGuard, isRelayConnectProbePullSql(db, before), not(isRelayConnectProbePullSql(db)),
+      updateGuard, isRelayConnectProbePullSql(db, before), not(isRelayConnectProbePullSql(db, after)),
     ));
 }
 
@@ -88,8 +116,8 @@ export function nodesAfterConnectHandoff(
  * the ordered sweep resolves and rechecks the live binding at socket write.
  */
 export function scheduleConnectHandoffRetry(
-  db: EngineDb, workspaceId: string, agentId: string, previous: Record<string, unknown>,
-  updateGuard?: SQL,
+  db: EngineDb, workspaceId: string, agentId: string, next: Record<string, unknown>,
+  updateGuard: SQL,
 ) {
   return db.update(deliveries).set({
     locationType: 'via_node',
@@ -101,6 +129,6 @@ export function scheduleConnectHandoffRetry(
     eq(deliveries.workspaceId, workspaceId), eq(deliveries.agentId, agentId),
     eq(deliveries.status, 'queued'), eq(deliveries.locationType, 'self_connected'),
     isNull(deliveries.locationNodeId), isNull(deliveries.routeNodeId), isNull(deliveries.routeNodeKind),
-    exists(nodesAfterConnectHandoff(db, workspaceId, agentId, previous, updateGuard)),
+    exists(handoffNodes(db, workspaceId, agentId, agents.metadata, routingFields(next), updateGuard)),
   ));
 }

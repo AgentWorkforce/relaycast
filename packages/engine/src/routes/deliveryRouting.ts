@@ -464,9 +464,11 @@ async function dispatchHttpPush(args: {
  *   snapshot is rewritten to `self_connected` without erasing dispatch history;
  *   a row already snapshotted that way is left untouched. An ordered redrive
  *   continues so the rest of that backlog is normalized in the same sweep.
+ * - `skipped`: the socket owner confirmed a replay row was already covered
+ *   or expired. Continue in order without reporting a send.
  * - `noop`: no realtime target remained (legacy/unbound row); nothing to do.
  */
-type DeliveryDispatchOutcome = 'delivered' | 'accepted' | 'resent' | 'acked' | 'deferred' | 'probe_pull' | 'noop';
+type DeliveryDispatchOutcome = 'delivered' | 'accepted' | 'resent' | 'acked' | 'deferred' | 'probe_pull' | 'skipped' | 'noop';
 
 /**
  * Tell senders about the rows a routing pass transitioned, one read per
@@ -552,7 +554,10 @@ async function routeOneDeliveryOutcome(
   // request into an HTTP push if the binding changed before the retry.
   const liveWsRetry = delivery.routeNodeKind === 'ws' && delivery.deliveryAdapter === 'ws.node.v1'
     && !delivery.routeNodeId && !delivery.locationNodeId && !delivery.routeNodeRole;
-  if (liveWsRetry && nodeKind === 'http_push') return 'noop';
+  if (liveWsRetry && nodeKind === 'http_push') {
+    await recordDispatchRetry(ctx, delivery, 'WebSocket handoff deferred: live binding is http_push');
+    return 'deferred';
+  }
 
   if (locationType === 'via_node' && locationNodeId && deliveryAdapter === 'ws.node.v1') {
     const providerName = liveLocation?.providerName ?? recordedTarget?.providerName ?? 'default';
@@ -598,6 +603,7 @@ async function routeOneDeliveryOutcome(
       repliedIds.push(...result.replied);
       return result.delivered.includes(delivery.id) ? 'delivered' : 'resent';
     }
+    if (liveWsRetry && result?.interrupted === false && result.sent.length === 0) return 'skipped';
     // The provider was delivery-ready but the live send did not land (no open
     // socket, the provider detached mid-send, or `socket.send` threw). Leave the
     // row queued but stamp it so the periodic node sweep re-attempts with ~30s
@@ -772,7 +778,7 @@ async function redriveWsBacklogForAgent(
         event.replyRequired,
       );
       outcomes.push({ deliveryId: event.delivery.id, outcome });
-      if (outcome !== 'delivered' && outcome !== 'accepted' && outcome !== 'resent' && outcome !== 'probe_pull') break;
+      if (outcome !== 'delivered' && outcome !== 'accepted' && outcome !== 'resent' && outcome !== 'probe_pull' && outcome !== 'skipped') break;
     }
   } finally {
     await notifySendersForOutcomes(ctx, outcomes, repliedIds);

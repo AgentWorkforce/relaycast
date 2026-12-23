@@ -10,7 +10,7 @@ import { queryInChunks } from '../lib/queryChunks.js';
 import { codedError } from '../lib/httpError.js';
 import type { RegistrationAdmission } from './registrationAdmission.js';
 import { directNodeIdForAgent, isOnlineCandidate } from './node.js';
-import { scheduleConnectHandoffRetry } from './connectDelivery.js';
+import { couldLeaveConnect, sameConnectMetadata, scheduleConnectHandoffRetry } from './connectDelivery.js';
 import { addressNodeSelection, formatAgentAddress } from './address.js';
 import { deleteAgentDeviceTokens, forgetDeviceLiveness } from './agentDevice.js';
 import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
@@ -748,8 +748,8 @@ export async function updateAgentById(
     metadata?: Record<string, unknown>;
     /** Fields the HTTP caller supplied, before merging the stored snapshot. */
     metadataPatch?: Record<string, unknown>;
-    /** Previous metadata when a PATCH could return probe delivery to a node. */
-    connectHandoffFrom?: Record<string, unknown>;
+    /** Route fields in the metadata merged by the HTTP caller. */
+    metadataSnapshot?: Record<string, unknown>;
     capabilities?: Record<string, unknown> | null;
   },
 ) {
@@ -807,16 +807,25 @@ export async function updateAgentById(
     eq(agents.id, agentId),
     ne(agents.status, RELEASED_AGENT_STATUS),
   );
-  const updateGuard = and(liveAgent, recoveredBindingGuard);
+  const routeGuard = updates.metadataSnapshot && sameConnectMetadata(db, updates.metadataSnapshot);
+  const updateGuard = and(liveAgent, recoveredBindingGuard, routeGuard)!;
   const update = (tx: Db) => tx.update(agents).set(setClause).where(updateGuard).returning();
-  const previous = updates.connectHandoffFrom;
-  const [updated] = previous
+  // Lock before scheduling, so both writes test the same pre-PATCH row even
+  // under PostgreSQL READ COMMITTED. A stale PATCH changes neither table.
+  const next = updates.metadata;
+  const [updated] = next && couldLeaveConnect(updates.metadataSnapshot, updates.metadataPatch)
     ? (await runAtomicWrites(db, tx => [
-      update(tx), scheduleConnectHandoffRetry(tx, workspaceId, agentId, previous, updateGuard),
-    ], { requireAtomic: true }))[0] as (typeof agents.$inferSelect)[]
+      sqlx.lockSelectedRows(tx, tx.select({ id: agents.id }).from(agents).where(liveAgent)),
+      scheduleConnectHandoffRetry(tx, workspaceId, agentId, next, updateGuard),
+      update(tx),
+    ], { requireAtomic: true }))[2] as (typeof agents.$inferSelect)[]
     : await update(db);
 
   if (!updated) {
+    if (routeGuard) {
+      const [current] = await db.select({ id: agents.id }).from(agents).where(and(liveAgent, recoveredBindingGuard));
+      if (current) throw codedError('Agent routing metadata changed, retry the update', 'agent_metadata_changed', 409);
+    }
     if (recoveredBindingGuard) {
       const [existing] = await db.select({ id: agents.id }).from(agents).where(liveAgent);
       if (existing) {
