@@ -1353,6 +1353,12 @@ shape. A JSON object with none of `text`, `message`, `source`, `author` or `payl
 third party's own event envelope, or `{}`) is rendered as JSON in the message text, capped at
 16,000 characters; its fields are not read as message metadata, so they never set `session_ref`
 or suppress message triggers.
+
+Use [signal subscriptions](subscription-signals.md) to wake a worker without forwarding
+event data. `payload_mode` defaults to `full`. Check `GET /v1/subscriptions/capabilities`
+before configuring a signal-only receiver. Always use `POST /v1/subscriptions/signal`
+or `PATCH /v1/subscriptions/{id}/signal` with `payload_mode: "signal"`.
+
 Outbound subscriptions accept custom delivery `headers`; when a `secret` is set,
 the default `signature_scheme: 'legacy'` sends `X-Relay-Signature: sha256=<hex>`, an
 HMAC-SHA256 over the exact JSON request body. Set `signature_scheme: 'standard-webhooks'`

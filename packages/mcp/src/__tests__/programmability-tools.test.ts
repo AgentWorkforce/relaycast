@@ -154,6 +154,20 @@ describe('programmability tools', () => {
     });
   });
 
+  it('passes content-free payload mode and inbox scope through to the SDK', async () => {
+    mockRelay.subscriptions.create.mockResolvedValue({ id: 'sub_signal', payloadMode: 'signal' });
+    await client.callTool({
+      name: 'integration.subscription.create',
+      arguments: {
+        events: ['dm.received'], url: 'https://example.com/wake',
+        filter_recipients: ['agent-1'], payload_mode: 'signal',
+      },
+    });
+    expect(mockRelay.subscriptions.create).toHaveBeenCalledWith(expect.objectContaining({
+      filter: { recipients: ['agent-1'] }, payloadMode: 'signal',
+    }));
+  });
+
   it('create_subscription without filter passes undefined', async () => {
     mockRelay.subscriptions.create.mockResolvedValue({ id: 'sub_2' });
     await client.callTool({

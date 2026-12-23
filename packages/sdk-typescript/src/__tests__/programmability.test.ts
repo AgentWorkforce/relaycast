@@ -207,6 +207,79 @@ describe('Programmability SDK', () => {
       expect(JSON.parse(init.body)).toMatchObject({ signature_scheme: 'standard-webhooks' });
     });
 
+    it('negotiates signals before sending create or PATCH and maps payload_mode', async () => {
+      const { RelayCast } = await import('../relay.js');
+      const relay = new RelayCast({ apiKey: 'rk_live_test123' });
+      mockFetch.mockImplementation((url: string) => mockResponse(url.endsWith('/capabilities')
+        ? { payload_modes: ['full', 'signal'] }
+        : { id: 'sub_1', payload_mode: 'signal' }));
+      const result = await relay.subscriptions.create({
+        events: ['*'], url: 'https://example.com/wake', payloadMode: 'signal', filter: { recipients: ['agent_1'] },
+      });
+      expect(result.payloadMode).toBe('signal');
+      await relay.subscriptions.update('sub/1', { payloadMode: 'signal', isActive: true });
+      expect(mockFetch.mock.calls[0]![0]).toMatch(/subscriptions\/capabilities$/);
+      expect(mockFetch.mock.calls[1]![0]).toMatch(/subscriptions\/signal$/);
+      expect(JSON.parse(mockFetch.mock.calls[1]![1].body)).toMatchObject({ payload_mode: 'signal' });
+      expect(mockFetch.mock.calls[3]![0]).toMatch(/subscriptions\/sub%2F1\/signal$/);
+      expect(mockFetch.mock.calls[3]![1].method).toBe('PATCH');
+      expect(JSON.parse(mockFetch.mock.calls[3]![1].body)).toEqual({ payload_mode: 'signal', is_active: true });
+    });
+
+    it('normalizes legacy results without probing, and preserves explicit signals', async () => {
+      const { RelayCast } = await import('../relay.js');
+      const relay = new RelayCast({ apiKey: 'rk_live_test123' });
+      const legacy = { id: 'old' };
+      const signal = { id: 'new', payload_mode: 'signal' };
+      mockFetch.mockImplementation((url: string, init: RequestInit) => mockResponse(
+        init.method === 'GET' && url.endsWith('/subscriptions') ? [legacy, signal]
+          : url.endsWith('/new') ? signal : legacy,
+      ));
+      const sub = await relay.subscriptions.create({ events: ['*'], url: 'https://example.com' });
+      expect(sub.payloadMode).toBe('full');
+      expect((await relay.subscriptions.update('old', { isActive: false })).payloadMode).toBe('full');
+      expect((await relay.subscriptions.get('old')).payloadMode).toBe('full');
+      expect((await relay.subscriptions.get('new')).payloadMode).toBe('signal');
+      expect((await relay.subscriptions.list()).map(s => s.payloadMode)).toEqual(['full', 'signal']);
+      expect(mockFetch).toHaveBeenCalledTimes(5);
+    });
+
+    it.each([{}, { payload_mode: 'full' }])('requires positive signal confirmation for %j', async response => {
+      const { RelayCast } = await import('../relay.js');
+      const relay = new RelayCast({ apiKey: 'rk_live_test123' });
+      mockFetch.mockImplementation((url: string) => mockResponse(url.endsWith('/capabilities')
+        ? { payload_modes: ['signal'] } : { id: 'sub_1', ...response }));
+      const data = { events: ['*'], url: 'https://example.com/wake', payloadMode: 'signal' as const };
+      await expect(relay.subscriptions.create(data)).rejects.toThrow('did not confirm');
+      await expect(relay.subscriptions.update('sub_1', data)).rejects.toThrow('did not confirm');
+    });
+
+    it('never falls back to a legacy mutation after a capability check on a different instance', async () => {
+      const { RelayCast } = await import('../relay.js');
+      const relay = new RelayCast({ apiKey: 'rk_live_test123' });
+      mockFetch.mockImplementation((url: string) => url.endsWith('/capabilities')
+        ? mockResponse({ payload_modes: ['signal'] })
+        : mockResponse({ code: 'not_found', message: 'old instance' }, false, 404));
+      const data = { events: ['*'], url: 'https://example.com/wake', payloadMode: 'signal' as const };
+      await expect(relay.subscriptions.create(data)).rejects.toThrow();
+      await expect(relay.subscriptions.update('sub_1', data)).rejects.toThrow();
+      expect(mockFetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+        '/v1/subscriptions/capabilities', '/v1/subscriptions/signal',
+        '/v1/subscriptions/capabilities', '/v1/subscriptions/sub_1/signal',
+      ]);
+    });
+
+    it('never submits a signal URL to an engine without signal support', async () => {
+      const { RelayCast } = await import('../relay.js');
+      const relay = new RelayCast({ apiKey: 'rk_live_test123' });
+      mockFetch.mockImplementation(() => mockResponse({ payload_modes: ['full'] }));
+      await expect(relay.subscriptions.create({
+        events: ['*'], url: 'https://example.com/wake', payloadMode: 'signal',
+      })).rejects.toThrow('does not support signal');
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(mockFetch.mock.calls[0]![1].method).toBe('GET');
+    });
+
     it('lists delivery health and replays one delivery', async () => {
       const { RelayCast } = await import('../relay.js');
       const relay = new RelayCast({ apiKey: 'rk_live_test123' });

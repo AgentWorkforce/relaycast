@@ -9,6 +9,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased - Minor]
 
+### Added
+
+- Added `subscriptions.capabilities()`, `subscriptions.update()` and `payloadMode` on subscription creation. Signal writes use dedicated paths and require explicit confirmation. Legacy responses default to full.
+
 ### Changed
 
 - `relay.agents.spawn()` accepts a string `cli` for any node-advertised harness. The SDK validates the ID before sending the request.
