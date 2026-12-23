@@ -1,8 +1,10 @@
 import { prepareAuthorityFanout } from './deliveryWrites.js';
-import { eq, and, sql, lt, gt, count, max, type SQL } from 'drizzle-orm';
+import { eq, and, sql, lt, lte, gt, count, isNull, max, type SQL } from 'drizzle-orm';
 import { toIso } from '../lib/serialize.js';
 import type { getDb } from '../db/index.js';
-import { messages, channels, agents, dmConversations, dmThreadReads, nodes } from '../db/tables.js';
+import { messages, channels, agents, directDmIdempotency, dmConversations, dmThreadReads, nodes } from '../db/tables.js';
+import { stripDeliveryInternals } from '../middleware/idempotency.js';
+import type { UnsignedReplyClaim } from './senderIncarnation.js';
 import { activeConversationParticipants, assertMayMessageEach, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import { generateId } from './snowflake.js';
@@ -138,8 +140,21 @@ export async function postReply(
   parentId: string,
   agentId: string,
   data: { text: string; blocks?: unknown[] | null; data?: Record<string, unknown> | null },
-  options: { mailbox?: MailboxConfig; workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy; senderDevice?: AgentDeviceStamp | null } = {},
-) {
+  options: {
+    mailbox?: MailboxConfig;
+    workspaceDeliveryPolicy?: WorkspaceDeliveryPolicy;
+    senderDevice?: AgentDeviceStamp | null;
+    /** D1 keyed reply receipt: replayed when committed, else written in the reply's batch. */
+    claim?: UnsignedReplyClaim;
+  } = {},
+): Promise<PostReplyResult> {
+  const { claim } = options;
+  if (claim) {
+    // Durable request identity resolves before the parent or any mutable
+    // context, so a committed reply replays even after those change.
+    const prior = await replayReplyClaim(db, workspaceId, claim);
+    if (prior) return prior;
+  }
   // Get the parent message
   const [parent] = await db
     .select()
@@ -180,7 +195,9 @@ export async function postReply(
     ...(agent?.name ? senderStampMetadata(agent, options.senderDevice) : {}),
   };
   const sessionRef = requireSessionRefFromMetadata(metadata);
-  const createdAt = new Date();
+  // A claimed reply stores its response before the batch returns the row, so
+  // use the second precision the SQLite column stores.
+  const createdAt = claim ? new Date(Math.floor(Date.now() / 1000) * 1000) : new Date();
   const mentionPattern = /(?:^|\s)@([\w-]+)/g;
   const mentionedHandles = new Set<string>();
   for (let match = mentionPattern.exec(data.text); match !== null; match = mentionPattern.exec(data.text)) {
@@ -198,8 +215,23 @@ export async function postReply(
   const authorityLeases = await prepareAuthorityFanout(db, workspaceId, dmConversation
     ? { conversationId: dmConversation.id }
     : { channelId: parent.channelId });
-  const results = await runAtomicWrites(db, (writeDb) => {
-    const writes: AtomicWrite[] = [
+  const claimedResponse = claim ? replyResponse({
+    id: replyId, channelId: parent.channelId, agentId, threadId, replyToMessageId: parent.id,
+    body: data.text, blocks: data.blocks || null, metadata, hasAttachments: false, createdAt,
+  }, ch?.name, dmConversation?.id, agent?.name) : undefined;
+  let messageIndex = 0;
+  const persist = () => runAtomicWrites(db, (writeDb) => {
+    const writes: AtomicWrite[] = [];
+    if (claim) {
+      // The unique claim is the first statement of the reply's atomic batch: a
+      // concurrent loser rolls back before any message or delivery escapes.
+      writes.push(writeDb.insert(directDmIdempotency).values({
+        id: claim.id, workspaceId, messageId: replyId, fingerprint: claim.fingerprint, response: claimedResponse!, createdAt,
+      }));
+      writes.push(...(claim.writes?.(writeDb, createdAt) ?? []));
+    }
+    messageIndex = writes.length;
+    writes.push(
       writeDb
         .insert(messages)
         .values({
@@ -219,7 +251,7 @@ export async function postReply(
           createdAt,
         })
         .returning(),
-    ];
+    );
 
     const sessionWrite = buildMessageSessionWrite(
       writeDb,
@@ -270,9 +302,19 @@ export async function postReply(
     }));
 
     return writes;
-  }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy) });
+  }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy || claim) });
+  let results: unknown[];
+  try {
+    results = await persist();
+  } catch (error) {
+    // The whole batch rolled back. A concurrent winner for the same claim is
+    // the original reply: replay it, or reject a different payload.
+    const winner = claim ? await replayReplyClaim(db, workspaceId, claim) : undefined;
+    if (winner) return winner;
+    throw error;
+  }
   noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds, dmConversation?.id);
-  const [reply] = results[0] as (typeof messages.$inferSelect)[];
+  const [reply] = results[messageIndex] as (typeof messages.$inferSelect)[];
   const repliedDeliveryIds = repliedByReplyLinkWrite(results[results.length - 1] as { id: string; repliedAt: Date | null }[]);
   const deliveryOutcomes: DeliveryOutcomeRecords = dmConversation
     ? await fetchGroupDeliveryOutcomes(db, {
@@ -292,13 +334,30 @@ export async function postReply(
         authorityLeases,
     });
 
+  // Post-commit reads may fail; the committed claim then replays this reply.
+  return {
+    ...(claimedResponse ?? replyResponse(reply, ch?.name, dmConversation?.id, agent?.name)),
+    // Internal: delivery records for recipients — stripped by route before response
+    _deliveries: deliveryOutcomes.deliveries,
+    _delivery_rejections: deliveryOutcomes.rejections,
+    // Internal: deliveries this reply marked `replied`; the route tells their senders.
+    _replied_delivery_ids: repliedDeliveryIds,
+    ...(claim ? { _idempotency_ttl_seconds: claimTtlSeconds(createdAt, claim) } : {}),
+  };
+}
+
+type ReplyRow = Pick<typeof messages.$inferSelect,
+  'id' | 'channelId' | 'agentId' | 'threadId' | 'replyToMessageId' | 'body' | 'blocks' | 'metadata' | 'hasAttachments' | 'createdAt'>;
+
+/** The public reply receipt: the fresh response and a claimed reply's stored snapshot. */
+function replyResponse(reply: ReplyRow, channelName: string | undefined, conversationId: string | undefined, agentName: string | undefined) {
   return {
     id: reply.id,
     channel_id: reply.channelId,
-    channel_name: ch?.name,
-    ...(dmConversation ? { conversation_id: dmConversation.id } : {}),
+    channel_name: channelName,
+    ...(conversationId ? { conversation_id: conversationId } : {}),
     agent_id: reply.agentId,
-    agent_name: agent?.name || 'unknown',
+    agent_name: agentName || 'unknown',
     ...senderFields(reply.metadata),
     thread_id: reply.threadId,
     reply_to_message_id: reply.replyToMessageId,
@@ -307,11 +366,50 @@ export async function postReply(
     metadata: publicMessageMetadata(reply.metadata),
     has_attachments: reply.hasAttachments,
     created_at: reply.createdAt.toISOString(),
-    // Internal: delivery records for recipients — stripped by route before response
-    _deliveries: deliveryOutcomes.deliveries,
-    _delivery_rejections: deliveryOutcomes.rejections,
-    // Internal: deliveries this reply marked `replied`; the route tells their senders.
-    _replied_delivery_ids: repliedDeliveryIds,
+  };
+}
+
+export type PostReplyResult = ReturnType<typeof replyResponse> & {
+  _deliveries: DeliveryOutcomeRecords['deliveries'];
+  _delivery_rejections: DeliveryOutcomeRecords['rejections'];
+  _replied_delivery_ids: string[];
+  _idempotency_replayed?: true;
+  _idempotency_ttl_seconds?: number;
+};
+
+function claimTtlSeconds(createdAt: Date, claim: UnsignedReplyClaim): number {
+  return Math.max(0, Math.floor((createdAt.getTime() + claim.ttlMs - Date.now()) / 1000));
+}
+
+/**
+ * The committed receipt for a live claim, or undefined when none is live. A
+ * claim reused with a different payload, or bound to a qualified sender, is a
+ * conflict. An expired unbound claim is released for a fresh reply; the
+ * conditional delete never removes a concurrent fresh claim.
+ */
+async function replayReplyClaim(db: Db, workspaceId: string, claim: UnsignedReplyClaim): Promise<PostReplyResult | undefined> {
+  const read = async () => (await db.select().from(directDmIdempotency)
+    .where(and(eq(directDmIdempotency.id, claim.id), eq(directDmIdempotency.workspaceId, workspaceId))))[0];
+  let prior = await read();
+  if (prior && !prior.senderBinding && prior.createdAt.getTime() + claim.ttlMs <= Date.now()) {
+    await db.delete(directDmIdempotency).where(and(
+      eq(directDmIdempotency.id, claim.id),
+      isNull(directDmIdempotency.senderBinding),
+      lte(directDmIdempotency.createdAt, new Date(Date.now() - claim.ttlMs)),
+    ));
+    prior = await read();
+  }
+  if (!prior) return undefined;
+  if (prior.senderBinding || prior.fingerprint !== claim.fingerprint) {
+    throw codedError('Idempotency-Key was reused with a different request payload', 'idempotency_key_reused', 409);
+  }
+  return {
+    ...(stripDeliveryInternals(prior.response) as ReturnType<typeof replyResponse>),
+    _deliveries: [],
+    _delivery_rejections: [],
+    _replied_delivery_ids: [],
+    _idempotency_replayed: true,
+    _idempotency_ttl_seconds: claimTtlSeconds(prior.createdAt, claim),
   };
 }
 
