@@ -38,7 +38,8 @@ node "$engine" verify-db >verify.log 2>&1
 source "$here/fixture.sh"
 test "$RCB_BASE_URL" = http://127.0.0.1:57971
 node --max-old-space-size=768 "$engine" --port 57971 --base-url "$RCB_BASE_URL" >server.log 2>&1 &
-children+=($!)
+engine_pid=$!
+children+=("$engine_pid")
 ready() {
   for i in {1..80}; do
     if curl --noproxy '*' -fs --max-time 2 "http://127.0.0.1:$1" | grep -q "$2"; then return; fi
@@ -62,11 +63,16 @@ ready 57972/ready '"connected":168'
 children+=($!)
 ready 57973/ready '"connected":2'
 failed=0
-for phase in Reads Hot Triple Repeat Burst; do
-  sends=4; rate=82
-  if test "$phase" = Reads; then sends=0; fi
-  if test "$phase" = Triple || test "$phase" = Repeat; then rate=246; fi
-  if test "$phase" = Burst; then rate=822; fi
+[[ "$BROADCASTS" =~ ^[04]$ ]]
+for phase in Triple Five Seven Burst; do
+  sends=$BROADCASTS
+  case "$phase" in
+    Triple) rate=246 ;;
+    Five) rate=411 ;;
+    Seven) rate=575 ;;
+    Burst) rate=822 ;;
+  esac
+  before=$(awk '{print $14+$15}' "/proc/$engine_pid/stat")
   echo "Running $phase"
   PGHOST=$PWD PGPORT=57863 psql -X -d relaycast -v ON_ERROR_STOP=1 -c 'select monitor.pg_stat_statements_reset()' >/dev/null
   export BEGIN_MS=$(node -p 'Date.now()+800')
@@ -76,9 +82,11 @@ for phase in Reads Hot Triple Repeat Burst; do
   wait "$quiet" || failed=1
   jq -c '{phase,errors,missing,reorders,dups,foreignOnCold,foreignOnHot,send,delivery}' "tiny$phase.json"
   jq -c '{run,offered,done,err,halt,missing,reorders,dups,send:.latency.send,delivery}' "busy$phase.json"
+  after=$(awk '{print $14+$15}' "/proc/$engine_pid/stat")
+  jq -c --argjson ticks "$((after-before))" --argjson hz "$(getconf CLK_TCK)" '{stage:.run,cpu_ms:($ticks*1000/$hz),elapsed,maxActive,latency:(.latency|map_values(.p95))}' "busy$phase.json"
   node "$here/drain.mjs" "$phase"
   node "$here/count.mjs" "tiny$phase" caught
-  jq -c '{first:.samples[0],last:.samples[-1],advisory}' "$phase-drain.json"
+  jq -c '{first:.samples[0],last:.samples[-1],advisory,stats}' "$phase-drain.json"
   PGHOST=$PWD PGPORT=57863 psql -X -At -d relaycast -v ON_ERROR_STOP=1 <<'SQL'
 SELECT 'workload', sum(calls), round(sum(total_exec_time)::numeric),sum(wal_bytes)
 FROM monitor.pg_stat_statements;

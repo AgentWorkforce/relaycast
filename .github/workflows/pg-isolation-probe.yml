@@ -11,9 +11,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pool: [20, 32, 40]
+        broadcasts: [0, 4]
     env:
-      RELAYCAST_DATABASE_POOL_MAX: ${{ matrix.pool }}
+      RELAYCAST_DATABASE_POOL_MAX: '40'
+      BROADCASTS: ${{ matrix.broadcasts }}
 
     steps:
       - uses: actions/checkout@v4
