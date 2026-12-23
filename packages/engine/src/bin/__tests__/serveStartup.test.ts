@@ -64,8 +64,8 @@ interface Child {
   isRunning: () => boolean;
 }
 
-function startServe(args: string[], env: NodeJS.ProcessEnv): Child {
-  const child = spawn(process.execPath, ['--import', 'tsx', SERVE, ...args], {
+function startServe(args: string[], env: NodeJS.ProcessEnv, preload?: string): Child {
+  const child = spawn(process.execPath, ['--import', 'tsx', ...(preload ? ['--require', preload] : []), SERVE, ...args], {
     cwd: ENGINE_DIR,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -187,6 +187,42 @@ describe('relaycast-engine serve startup (spawned process)', { timeout: 90_000 }
 
   it('rejects a blank host from the environment', async () => {
     await expectRefused(cleanEnv({ RELAYCAST_HOST: ' ' }), 'RELAYCAST_HOST');
+  });
+
+  it.each([
+    ['listen', 'localhost', 'SIGTERM'],
+    ['URL lookup', '127.0.0.1', 'SIGINT'],
+  ] as const)('honors a shutdown signal during %s without announcing readiness', async (_, host, signal) => {
+    // Delay only the child process's lookup. Deliver the signal after the CLI
+    // has yielded, then let DNS finish to catch a late bind or startup banner.
+    const preload = join(dir, 'delayed-dns.cjs');
+    writeFileSync(preload, `
+      const dns = require('node:dns');
+      const interrupt = () => setImmediate(() => {
+        if (process.platform === 'win32') process.emit('${signal}');
+        else process.kill(process.pid, '${signal}');
+      });
+      const lookup = dns.lookup;
+      dns.lookup = (name, ...args) => {
+        if (name !== 'localhost') return lookup(name, ...args);
+        interrupt();
+        setTimeout(() => lookup('127.0.0.1', ...args), 100);
+      };
+      dns.promises.lookup = async () => {
+        interrupt();
+        await new Promise(resolve => setTimeout(resolve, 100));
+        return [{ address: '127.0.0.1', family: 4 }];
+      };
+      require('node:module').syncBuiltinESMExports();
+    `);
+    const port = await freePort();
+    const child = startServe(['--db', ':memory:', '--host', host, '--port', String(port)], cleanEnv(), preload);
+    children.push(child);
+    const exit = await within(child.exited, 15_000, 'shutdown during startup');
+    expect(exit, child.stderr()).toEqual({ code: 0, signal: null });
+    expect(child.stdout()).toContain('Shutting down');
+    expect(child.stdout()).not.toContain('listening on');
+    expect(await tryConnect(port)).toBe('ECONNREFUSED');
   });
 
   it('reports a bind error without claiming to be listening', async () => {

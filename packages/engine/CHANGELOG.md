@@ -21,6 +21,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- The self-host CLI handles shutdown signals while resolving the bind address or startup URLs. SQLite servers close connected WebSocket peers and wait for their cleanup before releasing the database.
 - PostgreSQL groups concurrent socket delivery updates and consecutive single-message acknowledgments within each workspace to reduce contention during channel fanout.
 - PostgreSQL now commits the last page of a cumulative delivery acknowledgment and its replay cursor together. A failed final commit leaves that page available for retry.
 - PostgreSQL now groups concurrent sender delivery receipts per workspace to reduce connection pool contention during channel fanout.

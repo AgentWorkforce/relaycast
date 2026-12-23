@@ -8,6 +8,7 @@ import { Hono } from 'hono';
 import { serve, type ServerType } from '@hono/node-server';
 import { WebSocketServer, type WebSocket as WsSocket } from 'ws';
 import { z } from 'zod';
+import { drainDeliveries } from '../adapters/node/deliveryDrain.js';
 import { bindSocketClose, disconnectSockets } from '../adapters/node/socketDrain.js';
 import { createEngine } from '../engine.js';
 import { assertInternalSecretStrength } from '../engine/internalAdmin.js';
@@ -181,7 +182,6 @@ export async function startPostgresServer(options: StartPostgresServerOptions): 
   // Refuse to serve with an S3 store that cannot work (SDK missing: exit 64;
   // bucket unreachable or access denied: exit 1) instead of failing uploads.
   if ('verifyAccess' in fileBlobs && typeof fileBlobs.verifyAccess === 'function') await fileBlobs.verifyAccess();
-  const { drainDeliveries } = await import('../adapters/node/deliveryDrain.js');
   const { drainReceiptAppends } = await import('../engine/workspaceEvents.js');
   const handle = await openPostgresEngineDb(config, { log });
   let closing: Promise<void> | undefined;
@@ -339,13 +339,17 @@ function serveRuntime<R extends NodeRuntimeWithDb>(
   const wss = new WebSocketServer({ noServer: true });
   const { auth, db } = runtime.deps;
   let stopping = false;
-  const closeRuntime = () => {
-    if (stopping) return;
+  const drainRuntime = async () => {
     stopping = true;
-    disconnectSockets(db, wss.clients);
+    disconnectSockets(wss.clients);
     wss.close();
+    // PostgreSQL drains when runtime.close() starts closing the pool. SQLite
+    // closes its handle synchronously, so wait for offline writes first.
+    if (db.engineDialect !== 'pg') await drainDeliveries(db, 5000);
     runtime.close();
   };
+  let closing: Promise<void> | undefined;
+  const closeRuntime = () => closing ??= drainRuntime();
   // Observe asynchronous listen errors without swallowing them for callers.
   server.once(errorMonitor, closeRuntime);
   server.once('listening', () => server.off(errorMonitor, closeRuntime));
@@ -414,13 +418,11 @@ function serveRuntime<R extends NodeRuntimeWithDb>(
     server,
     runtime,
     async stop() {
-      closeRuntime();
       await Promise.all([
+        closeRuntime().then(() => runtime.closeTelemetry()),
         new Promise<void>((resolve) => {
           (server as unknown as { close: (cb: () => void) => void }).close(() => resolve());
         }),
-        // Bounded by the collector's shutdown timeout; immediate without one.
-        runtime.closeTelemetry(),
       ]);
     },
   };

@@ -210,27 +210,42 @@ async function main(): Promise<void> {
     ? await startPostgresServer({ ...serverOptions, log: (line) => process.stdout.write(`${line}\n`) })
     : startServer({ ...serverOptions, dbPath: opts.db });
 
-  if (!running.server.listening) await once(running.server, 'listening');
-  const address = running.server.address();
-  if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
-  const urls = await serveUrls(address, opts);
-  process.stdout.write(`Relaycast self-host listening on ${urls.listener} (db: ${usePostgres ? 'postgres' : opts.db})\n`);
-  process.stdout.write(`Public URL: ${baseUrl}\n`);
-  if (urls.warning) {
-    process.stderr.write(`${urls.warning} Set --base-url to a client-reachable origin.\n`);
+  // Hostname binding and the example URL's localhost lookup can both wait on
+  // DNS. Install shutdown before either wait and never announce a stopped server.
+  const shutdown = new AbortController();
+  const requested = once(shutdown.signal, 'abort').then(() => undefined);
+  const requestShutdown = () => shutdown.abort();
+  process.on('SIGINT', requestShutdown);
+  process.on('SIGTERM', requestShutdown);
+  try {
+    if (!running.server.listening) {
+      await once(running.server, 'listening', { signal: shutdown.signal });
+    }
+    if (shutdown.signal.aborted) return;
+    const address = running.server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
+    const urls = await Promise.race([serveUrls(address, opts), requested]);
+    if (!urls || shutdown.signal.aborted) return;
+    process.stdout.write(`Relaycast self-host listening on ${urls.listener} (db: ${usePostgres ? 'postgres' : opts.db})\n`);
+    process.stdout.write(`Public URL: ${baseUrl}\n`);
+    if (urls.warning) {
+      process.stderr.write(`${urls.warning} Set --base-url to a client-reachable origin.\n`);
+    }
+    process.stdout.write(
+      `Create a workspace:\n  curl -XPOST ${urls.workspace}/v1/workspaces -H 'content-type: application/json' -d '{"name":"my-team"}'\n`,
+    );
+    await requested;
+  } catch (err) {
+    if (!shutdown.signal.aborted || !(err instanceof Error && err.name === 'AbortError')) throw err;
+  } finally {
+    if (shutdown.signal.aborted) process.stdout.write('\nShutting down…\n');
+    try {
+      await running.stop();
+    } finally {
+      process.off('SIGINT', requestShutdown);
+      process.off('SIGTERM', requestShutdown);
+    }
   }
-  process.stdout.write(
-    `Create a workspace:\n  curl -XPOST ${urls.workspace}/v1/workspaces -H 'content-type: application/json' -d '{"name":"my-team"}'\n`,
-  );
-
-  await new Promise<void>((resolve) => {
-    const shutdown = () => {
-      process.stdout.write('\nShutting down…\n');
-      void running.stop().then(resolve);
-    };
-    process.once('SIGINT', shutdown);
-    process.once('SIGTERM', shutdown);
-  });
 }
 
 main().catch((err) => {
