@@ -2,8 +2,9 @@
  * Spawn the real CLI with tsx to exercise host selection, startup reporting,
  * and refusal of invalid host or PostgreSQL settings before opening SQLite.
  */
-import { once } from 'node:events';
 import { spawn } from 'node:child_process';
+import { lookup } from 'node:dns/promises';
+import { once } from 'node:events';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -26,11 +27,11 @@ function cleanEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 }
 
 /** A loopback port nothing listens on: bind port 0, read it, close. */
-async function freePort(): Promise<number> {
+async function freePort(host = '127.0.0.1'): Promise<number> {
   const server = createServer();
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
+    server.listen(0, host, resolve);
   });
   const address = server.address();
   await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -38,10 +39,10 @@ async function freePort(): Promise<number> {
   return address.port;
 }
 
-/** Resolve 'connected' or the connect error code for 127.0.0.1:port. */
-function tryConnect(port: number): Promise<string> {
+/** Resolve 'connected' or the connect error code for the given loopback address. */
+function tryConnect(port: number, host = '127.0.0.1'): Promise<string> {
   return new Promise((resolve) => {
-    const socket = connect({ host: '127.0.0.1', port });
+    const socket = connect({ host, port });
     socket.setTimeout(2_000);
     socket.once('connect', () => {
       socket.destroy();
@@ -204,7 +205,8 @@ describe('relaycast-engine serve startup (spawned process)', { timeout: 90_000 }
     }
   });
 
-  it.each([
+  it.for([
+    { source: 'loopback alias', args: ['--host', '127.0.0.2'], env: {}, host: '127.0.0.2' },
     { source: 'default', args: [], env: {}, host: undefined },
     { source: 'environment', args: [], env: { RELAYCAST_HOST: ' 127.0.0.1 ' }, host: '127.0.0.1' },
     {
@@ -214,8 +216,18 @@ describe('relaycast-engine serve startup (spawned process)', { timeout: 90_000 }
       host: '127.0.0.1',
     },
     { source: 'explicit wildcard', args: ['--host', '0.0.0.0'], env: {}, host: '0.0.0.0' },
-  ])('serves from SQLite with the $source bind address', async ({ args, env, host }) => {
-    const port = await freePort();
+  ])('serves from SQLite with the $source bind address', async ({ args, env, host }, ctx) => {
+    const concrete = host && host !== '0.0.0.0';
+    const target = concrete ? host : '127.0.0.1';
+    let port: number;
+    try {
+      port = await freePort(target);
+    } catch (err) {
+      if (target === '127.0.0.2' && (err as NodeJS.ErrnoException).code === 'EADDRNOTAVAIL') {
+        return ctx.skip('Loopback alias is not configured on this system');
+      }
+      throw err;
+    }
     const db = join(dir, 'control.db');
     const child = startServe(['--db', db, '--port', String(port), ...args], cleanEnv(env));
     children.push(child);
@@ -223,8 +235,8 @@ describe('relaycast-engine serve startup (spawned process)', { timeout: 90_000 }
     const deadline = Date.now() + 60_000;
     let health: number | undefined;
     while (Date.now() < deadline && child.isRunning()) {
-      if ((await tryConnect(port)) === 'connected') {
-        health = (await fetch(`http://127.0.0.1:${port}/health`)).status;
+      if (child.stdout().includes('curl -XPOST') && (await tryConnect(port, target)) === 'connected') {
+        health = (await fetch(`http://${target}:${port}/health`)).status;
         break;
       }
       await new Promise((resolve) => setTimeout(resolve, 250));
@@ -235,10 +247,14 @@ describe('relaycast-engine serve startup (spawned process)', { timeout: 90_000 }
     if (host) expect(child.stdout()).toContain(`listening on http://${host}:${port}`);
     const publicUrl = args.includes('--base-url') ? 'https://example.com' : `http://localhost:${port}`;
     expect(child.stdout()).toContain(`Public URL: ${publicUrl}`);
-    expect(child.stderr().includes('Set --base-url')).toBe(host === '0.0.0.0');
+    const workspaceUrl = concrete && !args.includes('--base-url') ? `http://${host}:${port}` : publicUrl;
+    expect(child.stdout()).toContain(`curl -XPOST ${workspaceUrl}/v1/workspaces`);
 
     const exit = await stop(child);
     expect(exit.code !== null || exit.signal !== null).toBe(true);
-    expect(await tryConnect(port)).toBe('ECONNREFUSED');
+    const local = await lookup('localhost', { all: true }).catch(() => []);
+    const warn = host && !args.includes('--base-url') && (host === '0.0.0.0' || !local.some(({ address }) => address === host));
+    expect(child.stderr().includes('Set --base-url')).toBe(Boolean(warn));
+    expect(await tryConnect(port, target)).toBe('ECONNREFUSED');
   });
 });

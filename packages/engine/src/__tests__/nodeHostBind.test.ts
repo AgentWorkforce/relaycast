@@ -32,6 +32,8 @@ describe('node server bind address', () => {
     running = startServer({ dbPath: ':memory:', port: 0, migrate: true, config: { environment: 'test' } });
     const addr = await listening(running.server);
     expect(['::', '0.0.0.0']).toContain(addr.address);
+    const res = await fetch(`http://127.0.0.1:${addr.port}/health`);
+    expect(res.status).toBe(200);
   });
 
   it('rejects blank hostnames before opening either database', async () => {

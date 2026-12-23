@@ -5,6 +5,7 @@ import { startPostgresServer, startServer } from '../entrypoints/node.js';
 import { credentialConfigFromEnv } from '../config/credentialEnv.js';
 import { ConfigError, secretFromEnv } from './secretEnv.js';
 import { postgresServeRequested } from './postgresServeGuard.js';
+import { serveUrls } from './serveUrls.js';
 import { engineLicense, engineVersion } from './version.js';
 import { MIN_INTERNAL_SECRET_LENGTH } from '../engine/internalAdmin.js';
 
@@ -212,14 +213,14 @@ async function main(): Promise<void> {
   if (!running.server.listening) await once(running.server, 'listening');
   const address = running.server.address();
   if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
-  const host = address.family === 'IPv6' ? `[${address.address}]` : address.address;
-  process.stdout.write(`Relaycast self-host listening on http://${host}:${address.port} (db: ${usePostgres ? 'postgres' : opts.db})\n`);
+  const urls = await serveUrls(address, opts);
+  process.stdout.write(`Relaycast self-host listening on ${urls.listener} (db: ${usePostgres ? 'postgres' : opts.db})\n`);
   process.stdout.write(`Public URL: ${baseUrl}\n`);
-  if (opts.hostname && !opts.baseUrl && address.address !== '::1' && !address.address.startsWith('127.')) {
-    process.stderr.write('Set --base-url to a client-reachable origin for signed file URLs. The default uses localhost.\n');
+  if (urls.warning) {
+    process.stderr.write(`${urls.warning} Set --base-url to a client-reachable origin.\n`);
   }
   process.stdout.write(
-    `Create a workspace:\n  curl -XPOST ${baseUrl}/v1/workspaces -H 'content-type: application/json' -d '{"name":"my-team"}'\n`,
+    `Create a workspace:\n  curl -XPOST ${urls.workspace}/v1/workspaces -H 'content-type: application/json' -d '{"name":"my-team"}'\n`,
   );
 
   await new Promise<void>((resolve) => {

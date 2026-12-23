@@ -86,7 +86,9 @@ Public URL: http://localhost:8787
 Flags take precedence over environment variables. To allow only local connections,
 run `relaycast-engine --host 127.0.0.1`. This controls the HTTP and WebSocket
 listener. Set `--base-url` separately to the origin clients use for signed file
-URLs, such as the HTTPS origin of a reverse proxy.
+URLs, such as the HTTPS origin of a reverse proxy. For example, if the engine
+listens on `127.0.0.2` and `localhost` resolves to `127.0.0.1`, use
+`--base-url http://127.0.0.2:8787` for clients on the same machine.
 
 | Flag | Env var | Default | Purpose |
 |---|---|---|---|
@@ -611,6 +613,10 @@ applies.
   confirming federation peers use the same version. The image build fails if
   the Docker version and package pin differ. Rebuild after changing all pins.
   New migrations apply automatically on boot; already-applied ones are skipped.
+- **Before rolling back** to a CLI without `--host` support, restrict the HTTP
+  and WebSocket port with a firewall or equivalent network policy. Older CLIs
+  ignore `--host` and `RELAYCAST_HOST` and listen on every interface. Verify
+  the restriction from another machine after restarting.
 - Versioning is lockstep across `@relaycast/*`, so a single version bump covers the
   engine, CLI, and SDKs.
 
