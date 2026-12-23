@@ -229,6 +229,52 @@ export function RelaySessionProvider({
     initSession();
   }, [mode, router, searchParams]);
 
+  // A hash-only navigation can bypass useSearchParams. Strip a new key
+  // without authenticating again or consuming a different room's link.
+  useEffect(() => {
+    if (mode !== 'connect') return;
+    const { history, location } = window;
+    const page = location.href.split('#')[0];
+    const hasRoomKey = (url: URL | Location) =>
+      url.href.split('#')[0] === page && new URLSearchParams(url.hash.slice(1)).has('key');
+    const onHashChange = () => {
+      if (hasRoomKey(location)) history.replaceState(history.state, '', page);
+    };
+    window.addEventListener('hashchange', onHashChange);
+
+    // History writes emit no hashchange. Install after Next's router effects
+    // so it receives the scrubbed URL and retains its own state handling.
+    let active = true;
+    const restore: Array<() => void> = [];
+    queueMicrotask(() => {
+      if (!active) return;
+      for (const name of ['pushState', 'replaceState'] as const) {
+        const original = history[name];
+        function write(this: History, ...args: Parameters<History['pushState']>) {
+          const url = args[2];
+          const hasHash = typeof url === 'string' ? url.includes('#') : url instanceof URL && url.hash;
+          if (active && this === history && url && hasHash && location.href.split('#')[0] === page) {
+            try {
+              if (hasRoomKey(new URL(url, document.baseURI))) args[2] = page;
+            } catch {
+              // Leave invalid URLs to the native method, including its exception.
+            }
+          }
+          return original.apply(this, args);
+        }
+        history[name] = write;
+        restore.push(() => {
+          if (history[name] === write) history[name] = original;
+        });
+      }
+    });
+    return () => {
+      active = false;
+      window.removeEventListener('hashchange', onHashChange);
+      for (const undo of restore) undo();
+    };
+  }, [mode, searchParams]);
+
   // A link that expires while temporary retries are paused must say so; the
   // expiry check inside the open only runs when a retry does.
   useEffect(() => {

@@ -92,6 +92,43 @@ describe('RelaySessionProvider (Connect)', () => {
     expect(screen.getByText('room')).toBeTruthy();
   });
 
+  it('scrubs hash-only credentials in a mounted Strict Mode room without restarting it', async () => {
+    search = new URLSearchParams('observer_id=ot_1');
+    const state = { route: 'preserve-me' };
+    const { pushState, replaceState } = window.history;
+    window.history.replaceState(state, '', `/observer/connect?${search}`);
+    fetchMock.mockImplementation(async () => json(200, session));
+    const view = render(<StrictMode><RelaySessionProvider mode="connect"><p>room</p></RelaySessionProvider></StrictMode>);
+    await flush();
+    const room = screen.getByText('room');
+    fetchMock.mockClear();
+
+    window.location.hash = 'key=ot_live_hash';
+    await flush();
+    expect(window.location.hash).toBe('');
+    expect(window.location.search).toBe('?observer_id=ot_1');
+    window.history.pushState(state, '', '#key=ot_live_push');
+    expect(window.location.hash).toBe('');
+    window.history.replaceState(state, '', new URL('#key=ot_live_replace', window.location.href));
+    expect(window.location.hash).toBe('');
+    expect(window.history.state).toEqual(state);
+    window.location.hash = 'messages';
+    await flush();
+    expect(window.location.hash).toBe('#messages');
+    expect(screen.getByText('room')).toBe(room);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    window.history.pushState(state, '', '?observer_id=ot_2#key=ot_live_other');
+    expect(window.location.hash).toBe('#key=ot_live_other');
+    view.unmount();
+    expect(window.history.pushState).toBe(pushState);
+    expect(window.history.replaceState).toBe(replaceState);
+    window.history.replaceState(state, '', `/observer/connect?${search}`);
+    window.location.hash = 'key=ot_live_after';
+    await flush();
+    expect(window.location.hash).toBe('#key=ot_live_after');
+  });
+
   it('shows the revoked state when the engine rejects the capability, without retrying', async () => {
     fetchMock.mockResolvedValue(json(401, { success: false, error: 'Invalid API key' }));
     open();
