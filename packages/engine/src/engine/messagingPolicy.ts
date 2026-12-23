@@ -52,7 +52,8 @@ export const POLICY_READ_RETRY_MS = 1_000;
 export const REPLY_GRANT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 /** A grant refreshed this recently by this process is not written again. */
 const REPLY_GRANT_REFRESH_MS = 60 * 60 * 1000;
-const MAX_CACHED_WORKSPACES = 1_000;
+/** Workspaces whose policy one process keeps; see {@link evictionVictim}. */
+export const MAX_CACHED_WORKSPACES = 1_000;
 /** Policy reads per refresh before an unstable answer is used uncached. */
 export const POLICY_READ_ATTEMPTS = 3;
 const MAX_REPLY_WRITE_MEMO = 10_000;
@@ -298,14 +299,44 @@ function cacheFor(db: Db): Map<string, PolicyCacheEntry> {
   return cache;
 }
 
-/** Drops this process's cached policy for a workspace (after a push). */
+/**
+ * After a push this process served: a read already in flight may predate it,
+ * so it must not repopulate the cache, and the next caller starts a fresh one.
+ * The cached entry itself is kept but due for a recheck, so a failed reread
+ * still has a policy to fall back on (see {@link policyReadFailed}).
+ */
 export function invalidateMessagingPolicyCache(db: Db, workspaceId: string): void {
-  policyCaches.get(rootHandleOf(db))?.delete(workspaceId);
-  // A read already in flight may predate the push: it must not repopulate the
-  // cache, and the next caller starts a fresh one.
+  const cache = policyCaches.get(rootHandleOf(db));
+  const cached = cache?.get(workspaceId);
+  if (cache && cached) cache.set(workspaceId, { ...cached, checkedAt: Number.NEGATIVE_INFINITY });
   const invalidations = invalidationsFor(db);
   invalidations.set(workspaceId, (invalidations.get(workspaceId) ?? 0) + 1);
   policyLoads.get(rootHandleOf(db))?.delete(workspaceId);
+}
+
+/**
+ * The workspace to drop when the cache is full: the least recently used one
+ * in mode `off` (losing it costs nothing if a later read fails), else the
+ * least recently used of all. `cache` is in least recently used order.
+ */
+export function evictionVictim(cache: ReadonlyMap<string, { mode: MessagingPolicyMode }>): string | undefined {
+  for (const [workspaceId, entry] of cache) if (entry.mode === 'off') return workspaceId;
+  return cache.keys().next().value;
+}
+
+/** Stores `entry` as the most recently used, evicting per {@link evictionVictim} when full. */
+function cacheStore(cache: Map<string, PolicyCacheEntry>, workspaceId: string, entry: PolicyCacheEntry): void {
+  if (!cache.has(workspaceId) && cache.size >= MAX_CACHED_WORKSPACES) {
+    const victim = evictionVictim(cache);
+    if (victim !== undefined) cache.delete(victim);
+  }
+  cache.delete(workspaceId);
+  cache.set(workspaceId, entry);
+}
+
+/** Test hook: the entry this process holds for a workspace, without reading or reordering. */
+export function peekMessagingPolicyCache(db: Db, workspaceId: string): PolicyCacheEntry | undefined {
+  return policyCaches.get(rootHandleOf(db))?.get(workspaceId);
 }
 
 /** Test hook: forget every cached policy and reply-grant write for a handle. */
@@ -359,7 +390,12 @@ async function loadSnapshot(db: Db, workspaceId: string, generation: number, mod
 export async function loadMessagingPolicy(db: Db, workspaceId: string, now = Date.now()): Promise<PolicyCacheEntry> {
   const cache = cacheFor(db);
   const cached = cache.get(workspaceId);
-  if (cached && now - cached.checkedAt < POLICY_RECHECK_MS) return cached;
+  if (cached && now - cached.checkedAt < POLICY_RECHECK_MS) {
+    // Most recently used last, for eviction.
+    cache.delete(workspaceId);
+    cache.set(workspaceId, cached);
+    return cached;
+  }
   // Concurrent requests at a recheck (or after a push) share one read.
   const root = rootHandleOf(db);
   let inflight = policyLoads.get(root);
@@ -383,6 +419,10 @@ export async function loadMessagingPolicy(db: Db, workspaceId: string, now = Dat
  * policy, keep using it (in `enforce` too) and retry after
  * {@link POLICY_READ_RETRY_MS}; with none, answer `off` without caching it, so
  * the dark rollout cannot break messaging.
+ *
+ * `cached` is the entry the read started from. A push this process served
+ * while the read ran may have written a newer one through: use whichever is
+ * newer, so a failed read never puts an older policy back.
  */
 function policyReadFailed(
   cache: Map<string, PolicyCacheEntry>,
@@ -391,14 +431,16 @@ function policyReadFailed(
   now: number,
   error: unknown,
 ): PolicyCacheEntry {
+  const current = cache.get(workspaceId);
+  const fallback = current && (!cached || current.generation >= cached.generation) ? current : cached;
   logPolicyLine('messaging_policy.read_failed', {
     workspace_id: workspaceId,
-    using: cached ? `cached_${cached.mode}` : 'off',
+    using: fallback ? `cached_${fallback.mode}` : 'off',
     error: errorName(error),
   });
-  if (!cached) return OFF_ENTRY(now);
-  const retained = { ...cached, checkedAt: now - POLICY_RECHECK_MS + POLICY_READ_RETRY_MS };
-  cache.set(workspaceId, retained);
+  if (!fallback) return OFF_ENTRY(now);
+  const retained = { ...fallback, checkedAt: now - POLICY_RECHECK_MS + POLICY_READ_RETRY_MS };
+  cacheStore(cache, workspaceId, retained);
   return retained;
 }
 
@@ -440,12 +482,7 @@ async function refreshPolicy(
   // cache a snapshot that may mix two generations. A push this process served
   // while the read ran invalidated it: leave the cache to a fresh read too.
   if (!stable || inflightEpoch !== invalidations.get(workspaceId)) return entry;
-  if (cache.size >= MAX_CACHED_WORKSPACES && !cache.has(workspaceId)) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
-  cache.delete(workspaceId);
-  cache.set(workspaceId, entry);
+  cacheStore(cache, workspaceId, entry);
   return entry;
 }
 
@@ -929,6 +966,19 @@ export async function putMessagingPolicy(
     throw error;
   } finally {
     invalidateMessagingPolicyCache(db, workspaceId);
+  }
+  // Write through: this process holds the policy it just stored, so a failed
+  // read right after the push still enforces it. Other processes follow on
+  // their own recheck. A newer generation already cached here stays.
+  const cache = cacheFor(db);
+  const held = cache.get(workspaceId);
+  if (!held || held.generation <= generation) {
+    cacheStore(cache, workspaceId, {
+      generation,
+      mode: snapshot.mode,
+      checkedAt: Date.now(),
+      snapshot: snapshot.mode === 'off' ? null : buildMessagingPolicySnapshot(normalized),
+    });
   }
   return { status: 'applied', generation, mode: snapshot.mode };
 }
