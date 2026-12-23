@@ -1,6 +1,7 @@
 # @relaycast/actors-gateway
 
-A stateless Node 22 gateway in front of relaycast `Workspace` actors running on
+A stateless gateway running on Node.js 22.20+ or 24.5+ in front of relaycast
+`Workspace` actors running on
 [durable-actors](https://github.com/TerseAI/durable-actors) (one actor per
 workspace, each with its own SQLite database; see `packages/actors-workspace`).
 It replaces the Bun example that used to live in `examples/terse/gateway`.
@@ -94,9 +95,11 @@ prints one line and exits with code 64. Secret values are never logged.
   `GET /internal/capabilities` mirrors the engine's capability shape;
   `POST /internal/workspaces {name, metadata?}` mints the id and tag here and
   calls `create` with a synthesized `POST /v1/workspaces`, answering with the
-  actor's 201 and body (a keyed one is authenticated by the internal secret
-  alone, as the engine's own internal create is: with proof required, the
-  gateway adds the proof itself); `DELETE /internal/workspaces/:id` and
+  actor's 201 and body. With a bootstrap secret the gateway advertises
+  `workspace_admin.create_idempotency`, derives a separate internal actor ID
+  and supplies any required bootstrap proof itself. A matching replay returns
+  200. See [upgrade guidance for older raw keys](../../docs/self-hosting.md#retrying-internal-workspace-creation).
+  `DELETE /internal/workspaces/:id` and
   `POST /internal/workspaces/:id/api-key` go to `handle` of actor `:id`
   (a 64-bit snowflake; others get 400) with the `Authorization` header intact,
   so the actor checks the same secret.

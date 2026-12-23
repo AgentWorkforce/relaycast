@@ -270,8 +270,29 @@ export interface InvokeActionResult {
   handlerNodeId?: string | null;
   dispatchedNodeId?: string | null;
   input: Record<string, unknown>;
+  /** Agent the caller acted on behalf of (`requester_agent_id`), or null. */
+  requesterAgentId?: string | null;
+  /** Name of the requester agent recorded from `requesterAgentId`, or null when no requester. */
+  requesterName?: string | null;
   status: string;
   createdAt: string;
+}
+
+/** Options for `actions.invoke`. */
+export interface InvokeActionOptions {
+  idempotencyKey?: string;
+  /**
+   * Agent in this workspace the invocation is issued on behalf of. The
+   * authenticated agent stays `callerId`; an unknown id is rejected with 400.
+   */
+  requesterAgentId?: string;
+  /**
+   * Optional requester name. Requires `requesterAgentId` and must equal that
+   * agent's current name exactly (otherwise 400); the recorded name is always
+   * the agent's name. The requester is a claim by the authenticated caller,
+   * not authorization.
+   */
+  requesterName?: string;
 }
 
 export interface CompleteInvocationRequest {
@@ -285,6 +306,10 @@ export interface ActionInvocation {
   actionName: string;
   callerId: string | null;
   callerName?: string | null;
+  /** Agent the caller acted on behalf of, or null when not supplied. */
+  requesterAgentId?: string | null;
+  /** Name of the requester agent recorded from `requesterAgentId`, or null when no requester. */
+  requesterName?: string | null;
   input?: Record<string, unknown>;
   output: JsonValue;
   status: string;
@@ -319,6 +344,8 @@ export type NodeDeliveryAuth =
   };
 
 export interface HttpPushNodeDelivery {
+  /** Explicit receiver opt-in to immutable sender reply intent on delivery payloads. */
+  replyIntentV1?: boolean;
   url: string;
   ackMode?: NodeAckMode;
   auth?: NodeDeliveryAuth;
@@ -668,6 +695,7 @@ export type CreateWorkspaceResponse = Camelize<Raw.CreateWorkspaceResponse>;
 export type WorkspaceLookup = Camelize<Raw.WorkspaceLookup>;
 export type SendDmResponse = Camelize<Raw.SendDmResponse>;
 export type DmMessage = Camelize<Raw.DmMessage>;
+export type DmThreadReadState = Camelize<Raw.DmThreadReadState>;
 export interface DmMessagePage {
   messages: DmMessage[];
   nextBefore: string | null;
@@ -705,6 +733,14 @@ export type MessageUpdatedEvent = Camelize<Raw.MessageUpdatedEvent>;
 export type MessageWithMeta = Camelize<Raw.MessageWithMeta>;
 export type SessionMessagesResult = Camelize<Raw.SessionMessagesResult>;
 export type PostMessageRequest = Camelize<Raw.PostMessageRequest>;
+/** A delegate's owner approval claim (`owner_approval` on the wire). */
+export type OwnerApproval = Camelize<Raw.OwnerApproval>;
+export type OwnerApprovalAction = Camelize<Raw.OwnerApprovalAction>;
+export type OwnerApprovalActionClass = Raw.OwnerApprovalActionClass;
+export type OwnerApprovalCondition = Camelize<Raw.OwnerApprovalCondition>;
+export type OwnerApprovalConditionType = Raw.OwnerApprovalConditionType;
+/** An approval as Relaycast stores it: may carry `quoteRedactedAt` after Cloud redacts the quote. */
+export type StoredOwnerApproval = Camelize<Raw.StoredOwnerApproval>;
 export type AddedReaction = Camelize<Raw.AddedReaction>;
 export type ReactionGroup = Camelize<Raw.ReactionGroup>;
 export type ReadReceipt = Camelize<Raw.ReadReceipt>;
@@ -717,9 +753,12 @@ export type RotateWorkspaceKeyRequest = Camelize<Raw.RotateWorkspaceKeyRequest>;
 export type RotateWorkspaceKeyResponse = Camelize<Raw.RotateWorkspaceKeyResponse>;
 export type SendDmRequest = Camelize<Raw.SendDmRequest>;
 export type SetSystemPromptRequest = Camelize<Raw.SetSystemPromptRequest>;
+export type SetWorkspaceLeadersRequest = Camelize<Raw.SetWorkspaceLeadersRequest>;
 export type SpawnAgentRequest = Camelize<Raw.SpawnAgentRequest>;
 export type SpawnAgentResponse = Camelize<Raw.SpawnAgentResponse>;
 export type SystemPrompt = Camelize<Raw.SystemPrompt>;
+export type WorkspaceLeader = Camelize<Raw.WorkspaceLeader>;
+export type WorkspaceLeadersResponse = Camelize<Raw.WorkspaceLeadersResponse>;
 export type ThreadReplyEvent = Camelize<Raw.ThreadReplyEvent>;
 export type ThreadReplyRequest = Camelize<Raw.ThreadReplyRequest>;
 export type TokenRotateResponse = Camelize<Raw.TokenRotateResponse>;
@@ -750,6 +789,11 @@ export type Delivery = Camelize<Raw.Delivery>;
 export type DeliveryItem = Camelize<Raw.DeliveryItem>;
 export type DeliveryMessage = Camelize<Raw.DeliveryMessage>;
 export type DeliveryStatus = Raw.DeliveryStatus;
+export type DeliveryCapabilities = Raw.DeliveryCapabilities;
+export type SettleDeliveryEvidence = Omit<Camelize<Extract<Raw.DeliveryEvidenceRequest, { kind: 'native_accepted' }>>, 'kind'>;
+export type ConsumeDeliveryEvidence = Omit<Camelize<Extract<Raw.DeliveryEvidenceRequest, { kind: 'explicit_consume' }>>, 'kind'>;
+export type RecordedSettlement = Camelize<Extract<Raw.RecordedDeliveryEvidence, { kind: 'native_accepted' }>>;
+export type RecordedConsume = Camelize<Extract<Raw.RecordedDeliveryEvidence, { kind: 'explicit_consume' }>>;
 export type FailDeliveryRequest = Camelize<Raw.FailDeliveryRequest>;
 export type DeferDeliveryRequest = Camelize<Raw.DeferDeliveryRequest>;
 export type DeliveryAcceptedEvent = Camelize<Raw.DeliveryAcceptedEvent>;

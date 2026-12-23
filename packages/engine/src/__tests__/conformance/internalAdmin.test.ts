@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startServer } from '../../entrypoints/node.js';
 import { beginInternalWorkspaceDeletion, pushWorkspaceKey } from '../../engine/internalAdmin.js';
+import { deriveInternalWorkspaceCreateKey } from '../../engine/internalCapabilities.js';
 import { makeNodeStack, registerAgent, type TestStack } from './harness.js';
 import { encodeArCredential, parseCredential } from '@relaycast/types';
 import { createCredentialTagSigner } from '../../auth/credentialTags.js';
@@ -95,6 +96,7 @@ describe('internal admin API', () => {
         },
         // The harness configures a workspace bootstrap secret, so keyed creates work.
         workspace_admin: { create: true, delete: true, server_minted_key: true, expiry: true, create_idempotency: true },
+        owner_approval: { redact_quote: true },
       });
     });
 
@@ -503,6 +505,7 @@ describe('internal admin API', () => {
       expect((await readWorkspace(kb)).status).toBe(200);
     });
   });
+
   describe('keyed create (Idempotency-Key)', () => {
     const BOOTSTRAP = 'bootstrap-secret-0123456789abcdef';
     const KEY = 'relay-control-6f1c2a4e-3b7d-4c59-9a8e-0d2f4b6c8e1a';
@@ -557,7 +560,7 @@ describe('internal admin API', () => {
       // Concurrent replays converge on the same workspace too.
       const concurrent = await Promise.all([keyedCreate(body), keyedCreate(body), keyedCreate(body)]);
       for (const res of concurrent) {
-        expect([200, 201]).toContain(res.status);
+        expect(res.status).toBe(200);
         expect(await data(res)).toMatchObject({ workspace_id: created.workspace_id, api_key: created.api_key });
       }
       expect(await workspaceCount()).toBe(1);
@@ -592,6 +595,19 @@ describe('internal admin API', () => {
       expect(res.status).toBe(409);
       expect(await res.json()).toMatchObject({ ok: false, error: { code: 'workspace_create_idempotency_terminalized' } });
       expect(await workspaceCount()).toBe(0);
+    });
+
+    it('fails closed if a rotation invalidated the original key', async () => {
+      stack = makeNodeStack({ internalSecret: SECRET, workspaceBootstrapSecret: BOOTSTRAP, publicWorkspaceCreate: false });
+      const body = { name: 'managed' };
+      const first = await keyedCreate(body);
+      expect(first.status).toBe(201);
+      const created = await data(first);
+      expect((await internal(`/workspaces/${created.workspace_id}/api-key`, { method: 'POST' })).status).toBe(200);
+      const replay = await keyedCreate(body);
+      expect(replay.status).toBe(409);
+      expect(await replay.json()).toMatchObject({ error: { code: 'workspace_create_idempotency_unusable' } });
+      expect(await workspaceCount()).toBe(1);
     });
 
     it('is unavailable (503) without a bootstrap secret and creates nothing', async () => {
@@ -630,6 +646,22 @@ describe('internal admin API', () => {
         expect(await bad.json()).toMatchObject({ ok: false, error: { code: 'invalid_idempotency_key' } });
       }
       expect(await workspaceCount()).toBe(1);
+    });
+
+    it('keeps a public caller with the bootstrap proof out of internal bindings', async () => {
+      stack = makeNodeStack({ internalSecret: SECRET, workspaceBootstrapSecret: BOOTSTRAP, workspaceBootstrapProofRequired: true });
+      const body = { name: 'shared' };
+      const created = await data(await keyedCreate(body));
+      const { actorKey } = await deriveInternalWorkspaceCreateKey(BOOTSTRAP, KEY);
+      const response = await stack.app.request('/v1/workspaces', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'idempotency-key': actorKey, 'x-workspace-bootstrap-secret': BOOTSTRAP },
+        body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(201);
+      const other = await data(response);
+      expect(other.workspace_id).not.toBe(created.workspace_id);
+      expect(other.api_key).not.toBe(created.api_key);
     });
 
     it('keeps the internal keyspace disjoint from the public anonymous one', async () => {

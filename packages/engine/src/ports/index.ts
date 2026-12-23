@@ -1,3 +1,5 @@
+import type { SenderIncarnationConfig } from './senderIncarnation.js';
+export * from './senderIncarnation.js';
 export type { NodeLivenessAuthority, NodeLivenessSnapshot } from './nodeLiveness.js';
 import type { NodeLivenessAuthority } from './nodeLiveness.js';
 export type { DeliveryWaiters, DeliveryWaitArgs, DeliveryStateWaitArgs } from './deliveryWaiters.js';
@@ -38,6 +40,8 @@ export type {
   NodeConnectionRegistry,
   UpgradeArgs,
   NodeUpgradeArgs,
+  DurableDeliveryFrame,
+  DurableDeliveryBatchResult,
 } from './realtime.js';
 export { isProviderAgentDeliveryReady } from './realtime.js';
 export type { PresenceTracker } from './presence.js';
@@ -135,6 +139,8 @@ export interface EngineDeps extends EnginePorts, EngineProviders {
 }
 
 export interface EngineConfig {
+  /** Disabled without an explicit canonical enrollment authority. */
+  senderIncarnations?: SenderIncarnationConfig;
   environment?: string;
   /**
    * The credential family this deployment mints. `legacy` (the default) mints
@@ -204,6 +210,14 @@ export interface EngineConfig {
    * to disable the relayfile inbound bridge.
    */
   relayfileInboundSecret?: string;
+  /**
+   * Largest provider record, in UTF-8 bytes of its JSON, that the relayfile
+   * inbound bridge stores in message metadata. A larger record is stored as
+   * `record: null` with `record_omitted`; it remains retrievable from
+   * relayfile by path and revision. `0` never stores a record. Omitted,
+   * negative or non-finite values use 8 KiB.
+   */
+  relayfileRecordMetadataMaxBytes?: number;
   /**
    * Deployment secret used to derive credentials for anonymous, keyed
    * workspace bootstrap creates. Hosts should persist this value so a replay

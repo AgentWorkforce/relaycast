@@ -4,7 +4,8 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { getSqliteDb, runMigrations, type SqliteDbHandle } from '../../adapters/node/database.js';
 import * as schema from '../../db/tables.js';
 import type { EngineDb } from '../../ports/database.js';
-import type { NodeConnectionRegistry } from '../../ports/realtime.js';
+import type { DurableDeliveryFrame, NodeConnectionRegistry } from '../../ports/realtime.js';
+import { sendDurableDeliveryBatch } from '../deliverySocket.js';
 import { deliverPendingToNode } from '../delivery.js';
 
 const handles: SqliteDbHandle[] = [];
@@ -38,7 +39,13 @@ function fixture(history = 10_000, active = 125) {
   const frames: { seq: number }[] = [];
   const send = vi.fn(async (_ws, _node, _provider, frame) => { frames.push(frame); return true; });
   const ready = vi.fn(() => true);
-  const registry = { sendToProvider: send, isProviderAgentDeliveryReady: ready } as unknown as NodeConnectionRegistry;
+  const registry = {
+    sendToProvider: send, isProviderAgentDeliveryReady: ready,
+    // Exercise the actual owner validation/mark/barrier, retaining each test's
+    // controlled socket callback and its failure/handoff/cursor mutations.
+    sendDurableDeliveryBatchToProvider: (workspace: string, node: string, provider: string, frames: readonly DurableDeliveryFrame[]) =>
+      sendDurableDeliveryBatch(db, workspace, node, provider, frames, ({ frame }) => send(workspace, node, provider, frame)),
+  } as unknown as NodeConnectionRegistry;
   return { db, sqlite, queries, registry, send, ready, frames };
 }
 
@@ -100,6 +107,35 @@ describe('mainline replay scope and handoff guards', () => {
     expect(f.frames.map(frame => frame.seq)).toEqual([1, 4]);
   });
 
+  it.each(['provider', 'location', 'status', 'message', 'unexpired-dead-lettered', 'unknown-expiry-dead-lettered'] as const)('does not treat a covered row with changed %s as skippable replay work', async change => {
+    const f = fixture(0, 4);
+    f.send.mockImplementation(async (_ws, _node, _provider, frame) => {
+      f.frames.push(frame);
+      if (frame.seq === 1) {
+        f.sqlite.exec("UPDATE agents SET delivery_ack_seq = 3 WHERE id = 'agent'");
+        f.sqlite.exec("UPDATE deliveries SET expires_at = 1 WHERE seq = 2");
+        if (change === 'provider') f.sqlite.exec("UPDATE agents SET provider_name = 'replacement' WHERE id = 'agent'");
+        else if (change === 'location') f.sqlite.exec("UPDATE agents SET location_type = 'self_connected' WHERE id = 'agent'");
+        else if (change === 'status') f.sqlite.exec("UPDATE deliveries SET status = 'failed' WHERE seq = 2");
+        else if (change === 'unexpired-dead-lettered') f.sqlite.exec("UPDATE deliveries SET status = 'dead_lettered', expires_at = 253402300799 WHERE seq = 2");
+        else if (change === 'unknown-expiry-dead-lettered') f.sqlite.exec("UPDATE deliveries SET status = 'dead_lettered', expires_at = NULL WHERE seq = 2");
+        else f.sqlite.exec(`
+          INSERT INTO messages(id,workspace_id,channel_id,agent_id,body)
+            VALUES ('9999999999','ws','channel','agent','replacement body');
+          UPDATE deliveries SET message_id = '9999999999' WHERE seq = 2;
+        `);
+      }
+      return true;
+    });
+    expect(await deliverPendingToNode(f.db, f.registry, 'ws', 'node')).toBe(1);
+    expect(f.frames.map(frame => frame.seq)).toEqual([1]);
+    if (change === 'message') expect(f.sqlite.prepare("SELECT message_id FROM deliveries WHERE seq = 2").get())
+      .toEqual({ message_id: '9999999999' });
+    expect(f.sqlite.prepare("SELECT status FROM deliveries WHERE seq = 4").get()).toEqual({ status: 'queued' });
+    // Only the frame actually written before the concurrent change is marked.
+    expect(f.sqlite.prepare("SELECT status FROM deliveries WHERE seq = 1").get()).toEqual({ status: 'delivered' });
+  });
+
   it('does not send remaining hydrated rows to the old provider after handoff', async () => {
     const f = fixture(0, 4);
     f.send.mockImplementation(async (_ws, _node, _provider, frame) => {
@@ -152,6 +188,19 @@ describe('mainline replay scope and handoff guards', () => {
     `);
     expect(await deliverPendingToNode(f.db, f.registry, 'ws', 'node', { agentIds: ['a-z', 'a-rocket'] })).toBe(2);
     expect(f.frames.map(frame => (frame as { agent: string }).agent)).toEqual(['Ｚ', '🚀']);
+  });
+
+  it('stops replay on an actual refused write without marking it or truncating ownership checks', async () => {
+    const f = fixture(0, 3);
+    f.send.mockImplementation(async (_ws, _node, _provider, frame) => {
+      if (frame.seq === 2) return false;
+      f.frames.push(frame); return true;
+    });
+    expect(await deliverPendingToNode(f.db, f.registry, 'ws', 'node')).toBe(1);
+    expect(f.send.mock.calls.map(call => call[3].seq)).toEqual([1, 2]);
+    expect(f.frames.map(frame => frame.seq)).toEqual([1]);
+    expect(f.sqlite.prepare('SELECT seq, status FROM deliveries ORDER BY seq').all())
+      .toEqual([{ seq: 1, status: 'delivered' }, { seq: 2, status: 'queued' }, { seq: 3, status: 'queued' }]);
   });
 
 });

@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
+import type { Context } from 'hono';
 import type { AppEnv } from '../env.js';
 import { requireAgentToken, requireWorkspaceRead } from '../middleware/auth.js';
+import { hasTransactionCapability } from '../ports/database.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import * as deliveryEngine from '../engine/delivery.js';
 import { notifySenderDeliveryReceipts, wakeDeliveryStateWaiters } from '../engine/deliveryReceipts.js';
@@ -13,6 +15,7 @@ import { fanoutToAgents } from './fanout.js';
 import { runInBackground } from './background.js';
 import { errorResponse } from '../lib/httpError.js';
 import {
+  jsonError,
   jsonNotFound,
   jsonOk,
   parseJsonBody,
@@ -20,9 +23,61 @@ import {
   parseQueryParams,
 } from '../lib/httpResponse.js';
 import { resolveWorkspaceDeliveryPolicyFor, WorkspaceDeliveryCapacityError } from '../engine/workspaceDeliveryPolicy.js';
-import { ListDeliveriesQuerySchema, FailDeliveryRequestSchema, DeferDeliveryRequestSchema } from '@relaycast/types';
+import {
+  DELIVERY_SETTLEMENT_CAPABILITY,
+  type DeliveryEvidenceRequest,
+  DeliverySettlementRequestSchema,
+  DeliveryConsumeRequestSchema,
+  ListDeliveriesQuerySchema,
+  FailDeliveryRequestSchema,
+  DeferDeliveryRequestSchema,
+} from '@relaycast/types';
 
 export const deliveryRoutes = new Hono<AppEnv>();
+
+deliveryRoutes.get('/deliveries/capabilities', requireAgentToken, rateLimit, (c) =>
+  jsonOk(c, {
+    capabilities: hasTransactionCapability(c.get('db')) ? [DELIVERY_SETTLEMENT_CAPABILITY] : [],
+  }),
+);
+
+function recordEvidence(schema: typeof DeliverySettlementRequestSchema | typeof DeliveryConsumeRequestSchema) {
+  return async (c: Context<AppEnv, '/deliveries/:id/settle' | '/deliveries/:id/consume'>) => {
+    try {
+      const db = c.get('db');
+      if (!hasTransactionCapability(db)) {
+        return jsonError(c, 'capability_unavailable', 'Delivery settlement is unavailable', 501);
+      }
+      const parsed = await parseJsonBody<DeliveryEvidenceRequest>(c, schema, 'Invalid delivery evidence');
+      if (!parsed.ok) return parsed.response;
+
+      const workspaceId = c.get('workspace').id;
+      const agentId = c.get('agent')!.id;
+      const id = c.req.param('id');
+      const result = await deliveryEngine.recordDeliveryEvidence(db, workspaceId, agentId, id, parsed.data);
+      if (!result) return jsonNotFound(c, 'delivery_not_found', 'Delivery not found');
+      if ('error' in result) return jsonError(c, result.error, 'Delivery evidence could not be recorded', 409);
+
+      if (result.changed) {
+        const deps = { db, engine: c.get('engine') };
+        runInBackground(c, (async () => {
+          if (result.evidence.kind === 'native_accepted') {
+            await notifySenderDeliveryReceipts(deps, workspaceId, [id], 'delivered', { accepted: true });
+            if (result.replied) await notifySenderDeliveryReceipts(deps, workspaceId, [id], 'replied');
+          } else {
+            await wakeDeliveryStateWaiters(deps, workspaceId, [id]);
+          }
+        })(), 'notify sender delivery evidence');
+      }
+      return jsonOk(c, result.evidence);
+    } catch (err: unknown) {
+      return errorResponse(c, err);
+    }
+  };
+}
+
+deliveryRoutes.post('/deliveries/:id/settle', requireAgentToken, rateLimit, recordEvidence(DeliverySettlementRequestSchema));
+deliveryRoutes.post('/deliveries/:id/consume', requireAgentToken, rateLimit, recordEvidence(DeliveryConsumeRequestSchema));
 
 // GET /v1/deliveries - durable delivery queue for the calling agent.
 // Defaults to non-terminal items (queued + delivered) so offline consumers
@@ -36,7 +91,7 @@ deliveryRoutes.get(
   rateLimit,
   async (c) => {
     try {
-      const parsed = parseQueryParams(c, ListDeliveriesQuerySchema, 'Invalid status, limit or wait');
+      const parsed = parseQueryParams(c, ListDeliveriesQuerySchema, 'Invalid status, limit, after_seq or wait');
       if (!parsed.ok) {
         return parsed.response;
       }
@@ -66,6 +121,24 @@ deliveryRoutes.get(
   },
 );
 
+// GET /v1/deliveries/by-message/:messageId - pending delivery proof for this
+// exact recipient. An acked, expired, foreign, or absent message is the same 404.
+deliveryRoutes.get(
+  '/deliveries/by-message/:messageId',
+  requireAgentToken,
+  rateLimit,
+  async (c) => {
+    try {
+      const result = await deliveryEngine.pendingDeliveryForMessage(
+        c.get('db'), c.get('workspace').id, c.get('agent')!.id, c.req.param('messageId'),
+      );
+      return result ? jsonOk(c, result) : jsonNotFound(c, 'delivery_not_found', 'Delivery not found');
+    } catch (err: unknown) {
+      return errorResponse(c, err);
+    }
+  },
+);
+
 // POST /v1/deliveries/:id/ack - idempotently mark a delivery acked.
 deliveryRoutes.post(
   '/deliveries/:id/ack',
@@ -84,7 +157,7 @@ deliveryRoutes.post(
       // Only fan out when this call actually transitioned the delivery, so
       // idempotent retries don't emit duplicate notifications. The recipient
       // keeps its `delivery.delivered`; the sender learns of the ack.
-      if (result.changed) {
+      if (result.changed && !result.approvalNotice) {
         runInBackground(
           c,
           fanoutToAgents(c, [agent!.id], 'delivery.delivered', {
@@ -142,7 +215,9 @@ deliveryRoutes.get(
       if (!result || (agent && result.sender_agent_id !== agent.id)) {
         return jsonNotFound(c, 'message_not_found', 'Message not found');
       }
-      return jsonOk(c, { message_id: result.message_id, deliveries: result.deliveries });
+      return jsonOk(c, { message_id: result.message_id, deliveries: observer ? result.deliveries.map((row) => ({
+        ...row, settlement: null, explicit_consume: null,
+      })) : result.deliveries });
     } catch (err: unknown) {
       return errorResponse(c, err);
     }
@@ -179,6 +254,8 @@ deliveryRoutes.post(
           wakeDeliveryStateWaiters({ db, engine: c.get('engine') }, workspace.id, [result.delivery.id]),
           'wake sends parked on failed delivery',
         );
+      }
+      if (result.changed && !result.approvalNotice) {
         runInBackground(
           c,
           fanoutToAgents(c, [agent!.id], 'delivery.failed', {
@@ -238,7 +315,7 @@ deliveryRoutes.post(
       if (!result) {
         return jsonNotFound(c, 'delivery_not_found', 'Delivery not found');
       }
-      if (result.changed) {
+      if (result.changed && !result.approvalNotice) {
         runInBackground(
           c,
           fanoutToAgents(c, [agent!.id], 'delivery.deferred', {

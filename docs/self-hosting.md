@@ -337,32 +337,49 @@ both.
 
 | Route | Body | Success `data` |
 |---|---|---|
-| `GET /internal/capabilities` | — | `{ workspace_key_push: { generation_cas, generation_required_once_fenced, grace_ms, max_grace_ms: 3600000, revocation_markers, previous_key_slot }, workspace_admin: { create, delete, server_minted_key, expiry, create_idempotency } }` (all flags `true`, except `create_idempotency`, which is `true` only when `RELAYCAST_WORKSPACE_BOOTSTRAP_SECRET` is set) |
-| `POST /internal/workspaces` | `{ name, metadata? }`, optional `Idempotency-Key` header | `201 { workspace_id, api_key, name, created_at, expires_at: null, api_key_generation: 0 }` (`200` with the same body on a keyed replay) |
+| `GET /internal/capabilities` | — | `workspace_key_push`, `owner_approval`, and `workspace_admin` including `create` and `create_idempotency` |
+| `POST /internal/workspaces` | `{ name, metadata? }`, optional `Idempotency-Key` header | `201` with `workspace_id`, `api_key`, `created_at`, `expires_at` (also `name` and `api_key_generation: 0` on the standalone engine). A keyed replay returns `200`. |
 | `DELETE /internal/workspaces/:id` | — | `204`, including when the workspace is already gone; current/previous workspace keys and agent tokens stop authenticating |
 | `POST /internal/workspaces/:id/api-key` | `{ api_key?, key_generation?, grace_ms?, plan? }` | `{ workspace_id, api_key_generation }` (`201` when the push created the workspace); plus `api_key` when the engine minted it |
 | `POST /internal/workspaces/:id/expiry` | `{ expires_in_seconds: 60..7776000 \| null }` | `{ workspace_id, expires_at }`: moves a live workspace's deadline to that many seconds from now, or clears it (`null`). A workspace already past its deadline (expired, or being deleted) is never revived: `409 workspace_expired`; unknown id `404` |
+| `PUT /internal/workspaces/:id/messaging-policy` | Control's messaging policy snapshot `{ generation, mode, defaultScope, people, guestGrants, agents? }` | `{ workspace_id, generation, mode, replayed }`; a generation at or below the stored one is `409 stale_generation` (an identical replay is `200`, `replayed: true`). See [`docs/messaging-policy.md`](messaging-policy.md) |
+| `GET /internal/workspaces/:id/messaging-policy` | — | `{ generation, mode }`; `{ 0, "off" }` with no policy |
+| `GET /internal/workspaces/:id/agents?visible_to=<agentName>` | — | The roster; with `visible_to`, only the agents that agent may message (`enforce` mode) |
 
-`POST /internal/workspaces` with an `Idempotency-Key` header (any value the
-public route accepts: 1-255 visible ASCII characters) is a keyed create, so a
-control plane can retry it safely after a lost response. It needs
-`RELAYCAST_WORKSPACE_BOOTSTRAP_SECRET`; without it a keyed create is
-`503 workspace_create_idempotency_unavailable` and changes nothing, and
-`GET /internal/capabilities` reports `workspace_admin.create_idempotency: false`.
-With it, the first request creates the workspace (`201`); a replay with the
-same key and body returns the same `workspace_id` and `api_key` (`200`),
-including for concurrent requests, and never creates a second workspace; the
-same key with another body is `409 workspace_create_idempotency_conflict`; and
-once the workspace has been deleted the key is
-`409 workspace_create_idempotency_terminalized` with no replacement created.
-The internal secret authorizes the call, so no `X-Workspace-Bootstrap-Secret`
-proof or 32-character key minimum applies. Internal keys live in their own
-keyspace: the engine records the create under an HMAC of the key with the
-bootstrap secret, so an anonymous `POST /v1/workspaces` presenting the same
-`Idempotency-Key` value neither recovers nor conflicts with it, and the
-reverse. Rotating the bootstrap secret makes a retry a new create. Without the
-header the create behaves as before. The durable-actors gateway serves the
-same contract.
+#### Retrying internal workspace creation
+
+Check `GET /internal/capabilities` for `workspace_admin.create_idempotency: true`
+before relying on retries. The engine and the durable-actors gateway advertise
+it when they serve the create route and have `RELAYCAST_WORKSPACE_BOOTSTRAP_SECRET`.
+A single-workspace actor serves neither create nor keyed create directly.
+Without the bootstrap secret, keyed requests return
+`503 workspace_create_idempotency_unavailable` without creating a workspace.
+
+Persist an `Idempotency-Key` (1–255 visible ASCII characters) with the request
+body before sending it. The internal bearer authenticates the call, so the
+caller needs no additional bootstrap proof. Public and internal creates have
+separate bindings even for the same key. Omitting the header always creates
+a new workspace.
+
+- The first request returns `201`. Retries with the same key and body return
+  `200` with the same `workspace_id` and `api_key`, including concurrent retries.
+- Changing the name or metadata returns `409 workspace_create_idempotency_conflict`.
+- Deleting the workspace leaves a binding that returns
+  `409 workspace_create_idempotency_terminalized`. Rotating away the original
+  credential returns `409 workspace_create_idempotency_unusable` on replay.
+  Neither case creates a replacement.
+
+**Upgrades.** Older engines ignored this header. Older durable-actors gateways
+sent the raw key to the public anonymous actor, whose records cannot
+distinguish internal requests from public ones. Finish outstanding retries on
+the old gateway and save the resulting workspace IDs and credentials before
+upgrading. Existing workspaces remain valid. Reusing an old raw key on the
+new internal route can create a second workspace. Upgrade every replica
+before enabling keyed provisioning and keep the same bootstrap secret across
+gateways and actors. Drain retries before rotating it, since a new secret
+derives a new internal binding.
+
+#### Pushing and rotating workspace keys
 
 `POST /internal/workspaces/:id/api-key` semantics:
 
@@ -619,11 +636,11 @@ applies.
 - **Upgrade**: for a global install, run
   `npm install -g @relaycast/engine@<tested-version>`. For the repository image,
   update the exact dependency and package version in `docker/package.json`, its
-  lockfile, the `RELAYCAST_ENGINE_VERSION` default in `Dockerfile`, and the
-  expected version in `RUNBOOK.md` only after confirming federation peers use
-  the same version. The image build fails if the Docker version and package pin
-  differ. Rebuild after changing all pins. New migrations apply automatically
-  on boot; already-applied ones are skipped.
+  lockfile, the `RELAYCAST_ENGINE_VERSION` default in `Dockerfile` and
+  `Dockerfile.render`, and the expected version in `RUNBOOK.md` only after
+  confirming federation peers use the same version. The image build fails if
+  the Docker version and package pin differ. Rebuild after changing all pins.
+  New migrations apply automatically on boot; already-applied ones are skipped.
 - Versioning is lockstep across `@relaycast/*`, so a single version bump covers the
   engine, CLI, and SDKs.
 
@@ -634,10 +651,9 @@ applies.
 Be honest with yourself about what self-host is and isn't:
 
 - **Single process only — no horizontal scale-out.** Sequence counters, the
-  WebSocket connection set, presence, the workspace-stream override, the resync
-  ring, and rate-limit buckets all live in this process's memory. Two
-  `relaycast-engine` processes would each have independent state and disjoint
-  sockets. A multi-node deployment needs a shared realtime/persistence backend
+  WebSocket connection set, presence, the resync ring, and rate-limit buckets
+  all live in this process's memory. Two `relaycast-engine` processes would
+  each have independent state and disjoint sockets. A multi-node deployment needs a shared realtime/persistence backend
   (Redis pub/sub for fanout, Postgres for storage) plugged in behind the same
   engine ports — **that adapter is a future extension, not shipped today.**
 - **In-process background work.** Webhook deliveries run fire-and-forget in the
@@ -645,8 +661,6 @@ Be honest with yourself about what self-host is and isn't:
   survive a restart mid-flight.
 - **Idempotency windows reset on restart.** They are in-memory (best-effort),
   so they reset when the process restarts.
-- **Workspace-stream overrides reset on restart.** If you enable the workspace-key
-  WebSocket stream with `PUT /v1/workspace/stream`, repeat that call after restart.
 - **Restart resets live realtime sequences.** A restart loses in-memory
   `agent_seq`/socket state; reconnecting clients resync from the database.
 - **Need more than one process?** See [Self-hosting on TerseAI durable-actors](self-hosting-durable-actors.md): one actor per workspace behind stateless gateway replicas. That path is experimental and not yet release-grade.

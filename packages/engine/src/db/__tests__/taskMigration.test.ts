@@ -48,12 +48,30 @@ it('upgrades existing actions and results additively, preserving rows and every 
       '0082_pending_events_settled_retention.sql',
       '0083_strict_spawn_placement_token.sql',
       '0084_strict_spawn_dispatch_generation.sql',
+      '0085_action_invocation_requester.sql',
+      '0086_workspace_leaders.sql',
+      '0087_message_owner_approval.sql',
+      '0088_owner_approval_quote_redaction.sql',
+      '0089_agent_canonical_name.sql',
+      '0090_messages_channel_length_id_index.sql',
+      '0091_delivery_settlement.sql',
+      '0092_message_reply_intent.sql',
+      '0093_op_sender_incarnation.sql',
+      '0094_dm_thread_reads.sql',
+      '0095_agent_device_tokens.sql',
+      '0096_messaging_policy.sql',
     ]);
     for (const table of before) {
       const columns = db.pragma(`table_info(${table.name})`) as { name: string }[];
       expect(columns.slice(0, table.columns.length)).toEqual(table.columns);
-      expect(columns).toHaveLength(table.columns.length + (table.name === 'action_invocations' ? 4 : 1));
-      expect(db.pragma(`foreign_key_list(${table.name})`)).toEqual(table.fks);
+      expect(columns).toHaveLength(table.columns.length + (table.name === 'action_invocations' ? 6 : 1));
+      // 0085 appends the requester FK (numbered first by SQLite); every
+      // original FK must survive unchanged under its original id.
+      const fks = (db.pragma(`foreign_key_list(${table.name})`) as { id: number; from: string }[]);
+      const added = fks.filter(fk => fk.from === 'requester_agent_id');
+      expect(added).toHaveLength(table.name === 'action_invocations' ? 1 : 0);
+      expect(fks.filter(fk => fk.from !== 'requester_agent_id').map(fk => ({ ...fk, id: fk.id - added.length })))
+        .toEqual(table.fks);
       expect(db.prepare(`SELECT ${table.columns.map(c => c.name).join(',')} FROM ${table.name}`).all()).toEqual(table.rows);
     }
     expect(db.prepare('SELECT execution_mode FROM actions').get()).toEqual({ execution_mode: 'short' });
@@ -62,6 +80,8 @@ it('upgrades existing actions and results additively, preserving rows and every 
       .toEqual({ spawn_placement_token: null });
     expect(db.prepare('SELECT spawn_dispatch_generation FROM action_invocations').get())
       .toEqual({ spawn_dispatch_generation: 0 });
+    expect(db.prepare('SELECT requester_agent_id, requester_name FROM action_invocations').get())
+      .toEqual({ requester_agent_id: null, requester_name: null });
     expect(db.pragma('foreign_key_check')).toEqual([]);
     expect(runMigrations(handle).applied).toEqual([]);
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_action_invocations_task_deadline'").get()).toBeDefined();

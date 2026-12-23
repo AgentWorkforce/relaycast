@@ -75,8 +75,10 @@ function pgNodeRuntime(db: EngineDb, options: NodeRuntimeWithDbOptions): NodeRun
  */
 export function makeNodeStack(options?: {
   ttlMs?: number;
+  dbPath?: string;
   mailbox?: EngineConfig['mailbox'];
   workspaceDelivery?: EngineConfig['workspaceDelivery'];
+  senderIncarnations?: EngineConfig['senderIncarnations'];
   environment?: string;
   httpPushProxy?: EngineConfig['httpPushProxy'];
   workspaceBootstrapSecret?: string;
@@ -110,6 +112,7 @@ export function makeNodeStack(options?: {
       fileDir,
       baseUrl: 'http://localhost:0',
       config: {
+        senderIncarnations: options?.senderIncarnations,
         environment: options?.environment ?? 'test',
         mailbox: options?.mailbox,
         workspaceDelivery: options?.workspaceDelivery,
@@ -135,7 +138,7 @@ export function makeNodeStack(options?: {
     const pgDb = conformancePgDb();
     runtime = pgDb
       ? pgNodeRuntime(pgDb, runtimeOptions)
-      : createNodeRuntime({ ...runtimeOptions, dbPath: ':memory:', migrate: true });
+      : createNodeRuntime({ ...runtimeOptions, dbPath: options?.dbPath ?? ':memory:', migrate: true });
   } catch (err) {
     rmSync(fileDir, { recursive: true, force: true });
     throw err;

@@ -2,17 +2,35 @@ Relaycast
 Copyright 2025-2026 Agent Workforce, Inc.
 
 Licensing: from the first release published after this change, the
-first-party code in the Relaycast server packages (packages/engine, docker, packages/actors-gateway, packages/actors-workspace, packages/observer-dashboard, packages/observer-router) is licensed under the Functional Source License,
-Version 1.1, ALv2 Future License (FSL-1.1-ALv2; see the LICENSE file in each of those directories). Each version
-converts to the Apache License, Version 2.0 two years after it is made
-available. Earlier releases and commits remain available under the Apache
-License, Version 2.0. Contributions made under the Apache License, Version 2.0
-before this change keep that license and their authors' notices, and are
-included in this work as Apache-2.0 licensed material.
+first-party code in the Relaycast server packages (packages/engine, docker,
+packages/actors-gateway, packages/actors-workspace,
+packages/observer-dashboard, packages/observer-router) is licensed under the
+Business Source License 1.1 (BUSL-1.1; see the LICENSE file in each of those
+directories). Non-production use (development, testing, staging, and
+evaluation) is free at any scale. Internal production use is free for up to
+five (5) active human seats and ten (10) active agents at any time across an
+organization and its affiliates (whichever limit is reached first), excluding
+competing commercial, managed, or hosted offerings in production. Each version
+converts to the Apache License, Version 2.0 four years after it is first made
+available. Earlier releases and commits remain available under the license in
+effect when they were published (Apache-2.0 or FSL-1.1-ALv2). Contributions
+made under the Apache License, Version 2.0 or FSL-1.1-ALv2 before this change
+keep their respective licenses and authors' notices, and are included in this
+work under those terms.
 
-Enterprise features (single sign-on, SCIM provisioning, audit logs, hard delete
-and retention controls) require an Agent Relay Enterprise agreement for
-production use. Contact founders@agentrelay.com.
+Production use exceeding five (5) active human seats or ten (10) active agents,
+any other production use outside internal business purposes, or competing
+commercial, managed, or hosted offerings in production requires an Agent Relay
+commercial license. Contact founders@agentrelay.com.
+
+Planned Enterprise features (single sign-on, SCIM provisioning, audit logs,
+hard delete and retention controls, multi-team administration, and
+custom-domain desktop/headless build and release-feed tooling) remain governed
+by BUSL-1.1 (including the production limits above) while located in this
+repository. Once separated into an ee/ directory, they will be licensed under
+the Agent Relay Enterprise License (free for non-production development and
+evaluation; production use requires an Agent Relay Enterprise agreement; see
+ee/LICENSE in AgentWorkforce/relay-control for draft terms).
 
 Everything else in this repository, including the SDKs, CLI, MCP server, types,
 React, A2A and OpenClaw packages, stays under the Apache License, Version 2.0

@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import type { AppEnv } from '../env.js';
 import * as directoryEngine from '../engine/directory.js';
+import { filterMessageableAgents } from '../engine/messagingPolicy.js';
 import { requireAuth, requireWorkspaceKey } from '../middleware/auth.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import { emitServerEvent } from '../lib/serverTelemetry.js';
@@ -81,6 +82,17 @@ function parseTagsParam(value: string | undefined): string[] | undefined {
   return tags.length ? tags : undefined;
 }
 
+/**
+ * Messaging policy: an agent caller sees only entries whose source agent it
+ * may message. An entry with no source agent is not an agent of this
+ * workspace and stays.
+ */
+function messageableEntries<T extends { source_agent_id: string | null }>(c: Context<AppEnv>, entries: T[], surface: string): Promise<T[]> | T[] {
+  const caller = c.get('agent');
+  if (!caller) return entries;
+  return filterMessageableAgents(c.get('db'), c.get('workspace').id, caller.id, entries, (entry) => entry.source_agent_id, surface);
+}
+
 function handleError(c: Context<AppEnv>, err: unknown) {
   return errorResponse(c, err);
 }
@@ -112,11 +124,11 @@ directoryRoutes.get('/directory/agents', requireAuth, rateLimit, async (c) => {
       return parsed.response;
     }
     const { status, limit } = parsed.data;
-    const result = await directoryEngine.listDirectoryAgents(c.get('db'), workspace.id, {
+    const listed = await directoryEngine.listDirectoryAgents(c.get('db'), workspace.id, {
       status: status || undefined,
       limit,
     });
-    return jsonOk(c, result);
+    return jsonOk(c, await messageableEntries(c, listed, 'directory.agents'));
   } catch (err: unknown) {
     return handleError(c, err);
   }
@@ -135,12 +147,12 @@ directoryRoutes.get('/directory/search', requireAuth, rateLimit, async (c) => {
       return jsonInvalidRequest(c, 'q or tags is required');
     }
 
-    const result = await directoryEngine.searchDirectory(c.get('db'), workspace.id, {
+    const result = await messageableEntries(c, await directoryEngine.searchDirectory(c.get('db'), workspace.id, {
       q,
       tags,
       status: status || undefined,
       limit,
-    });
+    }), 'directory.search');
     emitServerEvent(c, workspace.id, 'directory.search.executed', {
       query_length: q?.trim().length || 0,
       tag_count: tags?.length || 0,
@@ -156,7 +168,8 @@ directoryRoutes.get('/directory/agents/:slug', requireAuth, rateLimit, async (c)
   try {
     const workspace = c.get('workspace');
     const result = await directoryEngine.getDirectoryAgent(c.get('db'), workspace.id, c.req.param('slug'));
-    if (!result) {
+    // Messaging policy: an entry the agent caller may not message is not found.
+    if (!result || (await messageableEntries(c, [result], 'directory.agent')).length === 0) {
       return jsonNotFound(c, 'directory_agent_not_found', 'Directory agent not found');
     }
     return jsonOk(c, result);

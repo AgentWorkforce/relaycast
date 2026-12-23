@@ -69,6 +69,7 @@ describe('internal admin API', () => {
     expect(response.status).toBe(200);
     // Without a bootstrap secret a keyed create is 503, so create_idempotency is not advertised.
     expect(await readJson(response)).toEqual({ ok: true, data: INTERNAL_CAPABILITIES });
+    expect(INTERNAL_CAPABILITIES.owner_approval).toEqual({ redact_quote: true });
     expect(INTERNAL_CAPABILITIES.workspace_admin).toEqual({ create: true, delete: true, server_minted_key: true, expiry: true, create_idempotency: false });
   });
 
@@ -117,11 +118,14 @@ describe('internal admin API', () => {
     // The actor records the create under the internal-scoped key (an HMAC of the caller's key under the bootstrap secret),
     // never the caller's raw key, so a public anonymous create presenting the same value reaches another actor and binding.
     const scoped = await deriveInternalWorkspaceCreateKey('bootstrap-secret-0123456789abcdef', 'cccccccccccccccccccccccccccccccc');
-    expect(scoped).toMatch(/^[0-9a-f]{64}$/);
-    expect(a.actorId).toBe(await deriveKeyedWorkspaceId('bootstrap-secret-0123456789abcdef', scoped));
+    expect(scoped.actorKey).toMatch(/^[0-9a-f]{64}$/);
+    expect(a.actorId).toBe(await deriveKeyedWorkspaceId('bootstrap-secret-0123456789abcdef', scoped.bindingKey));
     expect(a.actorId).not.toBe(await deriveKeyedWorkspaceId('bootstrap-secret-0123456789abcdef', 'cccccccccccccccccccccccccccccccc'));
+    // A public caller with the bootstrap proof can compute the digest, but
+    // even that value does not route to the internal actor.
+    expect(a.actorId).not.toBe(await deriveKeyedWorkspaceId('bootstrap-secret-0123456789abcdef', scoped.actorKey));
     const forwarded = (a.args[0] as { headers: [string, string][] }).headers.filter(([name]) => name === 'idempotency-key');
-    expect(forwarded).toEqual([['idempotency-key', scoped]]);
+    expect(forwarded).toEqual([['idempotency-key', scoped.actorKey]]);
     // The public create with the same key value lands on the anonymous derivation of the raw value.
     const publicCreate = await fetch(`${harness.baseUrl}/v1/workspaces`, {
       method: 'POST',
@@ -140,7 +144,7 @@ describe('internal admin API', () => {
     });
     expect(short.status).toBe(201);
     expect(harness.controlPlane.invocations[3].actorId).toBe(
-      await deriveKeyedWorkspaceId('bootstrap-secret-0123456789abcdef', await deriveInternalWorkspaceCreateKey('bootstrap-secret-0123456789abcdef', 'job-1')),
+      await deriveKeyedWorkspaceId('bootstrap-secret-0123456789abcdef', (await deriveInternalWorkspaceCreateKey('bootstrap-secret-0123456789abcdef', 'job-1')).bindingKey),
     );
     const withoutSecret = await startHarness({ workspace: adminWorkspace, env: { RELAYCAST_INTERNAL_SECRET: INTERNAL_SECRET } });
     try {
@@ -171,12 +175,12 @@ describe('internal admin API', () => {
     expect(keyed.status).toBe(201);
     const [keyedCall] = harness.controlPlane.invocations;
     const scoped = await deriveInternalWorkspaceCreateKey(secret, 'cccccccccccccccccccccccccccccccc');
-    expect(keyedCall.actorId).toBe(await deriveKeyedWorkspaceId(secret, scoped));
+    expect(keyedCall.actorId).toBe(await deriveKeyedWorkspaceId(secret, scoped.bindingKey));
     const proofHeaders = (index: number) => (harness!.controlPlane.invocations[index].args[0] as { headers: [string, string][] }).headers
       .filter(([name]) => name === 'x-workspace-bootstrap-secret');
     // Exactly the gateway's proof, once.
     expect(proofHeaders(0)).toEqual([['x-workspace-bootstrap-secret', secret]]);
-    expect((keyedCall.args[0] as { headers: [string, string][] }).headers).toContainEqual(['idempotency-key', scoped]);
+    expect((keyedCall.args[0] as { headers: [string, string][] }).headers).toContainEqual(['idempotency-key', scoped.actorKey]);
     // A caller's own proof header is not what travels; the synthesized request is the gateway's.
     const presented = await create({ 'idempotency-key': 'cccccccccccccccccccccccccccccccc', 'x-workspace-bootstrap-secret': 'not-the-configured-secret' });
     expect(presented.status).toBe(201);
@@ -226,7 +230,7 @@ describe('internal admin API', () => {
     expect(harness.controlPlane.invocations).toHaveLength(0);
   });
 
-  it('forwards delete, key push and expiry to the named workspace actor with the Authorization header', async () => {
+  it('forwards delete, key push, expiry and quote redaction to the named workspace actor with the Authorization header', async () => {
     harness = await startHarness({ workspace: adminWorkspace, env: { RELAYCAST_INTERNAL_SECRET: INTERNAL_SECRET } });
     const deleted = await fetch(`${harness.baseUrl}/internal/workspaces/${WORKSPACE_ID}`, { method: 'DELETE', headers: { authorization: `Bearer ${INTERNAL_SECRET}` } });
     expect(deleted.status).toBe(200);
@@ -246,6 +250,43 @@ describe('internal admin API', () => {
     });
     expect(expiry.status).toBe(200);
     expect((await readJson(expiry)).data).toMatchObject({ url: `${harness.baseUrl}/internal/workspaces/${WORKSPACE_ID}/expiry`, body: '{"expires_in_seconds":null}' });
+    const redactPath = `/internal/workspaces/${WORKSPACE_ID}/messages/250624319058784256/owner-approval/redact-quote`;
+    const redacted = await fetch(`${harness.baseUrl}${redactPath}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${INTERNAL_SECRET}` },
+    });
+    expect(redacted.status).toBe(200);
+    expect((await readJson(redacted)).data).toMatchObject({ url: `${harness.baseUrl}${redactPath}`, authorization: `Bearer ${INTERNAL_SECRET}` });
+    // Other message sub-paths are not forwarded.
+    const other = await fetch(`${harness.baseUrl}/internal/workspaces/${WORKSPACE_ID}/messages/1/owner-approval`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${INTERNAL_SECRET}` },
+    });
+    expect(other.status).toBe(404);
+    expect(harness.controlPlane.invocations.map((call) => [call.method, call.actorId])).toEqual([['handle', WORKSPACE_ID], ['handle', WORKSPACE_ID], ['handle', WORKSPACE_ID], ['handle', WORKSPACE_ID]]);
+  });
+
+  it('forwards the messaging policy push, its health read and the visible_to roster to the workspace actor', async () => {
+    harness = await startHarness({ workspace: adminWorkspace, env: { RELAYCAST_INTERNAL_SECRET: INTERNAL_SECRET } });
+    const policyUrl = `${harness.baseUrl}/internal/workspaces/${WORKSPACE_ID}/messaging-policy`;
+    // Larger than the 64 KiB admin body cap: a snapshot can name 50k agents.
+    const snapshot = JSON.stringify({ generation: 1, mode: 'audit', defaultScope: 'everyone', people: [], guestGrants: [], padding: 'x'.repeat(100_000) });
+    const pushed = await fetch(policyUrl, {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${INTERNAL_SECRET}`, 'content-type': 'application/json' },
+      body: snapshot,
+    });
+    expect(pushed.status).toBe(200);
+    expect((await readJson(pushed)).data).toMatchObject({ method: 'PUT', url: policyUrl, authorization: `Bearer ${INTERNAL_SECRET}`, body: snapshot });
+    const status = await fetch(policyUrl, { headers: { authorization: `Bearer ${INTERNAL_SECRET}` } });
+    expect(status.status).toBe(200);
+    expect((await readJson(status)).data).toMatchObject({ method: 'GET', url: policyUrl, body: null });
+    const rosterUrl = `${harness.baseUrl}/internal/workspaces/${WORKSPACE_ID}/agents?visible_to=alice`;
+    const roster = await fetch(rosterUrl, { headers: { authorization: `Bearer ${INTERNAL_SECRET}` } });
+    expect(roster.status).toBe(200);
+    expect((await readJson(roster)).data).toMatchObject({ method: 'GET', url: rosterUrl });
+    // Other methods are not forwarded.
+    expect((await fetch(policyUrl, { method: 'POST', headers: { authorization: `Bearer ${INTERNAL_SECRET}` } })).status).toBe(404);
     expect(harness.controlPlane.invocations.map((call) => [call.method, call.actorId])).toEqual([['handle', WORKSPACE_ID], ['handle', WORKSPACE_ID], ['handle', WORKSPACE_ID]]);
   });
 

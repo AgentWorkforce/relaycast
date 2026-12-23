@@ -12,6 +12,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
 import {
   INTERNAL_CAPABILITIES,
+  MESSAGING_POLICY_MAX_BODY_BYTES,
   deriveInternalWorkspaceCreateKey,
   deriveKeyedWorkspaceId,
   generateWorkspaceId,
@@ -33,10 +34,12 @@ import { BOOTSTRAP_PROOF_HEADER, IDEMPOTENCY_KEY_HEADER, isWorkspaceIdTaken } fr
 export { INTERNAL_CAPABILITIES };
 
 const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
-const WORKSPACE_ROUTE = /^\/internal\/workspaces\/([^/]+)(\/api-key|\/expiry)?$/;
+const WORKSPACE_ROUTE = /^\/internal\/workspaces\/([^/]+)(\/api-key|\/expiry|\/messaging-policy|\/agents|\/messages\/[^/]+\/owner-approval\/redact-quote)?$/;
 const IMPORT_ROUTE = /^\/internal\/workspaces\/([^/]+)\/import$/;
 /** Admin bodies are small; this is not the upload cap. */
 const MAX_INTERNAL_BODY_BYTES = 64 * 1024;
+/** The engine's cap: every valid messaging policy snapshot fits (MESSAGING_POLICY_LIMITS). */
+const MAX_MESSAGING_POLICY_BODY_BYTES = MESSAGING_POLICY_MAX_BODY_BYTES;
 
 const createWorkspaceSchema = z.object({
   name: z.string().trim().min(1).max(128),
@@ -83,7 +86,7 @@ export async function handleInternal(ctx: GatewayContext, { req, res, url, reque
   if (req.method === 'GET' && path === '/internal/capabilities') {
     return sendJson(res, 200, {
       ok: true,
-      data: internalCapabilities({ create: true, createIdempotency: ctx.config.workspaceBootstrapSecret !== undefined }),
+      data: internalCapabilities({ create: true, createIdempotency: Boolean(ctx.config.workspaceBootstrapSecret) }),
     });
   }
 
@@ -97,21 +100,9 @@ export async function handleInternal(ctx: GatewayContext, { req, res, url, reque
     }
     const parsed = createWorkspaceSchema.safeParse(json);
     if (!parsed.success) return sendError(res, 400, 'invalid_request', 'name is required (1-128 characters)');
-    // The gateway mints the id and its routing tag, as the public create
-    // does, and the actor creates the workspace from a synthesized
-    // `POST /v1/workspaces`; its 201 and body (the workspace and its key,
-    // revealed once) answer this call. The internal secret is this call's
-    // authentication: like the engine's own internal create, it asks no
-    // bootstrap proof of the caller and no length floor of its key.
-    //
-    // A keyed create (`Idempotency-Key`) forwards not the caller's key but
-    // `deriveInternalWorkspaceCreateKey` of it, exactly as the engine's own
-    // internal create records it, and derives the id from that. A public
-    // anonymous create presenting the same key value therefore lands on
-    // another id and another binding: neither can recover or conflict with
-    // the other without the bootstrap secret. Replays reach the same actor,
-    // whose binding answers them (same workspace and key; 409 on another body
-    // or once the workspace is deleted).
+    // Older gateways sent the raw key to a public anonymous binding.
+    // It has no origin marker, so falling back to it could return a public
+    // workspace to the control plane. Always use the internal scope here.
     const header = req.headers[IDEMPOTENCY_KEY_HEADER];
     const { key: callerKey, error: keyError } = parseIdempotencyKey(Array.isArray(header) ? header.join(', ') : header);
     if (keyError !== undefined) return sendError(res, 400, 'invalid_idempotency_key', keyError);
@@ -121,11 +112,12 @@ export async function handleInternal(ctx: GatewayContext, { req, res, url, reque
     if (callerKey === undefined) {
       workspaceId = generateWorkspaceId();
     } else {
-      if (bootstrapSecret === undefined) {
+      if (!bootstrapSecret) {
         return sendError(res, 503, 'workspace_create_idempotency_unavailable', 'Workspace create idempotency is not configured on this deployment');
       }
-      idempotencyKey = await deriveInternalWorkspaceCreateKey(bootstrapSecret, callerKey);
-      workspaceId = await deriveKeyedWorkspaceId(bootstrapSecret, idempotencyKey);
+      const { bindingKey, actorKey } = await deriveInternalWorkspaceCreateKey(bootstrapSecret, callerKey);
+      idempotencyKey = actorKey;
+      workspaceId = await deriveKeyedWorkspaceId(bootstrapSecret, bindingKey);
     }
     const keyed = idempotencyKey !== undefined;
     setWorkspace(workspaceId);
@@ -185,7 +177,13 @@ export async function handleInternal(ctx: GatewayContext, { req, res, url, reque
     const isDelete = req.method === 'DELETE' && match[2] === undefined;
     const isKeyPush = req.method === 'POST' && match[2] === '/api-key';
     const isExpiry = req.method === 'POST' && match[2] === '/expiry';
-    if (isDelete || isKeyPush || isExpiry) {
+    // Cloud's owner-approval quote redaction; the actor validates the message id.
+    const isRedaction = req.method === 'POST' && match[2]?.startsWith('/messages/') === true;
+    // Control's messaging policy push and health read, and the roster it asks
+    // for one agent (`?visible_to=`); the actor validates them.
+    const isMessagingPolicy = (req.method === 'PUT' || req.method === 'GET') && match[2] === '/messaging-policy';
+    const isRoster = req.method === 'GET' && match[2] === '/agents';
+    if (isDelete || isKeyPush || isExpiry || isRedaction || isMessagingPolicy || isRoster) {
       const workspaceId = decodePathSegment(match[1]);
       if (workspaceId === undefined || !WORKSPACE_ID_PATTERN.test(workspaceId)) return sendError(res, 400, 'invalid_request', 'Invalid workspace id');
       // A workspace actor's id is a 64-bit snowflake (the engine refuses any
@@ -194,7 +192,9 @@ export async function handleInternal(ctx: GatewayContext, { req, res, url, reque
         return sendError(res, 400, 'invalid_request', 'Workspace ids on this deployment are 64-bit snowflakes');
       }
       setWorkspace(workspaceId);
-      const body = req.method === 'POST' ? await readBody(req, MAX_INTERNAL_BODY_BYTES) : null;
+      const body = req.method === 'POST' || req.method === 'PUT'
+        ? await readBody(req, isMessagingPolicy ? MAX_MESSAGING_POLICY_BODY_BYTES : MAX_INTERNAL_BODY_BYTES)
+        : null;
       if (isKeyPush && body) {
         // A pushed `ar_ws_` key becomes the workspace's credential, and the
         // actor keeps its tag as the workspace's routing tag when the push

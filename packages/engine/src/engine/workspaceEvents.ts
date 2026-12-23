@@ -4,6 +4,7 @@ import { workspaceEvents } from '../db/tables.js';
 import type { EngineDb } from '../ports/database.js';
 import * as sqlx from '../db/sqlx.js';
 import { withSeqLock } from './seqLock.js';
+import type { ObserverEventMessage } from './observerToken.js';
 
 /** Default page size for {@link listWorkspaceEvents}. */
 export const WORKSPACE_EVENT_LIST_DEFAULT_LIMIT = 200;
@@ -33,6 +34,8 @@ const WORKSPACE_EVENT_APPEND_BATCH_SIZE = 24;
 export interface ScopedWorkspaceEventInput {
   workspaceId: string;
   input: WorkspaceEventInput;
+  /** Filter-only context for observer streams; not appended or published. */
+  observerMessage?: ObserverEventMessage;
 }
 
 function nextSeqSql(workspaceId: string) {
@@ -245,7 +248,7 @@ export async function listWorkspaceEvents(
 }
 
 interface WorkspaceStreamPublisher {
-  publishToWorkspaceStream(args: { workspaceId: string; event: Record<string, unknown> }): Promise<void>;
+  publishToWorkspaceStream(args: { workspaceId: string; event: Record<string, unknown>; observerMessage?: ObserverEventMessage }): Promise<void>;
 }
 
 /**
@@ -341,11 +344,11 @@ export async function appendAndPublishWorkspaceEventBatch(
 ): Promise<void> {
   const seqs = await appendWorkspaceEventBatch(deps.db, events);
   for (let index = 0; index < events.length; index++) {
-    const { workspaceId, input } = events[index];
+    const { workspaceId, input, observerMessage } = events[index];
     const seq = seqs[index];
     const event = seq == null ? input.payload : { ...input.payload, seq };
     try {
-      await deps.realtime.publishToWorkspaceStream({ workspaceId, event });
+      await deps.realtime.publishToWorkspaceStream({ workspaceId, event, ...(observerMessage ? { observerMessage } : {}) });
     } catch (err) {
       onPublishError?.(err);
     }

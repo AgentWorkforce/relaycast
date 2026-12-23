@@ -36,7 +36,7 @@ async fn key_replacement_and_typed_clients_keep_injected_transport_and_metadata(
     let server = reply(listener, 3, "injected");
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("x-selected-transport", "retained".parse().unwrap());
-    let transport = reqwest::Client::builder()
+    let transport = transport()
         .default_headers(headers)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
@@ -87,13 +87,20 @@ async fn key_replacement_never_reenables_redirects() {
     let server = thread::spawn(move || {
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut bytes = [0; 4096];
-            stream.read(&mut bytes).unwrap();
+            let mut received = Vec::new();
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                let count = stream.read(&mut bytes).unwrap();
+                assert_ne!(count, 0, "request ended before its headers");
+                received.extend_from_slice(&bytes[..count]);
+                assert!(received.len() <= 65_536, "request headers exceeded fixture bound");
+            }
             let body = json!({"ok":true,"data":null}).to_string();
             write!(stream,"HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",location,body.len(),body).unwrap();
         }
     });
-    let transport = reqwest::Client::builder()
+    let transport = transport()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
         .build()
@@ -118,7 +125,20 @@ async fn key_replacement_never_reenables_redirects() {
 
 #[test]
 fn workspace_wrapper_keeps_empty_key_refusal() {
-    let transport = reqwest::Client::new();
+    let transport = transport().build().unwrap();
     let client = HttpClient::with_http_client(ClientOptions::new(" "), transport);
     assert!(RelayCast::from_client(client).is_err());
+}
+
+/// An application's own client. The SDK links reqwest without a crypto
+/// provider and this test crate adds none, so the client is handed its TLS.
+fn transport() -> reqwest::ClientBuilder {
+    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    reqwest::Client::builder().tls_backend_preconfigured(tls)
 }

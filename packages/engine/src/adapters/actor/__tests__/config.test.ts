@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { encodeArCredential } from '@relaycast/types';
+import { deriveInternalWorkspaceCreateKey, deriveKeyedWorkspaceId } from '../../../gateway.js';
 import { createCredentialTagSigner } from '../../../auth/credentialTags.js';
 import { ConfigError, DEFAULT_ACTOR_MAX_UPLOAD_BYTES, actorConfigFromEnv } from '../index.js';
 import { FakeWorkspaceActor, jsonRequest } from './fakeActor.js';
@@ -167,6 +168,44 @@ describe('internal admin routes inside a workspace actor', () => {
     });
     expect(keyed.status).toBe(404);
     expect(actor.sql.exec('SELECT COUNT(*) AS n FROM workspaces')).toEqual([{ n: 0 }]);
+  });
+
+  it('isolates legacy raw-key creates and replays scoped creates across actor restarts', async () => {
+    const secret = 'bootstrap-secret-0123456789abcdef';
+    const options = { config: { internalSecret: INTERNAL_SECRET, workspaceBootstrapSecret: secret } };
+    const key = 'relay-control-6f1c2a4e-3b7d-4c59-9a8e-0d2f4b6c8e1a';
+    const create = (actor: FakeWorkspaceActor, header: string, name = 'team') => {
+      const request = jsonRequest('POST', '/v1/workspaces', { name });
+      request.headers.push(['idempotency-key', header]);
+      return actor.handle(request);
+    };
+
+    // Old gateways sent the raw key to the anonymous actor. That binding
+    // cannot be distinguished from one made by a public caller.
+    const legacy = new FakeWorkspaceActor(await deriveKeyedWorkspaceId(secret, key), options);
+    const raw = await create(legacy, key);
+    expect(raw.status).toBe(201);
+    const { bindingKey, actorKey } = await deriveInternalWorkspaceCreateKey(secret, key);
+    const id = await deriveKeyedWorkspaceId(secret, bindingKey);
+    const actor = new FakeWorkspaceActor(id, options);
+    const first = await create(actor, actorKey);
+    expect(first.status).toBe(201);
+    const created = JSON.parse(first.body).data;
+    expect(created.workspace_id).not.toBe(JSON.parse(raw.body).data.workspace_id);
+    expect(created.api_key).not.toBe(JSON.parse(raw.body).data.api_key);
+
+    const restarted = actor.restart();
+    const replay = await create(restarted, actorKey);
+    expect(replay.status).toBe(200);
+    expect(JSON.parse(replay.body).data).toMatchObject({ workspace_id: id, api_key: created.api_key });
+    const conflict = await create(restarted, actorKey, 'other');
+    expect(conflict.status).toBe(409);
+    expect(JSON.parse(conflict.body).error.code).toBe('workspace_create_idempotency_conflict');
+    expect((await restarted.handle(internal('DELETE', `/internal/workspaces/${id}`))).status).toBe(204);
+    const deleted = await create(restarted.restart(), actorKey);
+    expect(deleted.status).toBe(409);
+    expect(JSON.parse(deleted.body).error.code).toBe('workspace_create_idempotency_terminalized');
+    expect((await create(legacy.restart(), key)).status).toBe(200);
   });
 
   it('refuses a weak internal secret at construction', () => {

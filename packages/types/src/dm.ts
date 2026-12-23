@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { SentDeliverySchema } from './delivery.js';
 import { AgentTypeSchema } from './agent.js';
-import { CoreMessagePayloadSchema, MessageInjectionModeSchema } from './message.js';
+import { CoreMessagePayloadSchema, MessageInjectionModeSchema, OwnerApprovalSchema } from './message.js';
 
 export const DmTypeSchema = z.enum(['1:1', 'group']);
 export type DmType = z.infer<typeof DmTypeSchema>;
@@ -28,8 +28,12 @@ export const DmInjectionModeSchema = MessageInjectionModeSchema;
 
 /** Exactly one of `to` (agent name) or `address` (`agent@machine`). */
 export const SendDmRequestSchema = z.object({
+  /** Explicit authenticated sender intent; omission remains unknown. */
+  reply_required: z.boolean().optional(),
   to: z.string().optional(),
   address: z.string().optional(),
+  /** Immutable recipient identity checked at message admission; requires Idempotency-Key. */
+  expected_recipient_id: z.string().optional(),
   text: z.string(),
   attachments: z.array(z.string()).optional(),
   data: z.record(z.string(), z.unknown()).nullable().optional(),
@@ -38,6 +42,7 @@ export const SendDmRequestSchema = z.object({
   reply_to_message_id: z.string().optional(),
   /** Confirmation budget in ms (0–2000; 1000 recommended): the response parks for the recipient's acceptance. */
   wait_ms: z.number().int().min(0).max(2000).optional(),
+  owner_approval: OwnerApprovalSchema.nullable().optional(),
 });
 export type SendDmRequest = z.infer<typeof SendDmRequestSchema>;
 
@@ -58,6 +63,10 @@ export const DmLastMessageSchema = z.object({
   text: z.string(),
   agent_id: z.string(),
   agent_type: AgentTypeSchema.optional(),
+  /** Thread root id when the newest message is a thread reply; null when it is top-level. */
+  thread_id: z.string().nullable().optional(),
+  /** The message it explicitly answers. */
+  reply_to_message_id: z.string().nullable().optional(),
   created_at: z.string(),
 });
 export type DmLastMessage = z.infer<typeof DmLastMessageSchema>;
@@ -100,9 +109,37 @@ export const GroupDmMessageResponseSchema = z.object({
 export type GroupDmMessageResponse = z.infer<typeof GroupDmMessageResponseSchema>;
 
 export const DmMessageSchema = CoreMessagePayloadSchema.extend({
+  /** Thread root id when this DM is a thread reply (`POST /v1/messages/{id}/replies`); null on top-level DMs. */
+  thread_id: z.string().nullable().optional(),
+  /** Number of thread replies under this message (0 unless it is a thread root). */
+  reply_count: z.number().optional(),
+  /** `created_at` of the newest thread reply under this message; null when it has none. */
+  last_reply_at: z.string().nullable().optional(),
+  /** Thread replies by others after the caller's thread cursor; all of them when `last_read_reply_id` is null. */
+  unread_reply_count: z.number().optional(),
+  /** The caller's cursor in this thread; null until `POST /v1/dm/{conversation_id}/threads/{thread_id}/read`. */
+  last_read_reply_id: z.string().nullable().optional(),
   created_at: z.string(),
 });
 export type DmMessage = z.infer<typeof DmMessageSchema>;
+
+export const MarkDmThreadReadRequestSchema = z.object({
+  /** The newest reply read; must be a reply in the thread. */
+  message_id: z.string(),
+});
+export type MarkDmThreadReadRequest = z.infer<typeof MarkDmThreadReadRequestSchema>;
+
+export const DmThreadReadStateSchema = z.object({
+  conversation_id: z.string(),
+  thread_id: z.string(),
+  reply_count: z.number(),
+  last_reply_at: z.string().nullable(),
+  /** Thread replies by others after the caller's thread cursor; all of them when `last_read_reply_id` is null. */
+  unread_reply_count: z.number(),
+  /** The caller's cursor in this thread; null until `POST /v1/dm/{conversation_id}/threads/{thread_id}/read`. */
+  last_read_reply_id: z.string().nullable(),
+});
+export type DmThreadReadState = z.infer<typeof DmThreadReadStateSchema>;
 
 export const GroupDmParticipantResponseSchema = z.object({
   conversation_id: z.string(),

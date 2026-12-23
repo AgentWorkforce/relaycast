@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentClient, type AgentClientOptions } from '../agent.js';
 import { stableRelaycastEventId } from '../event-id.js';
 import { HttpClient } from '../client.js';
+import { WsClient } from '../ws.js';
 import type { AgentExitedEvent } from '../types.js';
 
 class MockWebSocket {
@@ -211,11 +212,50 @@ describe('AgentClient WebSocket integration', () => {
 
   // --- typed on.* handlers ---
 
+  it('passes has_owner_approval from node frames to channel and DM callbacks, only when flagged', async () => {
+    const agent = createAgent();
+    agent.connect();
+    const ws = await nextSocket();
+    await openRegistered(ws);
+    const channel = vi.fn();
+    const dm = vi.fn();
+    agent.on.messageCreated(channel);
+    agent.on.dmReceived(dm);
+
+    const frame = (seq: number, type: string, data: Record<string, unknown>) => ws.simulateMessage({
+      v: 1, type: 'deliver', delivery_id: `del_${seq}`, agent_id: 'agent_1', agent: 'worker',
+      msg_id: `m_${seq}`, seq, mode: 'wait', payload: { type, data },
+    });
+    frame(1, 'message.created', {
+      id: 'm_1', channel_name: 'general', agent_id: 'bot_1', from_name: 'Bot', text: 'merge it',
+      attachments: [], has_owner_approval: true,
+    });
+    frame(2, 'message.created', {
+      id: 'm_2', channel_name: 'general', agent_id: 'bot_1', from_name: 'Bot', text: 'plain', attachments: [],
+    });
+    frame(3, 'dm.received', {
+      conversation_id: 'dm_1', id: 'm_3', from_name: 'Bot', text: 'merge it', has_owner_approval: true,
+      message: { id: 'm_3', agent_id: 'bot_1', agent_name: 'Bot', text: 'merge it', has_owner_approval: true },
+    });
+    frame(4, 'dm.received', {
+      conversation_id: 'dm_1', id: 'm_4', from_name: 'Bot', text: 'plain',
+      message: { id: 'm_4', agent_id: 'bot_1', agent_name: 'Bot', text: 'plain' },
+    });
+    await settleDeliveries();
+
+    expect(channel).toHaveBeenCalledTimes(2);
+    expect(channel.mock.calls[0]![0].message.hasOwnerApproval).toBe(true);
+    expect(channel.mock.calls[1]![0].message).not.toHaveProperty('hasOwnerApproval');
+    expect(dm).toHaveBeenCalledTimes(2);
+    expect(dm.mock.calls[0]![0].message.hasOwnerApproval).toBe(true);
+    expect(dm.mock.calls[1]![0].message).not.toHaveProperty('hasOwnerApproval');
+  });
+
   it('on.messageCreated fires with message.created event', async () => {
     const agent = createAgent();
     agent.connect();
     const ws = await nextSocket();
-    ws.simulateOpen();
+    await openRegistered(ws);
 
     const handler = vi.fn();
     agent.on.messageCreated(handler);
@@ -260,12 +300,12 @@ describe('AgentClient WebSocket integration', () => {
       v: 1,
       type: 'delivery.ack',
       agent: 'worker',
-      up_to_seq: 1,
+      delivery_id: 'del_1',
     }));
   });
 
   /** The engine's reply to this socket's `node.register`, listing the frames it understands. */
-  async function replyToRegistration(ws: MockWebSocket, capabilities?: string[]): Promise<void> {
+  async function replyToRegistration(ws: MockWebSocket, capabilities: string[] | null = ['delivery.ack.delivery_id']): Promise<void> {
     for (let i = 0; i < 10 && !ws.send.mock.calls.some(([p]) => JSON.parse(String(p)).type === 'node.register'); i += 1) {
       await Promise.resolve();
     }
@@ -309,8 +349,65 @@ describe('AgentClient WebSocket integration', () => {
   const sentTypes = (ws: MockWebSocket) => ws.send.mock.calls.map(([payload]) => JSON.parse(String(payload)).type as string);
   const sentFrames = (ws: MockWebSocket, type: string) =>
     ws.send.mock.calls.map(([payload]) => JSON.parse(String(payload))).filter((frame) => frame.type === type);
-  const ack = (agent: string, form: { up_to_seq: number } | { delivery_id: string }) => ({ v: 1, type: 'delivery.ack', agent, ...form });
-  const accepted = (agent: string, form: { up_to_seq: number } | { delivery_id: string }) => ({ v: 1, type: 'delivery.accepted', agent, ...form });
+  const ack = (agent: string, form: { delivery_id: string }) => ({ v: 1, type: 'delivery.ack', agent, ...form });
+  const accepted = (agent: string, form: { delivery_id: string }) => ({ v: 1, type: 'delivery.accepted', agent, ...form });
+
+  it.each(['after-handlers', 'on-receipt'] as const)('leaves unmatched messages replayable in %s mode', async (ackMode) => {
+    const agent = createAgent({ ws: { ackMode, autoAcceptDeliveries: true, acceptDelivery: vi.fn() } });
+    const handler = vi.fn();
+    agent.connect();
+    const socket = await nextSocket();
+    await openRegistered(socket, ['delivery.accepted', 'delivery.ack.delivery_id']);
+    socket.simulateMessage(deliverFrame(1));
+    await settleDeliveries();
+    agent.subscribe(['general'], handler);
+    socket.simulateMessage(deliverFrame(2));
+    await settleDeliveries();
+    expect(handler).not.toHaveBeenCalled();
+    expect(sentFrames(socket, 'delivery.accepted')).toHaveLength(2);
+    expect(sentFrames(socket, 'delivery.ack')).toEqual([]);
+
+    agent.subscribe(['@self'], handler);
+    socket.simulateMessage(deliverFrame(1));
+    socket.simulateMessage(deliverFrame(2));
+    await settleDeliveries();
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(sentFrames(socket, 'delivery.ack')).toEqual([
+      ack('worker', { delivery_id: 'del_1' }), ack('worker', { delivery_id: 'del_2' }),
+    ]);
+  });
+
+  it('matches DM thread replies by conversation and ordinary replies by channel', async () => {
+    const agent = createAgent();
+    const inbox = vi.fn();
+    const channel = vi.fn();
+    agent.subscribe(['@self'], inbox);
+    agent.subscribe(['general'], channel);
+    const socket = await nextSocket();
+    await openRegistered(socket, ['delivery.ack.delivery_id']);
+    const reply = (seq: number, data: Record<string, string>) => ({
+      ...deliverFrame(seq),
+      payload: {
+        type: 'thread.reply',
+        data: { id: 'r' + seq, thread_id: 'root', from_name: 'Bob', text: 'reply', ...data },
+      },
+    });
+    socket.simulateMessage(reply(1, { channel_name: 'dm-abc', conversation_id: 'dm_abc', reply_to_message_id: 'mid' }));
+    socket.simulateMessage(reply(2, { channel_name: 'general' }));
+    socket.simulateMessage(reply(3, { channel_name: 'dm-unrelated' }));
+    await settleDeliveries();
+    expect(inbox).toHaveBeenCalledTimes(1);
+    // A nested reply keeps both the canonical root and its immediate parent.
+    expect(inbox.mock.calls[0]![0]).toMatchObject({
+      type: 'thread.reply',
+      conversationId: 'dm_abc',
+      parentId: 'root',
+      message: { id: 'r1', replyToMessageId: 'mid' },
+    });
+    expect(channel).toHaveBeenCalledTimes(1);
+    expect(channel.mock.calls[0]![0]).toMatchObject({ channel: 'general' });
+    expect(sentFrames(socket, 'delivery.ack').map(frame => frame.delivery_id)).toEqual(['del_1', 'del_2']);
+  });
 
   it('sends no delivery.accepted without a persistence hook, even when the engine lists the capability', async () => {
     const handler = vi.fn();
@@ -325,7 +422,7 @@ describe('AgentClient WebSocket integration', () => {
       agent.connect();
       const socket = await nextSocket();
       socket.simulateOpen();
-      await replyToRegistration(socket, ['delivery.accepted']);
+      await replyToRegistration(socket, ['delivery.accepted', 'delivery.ack.delivery_id']);
 
       socket.simulateMessage(deliverFrame(3));
       await settleDeliveries();
@@ -333,7 +430,7 @@ describe('AgentClient WebSocket integration', () => {
       const sent = socket.send.mock.calls.map(([payload]) => JSON.parse(String(payload)));
       expect(sent.filter((frame) => frame.type === 'delivery.accepted')).toEqual([]);
       expect(sent.filter((frame) => frame.type === 'delivery.ack')).toEqual([
-        { v: 1, type: 'delivery.ack', agent: 'worker', up_to_seq: 3 },
+        { v: 1, type: 'delivery.ack', agent: 'worker', delivery_id: 'del_3' },
       ]);
     }
     expect(handler).toHaveBeenCalledTimes(3);
@@ -373,7 +470,7 @@ describe('AgentClient WebSocket integration', () => {
     sent = ws.send.mock.calls.map(([payload]) => JSON.parse(String(payload)));
     expect(sent.filter((frame) => frame.type === 'delivery.accepted')).toEqual([]);
     expect(sent.filter((frame) => frame.type === 'delivery.ack')).toEqual([
-      { v: 1, type: 'delivery.ack', agent: 'worker', up_to_seq: 3 },
+      { v: 1, type: 'delivery.ack', agent: 'worker', delivery_id: 'del_3' },
     ]);
   });
 
@@ -416,7 +513,7 @@ describe('AgentClient WebSocket integration', () => {
     agent.connect();
     const ws = await nextSocket();
     ws.simulateOpen();
-    await replyToRegistration(ws, ['delivery.accepted']);
+    await replyToRegistration(ws, ['delivery.accepted', 'delivery.ack.delivery_id']);
 
     const framesWhenHandled: string[] = [];
     agent.on.dmReceived(() => {
@@ -445,7 +542,7 @@ describe('AgentClient WebSocket integration', () => {
     expect(sent.findIndex((frame) => frame.type === 'delivery.accepted'))
       .toBeLessThan(sent.findIndex((frame) => frame.type === 'delivery.ack'));
     expect(sent.filter((frame) => frame.type === 'delivery.ack')).toEqual([
-      { v: 1, type: 'delivery.ack', agent: 'worker', up_to_seq: 7 },
+      { v: 1, type: 'delivery.ack', agent: 'worker', delivery_id: 'del_7' },
     ]);
   });
 
@@ -524,37 +621,132 @@ describe('AgentClient WebSocket integration', () => {
     ]);
   });
 
-  it('withholds the per-delivery ack from an engine that did not list the capability, and reports the row cumulatively once the gap closes', async () => {
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const calls: string[] = [];
-    const agent = createAgent();
-    agent.on.dmReceived(async (event) => {
-      calls.push(event.message.id);
-      if (event.message.id === 'm_2' && calls.filter((id) => id === 'm_2').length === 1) throw new Error('model crashed');
-    });
+  it.each([
+    ['after-handlers', null],
+    ['on-receipt', ['delivery.accepted']],
+  ] as const)('rejects incompatible engines in %s mode before dispatch and stops retrying', async (ackMode, capabilities) => {
+    const persist = vi.fn();
+    const handler = vi.fn();
+    const rejected = vi.fn();
+    const connected = vi.fn();
+    const stopped = vi.fn();
+    const agent = createAgent({ ws: { ackMode, autoAcceptDeliveries: true, acceptDelivery: persist } });
+    agent.on.connected(connected);
+    agent.on.registrationRejected(rejected);
+    agent.on.permanentlyDisconnected(stopped);
+    agent.on.dmReceived(handler);
     agent.connect();
     const ws = await nextSocket();
     ws.simulateOpen();
-    // An older engine: `delivery.ack` must carry `up_to_seq`; a `delivery_id` frame is rejected.
-    await replyToRegistration(ws, ['delivery.accepted']);
-
+    ws.simulateMessage(deliverFrame(2));
+    await replyToRegistration(ws, capabilities && [...capabilities]);
     ws.simulateMessage(deliverFrame(1));
-    ws.simulateMessage(deliverFrame(2));
-    ws.simulateMessage(deliverFrame(3));
-    await settleDeliveries();
-    // 3 succeeded behind the gap at 2, but the engine takes only the cumulative form, so nothing is sent for it.
-    expect(sentFrames(ws, 'delivery.ack')).toEqual([ack('worker', { up_to_seq: 1 })]);
-    expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining('delivery.ack withheld'),
-      expect.objectContaining({ deliveryId: 'del_3', seq: 3 }),
-    );
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(rejected).toHaveBeenCalledWith({
+      code: 'unsupported_engine_capability', message: expect.stringContaining('delivery.ack.delivery_id'), retryAfterMs: null,
+    });
+    expect(stopped).toHaveBeenCalledTimes(1);
+    expect(ws.close).toHaveBeenCalledTimes(1);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(connected).not.toHaveBeenCalled();
+    expect(persist).not.toHaveBeenCalled();
+    expect(handler).not.toHaveBeenCalled();
+    expect(sentFrames(ws, 'delivery.ack')).toEqual([]);
+  });
 
-    // The server re-delivers 2; once it is consumed the watermark covers 3 too.
+  it.each(['after-handlers', 'on-receipt'] as const)('checks each registration and acks only the new row after reconnect in %s mode', async (ackMode) => {
+    let storeAvailable = false;
+    const agent = createAgent({
+      ws: {
+        ackMode,
+        autoAcceptDeliveries: true,
+        acceptDelivery: () => {
+          if (!storeAvailable) throw new Error('durable store unavailable');
+        },
+      },
+    });
+    const handled: string[] = [];
+    agent.on.dmReceived((event) => {
+      handled.push(event.message.id);
+    });
+    agent.connect();
+    const first = await nextSocket();
+    await openRegistered(first);
+    first.simulateMessage(deliverFrame(1));
+    await settleDeliveries();
+    expect(sentFrames(first, 'delivery.ack')).toEqual([]);
+    first.simulateClose();
+    storeAvailable = true;
+    await vi.advanceTimersByTimeAsync(1000);
+    const second = await nextSocket(1);
+    second.simulateOpen();
+    second.simulateMessage(deliverFrame(2));
+    second.simulateMessage({ type: 'reply', id: 'other-request', ok: true, data: { capabilities: ['delivery.ack.delivery_id'] } });
+    await settleDeliveries();
+    expect(handled).toEqual([]);
+    await replyToRegistration(second);
+    await settleDeliveries();
+    expect(handled).toEqual(['m_2']);
+    expect(sentFrames(second, 'delivery.ack')).toEqual([ack('worker', { delivery_id: 'del_2' })]);
+    second.simulateMessage(deliverFrame(1));
+    await settleDeliveries();
+    expect(handled).toEqual(['m_2', 'm_1']);
+    expect(sentFrames(second, 'delivery.ack')).toEqual([
+      ack('worker', { delivery_id: 'del_2' }), ack('worker', { delivery_id: 'del_1' }),
+    ]);
+
+    second.simulateClose();
+    await vi.advanceTimersByTimeAsync(1000);
+    const third = await nextSocket(2);
+    third.simulateOpen();
+    third.simulateMessage(deliverFrame(3));
+    await replyToRegistration(third, []);
+    await settleDeliveries();
+    expect(handled).toEqual(['m_2', 'm_1']);
+    expect(sentFrames(third, 'delivery.ack')).toEqual([]);
+  });
+
+  it('drops an overflowing pre-registration queue and processes only replay on the next socket', async () => {
+    const agent = createAgent();
+    const handler = vi.fn();
+    agent.on.dmReceived(handler);
+    agent.connect();
+    const first = await nextSocket();
+    first.simulateOpen();
+    for (let seq = 1; seq <= 65; seq++) first.simulateMessage(deliverFrame(seq));
+    expect(first.close).toHaveBeenCalledOnce();
+    expect(handler).not.toHaveBeenCalled();
+    expect(sentFrames(first, 'delivery.ack')).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    const second = await nextSocket(1);
+    second.simulateOpen();
+    second.simulateMessage(deliverFrame(2));
+    second.simulateMessage(deliverFrame(1));
+    await replyToRegistration(second);
+    await settleDeliveries();
+    expect(handler.mock.calls.map(([event]) => event.message.id)).toEqual(['m_2', 'm_1']);
+    expect(sentFrames(second, 'delivery.ack')).toEqual([
+      ack('worker', { delivery_id: 'del_2' }), ack('worker', { delivery_id: 'del_1' }),
+    ]);
+  });
+
+  it('allows an older engine for a node client with automatic acknowledgements disabled', async () => {
+    const client = new WsClient({
+      token: 'node-token', path: '/v1/node/ws', nodeRegistration: () => ({ id: 'r', type: 'node.register' }),
+    });
+    const handler = vi.fn();
+    client.on('dm.received', handler);
+    client.connect();
+    const ws = await nextSocket();
+    ws.simulateOpen();
+    await replyToRegistration(ws, null);
     ws.simulateMessage(deliverFrame(2));
     await settleDeliveries();
-    expect(calls).toEqual(['m_1', 'm_2', 'm_3', 'm_2']);
-    expect(sentFrames(ws, 'delivery.ack')).toEqual([ack('worker', { up_to_seq: 1 }), ack('worker', { up_to_seq: 3 })]);
-    warnSpy.mockRestore();
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(ws.close).not.toHaveBeenCalled();
+    expect(sentFrames(ws, 'delivery.ack')).toEqual([]);
+    client.disconnect();
   });
 
   it('waits for a subscribe(channels, handler) callback before acking, and leaves the delivery unacked when it rejects', async () => {
@@ -645,7 +837,7 @@ describe('AgentClient WebSocket integration', () => {
     ]);
   });
 
-  it("ackMode 'on-receipt' keeps the legacy synchronous cumulative ack whatever the handler does", async () => {
+  it("ackMode 'on-receipt' acks the delivery ID synchronously whatever the handler does", async () => {
     const agent = createAgent({ ws: { ackMode: 'on-receipt' } });
     agent.on.dmReceived(async () => { throw new Error('ignored by legacy mode'); });
     agent.connect();
@@ -655,7 +847,7 @@ describe('AgentClient WebSocket integration', () => {
 
     ws.simulateMessage(deliverFrame(5));
     expect(ws.send.mock.calls.map(([p]) => JSON.parse(String(p))).filter((f) => f.type === 'delivery.ack')).toEqual([
-      { v: 1, type: 'delivery.ack', agent: 'worker', up_to_seq: 5 },
+      { v: 1, type: 'delivery.ack', agent: 'worker', delivery_id: 'del_5' },
     ]);
     await settleDeliveries();
   });
@@ -690,7 +882,7 @@ describe('AgentClient WebSocket integration', () => {
     release();
     await settleDeliveries();
     expect(calls).toHaveLength(2);
-    expect(sentFrames(ws, 'delivery.ack')).toEqual([ack('worker', { up_to_seq: 4 })]);
+    expect(sentFrames(ws, 'delivery.ack')).toEqual([ack('worker', { delivery_id: 'del_4' })]);
   });
 
   it('reruns the handlers of a delivery whose handler threw synchronously when the server re-delivers it', async () => {
@@ -713,7 +905,7 @@ describe('AgentClient WebSocket integration', () => {
     await settleDeliveries();
     expect(handler).toHaveBeenCalledTimes(2);
     expect(handler.mock.calls[1]![0]).toMatchObject({ message: { id: 'm_4' } });
-    expect(sentFrames(ws, 'delivery.ack')).toEqual([ack('worker', { up_to_seq: 4 })]);
+    expect(sentFrames(ws, 'delivery.ack')).toEqual([ack('worker', { delivery_id: 'del_4' })]);
   });
 
   it('acks a re-delivered frame whose handlers already succeeded without running them again', async () => {
@@ -805,7 +997,57 @@ describe('AgentClient WebSocket integration', () => {
     await settleDeliveries();
   });
 
-  it('drops confirmations from the previous connection after a reconnect instead of applying them to the new watermark', async () => {
+  it.each(['after-handlers', 'on-receipt'] as const)('leaves ID-less durable deliveries for replay in %s mode', async (ackMode) => {
+    const handler = vi.fn();
+    const persist = vi.fn();
+    const agent = createAgent({ ws: { ackMode, autoAcceptDeliveries: true, acceptDelivery: persist } });
+    agent.on.dmReceived(handler);
+    agent.connect();
+    const ws = await nextSocket();
+    await openRegistered(ws, ['delivery.accepted', 'delivery.ack.delivery_id']);
+    ws.simulateMessage({ ...deliverFrame(2), delivery_id: undefined });
+    ws.simulateMessage({ ...deliverFrame(3), delivery_id: '' });
+    await settleDeliveries();
+    expect(persist).not.toHaveBeenCalled();
+    expect(handler).not.toHaveBeenCalled();
+    expect(sentFrames(ws, 'delivery.ack')).toEqual([]);
+    ws.simulateMessage(deliverFrame(2));
+    await settleDeliveries();
+    expect(sentFrames(ws, 'delivery.ack')).toEqual([ack('worker', { delivery_id: 'del_2' })]);
+  });
+
+  it('drops an acceptance whose persistence hook finishes on the next connection', async () => {
+    let stored!: () => void;
+    const writing = new Promise<void>((resolve) => { stored = resolve; });
+    const persist = vi.fn().mockReturnValueOnce(writing);
+    const agent = createAgent({ ws: { autoAcceptDeliveries: true, acceptDelivery: persist } });
+    const handled = vi.fn();
+    agent.on.dmReceived(handled);
+    agent.connect();
+    const ws = await nextSocket();
+    const capabilities = ['delivery.accepted', 'delivery.ack.delivery_id'];
+    await openRegistered(ws, capabilities);
+    ws.simulateMessage(deliverFrame(1));
+    await settleDeliveries();
+    expect(persist).toHaveBeenCalledTimes(1);
+    ws.simulateClose();
+    await vi.advanceTimersByTimeAsync(1000);
+    const reopened = await nextSocket(1);
+    await openRegistered(reopened, capabilities);
+
+    stored();
+    await settleDeliveries();
+    expect(sentFrames(ws, 'delivery.accepted')).toEqual([]);
+    expect(sentFrames(reopened, 'delivery.accepted')).toEqual([]);
+    expect(sentFrames(reopened, 'delivery.ack')).toEqual([]);
+    reopened.simulateMessage(deliverFrame(1));
+    await settleDeliveries();
+    expect(handled).toHaveBeenCalledTimes(1);
+    expect(sentFrames(reopened, 'delivery.accepted')).toEqual([accepted('worker', { delivery_id: 'del_1' })]);
+    expect(sentFrames(reopened, 'delivery.ack')).toEqual([ack('worker', { delivery_id: 'del_1' })]);
+  });
+
+  it('drops confirmations from the previous connection after a reconnect', async () => {
     const calls: string[] = [];
     let release!: () => void;
     const working = new Promise<void>((resolve) => { release = resolve; });
@@ -834,8 +1076,7 @@ describe('AgentClient WebSocket integration', () => {
     ws2.simulateOpen();
     await replyToRegistration(ws2);
 
-    // The old 9 completes before anything arrived on the new connection. Its
-    // ack must not anchor the fresh watermark at 8 and claim `up_to_seq: 9`.
+    // The old handler completes before replay. Its acknowledgement belongs to the closed socket.
     release();
     await settleDeliveries();
     expect(sentFrames(ws, 'delivery.ack')).toEqual([]);
@@ -847,13 +1088,36 @@ describe('AgentClient WebSocket integration', () => {
     await settleDeliveries();
     expect(calls).toEqual(['m_8', 'm_9', 'm_8']);
     expect(sentFrames(ws2, 'delivery.ack')).toEqual([
-      ack('worker', { up_to_seq: 8 }),
-      ack('worker', { up_to_seq: 9 }),
+      ack('worker', { delivery_id: 'del_8' }),
+      ack('worker', { delivery_id: 'del_9' }),
     ]);
     expect(sentFrames(ws, 'delivery.ack')).toEqual([]);
   });
 
-  it('keeps one watermark per agent: interleaved seqs of two agents never collapse or break each other', async () => {
+  it.each(['after-handlers', 'on-receipt'] as const)('dispatches a live suffix across an omitted sequence and ACKs exact IDs in %s mode', async ackMode => {
+    const agent = createAgent({ ws: { ackMode } });
+    const handler = vi.fn();
+    agent.on.dmReceived(handler);
+    agent.connect();
+    try {
+      const ws = await nextSocket();
+      await openRegistered(ws, ['delivery.ack.delivery_id']);
+      // The transport contains no expiry/tombstone frame for sequence2.
+      // Exercise the current real client intake/handler/ACK path, not LiveGap.
+      ws.simulateMessage(deliverFrame(1));
+      ws.simulateMessage(deliverFrame(3));
+      await settleDeliveries();
+      expect(handler.mock.calls.map(([event]) => event.message.id)).toEqual(['m_1', 'm_3']);
+      expect(sentFrames(ws, 'delivery.ack')).toEqual([
+        ack('worker', { delivery_id: 'del_1' }),
+        ack('worker', { delivery_id: 'del_3' }),
+      ]);
+    } finally {
+      await agent.disconnect();
+    }
+  });
+
+  it('acks interleaved sequences by delivery ID for the correct recipient', async () => {
     const agent = createAgent();
     agent.on.dmReceived(() => {});
     agent.connect();
@@ -867,14 +1131,14 @@ describe('AgentClient WebSocket integration', () => {
     ws.simulateMessage(deliverFrameFor('bob', 2, 'b2'));
     await settleDeliveries();
     expect(sentFrames(ws, 'delivery.ack')).toEqual([
-      ack('alice', { up_to_seq: 1 }),
-      ack('bob', { up_to_seq: 1 }),
-      ack('alice', { up_to_seq: 2 }),
-      ack('bob', { up_to_seq: 2 }),
+      ack('alice', { delivery_id: 'del_a1' }),
+      ack('bob', { delivery_id: 'del_b1' }),
+      ack('alice', { delivery_id: 'del_a2' }),
+      ack('bob', { delivery_id: 'del_b2' }),
     ]);
   });
 
-  it("keeps one watermark per agent: one agent's failed delivery does not hold the other agent's cursor", async () => {
+  it("one agent's failed delivery does not hold another agent's ack", async () => {
     const agent = createAgent();
     agent.on.dmReceived((event) => {
       if (event.message.id === 'm_a1') throw new Error('model crashed');
@@ -1003,11 +1267,14 @@ describe('AgentClient WebSocket integration', () => {
       expect(sentTypes(ws)).not.toContain('delivery.accepted');
       expect(sentTypes(ws)).not.toContain('delivery.ack');
 
-      // Nor does seq 0 anchor the cumulative watermark: the first durable row still acks on its own.
+      // A matching handler consumes the next durable row.
+      const handled = vi.fn();
+      agent.on.dmReceived(handled);
       ws.simulateMessage(deliverFrame(5));
       await settleDeliveries();
+      expect(handled).toHaveBeenCalledTimes(1);
       expect(sentFrames(ws, 'delivery.ack')).toEqual([
-        capabilities ? ack('worker', { delivery_id: 'del_5' }) : ack('worker', { up_to_seq: 5 }),
+        ack('worker', { delivery_id: 'del_5' }),
       ]);
     }
     expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('withheld'), expect.anything());
@@ -1033,7 +1300,7 @@ describe('AgentClient WebSocket integration', () => {
       expect.objectContaining({ deliveryId: 'evt_action_completed_inv_3_agent_1', seq: 0 }),
     );
     expect(handled).toHaveBeenCalledTimes(1);
-    expect(sentFrames(ws, 'delivery.ack')).toEqual([ack('worker', { up_to_seq: 1 })]);
+    expect(sentFrames(ws, 'delivery.ack')).toEqual([ack('worker', { delivery_id: 'del_1' })]);
     warnSpy.mockRestore();
   });
 
@@ -1057,13 +1324,13 @@ describe('AgentClient WebSocket integration', () => {
     ws.simulateMessage(deliverFrameFor('bob', 2, 'b2'));
     await settleDeliveries();
     expect(calls).toEqual(['m_a1', 'm_b1', 'm_b2']);
-    expect(sentFrames(ws, 'delivery.ack')).toEqual([ack('bob', { up_to_seq: 1 }), ack('bob', { up_to_seq: 2 })]);
+    expect(sentFrames(ws, 'delivery.ack')).toEqual([ack('bob', { delivery_id: 'del_b1' }), ack('bob', { delivery_id: 'del_b2' })]);
 
     release();
     await settleDeliveries();
     expect(calls).toEqual(['m_a1', 'm_b1', 'm_b2', 'm_a2']);
     expect(sentFrames(ws, 'delivery.ack')).toEqual([
-      ack('bob', { up_to_seq: 1 }), ack('bob', { up_to_seq: 2 }), ack('alice', { up_to_seq: 1 }), ack('alice', { up_to_seq: 2 }),
+      ack('bob', { delivery_id: 'del_b1' }), ack('bob', { delivery_id: 'del_b2' }), ack('alice', { delivery_id: 'del_a1' }), ack('alice', { delivery_id: 'del_a2' }),
     ]);
   });
 
@@ -1080,7 +1347,7 @@ describe('AgentClient WebSocket integration', () => {
     agent.connect();
     const ws = await nextSocket();
     ws.simulateOpen();
-    await replyToRegistration(ws, ['delivery.accepted']);
+    await replyToRegistration(ws, ['delivery.accepted', 'delivery.ack.delivery_id']);
 
     ws.simulateMessage(deliverFrame(8));
     ws.simulateMessage(deliverFrame(9));
@@ -1092,7 +1359,7 @@ describe('AgentClient WebSocket integration', () => {
     await vi.advanceTimersByTimeAsync(1000);
     const ws2 = await nextSocket(1);
     ws2.simulateOpen();
-    await replyToRegistration(ws2, ['delivery.accepted']);
+    await replyToRegistration(ws2, ['delivery.accepted', 'delivery.ack.delivery_id']);
 
     // The server replays both unacked rows: stored and accepted immediately on
     // the new connection, handled only once the hung run let the agent's queue go.
@@ -1111,7 +1378,7 @@ describe('AgentClient WebSocket integration', () => {
     // the replays shared them and acked on the new connection in order.
     expect(calls).toEqual(['m_8', 'm_9']);
     expect(sentFrames(ws, 'delivery.ack')).toEqual([]);
-    expect(sentFrames(ws2, 'delivery.ack')).toEqual([ack('worker', { up_to_seq: 8 }), ack('worker', { up_to_seq: 9 })]);
+    expect(sentFrames(ws2, 'delivery.ack')).toEqual([ack('worker', { delivery_id: 'del_8' }), ack('worker', { delivery_id: 'del_9' })]);
   });
 
   it('handles one message delivered to two hosted agents once per recipient: dedupe is per agent', async () => {
@@ -1128,7 +1395,7 @@ describe('AgentClient WebSocket integration', () => {
     await settleDeliveries();
     expect(handler).toHaveBeenCalledTimes(2);
     expect(handler.mock.calls.map(([event]) => event.message.id)).toEqual(['m_shared', 'm_shared']);
-    expect(sentFrames(ws, 'delivery.ack')).toEqual([ack('alice', { up_to_seq: 1 }), ack('bob', { up_to_seq: 1 })]);
+    expect(sentFrames(ws, 'delivery.ack')).toEqual([ack('alice', { delivery_id: 'del_a1' }), ack('bob', { delivery_id: 'del_b1' })]);
   });
 
   it("skips one agent's re-delivered copy of a message without touching another agent's first copy", async () => {
@@ -1190,7 +1457,7 @@ describe('AgentClient WebSocket integration', () => {
     agent.on.any(handler);
     agent.connect();
     const ws = await nextSocket();
-    ws.simulateOpen();
+    await openRegistered(ws);
     const blocks = [{ type: 'text', text: 'proof-'.repeat(8192) }];
     const message = {
       id: 'm_blocks',
@@ -1235,7 +1502,7 @@ describe('AgentClient WebSocket integration', () => {
       agent.on.any(handler);
       agent.connect();
       const ws = await nextSocket();
-      ws.simulateOpen();
+      await openRegistered(ws);
       const blocks = [{ type: 'text', text: 'flat proof' }];
       for (const [seq, nested] of [undefined, [], null].entries()) {
         ws.simulateMessage({
@@ -1278,7 +1545,7 @@ describe('AgentClient WebSocket integration', () => {
       agent.on.messageCreated(handler);
       agent.connect();
       const ws = await nextSocket();
-      ws.simulateOpen();
+      await openRegistered(ws);
       ws.simulateMessage({
         v: 1,
         type: 'deliver',
@@ -1364,7 +1631,7 @@ describe('AgentClient WebSocket integration', () => {
     const agent = createAgent();
     agent.connect();
     const ws = await nextSocket();
-    ws.simulateOpen();
+    await openRegistered(ws);
 
     const handler = vi.fn();
     agent.on.dmReceived(handler);
@@ -1422,7 +1689,7 @@ describe('AgentClient WebSocket integration', () => {
     const agent = createAgent();
     agent.connect();
     const ws = await nextSocket();
-    ws.simulateOpen();
+    await openRegistered(ws);
 
     let received: AgentExitedEvent | undefined;
     agent.on.agentExited((event) => {
@@ -1949,6 +2216,52 @@ describe('AgentClient WebSocket integration', () => {
     expect(mockFetch).toHaveBeenCalledTimes(4);
   });
 
+  it('disconnect() is not blocked forever by a hung auto heartbeat', async () => {
+    const agent = createAgent({ autoHeartbeatMs: 30_000 });
+    agent.connect();
+    const ws = await nextSocket();
+    await openRegistered(ws);
+    await Promise.resolve();
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    // The next heartbeat never gets a response, and this fetch double ignores
+    // its abort signal, as a minimal injected fetch might.
+    mockFetch.mockImplementationOnce(() => new Promise(() => {}));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(mockFetch.mock.calls[2]![0]).toBe('http://localhost:8080/v1/agents/heartbeat');
+
+    let settled = false;
+    const done = agent.disconnect().then(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(settled).toBe(true);
+    await done;
+    expect(mockFetch.mock.calls.at(-1)![0]).toBe('http://localhost:8080/v1/agents/disconnect');
+    // The timed-out heartbeat is a POST without an idempotency key: no replay.
+    expect(mockFetch.mock.calls.filter(([url]) => String(url).endsWith('/v1/agents/heartbeat'))).toHaveLength(2);
+  });
+
+  it('disconnect() settles when its own disconnect POST hangs', async () => {
+    const agent = createAgent({ autoHeartbeatMs: 30_000 });
+    agent.connect();
+    const ws = await nextSocket();
+    await openRegistered(ws);
+    await Promise.resolve();
+
+    mockFetch.mockImplementationOnce(() => new Promise(() => {}));
+    let settled = false;
+    const done = agent.disconnect().then(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(settled).toBe(true);
+    await done;
+    expect(mockFetch.mock.calls.at(-1)![0]).toBe('http://localhost:8080/v1/agents/disconnect');
+    expect(mockFetch.mock.calls.filter(([url]) => String(url).endsWith('/v1/agents/disconnect'))).toHaveLength(1);
+  });
+
   it('does not start auto-heartbeat interval when disabled', async () => {
     const agent = createAgent({ autoHeartbeatMs: false });
     agent.connect();
@@ -2181,5 +2494,89 @@ describe('AgentClient WebSocket integration', () => {
     expect(mockFetch.mock.calls[0]![0]).toBe('http://localhost:8080/v1/agents/heartbeat');
     expect(mockFetch.mock.calls[1]![0]).toBe('http://localhost:8080/v1/agents/heartbeat');
     expect(mockFetch.mock.calls[2]![0]).toBe('http://localhost:8080/v1/agents/disconnect');
+  });
+
+  it('preserves valid agent_device stamps across direct-node message, thread, DM and group-DM deliveries', async () => {
+    const agent = createAgent();
+    const channelEvents: unknown[] = [];
+    const threadEvents: unknown[] = [];
+    const dmEvents: unknown[] = [];
+    const groupDmEvents: unknown[] = [];
+    agent.on.messageCreated((event) => { channelEvents.push(event); });
+    agent.on.threadReply((event) => { threadEvents.push(event); });
+    agent.on.dmReceived((event) => { dmEvents.push(event); });
+    agent.on.groupDmReceived((event) => { groupDmEvents.push(event); });
+    agent.connect();
+    const ws = await nextSocket();
+    await openRegistered(ws);
+
+    const device = { id: 'ada-laptop', name: "Ada's Laptop", kind: 'desktop' as const };
+    ws.simulateMessage({
+      v: 1,
+      type: 'deliver',
+      delivery_id: 'del_ch',
+      agent: 'bob',
+      agent_id: 'agent_bob',
+      seq: 1,
+      payload: {
+        type: 'message.created',
+        data: { id: 'm_1', channel_name: 'general', agent_id: 'agent_ada', from_name: 'ada', agent_address: 'ada@ada-laptop', agent_device: device, text: 'hi' },
+      },
+    });
+    ws.simulateMessage({
+      v: 1,
+      type: 'deliver',
+      delivery_id: 'del_th',
+      agent: 'bob',
+      agent_id: 'agent_bob',
+      seq: 2,
+      payload: {
+        type: 'thread.reply',
+        data: { id: 'm_2', thread_id: 'm_1', channel_name: 'general', agent_id: 'agent_ada', from_name: 'ada', agent_address: 'ada@ada-laptop', agent_device: device, text: 'reply' },
+      },
+    });
+    ws.simulateMessage({
+      v: 1,
+      type: 'deliver',
+      delivery_id: 'del_dm',
+      agent: 'bob',
+      agent_id: 'agent_bob',
+      seq: 3,
+      payload: {
+        type: 'dm.received',
+        data: { conversation_id: 'dm_1', id: 'm_3', agent_id: 'agent_ada', from_name: 'ada', agent_address: 'ada@ada-laptop', agent_device: device, text: 'dm' },
+      },
+    });
+    ws.simulateMessage({
+      v: 1,
+      type: 'deliver',
+      delivery_id: 'del_gdm',
+      agent: 'bob',
+      agent_id: 'agent_bob',
+      seq: 4,
+      payload: {
+        type: 'group_dm.received',
+        data: { conversation_id: 'gdm_1', message: { id: 'm_4', agent_id: 'agent_ada', agent_name: 'ada', agent_address: 'ada@ada-laptop', agent_device: device, text: 'group' } },
+      },
+    });
+    ws.simulateMessage({
+      v: 1,
+      type: 'deliver',
+      delivery_id: 'del_bad',
+      agent: 'bob',
+      agent_id: 'agent_bob',
+      seq: 5,
+      payload: {
+        type: 'dm.received',
+        data: { conversation_id: 'dm_1', id: 'm_5', agent_id: 'agent_ada', from_name: 'ada', agent_device: { id: 'x', kind: 'bogus' }, text: 'bad' },
+      },
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(channelEvents[0]).toMatchObject({ message: { agentAddress: 'ada@ada-laptop', agentDevice: device } });
+    expect(threadEvents[0]).toMatchObject({ message: { agentAddress: 'ada@ada-laptop', agentDevice: device } });
+    expect(dmEvents[0]).toMatchObject({ message: { agentAddress: 'ada@ada-laptop', agentDevice: device } });
+    expect(groupDmEvents[0]).toMatchObject({ message: { agentAddress: 'ada@ada-laptop', agentDevice: device } });
+    expect((dmEvents[1] as { message: Record<string, unknown> }).message).not.toHaveProperty('agentDevice');
   });
 });

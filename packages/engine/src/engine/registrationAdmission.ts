@@ -4,7 +4,7 @@ import type { AdmissionHooks, RegistrationAdmissionAction } from '../ports/admis
 import type { Workspace } from '../ports/auth.js';
 import { agents, nodes, workspaces } from '../db/tables.js';
 import { AdmissionDeniedError } from '../lib/admissionError.js';
-import { WEBHOOK_AGENT_NAME } from './messageMetadata.js';
+import { APPROVAL_NOTICE_AGENT_NAME, WEBHOOK_AGENT_NAME } from './messageMetadata.js';
 import * as sqlx from '../db/sqlx.js';
 
 /**
@@ -48,7 +48,7 @@ export async function countRegistrations(
         ne(agents.status, 'released'),
         action === 'register_human'
           ? eq(agents.type, 'human')
-          : and(ne(agents.type, 'human'), ne(agents.name, WEBHOOK_AGENT_NAME)),
+          : and(ne(agents.type, 'human'), ne(agents.name, WEBHOOK_AGENT_NAME), ne(agents.name, APPROVAL_NOTICE_AGENT_NAME)),
       ));
   return Number(rows[0]?.count ?? 0);
 }

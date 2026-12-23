@@ -1,6 +1,8 @@
 import type { workspaces, agents, nodes, observerTokens } from './db/tables.js';
 import type { Logger } from './lib/logger.js';
 import type { AdmissionDenial } from './ports/admission.js';
+import type { SubscriptionMatcher } from './engine/eventSubscription.js';
+import type { AgentDeviceStamp } from './ports/auth.js';
 import type {
   EngineDb,
   EnginePorts,
@@ -21,12 +23,22 @@ export interface EngineRuntime extends EnginePorts, EngineProviders {
 
 /** Hono context variables set by middleware. */
 export interface AppVariables {
+  /** Exact validated signed UTF-8 JSON, captured before admission parsing. */
+  senderRawBody?: string;
   workspace: typeof workspaces.$inferSelect;
   agent: typeof agents.$inferSelect | undefined;
+  /**
+   * The device `agent` authenticated as, when it presented one of its
+   * per-device tokens (engine/agentDevice.ts); undefined for its shared token
+   * and every other principal. Server-owned: sends stamp it, never a caller.
+   */
+  agentDevice: AgentDeviceStamp | undefined;
   /** Hash of the credential actually presented and accepted for this request.
    * May differ from agent.tokenHash during a previous-token grace window. */
   agentCredentialHash: string | undefined;
   node: typeof nodes.$inferSelect | undefined;
+  /** The device a device-bound node token (`node`) was minted with; undefined for unbound node tokens. */
+  nodeDevice: AgentDeviceStamp | undefined;
   observerToken: typeof observerTokens.$inferSelect | undefined;
   db: EngineDb;
   logger: Logger;
@@ -38,11 +50,12 @@ export interface AppVariables {
    */
   originActor: string;
   /**
-   * Per-request memo of whether the workspace has any active event
-   * subscription (set lazily by `sendWebhookEvent`, which may fire several
-   * times per request). Unset until the first webhook-eligible mutation.
+   * Per-request memo of the workspace's active subscriptions' `events` and
+   * `filter` (set lazily by `sendWebhookEvent`, which may fire several times
+   * per request); `null` means unknown, so every event is enqueued. Unset until
+   * the first webhook-eligible mutation.
    */
-  webhookSubscribersExist?: boolean;
+  webhookSubscriptionMatchers?: SubscriptionMatcher[] | null;
   /**
    * Set by `admitMessage` when the host denied a send that carries an
    * `Idempotency-Key`: the route still replays a stored receipt, and refuses

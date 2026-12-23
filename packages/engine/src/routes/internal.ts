@@ -14,6 +14,7 @@ import {
   jsonOk,
   parseJsonBody,
   parseOptionalJsonBody,
+  parseQueryParams,
 } from '../lib/httpResponse.js';
 import { emitServerEvent } from '../lib/serverTelemetry.js';
 import * as workspaceEngine from '../engine/workspace.js';
@@ -26,6 +27,15 @@ import {
 import { WORKSPACE_KEY_MAX_GRACE_MS } from '../engine/tokenRotate.js';
 import { deriveInternalWorkspaceCreateKey, internalCapabilities } from '../engine/internalCapabilities.js';
 import { parseIdempotencyKey } from '../middleware/idempotency.js';
+import { redactOwnerApprovalQuote } from '../engine/ownerApproval.js';
+import { sendApprovalDecisionNotice } from './approvalDecisionNotice.js';
+import * as agentEngine from '../engine/agent.js';
+import {
+  getMessagingPolicyStatus,
+  messagingPolicySnapshotSchema,
+  putMessagingPolicy,
+  visibleToAgent,
+} from '../engine/messagingPolicy.js';
 
 /**
  * Internal admin API for a trusted control plane (self-host).
@@ -73,6 +83,13 @@ function foreignWorkspace(c: Context<AppEnv>, workspaceId: string): boolean {
   return own !== undefined && own !== workspaceId;
 }
 
+internalRoutes.post('/workspaces/:id/owner-approval-decisions', async c => {
+  const workspaceId = c.req.param('id');
+  if (!WORKSPACE_ID_PATTERN.test(workspaceId)) return jsonError(c, 'invalid_request', 'Invalid workspace id', 400);
+  if (foreignWorkspace(c, workspaceId)) return jsonNotFound(c, 'not_found', 'Workspace not found');
+  return sendApprovalDecisionNotice(c, workspaceId);
+});
+
 // GET /internal/capabilities — non-mutating capability advertisement. A
 // single-workspace host creates no workspaces (its gateway does), so it does
 // not advertise `create`. `create_idempotency` is advertised only where a
@@ -91,20 +108,9 @@ const createWorkspaceSchema = z.object({
   metadata: WorkspaceMetadataSchema.optional(),
 }).strict();
 
-// POST /internal/workspaces — create a workspace and reveal its key once.
-// Self-host extension; the hosted control plane creates workspaces implicitly
-// through the upsert on /internal/workspaces/:id/api-key.
-//
-// With an `Idempotency-Key` the create is keyed: the first request creates
-// the workspace (201), a replay of the same key and body returns the same
-// workspace and key (200) and never creates another, the same key with
-// another body is 409 `workspace_create_idempotency_conflict`, and a key whose
-// workspace was deleted is 409 `workspace_create_idempotency_terminalized`.
-// The internal secret is the authorization boundary, so no bootstrap proof is
-// asked of the caller and no length floor applies to its key; the key is
-// recorded in a keyspace of its own (`deriveInternalWorkspaceCreateKey`).
-// Without a configured bootstrap secret a keyed create is 503
-// `workspace_create_idempotency_unavailable` and changes nothing.
+// The internal bearer authorizes the create. Only the derived key enters
+// bootstrap recovery, so the caller needs neither a public proof nor a
+// high-entropy recovery key.
 internalRoutes.post('/workspaces', async (c) => {
   if (singleWorkspaceId(c) !== undefined) return jsonNotFound(c, 'not_found', 'Route not found');
   try {
@@ -126,7 +132,7 @@ internalRoutes.post('/workspaces', async (c) => {
       }
       keyed = {
         bootstrapSecret,
-        idempotencyKey: await deriveInternalWorkspaceCreateKey(bootstrapSecret, idempotencyKey),
+        idempotencyKey: (await deriveInternalWorkspaceCreateKey(bootstrapSecret, idempotencyKey)).bindingKey,
         requestDigest: await workspaceEngine.workspaceCreateRequestDigest({
           name,
           ...(metadata === undefined ? {} : { metadata }),
@@ -275,6 +281,117 @@ internalRoutes.post('/workspaces/:id/expiry', async (c) => {
         : jsonNotFound(c, 'not_found', 'Workspace not found');
     }
     return jsonOk(c, { workspace_id: result.workspaceId, expires_at: result.expiresAt?.toISOString() ?? null });
+  } catch (err: unknown) {
+    return errorResponse(c, err);
+  }
+});
+
+const MESSAGE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+// POST /internal/workspaces/:id/messages/:messageId/owner-approval/redact-quote
+// — Cloud's quote redaction (owner-named trusted delegates §8): sets the
+// stored approval's `quote` to null and records `quote_redacted_at`, the only
+// change the immutability trigger allows. Idempotent: a repeat answers with
+// the first redaction (`already_redacted: true`). A message that is absent or
+// carries no approval is `404 owner_approval_not_found`.
+// → `{ message_id, quote_redacted_at, already_redacted }`.
+internalRoutes.post('/workspaces/:id/messages/:messageId/owner-approval/redact-quote', async (c) => {
+  try {
+    const workspaceId = c.req.param('id');
+    const messageId = c.req.param('messageId');
+    if (!WORKSPACE_ID_PATTERN.test(workspaceId)) {
+      return jsonError(c, 'invalid_request', 'Invalid workspace id', 400);
+    }
+    if (!MESSAGE_ID_PATTERN.test(messageId)) {
+      return jsonError(c, 'invalid_request', 'Invalid message id', 400);
+    }
+    if (foreignWorkspace(c, workspaceId)) return jsonNotFound(c, 'not_found', 'Workspace not found');
+    const result = await redactOwnerApprovalQuote(c.get('db'), workspaceId, messageId);
+    if (!result) return jsonNotFound(c, 'owner_approval_not_found', 'Message has no owner approval');
+    return jsonOk(c, result);
+  } catch (err: unknown) {
+    return errorResponse(c, err);
+  }
+});
+
+/** First validation issue as `path: message`, so Control can fix its push. */
+function firstIssue(error: { issues: Array<{ path: PropertyKey[]; message: string }> }): string {
+  const issue = error.issues[0];
+  if (!issue) return 'Invalid messaging policy';
+  const path = issue.path.map(String).join('.');
+  return path ? `${path}: ${issue.message}` : issue.message;
+}
+
+// PUT /internal/workspaces/:id/messaging-policy — Control's full snapshot of
+// who may message whose agents (docs/messaging-policy.md). Replaced in one
+// transaction; a generation at or below the stored one is 409
+// stale_generation, except an identical replay of the stored generation (200).
+// → `{ workspace_id, generation, mode, replayed }`.
+internalRoutes.put('/workspaces/:id/messaging-policy', async (c) => {
+  try {
+    const workspaceId = c.req.param('id');
+    if (!WORKSPACE_ID_PATTERN.test(workspaceId)) return jsonError(c, 'invalid_request', 'Invalid workspace id', 400);
+    if (foreignWorkspace(c, workspaceId)) return jsonNotFound(c, 'not_found', 'Workspace not found');
+    const parsed = await parseJsonBody(c, messagingPolicySnapshotSchema, (result) => firstIssue(result.error));
+    if (!parsed.ok) return parsed.response;
+    // A snapshot that names its Relaycast workspace must name this one: a
+    // wrong-workspace push is refused before anything is read or written.
+    if (parsed.data.relaycastWorkspaceId !== undefined && parsed.data.relaycastWorkspaceId !== workspaceId) {
+      return jsonError(c, 'workspace_mismatch', 'relaycastWorkspaceId does not match the workspace in the path', 400);
+    }
+    const result = await putMessagingPolicy(c.get('db'), workspaceId, parsed.data);
+    if (result.status === 'workspace_not_found') return jsonNotFound(c, 'not_found', 'Workspace not found');
+    if (result.status === 'stale') {
+      return c.json({
+        ok: false,
+        error: {
+          code: 'stale_generation',
+          message: `Generation ${parsed.data.generation} is not newer than the stored generation ${result.generation}`,
+          details: { generation: result.generation, mode: result.mode },
+        },
+      }, 409);
+    }
+    return jsonOk(c, { workspace_id: workspaceId, generation: result.generation, mode: result.mode, replayed: result.status === 'replayed' });
+  } catch (err: unknown) {
+    return errorResponse(c, err);
+  }
+});
+
+// GET /internal/workspaces/:id/messaging-policy — `{ generation, mode }` for
+// Control's health check; a workspace with no policy is generation 0, mode off.
+internalRoutes.get('/workspaces/:id/messaging-policy', async (c) => {
+  try {
+    const workspaceId = c.req.param('id');
+    if (!WORKSPACE_ID_PATTERN.test(workspaceId)) return jsonError(c, 'invalid_request', 'Invalid workspace id', 400);
+    if (foreignWorkspace(c, workspaceId)) return jsonNotFound(c, 'not_found', 'Workspace not found');
+    const status = await getMessagingPolicyStatus(c.get('db'), workspaceId);
+    if (!status) return jsonNotFound(c, 'not_found', 'Workspace not found');
+    return jsonOk(c, status);
+  } catch (err: unknown) {
+    return errorResponse(c, err);
+  }
+});
+
+const internalAgentListQuerySchema = z.object({
+  visible_to: z.string().min(1).max(256).optional(),
+}).strict();
+
+// GET /internal/workspaces/:id/agents?visible_to=<agentName> — the roster, as
+// `GET /v1/agents` returns it; with `visible_to`, only the agents that agent
+// may message under the workspace's messaging policy (enforce mode).
+internalRoutes.get('/workspaces/:id/agents', async (c) => {
+  try {
+    const workspaceId = c.req.param('id');
+    if (!WORKSPACE_ID_PATTERN.test(workspaceId)) return jsonError(c, 'invalid_request', 'Invalid workspace id', 400);
+    if (foreignWorkspace(c, workspaceId)) return jsonNotFound(c, 'not_found', 'Workspace not found');
+    const query = parseQueryParams(c, internalAgentListQuerySchema, 'Invalid agent list query');
+    if (!query.ok) return query.response;
+    const db = c.get('db');
+    if (!(await getMessagingPolicyStatus(db, workspaceId))) return jsonNotFound(c, 'not_found', 'Workspace not found');
+    const roster = await agentEngine.listAgents(db, workspaceId);
+    const visible = await visibleToAgent(db, workspaceId, query.data.visible_to, roster);
+    if (!visible) return jsonNotFound(c, 'agent_not_found', `Agent "${query.data.visible_to}" not found`);
+    return jsonOk(c, visible);
   } catch (err: unknown) {
     return errorResponse(c, err);
   }

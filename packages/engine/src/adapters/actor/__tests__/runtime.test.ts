@@ -57,6 +57,38 @@ describe('workspace actor runtime', () => {
     expect(search.json.data.map((hit) => hit.text)).toContain('hello from a durable actor');
   });
 
+  it('commits settlement and consume through the actor HTTP adapter across activation', async () => {
+    const actor = new FakeWorkspaceActor(WORKSPACE_ID);
+    const { alice, bob } = await workspaceWithAgents(actor);
+    const capabilities = await call(actor, 'GET', '/v1/deliveries/capabilities', undefined, bob);
+    expect(capabilities.json.data).toEqual({ capabilities: ['delivery.settle_without_read.v1'] });
+    const first = await call<{ delivery: { id: string } }>(actor, 'POST', '/v1/dm', { to: 'bob', text: 'one' }, alice);
+    const second = await call<{ id: string; delivery: { id: string } }>(actor, 'POST', '/v1/dm', { to: 'bob', text: 'two' }, alice);
+    const { id: messageId, delivery } = second.json.data;
+    const evidence = {
+      message_id: messageId, evidence_id: 'accepted', kind: 'native_accepted',
+      adapter: 'codex', session_id: 'session', turn_id: 'turn',
+      source_at: null, source_authority: null, observed_at: '2026-11-30T06:15:00Z',
+    };
+    const path = `/v1/deliveries/${delivery.id}`;
+    const settled = await call(actor, 'POST', `${path}/settle`, evidence, bob);
+    expect(settled.status).toBe(200);
+
+    const restarted = actor.restart();
+    expect(await call(restarted, 'POST', `${path}/settle`, evidence, bob)).toEqual(settled);
+    const queue = await call<{ id: string }[]>(restarted, 'GET', '/v1/deliveries', undefined, bob);
+    expect(queue.json.data.map((row) => row.id)).toEqual([first.json.data.delivery.id]);
+    const consumed = await call(restarted, 'POST', `${path}/consume`, {
+      ...evidence, evidence_id: 'consumed', kind: 'explicit_consume',
+    }, bob);
+    expect(consumed.status).toBe(200);
+    const snapshot = await call(restarted, 'GET', `/v1/messages/${messageId}/deliveries`, undefined, alice);
+    expect(snapshot.json.data).toMatchObject({ deliveries: [{
+      id: delivery.id, state: 'consumed', settlement: settled.json.data,
+      explicit_consume: consumed.json.data, read_at: null, acked_at: null,
+    }] });
+  });
+
   it('applies the schema inside the first call and only reads it on later activations', async () => {
     const actor = new FakeWorkspaceActor(WORKSPACE_ID);
     // The constructor runs no SQL: nothing commits outside a call.
@@ -72,7 +104,7 @@ describe('workspace actor runtime', () => {
     expect((await call(woken, 'GET', '/v1/agents', undefined, key)).status).toBe(200);
     const schema = woken.sql.log.filter((statement) => /sqlite_master|_engine_migrations/.test(statement));
     expect(schema).toEqual([
-      expect.stringMatching(/^SELECT name FROM sqlite_master WHERE type = 'table' AND name IN/),
+      expect.stringMatching(/^SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN/),
       'SELECT name FROM _engine_migrations',
     ]);
     expect(woken.sql.log.filter((statement) => /^\s*(CREATE|ALTER|DROP)/i.test(statement))).toEqual([]);
@@ -81,6 +113,24 @@ describe('workspace actor runtime', () => {
     woken.sql.log.length = 0;
     expect((await call(woken, 'GET', '/v1/agents', undefined, key)).status).toBe(200);
     expect(woken.sql.log.filter((statement) => /sqlite_master|_engine_migrations/.test(statement))).toEqual([]);
+  });
+
+  it('adds a column a stored adapter table lacks, once', async () => {
+    const actor = new FakeWorkspaceActor(WORKSPACE_ID);
+    const { key } = await workspaceWithAgents(actor);
+    // A socket table stored before device_token_hash existed.
+    actor.sql.exec('ALTER TABLE _actor_sockets DROP COLUMN device_token_hash');
+    const woken = actor.restart();
+    woken.sql.log.length = 0;
+    expect((await call(woken, 'GET', '/v1/agents', undefined, key)).status).toBe(200);
+    expect(woken.sql.log.filter((statement) => /^\s*ALTER/i.test(statement)))
+      .toEqual(['ALTER TABLE _actor_sockets ADD COLUMN device_token_hash TEXT']);
+    expect(rows(woken, "SELECT COUNT(*) AS n FROM pragma_table_info('_actor_sockets') WHERE name = 'device_token_hash'"))
+      .toEqual([{ n: 1 }]);
+    const again = woken.restart();
+    again.sql.log.length = 0;
+    expect((await call(again, 'GET', '/v1/agents', undefined, key)).status).toBe(200);
+    expect(again.sql.log.filter((statement) => /^\s*(CREATE|ALTER|DROP)/i.test(statement))).toEqual([]);
   });
 
   it('rolls the schema back with a failed first call, leaving no orphan', async () => {
