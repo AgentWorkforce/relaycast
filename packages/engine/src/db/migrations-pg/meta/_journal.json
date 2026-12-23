@@ -176,6 +176,13 @@
       "when": 1798008722316,
       "tag": "0024_delivery_ack_prefix",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1798037402526,
+      "tag": "0025_subscription_payload_mode",
+      "breakpoints": true
     }
   ]
 }
