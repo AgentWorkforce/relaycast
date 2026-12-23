@@ -106,6 +106,11 @@ export interface BatchCapability {
   batch(statements: readonly [AtomicWrite, ...AtomicWrite[]]): Promise<unknown[]>;
 }
 
+/** True for a D1-style handle whose {@link runAtomicWrites} commits one atomic batch. */
+export function hasBatchCapability<T extends object>(db: T): db is T & BatchCapability {
+  return typeof (db as Partial<BatchCapability>).batch === 'function';
+}
+
 /** A transaction handle carries the bindings of the handle it was opened from. */
 function inheritHandleBindings(tx: EngineDb, db: EngineDb): void {
   configureNodeLiveness(tx, nodeLivenessAuthority(db));
