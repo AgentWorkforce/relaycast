@@ -254,6 +254,7 @@ describe('workspace actor import', () => {
         '0094_dm_thread_reads.sql',
         '0095_agent_device_tokens.sql',
         '0096_messaging_policy.sql',
+        '0097_subscription_payload_mode.sql',
       ]);
       sql.exec(`CREATE TRIGGER import_version_guard BEFORE UPDATE ON workspaces BEGIN SELECT RAISE(ABORT, 'new definition'); END`);
       const empty = new FakeWorkspaceActor(WORKSPACE_ID);
