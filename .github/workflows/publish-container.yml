@@ -17,14 +17,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Image tag: the pinned engine version (e.g. 12.2.1), or that version plus a build suffix (e.g. 12.2.1-selfhost.1) for an image built from unreleased source on this ref"
+        description: "For a release, select ref v<version> and enter <version>. For a main build, enter <version>-<suffix> (e.g. 15.0.0-selfhost.1)."
         required: true
         type: string
       latest:
-        description: "Also tag as :latest"
+        description: "Also tag as :latest (stable release only)"
         required: false
         type: boolean
-        default: true
+        default: false
 
 concurrency:
   group: publish-container
@@ -47,21 +47,22 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      # A customer image must be built from a reviewed commit on main, and be
-      # dispatched from main: the attestation records the dispatch ref, and
-      # the verify command in the summary pins --source-ref refs/heads/main.
-      - name: Verify the source commit is reviewed on main
+      # Keep checkout, OCI revision and attestation on the dispatch SHA.
+      # The npm release commit can be an ancestor of a newer merge on main.
+      - name: Verify the source and image tag
+        id: pin
+        env:
+          TAG: ${{ inputs.tag }}
+          LATEST: ${{ inputs.latest }}
         run: |
           set -euo pipefail
-          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
-            echo "Refusing to publish from ${GITHUB_REF}: dispatch this workflow from main" >&2
+          # Verify ancestry before executing anything from the checkout.
+          git fetch --no-tags origin refs/heads/main
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ] || ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+            echo "The checkout must be the attested dispatch SHA and reachable from main" >&2
             exit 1
           fi
-          git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "$(git rev-parse "${GITHUB_SHA}^{commit}")" origin/main; then
-            echo "Refusing to publish ${GITHUB_SHA}: it is not on main" >&2
-            exit 1
-          fi
+          node scripts/verify-container-source.mjs >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
@@ -73,40 +74,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      # The tag must match the engine version the image actually installs.
-      # Version skew between the two ends of a federation is the run-stopper a
-      # dry run exists to catch, so it is checked here rather than trusted.
       # GHCR repository names must be lowercase, and the org is "AgentWorkforce".
       # buildx rejects the tag outright rather than normalising it.
       - name: Lowercase the owner for the image name
         run: echo "OWNER_LC=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
-
-      - name: Verify the tag matches the pinned engine version
-        id: pin
-        env:
-          TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          pinned="$(node -p "require('./docker/package.json').dependencies['@relaycast/engine']")"
-          # The image builds the engine from this checkout over the pinned npm
-          # package. A suffixed tag (<pinned>-<suffix>) names an image whose
-          # source is ahead of the last npm release, without claiming a
-          # version that was never released.
-          case "$TAG" in
-            "$pinned") ;;
-            "$pinned"-*)
-              if ! printf '%s' "${TAG#"$pinned"-}" | grep -Eq '^[0-9A-Za-z][0-9A-Za-z.-]*$'; then
-                echo "tag suffix in '$TAG' must be [0-9A-Za-z.-]" >&2
-                exit 1
-              fi
-              ;;
-            *)
-              echo "tag '$TAG' does not match the pinned engine version '$pinned' (or '$pinned-<suffix>')" >&2
-              exit 1
-              ;;
-          esac
-          echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
-          echo "tag $TAG matches pinned engine version: $pinned"
 
       # Push by digest only. The version tag and :latest are added after the
       # signed attestation succeeds, so no public tag ever names an image
@@ -144,6 +115,8 @@ jobs:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
+          # A tag may have moved or disappeared during the multi-arch build.
+          node scripts/verify-container-source.mjs
           names=("$TAG")
           if [ "$LATEST" = "true" ]; then names+=(latest); fi
           args=()
@@ -176,11 +149,11 @@ jobs:
             echo "Platforms: linux/amd64, linux/arm64"
             echo "Source commit: ${GITHUB_SHA}"
             echo
-            echo "Verify it was built from main by this workflow:"
+            echo "Verify the source ref, commit and signing workflow:"
             echo
             echo '```'
             echo "gh attestation verify oci://ghcr.io/${OWNER}/relaycast-self-host@${DIGEST} \\"
-            echo "  --repo ${GITHUB_REPOSITORY} --source-ref refs/heads/main \\"
+            echo "  --repo ${GITHUB_REPOSITORY} --source-ref ${GITHUB_REF} --source-digest ${GITHUB_SHA} \\"
             echo "  --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/publish-container.yml"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
