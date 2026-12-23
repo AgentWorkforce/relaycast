@@ -2197,6 +2197,150 @@ components:
                 `webhook-timestamp`, and `webhook-signature` instead of the legacy
                 configurable HMAC headers.
 
+    CreateSubscription:
+      type: object
+      additionalProperties: false
+      required:
+        - events
+        - url
+      properties:
+        payload_mode:
+          $ref: '#/components/schemas/SubscriptionPayloadMode'
+        events:
+          type: array
+          minItems: 1
+          items:
+            type: string
+        filter:
+          type: object
+          nullable: true
+          description: Optional `channel` (exact channel name), `mentions` (agent name matched as `@name` in the message text) and `recipients` (agent names or ids; matches an event with a listed entry in `data.recipients`, and the delivered `data.recipients` then holds only the matching entries). Present fields combine with AND, and an event without the field a filter needs never matches. A message posted through an inbound webhook (`POST /hooks/{webhookId}`) never matches `mentions`; its `message.created` event (sent only when the post includes a non-empty `payload`) carries `metadata.__relaycast_origin` = `inbound_webhook`.
+          properties:
+            channel:
+              type: string
+            mentions:
+              type: string
+            recipients:
+              type: array
+              minItems: 1
+              maxItems: 500
+              items:
+                type: string
+                minLength: 1
+        url:
+          type: string
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: Custom headers to include on outbound delivery requests, such as Authorization. Values are redacted in API responses.
+        secret:
+          type: string
+          nullable: true
+          description: Signing secret. Standard Webhooks requires `whsec_` plus 24-64 base64-decoded bytes.
+        signature_scheme:
+          type: string
+          enum: [legacy, standard-webhooks]
+          default: legacy
+
+    UpdateSubscription:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        payload_mode:
+          $ref: '#/components/schemas/SubscriptionPayloadMode'
+        events:
+          type: array
+          minItems: 1
+          items:
+            type: string
+        filter:
+          type: object
+          nullable: true
+          properties:
+            channel:
+              type: string
+            mentions:
+              type: string
+            recipients:
+              type: array
+              minItems: 1
+              maxItems: 500
+              items:
+                type: string
+                minLength: 1
+        url:
+          type: string
+          minLength: 1
+        headers:
+          type: object
+          nullable: true
+          additionalProperties:
+            type: string
+        secret:
+          type: string
+          nullable: true
+        signature_scheme:
+          type: string
+          enum: [legacy, standard-webhooks]
+        is_active:
+          type: boolean
+
+    SubscriptionPayloadMode:
+      type: string
+      enum: [full, signal]
+      description: Defaults to full on creation. Signal delivers a WebhookSignal body with no event data.
+    EventSubscription:
+      type: object
+      required: [id, events, filter, url, headers, payload_mode, signature_scheme, is_active, created_at]
+      properties:
+        id: { type: string }
+        events:
+          type: array
+          items: { type: string }
+        filter:
+          type: object
+          nullable: true
+          properties:
+            channel: { type: string }
+            mentions: { type: string }
+            recipients:
+              type: array
+              items: { type: string }
+        url: { type: string }
+        headers:
+          type: object
+          nullable: true
+          description: Values are redacted. The signing secret is never returned.
+          additionalProperties: { type: string }
+        payload_mode:
+          $ref: '#/components/schemas/SubscriptionPayloadMode'
+        signature_scheme: { type: string, enum: [legacy, standard-webhooks] }
+        is_active: { type: boolean }
+        created_at: { type: string, format: date-time }
+    SubscriptionResponse:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: { type: boolean }
+        data:
+          $ref: '#/components/schemas/EventSubscription'
+    WebhookSignal:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: { type: string, enum: [event.available] }
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: { type: string, enum: [inbox.changed] }
+            sequence: { type: integer, minimum: 0, description: Optional recipient delivery sequence hint }
+      example: { type: inbox.changed, sequence: 1842 }
+
     HttpPushNodeDelivery:
       type: object
       required:
@@ -8991,13 +9135,89 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
 
+  /subscriptions/capabilities:
+    get:
+      summary: Check webhook payload modes before registering a receiver
+      description: Discover supported modes. Send signal writes only to the dedicated /signal paths even when this check succeeds.
+      tags: [Subscriptions]
+      security:
+        - workspaceKey: []
+        - agentToken: []
+      responses:
+        '200':
+          description: Supported webhook payload modes
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                  data:
+                    type: object
+                    required: [payload_modes]
+                    properties:
+                      payload_modes:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/SubscriptionPayloadMode'
+              example: { ok: true, data: { payload_modes: [full, signal] } }
+
+  /subscriptions/signal:
+    post:
+      summary: Create a signal-only subscription
+      description: |
+        Use this route with `payload_mode: signal` so an old API instance cannot create
+        a full subscription. A missing route is terminal. Never fall back to POST /subscriptions.
+        The signing, HTTPS, header and filter rules of POST /subscriptions apply.
+
+        With `payload_mode: signal`, filtering still uses the original event. The only body is
+        `{"type":"event.available"}` or, with a recipient filter, `{"type":"inbox.changed"}`.
+        A single matching immutable recipient ID can also carry its integer `sequence` hint.
+        Never advance an inbox cursor from a hint. The X-Relay-Event header matches the signal type.
+        Configured headers and signing still apply. A signal never reads or acknowledges the inbox.
+        Agent-created signals must filter by the authenticated agent ID alone. Only that agent
+        and the workspace key can manage them. Workspace-created signals require a workspace key
+        to manage. Verify that the response confirms signal mode.
+
+      tags:
+        - Subscriptions
+      security:
+        - workspaceKey: []
+        - agentToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/CreateSubscription'
+                - type: object
+                  required: [payload_mode]
+                  properties:
+                    payload_mode:
+                      type: string
+                      enum: [signal]
+      responses:
+        '400':
+          description: Invalid subscription or payload mode
+        '403':
+          description: An agent signal must target only the authenticated agent ID
+        '201':
+          description: Subscription created with the effective payload_mode
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionResponse'
+
   /subscriptions:
     post:
       summary: Create outbound event subscription
       description: |
         Subscribe an external webhook endpoint to workspace events. `events` is a free-form array of
         dotted event names (or `["*"]` to receive every event, including new ones such as
-        `agent.exited` and `node.status.online` / `node.status.offline`). Delivery payloads are JSON:
+        `agent.exited` and `node.status.online` / `node.status.offline`). Default (`full`) delivery payloads are JSON:
         `{ type, workspace_id, timestamp, data }`. Every delivery has a stable `webhook-id` across
         retries. If `secret` is provided, the default `legacy` scheme signs the exact JSON body with
         HMAC-SHA256 and sends `X-Relay-Signature: sha256=<hex>`. Set `signature_scheme` to
@@ -9008,7 +9228,10 @@ paths:
         from subscription create/list/get responses. Production callback URLs must use HTTPS and
         resolve only to globally routable addresses; redirects are not followed.
 
-        Webhook payloads of `message.created`, `thread.reply`, `dm.received` and `group_dm.received`
+        For signal delivery, use POST /subscriptions/signal. Never submit a signal-only
+        receiver to the full endpoint, because older servers silently ignore payload_mode.
+
+        Full webhook payloads of `message.created`, `thread.reply`, `dm.received` and `group_dm.received`
         carry `data.recipients`: one `{ agent_id, agent_name, delivery_id, seq }` entry per delivery
         record (the sender is not listed; `seq` is that recipient's delivery seq). At most 500
         entries are sent, and fewer when the full body would exceed 256 KiB;
@@ -9026,54 +9249,25 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              required:
-                - events
-                - url
-              properties:
-                events:
-                  type: array
-                  items:
-                    type: string
-                filter:
-                  type: object
-                  description: Optional `channel` (exact channel name), `mentions` (agent name matched as `@name` in the message text) and `recipients` (agent names or ids; matches an event with a listed entry in `data.recipients`, and the delivered `data.recipients` then holds only the matching entries). Present fields combine with AND, and an event without the field a filter needs never matches. A message posted through an inbound webhook (`POST /hooks/{webhookId}`) never matches `mentions`; its `message.created` event (sent only when the post includes a non-empty `payload`) carries `metadata.__relaycast_origin` = `inbound_webhook`.
+              allOf:
+                - $ref: '#/components/schemas/CreateSubscription'
+                - type: object
                   properties:
-                    channel:
+                    payload_mode:
                       type: string
-                    mentions:
-                      type: string
-                    recipients:
-                      type: array
-                      minItems: 1
-                      maxItems: 500
-                      items:
-                        type: string
-                        minLength: 1
-                url:
-                  type: string
-                headers:
-                  type: object
-                  additionalProperties:
-                    type: string
-                  description: Custom headers to include on outbound delivery requests, such as Authorization. Values are redacted in API responses.
-                secret:
-                  type: string
-                  description: Signing secret. Standard Webhooks requires `whsec_` plus 24-64 base64-decoded bytes.
-                signature_scheme:
-                  type: string
-                  enum: [legacy, standard-webhooks]
-                  default: legacy
+                      enum: [full]
       responses:
+        '400':
+          description: Invalid subscription or payload mode
         '201':
-          description: Subscription created
+          description: Subscription created with the effective payload_mode
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessResponse'
+                $ref: '#/components/schemas/SubscriptionResponse'
     get:
       summary: List subscriptions
-      description: List outbound event subscriptions
+      description: List visible subscriptions with their effective payload_mode
       tags:
         - Subscriptions
       security:
@@ -9085,12 +9279,71 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessResponse'
+                type: object
+                required: [ok, data]
+                properties:
+                  ok: { type: boolean }
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/EventSubscription'
+
+  /subscriptions/{id}/signal:
+    patch:
+      summary: Narrow a subscription to signals or update a signal receiver
+      description: |
+        Requires `payload_mode: signal`. Only a workspace key can narrow full to signal.
+        The partial update, ownership, signing and header rules of PATCH /subscriptions/{id}
+        apply. Never fall back to the ordinary PATCH path on an older server.
+      tags:
+        - Subscriptions
+      security:
+        - workspaceKey: []
+        - agentToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/UpdateSubscription'
+                - type: object
+                  required: [payload_mode]
+                  properties:
+                    payload_mode:
+                      type: string
+                      enum: [signal]
+      responses:
+        '200':
+          description: Updated subscription
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionResponse'
+        '400':
+          description: >-
+            Invalid body, unsafe URL, missing `whsec_` secret for `standard-webhooks`, or a `url`
+            change without `headers` while headers are stored (`subscription_headers_required`)
+        '403':
+          description: Only a workspace key can narrow full to signal. Agent-owned recipient scope is fixed.
+        '404':
+          description: Subscription not found
+        '409':
+          description: >-
+            Signal cannot be widened to full (`subscription_payload_upgrade_forbidden`). If the mode,
+            signing pair or protected URL/headers changed concurrently (`subscription_update_conflict`),
+            read the subscription again before retrying.
 
   /subscriptions/{id}:
     get:
       summary: Get subscription
-      description: Get outbound event subscription by ID
+      description: Get a visible subscription including its effective payload_mode
       tags:
         - Subscriptions
       security:
@@ -9108,7 +9361,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessResponse'
+                $ref: '#/components/schemas/SubscriptionResponse'
     patch:
       summary: Update subscription
       description: |
@@ -9120,7 +9373,9 @@ paths:
         without it the request fails with 400 `subscription_headers_required` and nothing changes.
         The URL and `standard-webhooks` secret rules of create apply, the secret rule checked against
         the resulting subscription. The response has the shape of `GET /subscriptions/{id}` and never
-        includes the secret.
+        includes the secret. Omitted payload_mode preserves the current mode. A workspace key
+        may narrow full to signal with PATCH /subscriptions/{id}/signal. Create a new subscription for full delivery after signal.
+        Agent-owned signal filters must keep the same single immutable recipient ID.
       tags:
         - Subscriptions
       security:
@@ -9137,62 +9392,33 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              minProperties: 1
-              properties:
-                events:
-                  type: array
-                  minItems: 1
-                  items:
-                    type: string
-                filter:
-                  type: object
-                  nullable: true
+              allOf:
+                - $ref: '#/components/schemas/UpdateSubscription'
+                - type: object
                   properties:
-                    channel:
+                    payload_mode:
                       type: string
-                    mentions:
-                      type: string
-                    recipients:
-                      type: array
-                      minItems: 1
-                      maxItems: 500
-                      items:
-                        type: string
-                        minLength: 1
-                url:
-                  type: string
-                  minLength: 1
-                headers:
-                  type: object
-                  nullable: true
-                  additionalProperties:
-                    type: string
-                secret:
-                  type: string
-                  nullable: true
-                signature_scheme:
-                  type: string
-                  enum: [legacy, standard-webhooks]
-                is_active:
-                  type: boolean
+                      enum: [full]
       responses:
         '200':
           description: Updated subscription
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessResponse'
+                $ref: '#/components/schemas/SubscriptionResponse'
         '400':
           description: >-
             Invalid body, unsafe URL, missing `whsec_` secret for `standard-webhooks`, or a `url`
             change without `headers` while headers are stored (`subscription_headers_required`)
+        '403':
+          description: Only a workspace key can narrow full to signal. Agent-owned recipient scope is fixed.
         '404':
           description: Subscription not found
         '409':
           description: >-
-            The signing scheme, secret, or (for a `url` sent without `headers`) the url or stored
-            headers changed concurrently (`subscription_update_conflict`); retry
+            Signal cannot be widened to full (`subscription_payload_upgrade_forbidden`). If the mode,
+            signing pair or protected URL/headers changed concurrently (`subscription_update_conflict`),
+            read the subscription again before retrying.
     delete:
       summary: Delete subscription
       description: Delete outbound event subscription

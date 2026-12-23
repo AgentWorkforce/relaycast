@@ -60,6 +60,7 @@ it('upgrades existing actions and results additively, preserving rows and every 
       '0094_dm_thread_reads.sql',
       '0095_agent_device_tokens.sql',
       '0096_messaging_policy.sql',
+      '0097_subscription_payload_mode.sql',
     ]);
     for (const table of before) {
       const columns = db.pragma(`table_info(${table.name})`) as { name: string }[];

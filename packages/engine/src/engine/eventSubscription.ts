@@ -1,4 +1,5 @@
-import { eq, and, sql } from 'drizzle-orm';
+import type { SubscriptionPayloadMode } from '@relaycast/types';
+import { eq, and, or, sql } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { eventSubscriptions } from '../db/tables.js';
 import * as sqlx from '../db/sqlx.js';
@@ -19,6 +20,20 @@ function redactHeaders(headers: Record<string, string> | null | undefined): Reco
   return Object.fromEntries(Object.keys(headers).map((name) => [name, '[redacted]']));
 }
 
+/** Existing full subscriptions retain their workspace-wide management rules. */
+export function visibleSubscription(agentId?: string) {
+  return agentId === undefined ? undefined : or(
+    eq(eventSubscriptions.payloadMode, 'full'),
+    eq(eventSubscriptions.signalAgentId, agentId),
+  );
+}
+
+function requireOwnInbox(agentId: string, filter: SubscriptionFilter | null | undefined) {
+  if (filter?.recipients?.length !== 1 || filter.recipients[0] !== agentId) {
+    throw codedError('Agent signals require only the authenticated agent ID in filter.recipients', 'subscription_recipient_forbidden', 403);
+  }
+}
+
 export async function createSubscription(
   db: Db,
   workspaceId: string,
@@ -28,9 +43,13 @@ export async function createSubscription(
     url: string;
     headers?: Record<string, string>;
     secret?: string;
+    payloadMode?: SubscriptionPayloadMode;
     signatureScheme?: 'legacy' | 'standard-webhooks';
   },
+  agentId?: string,
 ) {
+  const signalAgentId = data.payloadMode === 'signal' ? agentId ?? null : null;
+  if (signalAgentId !== null) requireOwnInbox(signalAgentId, data.filter);
   const id = `sub_${generateId()}`;
 
   const [sub] = await db
@@ -39,6 +58,8 @@ export async function createSubscription(
       id,
       workspaceId,
       events: data.events,
+      payloadMode: data.payloadMode ?? 'full',
+      signalAgentId,
       filter: data.filter || null,
       url: data.url,
       headers: data.headers ?? null,
@@ -50,11 +71,11 @@ export async function createSubscription(
   return toPublicSubscription(sub);
 }
 
-export async function listSubscriptions(db: Db, workspaceId: string) {
+export async function listSubscriptions(db: Db, workspaceId: string, agentId?: string) {
   const rows = await db
     .select()
     .from(eventSubscriptions)
-    .where(eq(eventSubscriptions.workspaceId, workspaceId));
+    .where(and(eq(eventSubscriptions.workspaceId, workspaceId), visibleSubscription(agentId)));
 
   return rows.map(toPublicSubscription);
 }
@@ -66,6 +87,7 @@ function toPublicSubscription(r: typeof eventSubscriptions.$inferSelect) {
     filter: r.filter as SubscriptionFilter | null,
     url: r.url,
     headers: redactHeaders(r.headers as Record<string, string> | null),
+    payload_mode: r.payloadMode,
     signature_scheme: r.signatureScheme,
     is_active: r.isActive,
     created_at: r.createdAt.toISOString(),
@@ -73,7 +95,7 @@ function toPublicSubscription(r: typeof eventSubscriptions.$inferSelect) {
 }
 
 /** The stored row, secret included, for validating an update against its result. */
-export async function getSubscriptionRow(db: Db, workspaceId: string, subId: string) {
+export async function getSubscriptionRow(db: Db, workspaceId: string, subId: string, agentId?: string) {
   const [row] = await db
     .select()
     .from(eventSubscriptions)
@@ -81,13 +103,14 @@ export async function getSubscriptionRow(db: Db, workspaceId: string, subId: str
       and(
         eq(eventSubscriptions.id, subId),
         eq(eventSubscriptions.workspaceId, workspaceId),
+        visibleSubscription(agentId),
       ),
     );
   return row ?? null;
 }
 
-export async function getSubscription(db: Db, workspaceId: string, subId: string) {
-  const row = await getSubscriptionRow(db, workspaceId, subId);
+export async function getSubscription(db: Db, workspaceId: string, subId: string, agentId?: string) {
+  const row = await getSubscriptionRow(db, workspaceId, subId, agentId);
   return row ? toPublicSubscription(row) : null;
 }
 
@@ -98,7 +121,7 @@ export function hasStoredHeaders(headers: unknown): boolean {
 
 /**
  * Applies `data` only if the row still matches `expected`, the values the
- * caller validated the result against: the signing pair, and (when given) the
+ * caller validated the result against: the payload mode, signing pair, and (when given) the
  * `url` and that no custom headers are stored. A concurrent change to any of
  * them makes this a 409 instead of storing an unvalidated result (e.g. a new
  * URL with headers meant for the old one); a row that is gone returns null.
@@ -113,19 +136,30 @@ export async function updateSubscription(
     url?: string;
     headers?: Record<string, string> | null;
     secret?: string | null;
+    payloadMode?: SubscriptionPayloadMode;
     signatureScheme?: 'legacy' | 'standard-webhooks';
     isActive?: boolean;
   },
   expected: {
+    payloadMode?: SubscriptionPayloadMode;
+    signalAgentId?: string | null;
     signatureScheme: 'legacy' | 'standard-webhooks';
     secret: string | null;
     url?: string;
     noHeaders?: boolean;
   },
 ) {
+  const mode = expected.payloadMode ?? 'full';
+  // Retries and dead-letter replays re-read the current target. Never let a
+  // signal-only receiver start receiving old event bodies via a later PATCH.
+  if (mode === 'signal' && data.payloadMode === 'full') {
+    throw codedError('Create a new subscription for full payloads', 'subscription_payload_upgrade_forbidden', 409);
+  }
+  if (expected.signalAgentId && data.filter !== undefined) requireOwnInbox(expected.signalAgentId, data.filter);
   const [row] = await db
     .update(eventSubscriptions)
     .set({
+      ...(data.payloadMode !== undefined ? { payloadMode: data.payloadMode } : {}),
       ...(data.events !== undefined ? { events: data.events } : {}),
       ...(data.filter !== undefined ? { filter: data.filter } : {}),
       ...(data.url !== undefined ? { url: data.url } : {}),
@@ -138,6 +172,7 @@ export async function updateSubscription(
       and(
         eq(eventSubscriptions.id, subId),
         eq(eventSubscriptions.workspaceId, workspaceId),
+        eq(eventSubscriptions.payloadMode, mode),
         eq(eventSubscriptions.signatureScheme, expected.signatureScheme),
         sqlx.isNotDistinct(db, eventSubscriptions.secret, sqlx.textParam(db, expected.secret)),
         expected.url !== undefined ? eq(eventSubscriptions.url, expected.url) : undefined,
@@ -155,13 +190,14 @@ export async function updateSubscription(
   return null;
 }
 
-export async function deleteSubscription(db: Db, workspaceId: string, subId: string) {
+export async function deleteSubscription(db: Db, workspaceId: string, subId: string, agentId?: string) {
   const result = await db
     .delete(eventSubscriptions)
     .where(
       and(
         eq(eventSubscriptions.id, subId),
         eq(eventSubscriptions.workspaceId, workspaceId),
+        visibleSubscription(agentId),
       ),
     )
     .returning();

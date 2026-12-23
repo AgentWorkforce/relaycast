@@ -44,6 +44,7 @@ describe('0089_agent_canonical_name migration', () => {
         '0094_dm_thread_reads.sql',
         '0095_agent_device_tokens.sql',
         '0096_messaging_policy.sql',
+        '0097_subscription_payload_mode.sql',
       ]);
 
       const rows = handle.sqlite
