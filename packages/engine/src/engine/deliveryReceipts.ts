@@ -1,3 +1,5 @@
+import { inPgTransaction } from '../db/sqlx.js';
+import { workspaceBatch } from './pgWorkspaceBatch.js';
 import { and, eq, inArray } from 'drizzle-orm';
 import { agents, channels, deliveries, dmConversations, messages } from '../db/tables.js';
 import { queryInChunks } from '../lib/queryChunks.js';
@@ -46,6 +48,37 @@ export async function notifySenderDeliveryReceipts(
   const ids = [...new Set(deliveryIds)];
   if (ids.length === 0) return;
   await wakeDeliveryStateWaiters(deps, workspaceId, ids);
+  if (ids.length === 1 && status === 'acked' && !opts.accepted &&
+      deps.db.engineDialect === 'pg' && !inPgTransaction(deps.db)) {
+    let group = receiptGroups.get(deps.engine);
+    if (!group) {
+      group = createReceiptGroup(deps.engine);
+      receiptGroups.set(deps.engine, group);
+    }
+    await group(deps.db, workspaceId, ids[0]!, ids[0]!);
+    return;
+  }
+  await publishReceipts(deps, workspaceId, ids, status, opts);
+}
+
+// Never share a publisher across hosts. The batcher additionally scopes by
+// database and workspace. Each caller wakes its own parked send immediately.
+const receiptGroups = new WeakMap<EventDispatchDeps['engine'], ReturnType<typeof createReceiptGroup>>();
+
+function createReceiptGroup(engine: EventDispatchDeps['engine']) {
+  return workspaceBatch<string, boolean>(24, 2, async (db, workspace, ids) => {
+    await publishReceipts({ db, engine }, workspace, ids, 'acked', {});
+    return new Map(ids.map(id => [id, true]));
+  });
+}
+
+async function publishReceipts(
+  deps: EventDispatchDeps,
+  workspaceId: string,
+  ids: string[],
+  status: SenderDeliveryReceiptStatus,
+  opts: { accepted?: boolean },
+): Promise<void> {
   const rows = await queryInChunks(ids, (chunk) => deps.db
     .select({
       id: deliveries.id,
