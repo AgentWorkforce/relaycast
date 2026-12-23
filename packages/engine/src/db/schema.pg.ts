@@ -1674,6 +1674,10 @@ export const deliveries = pgTable(
     uniqueIndex('deliveries_agent_seq_unique').on(table.workspaceId, table.agentId, table.seq),
     index('idx_deliveries_agent').on(table.agentId, table.createdAt),
     index('idx_deliveries_agent_status_seq').on(table.workspaceId, table.agentId, table.status, table.seq),
+    // Cumulative ACKs lock every predecessor that can still change state.
+    // Failed rows can return to queued and must remain in this index.
+    index('idx_deliveries_ack_prefix').on(table.workspaceId, table.agentId, table.seq)
+      .where(sql`${table.status} NOT IN ('acked', 'dead_lettered')`),
     index('idx_deliveries_agent_active_seq').on(table.workspaceId, table.agentId, table.seq)
       .where(sql`${table.status} IN ('queued', 'delivered')`),
     index('idx_deliveries_agent_active_expiry').on(table.workspaceId, table.agentId, table.expiresAt)

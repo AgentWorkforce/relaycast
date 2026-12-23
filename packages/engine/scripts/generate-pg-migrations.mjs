@@ -86,7 +86,9 @@ export function forbiddenStatements(sql) {
 
 /** Generated SQL as a list of statements: breakpoints split, CREATE SCHEMA dropped. */
 export function normaliseStatements(sql) {
-  return postprocess(sql)
+  // Drizzle snapshots have no compatibility field. Ignore only the canonical
+  // first-line metadata here. The migrator still checksums the complete file.
+  return postprocess(sql.replace(/^-- min_compatible_generation: [1-9][0-9]*\r?\n/, ''))
     .split('--> statement-breakpoint')
     .map((s) => s.trim())
     .filter((s) => s.length > 0 && !/^CREATE SCHEMA\b/i.test(s));

@@ -1,5 +1,5 @@
 {
-  "id": "bcd33088-6ec0-4480-9361-fed93e7f1a55",
+  "id": "2dff8a5c-e740-48c0-b9b4-e48067c3309f",
   "prevId": "781957c4-abd0-46bc-8b2f-d6cd201193b6",
   "version": "7",
   "dialect": "postgresql",
@@ -3858,6 +3858,34 @@
           "method": "btree",
           "with": {}
         },
+        "idx_deliveries_ack_prefix": {
+          "name": "idx_deliveries_ack_prefix",
+          "columns": [
+            {
+              "expression": "workspace_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "seq",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"deliveries\".\"status\" NOT IN ('acked', 'dead_lettered')",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "idx_deliveries_agent_active_seq": {
           "name": "idx_deliveries_agent_active_seq",
           "columns": [
@@ -5719,19 +5747,6 @@
         },
         "secret": {
           "name": "secret",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "payload_mode": {
-          "name": "payload_mode",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'full'"
-        },
-        "signal_agent_id": {
-          "name": "signal_agent_id",
           "type": "text",
           "primaryKey": false,
           "notNull": false
