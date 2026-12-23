@@ -4,6 +4,7 @@ import { requireTransactionCapability } from '../../ports/database.js';
 import { eventSubscriptions, pendingEvents, webhookDeliveries } from '../../db/tables.js';
 import { deliverEvent, replayWebhookDelivery, signPayload } from '../../engine/eventDelivery.js';
 import { listActiveSubscriptionMatchers } from '../../engine/eventSubscription.js';
+import { enqueueEvent } from '../../engine/eventQueue.js';
 import { verifyStandardWebhook } from '../../lib/standardWebhook.js';
 import { createWorkspace, makeNodeStack, registerAgent, type TestStack } from './harness.js';
 
@@ -123,6 +124,26 @@ describe('subscription payload modes', () => {
       data: { is_active: false, payload_mode: 'signal', url: base.url },
     });
     expect((await request('DELETE', path)).status).toBe(204);
+  });
+
+  it('checks the live Node gate when polling pending events after rollback and re-enablement', async () => {
+    const { fetch, posts } = record();
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(fetch);
+    try {
+      await create({ payload_mode: 'signal' });
+      await create({ url: 'https://example.com/full' });
+      await stack.settle();
+      const { deps, webhookQueue } = stack.runtime;
+      for (const enabled of [false, true]) {
+        posts.length = 0;
+        await enqueueEvent(deps.db, workspaceId, 'dm.received', payload);
+        deps.config!.subscriptionSignalsEnabled = enabled;
+        await webhookQueue.poll();
+        expect(posts.filter(post => post.url === base.url).map(post => JSON.parse(post.body)))
+          .toEqual(enabled ? [{ type: 'event.available' }] : []);
+        expect(posts.filter(post => post.url.endsWith('/full'))).toHaveLength(1);
+      }
+    } finally { spy.mockRestore(); }
   });
 
   it('advertises support, preserves full by default, and never promotes queued signals to full', async () => {

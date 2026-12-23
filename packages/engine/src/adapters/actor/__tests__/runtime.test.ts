@@ -652,6 +652,50 @@ describe('workspace actor runtime', () => {
     expect(actor.sql.exec('SELECT COUNT(*) AS n FROM _actor_outbound')).toEqual([{ n: 0 }]);
   });
 
+  it.each([true, false])('uses the live signal gate (%s) when actor maintenance drains a queued DM', async enabled => {
+    const posts: { url: string; body: unknown }[] = [];
+    let failSignalOnce = true;
+    const actor = new FakeWorkspaceActor(WORKSPACE_ID, {
+      config: { subscriptionSignalsEnabled: true },
+      outboundFetch: async (input, init) => {
+        posts.push({ url: String(input), body: JSON.parse(String(init?.body)) });
+        if (String(input).endsWith('/signal') && failSignalOnce) {
+          failSignalOnce = false;
+          return new Response(null, { status: 503 });
+        }
+        return new Response(null, { status: 204 });
+      },
+    });
+    const { alice, key } = await workspaceWithAgents(actor);
+    const url = 'https://hooks.example.com/';
+    const events = ['dm.received'];
+    const path = '/v1/subscriptions';
+    expect((await call(actor, 'POST', path, { events, url: url + 'full' }, key)).status).toBe(201);
+    expect((await call(actor, 'POST', path + '/signal', {
+      events, url: url + 'signal', payload_mode: 'signal',
+    }, key)).status).toBe(201);
+    expect((await call(actor, 'POST', '/v1/dm', { to: 'bob', text: 'private' }, alice)).status).toBe(201);
+    expect(posts).toEqual([]);
+
+    // Rollback can happen after enqueue but before the alarm runs.
+    actor.runtime.deps.config!.subscriptionSignalsEnabled = enabled;
+    const capabilities = await call(actor, 'GET', path + '/capabilities', undefined, key);
+    expect(capabilities.json.data).toEqual({ payload_modes: enabled ? ['full', 'signal'] : ['full'] });
+    await actor.maintain();
+    expect(posts.filter(post => post.url === url + 'signal')).toEqual(
+      enabled ? [{ url: url + 'signal', body: { type: 'event.available' } }] : [],
+    );
+    expect(posts.filter(post => post.url === url + 'full')).toMatchObject([{ body: { type: 'dm.received' } }]);
+    if (enabled) {
+      // Advance the retry without sleeping, then run the next alarm after an actor restart.
+      actor.sql.exec("UPDATE pending_events SET process_after = 0 WHERE status = 'pending'");
+      actor.sql.exec("UPDATE webhook_deliveries SET next_attempt_at = 0 WHERE status = 'pending'");
+      posts.length = 0;
+      await actor.restart().maintain();
+      expect(posts).toEqual([{ url: url + 'signal', body: { type: 'event.available' } }]);
+    }
+  });
+
   it('sends outbound HTTP from maintenance only to public HTTPS destinations', async () => {
     const sent: string[] = [];
     const actor = new FakeWorkspaceActor(WORKSPACE_ID, {

@@ -350,7 +350,11 @@ export function createActorRuntime(options: ActorRuntimeOptions): ActorRuntime {
     db,
     () => requestMaintenance(),
     (err, ctx) => telemetry.captureException(err, ctx),
-    { fetch: outboundFetch, retention: { defaults: { messageTtlDays } } },
+    {
+      fetch: outboundFetch,
+      retention: { defaults: { messageTtlDays } },
+      subscriptionSignalsEnabled: () => deps.config?.subscriptionSignalsEnabled === true,
+    },
   );
 
   const config: EngineConfig = {

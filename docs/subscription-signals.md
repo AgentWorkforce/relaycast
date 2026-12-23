@@ -150,9 +150,11 @@ re-read the subscription and retry the intended change.
 3. Upgrade every API, queue consumer, retry worker and replay handler. Leave
    signals off until the whole fleet is upgraded. The capabilities endpoint
    reports only the configuration of the instance answering the request.
-4. Set `RELAYCAST_SUBSCRIPTION_SIGNALS_ENABLED=true` for the self-hosted CLI.
-   Embedded hosts set `EngineConfig.subscriptionSignalsEnabled: true`. Node
-   propagates that flag to its queue. Hosts calling `deliverEvent` directly
+4. Set `RELAYCAST_SUBSCRIPTION_SIGNALS_ENABLED=true` for the self-hosted CLI
+   or workspace actor.
+   Embedded hosts set `EngineConfig.subscriptionSignalsEnabled: true`. Both
+   built-in queues read the runtime flag at dispatch, including retries.
+   Hosts calling `deliverEvent` directly
    must also pass `subscriptionSignalsEnabled: true` in the delivery options.
    Enable workers first, then APIs. Confirm that capabilities includes
    `signal` on every API before opening ingress.

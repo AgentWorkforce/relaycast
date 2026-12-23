@@ -26,6 +26,14 @@ describe('actorConfigFromEnv', () => {
     expect(actorConfigFromEnv({ RELAYCAST_MESSAGE_TTL_DAYS: '-3' }).retention).toEqual({ messageTtlDays: null });
   });
 
+  it('enables signal subscriptions only on an explicit true', () => {
+    const enabled = (value?: string) => actorConfigFromEnv({ RELAYCAST_SUBSCRIPTION_SIGNALS_ENABLED: value }).subscriptionSignalsEnabled;
+    expect(enabled()).toBeUndefined();
+    expect(enabled('false')).toBeUndefined();
+    expect(enabled('true')).toBe(true);
+    expect(() => enabled('TRUE')).toThrow(/RELAYCAST_SUBSCRIPTION_SIGNALS_ENABLED/);
+  });
+
   it('reads every self-host variable', () => {
     expect(actorConfigFromEnv({
       RELAYCAST_ENV: 'staging',
