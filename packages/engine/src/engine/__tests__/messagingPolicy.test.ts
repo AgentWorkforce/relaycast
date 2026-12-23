@@ -162,6 +162,20 @@ describe('messaging policy snapshot validation', () => {
     expect(issue({ ...valid, people: [{ ...valid.people[0], extra: 1 }, ...valid.people.slice(1)] })).toBeTruthy();
   });
 
+  it('bounds expectedGeneration to 0..2^53-1, below generation', () => {
+    const max = Number.MAX_SAFE_INTEGER;
+    expect(issue({ ...valid, expectedGeneration: 0 })).toBeNull();
+    expect(issue({ ...valid, expectedGeneration: 2 })).toBeNull();
+    expect(issue({ ...valid, generation: max, expectedGeneration: max - 1 })).toBeNull();
+    expect(issue({ ...valid, expectedGeneration: -1 })).toBe('expectedGeneration must be a non-negative integer');
+    expect(issue({ ...valid, expectedGeneration: 1.5 })).toBeTruthy();
+    expect(issue({ ...valid, expectedGeneration: '1' })).toBeTruthy();
+    expect(issue({ ...valid, expectedGeneration: null })).toBeTruthy();
+    expect(issue({ ...valid, generation: max, expectedGeneration: max + 1 })).toBeTruthy();
+    expect(issue({ ...valid, expectedGeneration: 3 })).toBe('expectedGeneration must be less than generation');
+    expect(issue({ ...valid, expectedGeneration: 4 })).toBe('expectedGeneration must be less than generation');
+  });
+
   it('rejects duplicates and dangling references', () => {
     expect(issue({ ...valid, people: [...valid.people, valid.people[1]] })).toMatch(/duplicate personId/);
     expect(issue({ ...valid, agents: [...valid.agents, valid.agents[0]] })).toMatch(/duplicate agentId/);

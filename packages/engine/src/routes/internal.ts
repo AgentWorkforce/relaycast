@@ -328,6 +328,8 @@ function firstIssue(error: { issues: Array<{ path: PropertyKey[]; message: strin
 // who may message whose agents (docs/messaging-policy.md). Replaced in one
 // transaction; a generation at or below the stored one is 409
 // stale_generation, except an identical replay of the stored generation (200).
+// With `expectedGeneration`, a stored generation other than it is 409
+// generation_mismatch (compare-and-set; an identical replay still answers 200).
 // → `{ workspace_id, generation, mode, replayed }`.
 internalRoutes.put('/workspaces/:id/messaging-policy', async (c) => {
   try {
@@ -349,6 +351,16 @@ internalRoutes.put('/workspaces/:id/messaging-policy', async (c) => {
         error: {
           code: 'stale_generation',
           message: `Generation ${parsed.data.generation} is not newer than the stored generation ${result.generation}`,
+          details: { generation: result.generation, mode: result.mode },
+        },
+      }, 409);
+    }
+    if (result.status === 'generation_mismatch') {
+      return c.json({
+        ok: false,
+        error: {
+          code: 'generation_mismatch',
+          message: `Expected stored generation ${parsed.data.expectedGeneration}, but the stored generation is ${result.generation}`,
           details: { generation: result.generation, mode: result.mode },
         },
       }, 409);

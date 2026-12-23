@@ -58,6 +58,42 @@ describe('routing', () => {
     expect(harness.controlPlane.invocations).toHaveLength(0);
   });
 
+  it('routes Cloudflare hook POSTs by their tagged webhook token and forwards the original headers', async () => {
+    harness = await startHarness({ workspace: echoWorkspace });
+    const token = await harness.credential(WORKSPACE_ID, 'webhook');
+    const url = `${harness.baseUrl}/v1/hooks/123`;
+    const response = await fetch(url, { method: 'POST', headers: { 'cf-webhook-auth': token } });
+    expect(response.status).toBe(200);
+    const data = (await readJson(response)).data as { workspace_id: string; headers: Record<string, string> };
+    expect(data.workspace_id).toBe(WORKSPACE_ID);
+    expect(data.headers['cf-webhook-auth']).toBe(token);
+    expect(data.headers.authorization).toBeUndefined();
+
+    // With both headers, route by the bearer and leave the mismatch check to the engine.
+    const bearer = await harness.credential(OTHER_WORKSPACE_ID, 'webhook');
+    const headers = { authorization: `Bearer ${bearer}`, 'cf-webhook-auth': token };
+    const both = await fetch(url, { method: 'POST', headers });
+    expect((await readJson(both)).data).toMatchObject({ workspace_id: OTHER_WORKSPACE_ID, headers });
+  });
+
+  it('only routes cf-webhook-auth for webhook POSTs without Authorization and with a local webhook tag', async () => {
+    harness = await startHarness({ workspace: echoWorkspace });
+    const token = await harness.credential(WORKSPACE_ID, 'webhook');
+    const cases: [string, string, Record<string, string>][] = [
+      ['GET', '/v1/hooks/123', { 'cf-webhook-auth': token }],
+      ['POST', '/v1/hooks/123/extra', { 'cf-webhook-auth': token }],
+      ['POST', '/v1/webhooks', { 'cf-webhook-auth': token }],
+      ['POST', '/v1/hooks/123', { 'cf-webhook-auth': token, authorization: 'Basic invalid' }],
+      ['POST', '/v1/hooks/123', { 'cf-webhook-auth': await harness.credential() }],
+      ['POST', '/v1/hooks/123', { 'cf-webhook-auth': await foreignCredential(WORKSPACE_ID, 'webhook') }],
+    ];
+    for (const [method, path, headers] of cases) {
+      const response = await fetch(`${harness.baseUrl}${path}`, { method, headers });
+      expect(response.status).toBe(401);
+    }
+    expect(harness.controlPlane.invocations).toHaveLength(0);
+  });
+
   it('forwards an authenticated request to the credential\'s workspace actor and relays its response', async () => {
     harness = await startHarness({ workspace: echoWorkspace });
     const token = await harness.credential();
