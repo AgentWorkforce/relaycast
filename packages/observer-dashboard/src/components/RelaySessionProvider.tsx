@@ -7,11 +7,13 @@ import { login } from '../lib/auth';
 import { resetActivityIfWorkspaceChanged } from '../lib/activity-store';
 import {
   classifyConnectObserverStatus,
+  connectObserverCapability,
   connectObserverExpiryDelay,
   connectObserverIdentity,
   connectObserverRetryDelay,
   connectObserverUrlWithoutCapability,
   parseRetryAfterMs,
+  shouldScrubConnectObserverCapability,
   shouldInitializeConnectObserver,
 } from '../lib/connect-observer';
 import { ConnectObserverTemporaryState } from './ConnectObserverTemporaryState';
@@ -68,16 +70,28 @@ export function RelaySessionProvider({
 
   useEffect(() => {
     const observerIdParam = searchParams.get('observer_id');
+    // Read both Connect keys from the live URL. During Strict Mode replay
+    // useSearchParams can still hold the query we just removed.
+    const queryKey = mode === 'connect' ? new URLSearchParams(window.location.search).get('key') : searchParams.get('key');
     const fragmentKey = mode === 'connect' ? new URLSearchParams(window.location.hash.slice(1)).get('key') : null;
-    const urlKey = searchParams.get('key') ?? fragmentKey;
+    const acceptedKey = connectObserverCapability(mode, queryKey, fragmentKey);
     const expiresAt = searchParams.get('expires_at');
-    const resumesAbortedOpen = mode === 'connect' && !urlKey && Boolean(inFlight.current?.signal.aborted)
+    const urlHasCredential = queryKey !== null || fragmentKey !== null;
+    const resumesAbortedOpen = mode === 'connect' && !urlHasCredential && Boolean(inFlight.current?.signal.aborted)
       && connectIdentity.current === connectObserverIdentity(observerIdParam, expiresAt);
-    const keyParam = urlKey ?? (resumesAbortedOpen ? capturedCapability.current : null);
+    const keyParam = acceptedKey ?? (resumesAbortedOpen ? capturedCapability.current : null);
     const priorMode = previousMode.current;
     previousMode.current = mode;
+    if (shouldScrubConnectObserverCapability(mode, queryKey, fragmentKey)) {
+      // Scrub even when this is a same-room rerender that does not need to
+      // restart authentication. Rejected query credentials must never linger
+      // in browser history or a later referrer.
+      window.history.replaceState({}, '', connectObserverUrlWithoutCapability(window.location.href));
+    }
     if (
       mode === 'connect'
+      // Strict Mode also aborts a cookie-only check, which has no captured key.
+      && !resumesAbortedOpen
       && !shouldInitializeConnectObserver(priorMode, connectIdentity.current, observerIdParam, expiresAt, keyParam)
     ) {
       return;
@@ -87,12 +101,6 @@ export function RelaySessionProvider({
     }
     const seq = ++requestSeq.current;
     if (mode === 'connect') capturedCapability.current = keyParam;
-    if (mode === 'connect' && keyParam) {
-      // Capture the capability above, then remove it before any asynchronous
-      // validation so success, rejection, expiry, and network failure all
-      // leave a non-replayable address-bar entry.
-      window.history.replaceState({}, '', connectObserverUrlWithoutCapability(window.location.href));
-    }
     // An identity change is an authorization boundary. Unmount the room view
     // immediately so its message cache cannot survive into another session.
     setChecking(true);
@@ -220,6 +228,52 @@ export function RelaySessionProvider({
 
     initSession();
   }, [mode, router, searchParams]);
+
+  // A hash-only navigation can bypass useSearchParams. Strip a new key
+  // without authenticating again or consuming a different room's link.
+  useEffect(() => {
+    if (mode !== 'connect') return;
+    const { history, location } = window;
+    const page = location.href.split('#')[0];
+    const hasRoomKey = (url: URL | Location) =>
+      url.href.split('#')[0] === page && new URLSearchParams(url.hash.slice(1)).has('key');
+    const onHashChange = () => {
+      if (hasRoomKey(location)) history.replaceState(history.state, '', page);
+    };
+    window.addEventListener('hashchange', onHashChange);
+
+    // History writes emit no hashchange. Install after Next's router effects
+    // so it receives the scrubbed URL and retains its own state handling.
+    let active = true;
+    const restore: Array<() => void> = [];
+    queueMicrotask(() => {
+      if (!active) return;
+      for (const name of ['pushState', 'replaceState'] as const) {
+        const original = history[name];
+        function write(this: History, ...args: Parameters<History['pushState']>) {
+          const url = args[2];
+          const hasHash = typeof url === 'string' ? url.includes('#') : url instanceof URL && url.hash;
+          if (active && this === history && url && hasHash && location.href.split('#')[0] === page) {
+            try {
+              if (hasRoomKey(new URL(url, document.baseURI))) args[2] = page;
+            } catch {
+              // Leave invalid URLs to the native method, including its exception.
+            }
+          }
+          return original.apply(this, args);
+        }
+        history[name] = write;
+        restore.push(() => {
+          if (history[name] === write) history[name] = original;
+        });
+      }
+    });
+    return () => {
+      active = false;
+      window.removeEventListener('hashchange', onHashChange);
+      for (const undo of restore) undo();
+    };
+  }, [mode, searchParams]);
 
   // A link that expires while temporary retries are paused must say so; the
   // expiry check inside the open only runs when a retry does.

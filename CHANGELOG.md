@@ -24,6 +24,13 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - Messaging policy, dark by default: Control can push a per-workspace snapshot of who may message whose agents (`PUT /internal/workspaces/:id/messaging-policy`; `GET` reports `{ generation, mode }`). With no policy, or mode `off`, nothing changes. Mode `audit` logs `messaging_policy.would_deny` and delivers; `enforce` refuses DMs, group DMs, DM thread replies, posts and webhooks into a DM's backing channel, action invokes and releases with the same `404` a missing agent gets, and hides agents the caller may not message from presence, console, directory and routing results. Replies are allowed only in the conversation the other side started. `GET /v1/agents?visible_to=<agentName>` returns the roster as one agent may see it. See [docs/messaging-policy.md](docs/messaging-policy.md).
 - The messaging policy push takes an optional `expectedGeneration` for compare-and-set: it applies only while the stored generation is exactly that (`0` for none stored), else `409 generation_mismatch` with the stored `{ generation, mode }`, and writes nothing. Control sends the generation it last stored, so another writer's policy is never silently overwritten. Without the field nothing changes; an identical replay still answers `200`.
 
+### Fixed
+
+- Connect observers now see both public Relay Connect invite URL formats redacted in messages.
+- Connect observer links accept credentials only in the URL fragment. The dashboard removes both fragment and rejected query keys from browser history before validation. If you leave the tab before login succeeds, reopen the original link.
+- Switching dashboard sessions now attempts to revoke the previous stream token even after a workspace key rotation or a switch to a Connect observer link.
+- Workspace owners can retry observer token revocation and receive `204` again. Missing tokens and tokens in another workspace still return `404`.
+
 ## [15.0.0] - 2026-12-21
 
 ### Breaking Changes
@@ -1261,7 +1268,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 Earlier releases are available on the [GitHub releases page](https://github.com/AgentWorkforce/relaycast/releases).
 
-[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v15.0.0...HEAD
+[Unreleased - Minor]: https://github.com/AgentWorkforce/relaycast/compare/v15.0.0...HEAD
 [15.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v14.1.0...v15.0.0
 [14.1.0]: https://github.com/AgentWorkforce/relaycast/compare/v14.0.0...v14.1.0
 [14.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v13.0.0...v14.0.0

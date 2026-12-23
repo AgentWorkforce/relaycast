@@ -20,6 +20,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `DELETE /v1/observer-tokens/:id` returns `204` for an already revoked token in the authenticated workspace. Missing and cross-workspace IDs still return `404`.
 - PostgreSQL groups concurrent socket delivery updates and consecutive single-message acknowledgments within each workspace to reduce contention during channel fanout.
 - PostgreSQL now commits the last page of a cumulative delivery acknowledgment and its replay cursor together. A failed final commit leaves that page available for retry.
 - PostgreSQL now groups concurrent sender delivery receipts per workspace to reduce connection pool contention during channel fanout.

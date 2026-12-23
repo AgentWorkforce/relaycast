@@ -1,4 +1,5 @@
-import { isObserverToken } from '@relaycast/types';
+import { isObserverToken, isWorkspaceKey } from '@relaycast/types';
+import { pickRememberedEngine } from './relay-server';
 
 /**
  * Observer-token minting for workspace-key logins.
@@ -26,6 +27,7 @@ const DASHBOARD_OBSERVER_TOKEN_PREFIX = 'observer-dashboard';
  * token never expires out from under an otherwise-valid session.
  */
 const DASHBOARD_OBSERVER_TOKEN_TTL_MS = 60 * 60 * 24 * 30 * 1000;
+const OBSERVER_TOKEN_REVOKE_TIMEOUT_MS = 5_000;
 
 /**
  * General dashboard read scopes, drawn from the engine's `OBSERVER_SCOPES`
@@ -130,9 +132,9 @@ export async function revokeObserverStreamToken(
   baseUrl: string,
   adminKey: string,
   tokenId: string
-): Promise<void> {
+): Promise<boolean> {
   try {
-    await fetch(
+    const response = await fetch(
       new URL(
         `/v1/observer-tokens/${encodeURIComponent(tokenId)}`,
         baseUrl
@@ -141,12 +143,45 @@ export async function revokeObserverStreamToken(
         method: 'DELETE',
         headers: { Authorization: `Bearer ${adminKey}` },
         cache: 'no-store',
+        signal: AbortSignal.timeout(OBSERVER_TOKEN_REVOKE_TIMEOUT_MS),
       }
     );
+    return response.ok;
   } catch (error) {
     console.error(
       '[revokeObserverStreamToken] Failed to revoke observer token:',
       error
     );
+    return false;
+  }
+}
+
+export async function revokePreviousObserverStreamToken(input: {
+  previousApiKey: string | null | undefined;
+  previousStreamToken?: string | null;
+  previousTokenId: string | null | undefined;
+  previousEngine: string | null | undefined;
+  candidates: string[];
+  nextApiKey: string;
+  nextEngine: string;
+  nextTokenId: string | null;
+}): Promise<void> {
+  if (
+    !input.previousTokenId
+    || input.previousTokenId === input.nextTokenId
+    || input.previousStreamToken === input.nextApiKey
+  ) {
+    return;
+  }
+  const previousEngine = pickRememberedEngine(input.previousEngine, input.candidates);
+  if (!previousEngine) return;
+  const { previousApiKey, nextApiKey, previousTokenId } = input;
+  if (previousApiKey && isWorkspaceKey(previousApiKey)) {
+    if (await revokeObserverStreamToken(previousEngine, previousApiKey, previousTokenId)) return;
+  }
+  // A newly validated workspace key may replace a rotated key. Only send
+  // it to the engine that accepted it, even if another engine is allowlisted.
+  if (previousEngine === input.nextEngine && nextApiKey !== previousApiKey && isWorkspaceKey(nextApiKey)) {
+    await revokeObserverStreamToken(previousEngine, nextApiKey, previousTokenId);
   }
 }

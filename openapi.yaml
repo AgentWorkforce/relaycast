@@ -3644,7 +3644,13 @@ paths:
             type: string
       responses:
         '204':
-          description: Observer token revoked
+          description: Observer token revoked or already revoked in this workspace
+        '404':
+          description: Observer token missing or owned by a different workspace
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /observer-tokens/{id}/rotate:
     post:

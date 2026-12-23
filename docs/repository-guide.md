@@ -683,6 +683,7 @@ Realtime transport:
   Missing acknowledgements (including older servers) require REST fallback.
   Broker heartbeats do not certify the presence of their hosted agents.
 - Agent SDKs use `at_live_*` for REST, mint a direct `nt_live_*` token, and receive message deliveries as node `deliver` frames plus targeted status/context events as node `context.update` frames.
+- `DELETE /v1/observer-tokens/:id` returns `204` on the first revocation and on retries by the owning workspace. An unknown ID and an ID in another workspace both return `404 observer_token_not_found`.
 - Workspace keys create, rotate, list, and revoke observer tokens at `/v1/observer-tokens`; observer tokens are read-only and cannot mutate workspace state. Observer scopes grant read capabilities, while filters narrow resources. DM content requires both `dms:read` and `filters.include_dms: true`. Channel filters apply only to channel-scoped events; workspace-wide presence/status events require matching `agent_ids` or no agent filter. Observer token `expires_at` and `filters.created_after` accept RFC 3339 timestamps with numeric offsets; an expiry is stored and returned as the equivalent UTC instant.
 - File uploads: `POST /v1/files/upload` takes `filename`, `content_type` and `size_bytes` (the exact
   byte length, a positive safe integer) and returns a URL for exactly those bytes. Completion refuses
@@ -1544,6 +1545,18 @@ RELAY_SERVER_URL=http://localhost:8787 npm run -w @relaycast/observer-dashboard 
 ```
 
 Then open `http://localhost:3100`.
+
+Connect observer links pass the observer token in the URL fragment
+(`/observer/connect?observer_id=<id>#key=<token>`). The dashboard ignores a
+query-string `key` and removes both forms from the address bar before validation.
+Use the fragment form so the initial HTTP request never includes the token.
+The tab can retry temporary failures in memory. If you close or reload it before
+login succeeds, reopen the original link.
+
+When you switch sessions, the dashboard attempts to revoke the stream token it
+minted for the previous workspace login. A token reused as the new login
+credential stays active. Cleanup is best effort and the minted token expires
+after 30 days.
 
 The hosted dashboard runs as a Cloudflare Worker built with the [OpenNext adapter](https://opennext.js.org/cloudflare). The `relaycast-observer-router` worker serves it on `observer.relaycast.dev` through a service binding. To preview the Worker build locally:
 
