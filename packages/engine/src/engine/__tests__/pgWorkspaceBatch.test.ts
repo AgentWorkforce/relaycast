@@ -1,3 +1,4 @@
+import { InProcessRealtime } from '../../adapters/node/realtime.js';
 import { describe, expect, it, vi } from 'vitest';
 import { deliveriesClosing, drainDeliveries, trackDelivery } from '../../adapters/node/deliveryDrain.js';
 import type { EngineDb } from '../../ports/database.js';
@@ -33,6 +34,19 @@ describe('PostgreSQL delivery groups', () => {
       expect(error).toMatchObject({ message: 'Grouped delivery operation failed', cause: original });
     }
     await expect(group(db, 'one', 'bob', 'bob')).rejects.toBe(original);
+  });
+
+  it('closes late frames and interrupts sends after draining an idle handle', async () => {
+    const db = handle();
+    const registry = new InProcessRealtime(db);
+    const socket = { send: vi.fn(), close: vi.fn() };
+    const owner = registry.attachNodeSocket('a', 'node', socket, { earlyDrain: false });
+    await drainDeliveries(db, 100);
+    await owner.handleMessage('{}');
+    expect(socket.close).toHaveBeenCalledWith(1012, 'server restarting');
+    expect(socket.send).not.toHaveBeenCalled();
+    expect(await registry.sendDurableDeliveryBatchToProvider('a', 'node', 'default', []))
+      .toEqual({ sent: [], delivered: [], replied: [], interrupted: true });
   });
 
   it('drains socket work through delayed receipt publication, even on failure', async () => {
