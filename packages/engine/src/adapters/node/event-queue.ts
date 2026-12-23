@@ -147,7 +147,12 @@ export class DurableEventQueue implements EventQueue {
           leaseMs: this.leaseMs,
         });
         if (claimed.length === 0) break;
-        await Promise.all(claimed.map((event) => this.process(event)));
+        // A failed status write must not release the drain while sibling
+        // webhook attempts still need the pool to record their outcomes.
+        const outcomes = await Promise.allSettled(claimed.map((event) => this.process(event)));
+        for (const outcome of outcomes) {
+          if (outcome.status === 'rejected') throw outcome.reason;
+        }
         if (claimed.length < this.batchSize) break;
       }
       await this.maybeCleanup();

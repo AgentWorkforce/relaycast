@@ -99,6 +99,33 @@ describe('DurableEventQueue', () => {
       .toThrow(/SSRF-safe fetch/);
   });
 
+  it('waits for a claimed sibling after a status write fails during shutdown', async () => {
+    const { db } = track(openDb());
+    const workspace = await seedWorkspace(db);
+    await enqueueEvent(db, workspace, 'message.created', { text: 'first' });
+    await enqueueEvent(db, workspace, 'message.created', { text: 'second' });
+    const onError = vi.fn();
+    const queue = makeQueue(db, {}, onError);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const failure = new Error('status write failed');
+    const processEvent = vi.spyOn(queue as unknown as { process(): Promise<void> }, 'process')
+      .mockRejectedValueOnce(failure)
+      .mockImplementationOnce(() => gate);
+    const done = vi.fn();
+    const poll = queue.poll().then(done);
+    try {
+      await vi.waitFor(() => expect(processEvent).toHaveBeenCalledTimes(2));
+      queue.stop();
+      expect(onError).not.toHaveBeenCalled();
+      expect(done).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await poll;
+    }
+    expect(onError).toHaveBeenCalledWith(failure, { source: 'node.event_queue', op: 'poll' });
+  });
+
   it('leaves queued events for the next worker once stopped', async () => {
     const { db } = track(openDb());
     const workspaceId = await seedWorkspace(db);
