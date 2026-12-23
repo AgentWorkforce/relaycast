@@ -1682,6 +1682,49 @@ describe('durable delivery api', () => {
     ]);
   });
 
+  it('keeps Relay Connect on probe pull after deleting the original node and rebinding', async () => {
+    const ws = await createWorkspace(stack.app, 'connect-node-removal');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const host = await registerHosted(ws.workspaceKey, 'connect-host', connectMetadata);
+    const fleet = await enrollAndAttachNode(ws);
+    const headers = { 'content-type': 'application/json', authorization: `Bearer ${ws.workspaceKey}` };
+    async function bind(name: string) {
+      const result = await stack.app.request(`/v1/nodes/${name}/agents`, {
+        method: 'POST', headers, body: JSON.stringify({ agent_name: host.name }),
+      });
+      expect(result.status).toBe(201);
+      await stack.settle();
+    }
+    await bind(fleet.name);
+    const removed = await stack.app.request('/v1/nodes/node_direct_' + host.agentId, { method: 'DELETE', headers });
+    expect(removed.status).toBe(200);
+    const db = stack.runtime.deps.db;
+    const [moved] = await db.select({ origin: agents.originNodeId, current: agents.locationNodeId })
+      .from(agents).where(eq(agents.id, host.agentId));
+    expect(moved).toEqual({ origin: null, current: fleet.id });
+
+    const dm = await stack.app.request('/v1/dm', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}` },
+      body: JSON.stringify({ to: host.name, text: 'probe still owns this' }),
+    });
+    expect(dm.status).toBe(201);
+    await stack.settle();
+    expect(fleet.sock.ofType('deliver')).toHaveLength(0);
+    expect(await deliverPendingToNode(db, stack.runtime.realtime, ws.workspaceId, fleet.id)).toBe(0);
+
+    // A subsequent claim can repopulate origin_node_id with a broker id.
+    await fleet.handle.handleClose();
+    await stack.settle();
+    const second = await enrollAndAttachNode(ws, { id: 'node_second', name: 'second' });
+    await bind(second.name);
+    expect(await deliverPendingToNode(db, stack.runtime.realtime, ws.workspaceId, second.id)).toBe(0);
+    expect(second.sock.ofType('deliver')).toHaveLength(0);
+    expect(await listDeliveries(host.token)).toMatchObject([
+      { status: 'queued', location_type: 'self_connected', delivery_adapter: null, dispatch_attempts: 0 },
+    ]);
+  });
+
   it('moves a previously failed Connect node backlog onto the probe pull path', async () => {
     const ws = await createWorkspace(stack.app, 'connect-probe-fallback');
     const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');

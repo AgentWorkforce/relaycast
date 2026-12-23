@@ -1,6 +1,6 @@
 import { sql, type SQL } from 'drizzle-orm';
 import * as sqlx from '../db/sqlx.js';
-import { agents } from '../db/tables.js';
+import { agentRecoveryCredentials, agents } from '../db/tables.js';
 
 /**
  * Match Cloud's Connect host/guest registration and parseConnectId contract.
@@ -12,19 +12,23 @@ export function isRelayConnectProbePullSql(db: sqlx.DialectSource): SQL<boolean>
   const metadata = agents.metadata;
   const id = sqlx.jsonGet(db, metadata, '$.connect_id');
   const pg = sqlx.dialectOf(db) === 'pg';
-  const matches = sql<boolean>`COALESCE(
-    ${sqlx.jsonGet(db, metadata, '$.role')} IN ('host', 'guest')
-    AND ${sqlx.jsonType(db, metadata, '$.connect_id')} IN ('text', 'string')
-    AND length(${id}) BETWEEN 32 AND 64
-    AND ${sqlx.isBase64UrlToken(db, id)}, FALSE)`;
   // PostgreSQL stores jsonb. On SQLite invalid legacy text must not abort
   // another recipient's fanout. CASE guards extraction even if terms reorder.
   const invalid = pg ? sql.empty() : sql`WHEN NOT ${sqlx.jsonValid(db, metadata)} THEN FALSE`;
-  // Workspace registration mints this reserved origin. A later fleet claim
-  // can change the current node, but a broker-spawned agent has another origin.
+  // A fleet claim can outlive its implicit direct node. Deleting that node
+  // clears the origin FK and a later claim can replace it with a broker id.
+  // Cloud registers a recovery credential in the same transaction as the
+  // participant. Its enrollment belongs to the agent, independent of nodes.
+  const registered = sql`CASE WHEN ${agents.originNodeId} = 'node_direct_' || ${agents.id} THEN TRUE
+    ELSE EXISTS (SELECT 1 FROM ${agentRecoveryCredentials}
+      WHERE ${agentRecoveryCredentials.workspaceId} = ${agents.workspaceId}
+        AND ${agentRecoveryCredentials.agentId} = ${agents.id}) END`;
   return sql<boolean>`CASE
-    WHEN ${agents.originNodeId} IS NULL OR ${agents.originNodeId} <> 'node_direct_' || ${agents.id} THEN FALSE
     ${invalid}
-    WHEN ${sqlx.jsonGet(db, metadata, '$.source')} = 'cloud-relay-connect' THEN ${matches}
-    ELSE FALSE END`;
+    WHEN ${sqlx.jsonGet(db, metadata, '$.source')} = 'cloud-relay-connect'
+      AND ${sqlx.jsonGet(db, metadata, '$.role')} IN ('host', 'guest')
+      AND ${sqlx.jsonType(db, metadata, '$.connect_id')} IN ('text', 'string')
+      AND length(${id}) BETWEEN 32 AND 64
+      AND ${sqlx.isBase64UrlToken(db, id)}
+    THEN ${registered} ELSE FALSE END`;
 }

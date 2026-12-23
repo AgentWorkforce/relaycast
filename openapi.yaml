@@ -1969,10 +1969,10 @@ components:
           type: string
           description: >
             Delivery route at enqueue time. Relay Connect participants pull
-            durable messages with GET /v1/deliveries. An agent originally
-            registered on its implicit direct node with metadata.source
+            durable messages with GET /v1/deliveries. An agent with a direct
+            origin or recovery enrollment and all three fields (metadata.source
             `cloud-relay-connect`, metadata.role `host` or `guest`, and a
-            metadata.connect_id of 32–64 unpadded base64url characters gets
+            metadata.connect_id of 32–64 unpadded base64url characters) gets
             `self_connected` even after a node claim.
         location_node_id:
           type: string

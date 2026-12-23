@@ -1009,11 +1009,12 @@ allowing larger broker-style endpoints with `max_agents`.
 
 Relay Connect hosts and guests pull durable messages with `GET /v1/deliveries`.
 Cloud registers them through `POST /v1/agents`, which also creates a direct node.
-Relaycast recognizes these participants by that original direct registration and
-three metadata fields — `source` set to `cloud-relay-connect`, `role` set to `host`
-or `guest`, and a `connect_id` of 32–64 URL-safe base64 characters without padding.
-The probe keeps receiving their messages even if a fleet node later claims the
-agent. New deliveries record `location_type: self_connected` with a null node
+Relaycast checks for `metadata.source` set to `cloud-relay-connect`, `metadata.role`
+set to `host` or `guest`, and a `metadata.connect_id` of 32–64 URL-safe base64
+characters without padding. Routing also checks for the original direct node
+or an agent recovery enrollment. Cloud registers both. The enrollment survives
+a fleet claim and deletion of the offline direct node, so the probe keeps its
+delivery route. New deliveries record `location_type: self_connected` with a null node
 route and adapter. Node reconnects skip these deliveries. When the engine retries
 a previously queued node delivery, it clears the route and preserves
 `dispatch_attempts` and `last_dispatch_error`.
