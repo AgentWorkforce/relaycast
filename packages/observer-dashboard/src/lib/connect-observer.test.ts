@@ -31,7 +31,7 @@ describe('Relay Connect observer presentation', () => {
   it('redacts capability material and Connect invite URLs from observed text', () => {
     expect(
       sanitizeConnectObserverText(
-        'Use https://agentrelay.com/connect/opaque_room.md?x=1 or https://agentrelay.com/cloud/connect/opaque_room/join?source=dm with ot_live_secret, rk_live_admin, and wh_live_hook.',
+        'Use https://agentrelay.com/connect/opaque_room.md?x=1 or https://agentrelay.com/cloud/connect/opaque_room/join#key=opaque with ot_live_secret, rk_live_admin, and wh_live_hook.',
       ),
     ).toBe(
       'Use [Relay Connect invite redacted] or [Relay Connect invite redacted] with [credential redacted], [credential redacted], and [credential redacted].',

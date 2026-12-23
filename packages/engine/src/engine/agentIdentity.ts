@@ -1,13 +1,15 @@
-import { and, eq, ne, sql } from 'drizzle-orm';
+import { and, eq, ne, or, sql, isNull, exists, type SQL } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
-import { agentIdentityAudit, agentRecoveryCredentials, agents } from '../db/schema.js';
+import { agentIdentityAudit, agentRecoveryCredentials, agents, nodes, senderIncarnations } from '../db/tables.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
+import { deleteAgentDeviceTokens } from './agentDevice.js';
 import { runAtomicWrites } from '../ports/database.js';
 import { generateId } from './snowflake.js';
 import { AGENT_TOKEN_GRACE_MS } from './tokenRotate.js';
-import { RELEASED_AGENT_STATUS } from './agent.js';
+import { DESKTOP_OWNER_RECOVERY_AUDIT_KEY, RELEASED_AGENT_STATUS } from './agent.js';
 import { issueCredential } from '../auth/credentials.js';
+import * as sqlx from '../db/sqlx.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -41,16 +43,16 @@ function targetPredicate(target: AgentIdentityTarget) {
   );
 }
 
-function auditInsertAfterTokenChange(
+function auditInsertAfterIdentityChange(
   writeDb: Db,
   target: AgentIdentityTarget,
-  tokenHash: string,
+  changeProof: SQL,
   row: typeof agentIdentityAudit.$inferInsert,
 ) {
-  // The SELECT sees the token update earlier in the same transaction/batch.
+  // The SELECT sees the exact change earlier in the same transaction/batch.
   // If the target predicate matched no live agent, it produces no row, so D1
   // cannot commit a successful-looking audit entry for a failed mutation.
-  return writeDb.insert(agentIdentityAudit).select(
+  return sqlx.insertSelect(writeDb, agentIdentityAudit,
     writeDb
       .select({
         id: sql<string>`${row.id}`.as('id'),
@@ -64,15 +66,90 @@ function auditInsertAfterTokenChange(
         sessionRef: sql<string | null>`${row.sessionRef ?? null}`.as('session_ref'),
         nodeId: sql<string | null>`${row.nodeId ?? null}`.as('node_id'),
         originActor: sql<string>`${row.originActor}`.as('origin_actor'),
-        createdAt: sql<Date>`unixepoch()`.as('created_at'),
+        createdAt: sql<Date>`${sqlx.now(writeDb)}`.as('created_at'),
       })
       .from(agents)
-      .where(and(targetPredicate(target), eq(agents.tokenHash, tokenHash))),
+      .where(and(targetPredicate(target), changeProof)),
   );
 }
 
 function firstReturnedRow<T>(result: unknown): T | undefined {
   return Array.isArray(result) ? result[0] as T | undefined : undefined;
+}
+
+/** Restore the historically established owner of an exact Desktop agent.
+ * The workspace administrator supplies the historical attribution. The
+ * engine fences the identity and refuses to replace any conflicting owner.
+ */
+export async function recoverDesktopAgentOwner(
+  db: Db,
+  target: AgentIdentityTarget,
+  proof: { address: string; sessionId: string; cloudUserId: string; cloudWorkspaceId: string },
+  originActor: string,
+): Promise<{ agent_id: string; recovered: boolean; audit_id?: string }> {
+  const ownerHash = await sha256Hex(proof.cloudUserId);
+  const metadata = {
+    owner_hash: ownerHash,
+    cloud_user_id: proof.cloudUserId,
+    cloud_workspace_id: proof.cloudWorkspaceId,
+  };
+  const auditId = `aid_${generateId()}`;
+  const field = (db: Db, name: string) => sqlx.jsonGet(db, agents.metadata, { bind: `$.${name}` });
+  const registration = (db: Db) => and(
+    targetPredicate(target),
+    eq(agents.type, 'agent'),
+    eq(agents.originNodeId, agents.locationNodeId),
+    eq(field(db, 'source'), 'relay-desktop'),
+    eq(field(db, 'session_kind'), 'codex'),
+    eq(field(db, 'session_id'), proof.sessionId),
+    exists(db.select({ id: nodes.id }).from(nodes).where(and(
+      eq(nodes.id, agents.locationNodeId),
+      eq(nodes.workspaceId, target.workspaceId),
+      eq(nodes.role, 'direct'),
+      eq(sql`${agents.name} || '@' || ${nodes.machineId}`, proof.address),
+    ))),
+  );
+  const results = await runAtomicWrites(db, writeDb => {
+    const hash = field(writeDb, 'owner_hash');
+    const user = field(writeDb, 'cloud_user_id');
+    const workspace = field(writeDb, 'cloud_workspace_id');
+    const audit = field(writeDb, DESKTOP_OWNER_RECOVERY_AUDIT_KEY);
+    return [
+      writeDb.update(agents).set({
+        metadata: sqlx.jsonMerge(writeDb, agents.metadata, sql`${JSON.stringify({
+          ...metadata,
+          [DESKTOP_OWNER_RECOVERY_AUDIT_KEY]: auditId,
+        })}`),
+      }).where(and(
+        registration(writeDb),
+        or(isNull(hash), eq(hash, '')),
+        or(isNull(user), eq(user, ''), eq(user, proof.cloudUserId)),
+        or(isNull(workspace), eq(workspace, ''), eq(workspace, proof.cloudWorkspaceId)),
+        isNull(audit),
+      )).returning({ id: agents.id }),
+      auditInsertAfterIdentityChange(writeDb, target, eq(audit, auditId), {
+        id: auditId,
+        workspaceId: target.workspaceId,
+        agentId: target.agentId,
+        agentName: target.agentName,
+        action: 'desktop_owner_recovered',
+        authority: 'workspace_admin',
+        actor: `desktop-owner:${ownerHash}`,
+        reason: 'restore historical ownership of an existing Codex Desktop registration',
+        sessionRef: proof.sessionId,
+        originActor,
+      }),
+    ];
+  }, { requireAtomic: true });
+  if (firstReturnedRow(results[0])) {
+    return { agent_id: target.agentId, recovered: true, audit_id: auditId };
+  }
+  const [sameOwner] = await db.select({ id: agents.id }).from(agents).where(and(
+    registration(db),
+    ...Object.entries(metadata).map(([name, value]) => eq(field(db, name), value)),
+  ));
+  if (sameOwner) return { agent_id: target.agentId, recovered: false };
+  throw codedError('The Desktop registration or its owner has changed', 'desktop_owner_conflict', 409);
 }
 
 export async function getRecoveryCredentialByProof(
@@ -139,7 +216,7 @@ export async function rotateAgentIdentity(
   target: AgentIdentityTarget,
   audit: AgentIdentityAuditContext,
   action: 'recover' | 'takeover' = 'recover',
-  options: { requireAtomic?: boolean; alreadyAtomic?: boolean } = {},
+  options: { requireAtomic?: boolean; alreadyAtomic?: boolean; onRevokedDeviceTokens?: (hashes: string[]) => void } = {},
 ): Promise<{ agent_id: string; name: string; token: string; audit_id: string }> {
   const token = await issueCredential(db, 'agent', target.workspaceId);
   const tokenHash = await sha256Hex(token);
@@ -156,7 +233,7 @@ export async function rotateAgentIdentity(
       })
       .where(targetPredicate(target))
       .returning({ id: agents.id }),
-    auditInsertAfterTokenChange(writeDb, target, tokenHash, {
+    auditInsertAfterIdentityChange(writeDb, target, eq(agents.tokenHash, tokenHash), {
       id: auditId,
       workspaceId: target.workspaceId,
       agentId: target.agentId,
@@ -169,6 +246,14 @@ export async function rotateAgentIdentity(
       nodeId: audit.nodeId ?? null,
       originActor: audit.originActor,
     }),
+    // Recovery and takeover hand the identity to a new holder: no device of
+    // the previous one keeps speaking as it (engine/agentDevice.ts). Only when
+    // the token change above applied.
+    deleteAgentDeviceTokens(writeDb, target.workspaceId, target.agentId, tokenHash),
+    writeDb.update(senderIncarnations).set({ retiredAt: sqlx.greatest(writeDb, sqlx.now(writeDb), senderIncarnations.issuedAt), fence: sql`${senderIncarnations.fence} + 1` }).where(and(
+      eq(senderIncarnations.workspaceId, target.workspaceId), eq(senderIncarnations.agentId, target.agentId), isNull(senderIncarnations.retiredAt),
+      exists(writeDb.select({ id: agents.id }).from(agents).where(and(targetPredicate(target), eq(agents.tokenHash, tokenHash)))),
+    )),
   ] as const;
   let results: unknown[];
   if (options.alreadyAtomic) {
@@ -188,6 +273,8 @@ export async function rotateAgentIdentity(
     );
   }
 
+  const deletedDevices = (results[2] as Array<{ tokenHash: string }> | undefined)?.map((row) => row.tokenHash) ?? [];
+  options.onRevokedDeviceTokens?.(deletedDevices);
   return { agent_id: target.agentId, name: target.agentName, token, audit_id: auditId };
 }
 
@@ -195,17 +282,19 @@ export async function takeOverAgentIdentity(
   db: Db,
   target: AgentIdentityTarget,
   audit: Omit<AgentIdentityAuditContext, 'authority'>,
+  options: { onRevokedDeviceTokens?: (hashes: string[]) => void } = {},
 ): Promise<{ agent_id: string; name: string; token: string; audit_id: string }> {
   return rotateAgentIdentity(db, target, {
     ...audit,
     authority: 'workspace_admin',
-  }, 'takeover');
+  }, 'takeover', options);
 }
 
 export async function revokeAgentIdentityTokens(
   db: Db,
   target: AgentIdentityTarget,
   audit: Omit<AgentIdentityAuditContext, 'authority'>,
+  options: { onRevokedDeviceTokens?: (hashes: string[]) => void } = {},
 ): Promise<{ agent_id: string; name: string; audit_id: string }> {
   const replacementHash = await sha256Hex(`revoked:${target.agentId}:${randomHex(16)}`);
   const auditId = `aid_${generateId()}`;
@@ -219,7 +308,7 @@ export async function revokeAgentIdentityTokens(
       })
       .where(targetPredicate(target))
       .returning({ id: agents.id }),
-    auditInsertAfterTokenChange(writeDb, target, replacementHash, {
+    auditInsertAfterIdentityChange(writeDb, target, eq(agents.tokenHash, replacementHash), {
       id: auditId,
       workspaceId: target.workspaceId,
       agentId: target.agentId,
@@ -232,6 +321,11 @@ export async function revokeAgentIdentityTokens(
       nodeId: audit.nodeId ?? null,
       originActor: audit.originActor,
     }),
+    deleteAgentDeviceTokens(writeDb, target.workspaceId, target.agentId, replacementHash),
+    writeDb.update(senderIncarnations).set({ retiredAt: sqlx.greatest(writeDb, sqlx.now(writeDb), senderIncarnations.issuedAt), fence: sql`${senderIncarnations.fence} + 1` }).where(and(
+      eq(senderIncarnations.workspaceId, target.workspaceId), eq(senderIncarnations.agentId, target.agentId), isNull(senderIncarnations.retiredAt),
+      exists(writeDb.select({ id: agents.id }).from(agents).where(and(targetPredicate(target), eq(agents.tokenHash, replacementHash)))),
+    )),
   ], { requireAtomic: true });
 
   if (!firstReturnedRow<{ id: string }>(results[0])) {
@@ -241,5 +335,7 @@ export async function revokeAgentIdentityTokens(
       409,
     );
   }
+  const deletedDevices = (results[2] as Array<{ tokenHash: string }> | undefined)?.map((row) => row.tokenHash) ?? [];
+  options.onRevokedDeviceTokens?.(deletedDevices);
   return { agent_id: target.agentId, name: target.agentName, audit_id: auditId };
 }

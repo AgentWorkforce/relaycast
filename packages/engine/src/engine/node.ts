@@ -18,18 +18,27 @@ import {
   FLEET_ACTION_CALLER_METADATA_KEY,
   FLEET_ACTION_CALLER_METADATA_VERSION,
   FLEET_DELIVERY_CURSOR_CAPABILITY,
+  FLEET_REPLY_INTENT_CAPABILITY,
+  NODE_CAPABILITIES,
   NODE_REGISTRATION_CONTRACT_V1,
   parseFleetBrokerToRelaycastMessage,
 } from '@relaycast/types';
 import type { getDb } from '../db/index.js';
-import { actionInvocations, actions, agents, agentNodeBindings, channelMembers, channels, nodeProviders, nodes, workspaces } from '../db/schema.js';
+import { actionInvocations, actions, agents, agentDeviceTokens, agentNodeBindings, channelMembers, channels, nodeProviders, nodes, workspaces } from '../db/tables.js';
+import { deviceTokenLive, deviceTokenLiveCached, disconnectDeadNodeDeviceSockets, liveNodeBinding, nodeBindingDead, nodeBindingDeadCached, nodeDeviceJoin, nodeIsDeviceBound } from './agentDevice.js';
 import { isWorkspaceExpired, WORKSPACE_EXPIRED_CODE, WORKSPACE_EXPIRED_MESSAGE } from '../auth/workspaceExpiry.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
 import type { RegistrationAdmission } from './registrationAdmission.js';
 import { AdmissionDeniedError } from '../lib/admissionError.js';
 import { acceptTaskInvocation, completeTaskInvocation } from './taskInvocation.js';
-import { databaseConstraintKind, runAtomic, runAtomicWrites } from '../ports/database.js';
+import {
+  databaseConstraintKind,
+  databaseUniqueViolation,
+  hasTransactionCapability,
+  runAtomic,
+  runAtomicWrites,
+} from '../ports/database.js';
 import { retryD1Write } from '../lib/d1Retry.js';
 import { chunkValues } from '../lib/queryChunks.js';
 import type { AtomicWrite, BatchCapability, EngineDb } from '../ports/database.js';
@@ -37,7 +46,14 @@ import type { PresenceTracker } from '../ports/presence.js';
 import type { NodeConnectionRegistry } from '../ports/realtime.js';
 import { NODE_LIVENESS_CHECKPOINT_INTERVAL_MS } from '../ports/nodeLiveness.js';
 import { generateId } from './snowflake.js';
-import { assertRegistrableAgentName, agentLivenessLoss, agentLivenessRefresh, RELEASED_AGENT_STATUS } from './agent.js';
+import {
+  activeAgentNameConflictFilter,
+  assertRegistrableAgentName,
+  assertUnreservedAgentName,
+  agentLivenessLoss,
+  agentLivenessRefresh,
+  RELEASED_AGENT_STATUS,
+} from './agent.js';
 import { rotateAgentIdentity } from './agentIdentity.js';
 import { isNodeLive, isReusableForMachineMatch, nodeHasCapacity, NODE_LIVENESS_TTL_MS } from './placement.js';
 import {
@@ -62,14 +78,16 @@ import {
   detachInvocationsFromLostNode,
   dispatchCapacitySpawn,
   emitFailedInvocationEffects,
+  isStrictBuiltinSpawnInvocation,
   rescheduleInvocationsForLostNode,
   rescheduleNodeInvocation,
 } from './action.js';
 import { emitInvocationCompletionEffects, emitAgentExitedEffects, emitNodeStatusEffects, fleetInvocationId } from './invocationCompletion.js';
 import type { InvocationCompletionDeps, NodeOfflineReason } from './invocationCompletion.js';
-import { ackDeliveriesUpToSeq, deliverPendingToNode, type DeliveryReplayDeps } from './delivery.js';
+import { acceptDeliveries, ackDeliveriesUpToSeq, ackNodeDelivery, CumulativeAckCommittedError, deliverPendingToNode, type DeliveryReplayDeps } from './delivery.js';
 import { notifySenderDeliveryReceipts } from './deliveryReceipts.js';
 import { issueCredential } from '../auth/credentials.js';
+import * as sqlx from '../db/sqlx.js';
 
 type Db = ReturnType<typeof getDb>;
 type NodeRow = typeof nodes.$inferSelect;
@@ -82,6 +100,45 @@ const NODE_ROTATION_RECOVERY_TTL_MS = 24 * 60 * 60 * 1_000;
 /** Minimal socket surface used by node-control dispatchers to send reply frames. */
 export interface NodeSocketLike {
   send(data: string): void;
+}
+
+// A host retains this opaque context for retries of ONE logical control frame.
+// The WeakMap is the authority: caller-supplied IDs or lookalike objects cannot
+// choose an agent generation. The first actual subject read is the admission
+// point, not an atomic snapshot of network arrival.
+declare const nodeControlFrameBrand: unique symbol;
+export type NodeControlFrameContext = { readonly [nodeControlFrameBrand]: true };
+type FrameSubject = { id: string | null; error?: unknown };
+type FrameContextState = { scope?: string; subject?: Promise<FrameSubject> };
+const frameContexts = new WeakMap<NodeControlFrameContext, FrameContextState>();
+export function createNodeControlFrameContext(): NodeControlFrameContext {
+  const context = Object.freeze({}) as NodeControlFrameContext;
+  frameContexts.set(context, {});
+  return context;
+}
+
+function cumulativeFrameSubject(
+  args: HandleNodeControlMessageArgs, providerName: string, agentName: string,
+): Promise<FrameSubject> {
+  const context = args.frameContext ?? createNodeControlFrameContext();
+  const state = frameContexts.get(context);
+  const scope = JSON.stringify([args.workspaceId, args.nodeId, providerName, args.connectionId ?? null, args.raw]);
+  if (!state || (state.scope !== undefined && state.scope !== scope)) {
+    return Promise.resolve({ id: null, error: codedError('Control frame retry scope changed', 'invalid_message', 400) });
+  }
+  state.scope = scope;
+  // Capture once BEFORE the explicit node-control queue. A failed or missing
+  // read remains failed/absent on retry; it must not adopt a recreated name.
+  return state.subject ??= (async (): Promise<FrameSubject> => {
+    try {
+      const [subject] = await args.db.select({ id: agents.id }).from(agents).where(and(
+        eq(agents.workspaceId, args.workspaceId), eq(agents.name, agentName),
+        eq(agents.locationType, 'via_node'), eq(agents.locationNodeId, args.nodeId),
+        sql`COALESCE(${agents.providerName}, 'default') = ${providerName}`,
+      )).limit(1);
+      return { id: subject?.id ?? null };
+    } catch (error) { return { id: null, error }; }
+  })();
 }
 
 export interface HandleNodeControlMessageArgs {
@@ -99,6 +156,17 @@ export interface HandleNodeControlMessageArgs {
    * caller drives node control without a registry-managed socket.
    */
   connectionId?: string;
+  /**
+   * The device-token binding of the node token that OPENED this socket
+   * (nodes.device_token_hash when it authenticated), not the node row's
+   * current one, which a later mint may have changed.
+   * - a string: opened with a device-bound node token;
+   * - null: the host tracks bindings and this socket was opened unbound;
+   * - undefined: the host does not track per-socket bindings. Every check
+   *   then falls back to the node row's current binding (the weaker rule),
+   *   never to "unbound".
+   */
+  connectionDeviceTokenHash?: string | null;
   /**
    * Host admission for `agent.register` (see `createRegistrationAdmission`).
    * Absent when the host has no `admit` hook.
@@ -133,6 +201,8 @@ export interface HandleNodeControlMessageArgs {
    * different earlier frame could have made necessary.
    */
   heartbeatCheckpoint?: { role: NodeRole };
+  /** Reuse only for retries of this exact logical frame; never across frames. */
+  frameContext?: NodeControlFrameContext;
   raw: string;
 }
 
@@ -211,7 +281,9 @@ function adoptNodeProviderName(current: string, nodeProviderNames: string[]): st
 
 function normalizeCapabilities(capabilities: CapabilityLike[]): FleetCapability[] {
   return capabilities.map((capability) => (
-    typeof capability === 'string' ? { name: capability } : capability
+    (typeof capability === 'string' ? capability : capability.name) === FLEET_REPLY_INTENT_CAPABILITY
+      ? { name: FLEET_REPLY_INTENT_CAPABILITY, kind: 'capacity' }
+      : typeof capability === 'string' ? { name: capability } : capability
   ));
 }
 
@@ -264,13 +336,13 @@ function isServerOwnedTag(tag: string): boolean {
 // every adapter (it runs unwrapped on D1) and enrollment does not take the
 // node lock, so a single statement is the only boundary that holds everywhere.
 // `substr` keeps the match case-sensitive like isServerOwnedTag; LIKE would not.
-function brokerTagsPreservingServerOwned(callerTags: string[]) {
+function brokerTagsPreservingServerOwned(db: object, callerTags: string[]) {
   return sql<string[]>`(
-    SELECT json_group_array(value) FROM (
-      SELECT 0 AS src, key AS pos, value FROM json_each(${nodes.tags})
+    SELECT ${sqlx.jsonAgg(db, sql.raw('value'))} FROM (
+      SELECT 0 AS src, key AS pos, value FROM ${sqlx.jsonEach(db, nodes.tags, { elements: 'text' })}
         WHERE substr(value, 1, ${SERVER_OWNED_NODE_TAG_PREFIX.length}) = ${SERVER_OWNED_NODE_TAG_PREFIX}
       UNION ALL
-      SELECT 1 AS src, key AS pos, value FROM json_each(${JSON.stringify(callerTags)})
+      SELECT 1 AS src, key AS pos, value FROM ${sqlx.jsonEach(db, JSON.stringify(callerTags), { elements: 'text' })}
       ORDER BY src, pos
     )
   )`;
@@ -318,7 +390,7 @@ async function providerAdvertisesDeliveryCursor(
  * flush already sent. The registered value stands until the next
  * `node.register`.
  */
-const NEGOTIATED_PROTOCOL_CAPABILITIES: readonly string[] = [FLEET_DELIVERY_CURSOR_CAPABILITY];
+const NEGOTIATED_PROTOCOL_CAPABILITIES: readonly string[] = [FLEET_DELIVERY_CURSOR_CAPABILITY, FLEET_REPLY_INTENT_CAPABILITY];
 
 function isNegotiatedProtocolCapability(capability: FleetCapability): boolean {
   return NEGOTIATED_PROTOCOL_CAPABILITIES.includes(capability.name);
@@ -505,6 +577,12 @@ export async function createNodeToken(
     expectedTokenHash?: string;
     directAgentId?: string;
     /**
+     * With `directAgentId`: the hash of the person's device token that asked
+     * for this node token. The minted token is bound to it (nodes.device_token_hash)
+     * and dies with it. Absent: an unbound node token, as before.
+     */
+    deviceTokenHash?: string;
+    /**
      * Keyed recovery for a rotation (with `expectedTokenHash`) or a first
      * enrollment (without). The token is derived from the caller's secrets and
      * the request, never stored: a replay re-derives it and matches the hash.
@@ -635,6 +713,9 @@ export async function createNodeToken(
       .set({
         name,
         tokenHash,
+        // An agent's own mint binds (or unbinds) by the credential it used; a
+        // rotation by proof keeps the proving token's binding.
+        deviceTokenHash: authorizedDirectNode ? authorization.deviceTokenHash ?? null : existing.deviceTokenHash,
         previousTokenHash: keyedRotation ? authorization.expectedTokenHash : null,
         previousTokenExpiresAt: keyedRotation ? new Date(now.getTime() + NODE_ROTATION_RECOVERY_TTL_MS) : null,
         rotationIdempotencyKeyHash: keyedRotation ? recovery.idempotencyKeyHash : null,
@@ -700,6 +781,7 @@ export async function createNodeToken(
         workspaceId,
         name,
         tokenHash,
+        deviceTokenHash: authorization.directAgentId !== undefined ? authorization.deviceTokenHash ?? null : null,
         previousTokenHash: null,
         previousTokenExpiresAt: keyedCreate ? new Date(now.getTime() + NODE_ROTATION_RECOVERY_TTL_MS) : null,
         rotationIdempotencyKeyHash: keyedCreate ? recovery.idempotencyKeyHash : null,
@@ -743,9 +825,12 @@ export async function createNodeToken(
   }
 }
 
+/** The node a token names, unless it is bound to a device token that is no longer live. */
 export async function getNodeByTokenHash(db: Db, tokenHash: string) {
-  const [node] = await db.select().from(nodes).where(eq(nodes.tokenHash, tokenHash));
-  return node ?? null;
+  const [row] = await db.select({ node: nodes }).from(nodes)
+    .leftJoin(agentDeviceTokens, nodeDeviceJoin())
+    .where(and(eq(nodes.tokenHash, tokenHash), liveNodeBinding(new Date())));
+  return row?.node ?? null;
 }
 
 export async function getNodeByName(db: Db, workspaceId: string, name: string) {
@@ -1032,7 +1117,7 @@ export async function registerNode(
     });
     await tx
       .update(nodes)
-      .set({ name: message.name, kind: 'ws', role: 'broker', deliveryAdapter: 'ws.node.v1', deliveryConfig: null, tags: brokerTagsPreservingServerOwned(tags) })
+      .set({ name: message.name, kind: 'ws', role: 'broker', deliveryAdapter: 'ws.node.v1', deliveryConfig: null, tags: brokerTagsPreservingServerOwned(tx, tags) })
       .where(and(eq(nodes.workspaceId, workspaceId), eq(nodes.id, authenticatedNodeId)));
     await recomputeNodeAggregate(tx, workspaceId, authenticatedNodeId, {
       version: message.version,
@@ -1050,6 +1135,36 @@ export async function registerNode(
     accepted: true,
   }));
   return { node: publicNode(updated), acceptance, provider };
+}
+
+/**
+ * How often a heartbeat that changed no capabilities still recomputes its node's
+ * union manifest. The union only moves when a provider's capabilities do, which
+ * those heartbeats recompute at once; this periodic pass repairs a manifest
+ * written out of band (REST enrollment on a provider-backed node) within a
+ * bounded time, without paying the jsonb_agg on every beat (relaycast#661).
+ */
+export const NODE_UNION_REPAIR_INTERVAL_MS = 5 * 60_000;
+
+/**
+ * Per node: when this process last recomputed its union manifest, oldest
+ * first (an entry is re-inserted on each refresh). Capped so node churn
+ * cannot grow it without bound; an evicted node just refreshes early.
+ */
+const lastUnionRefreshAt = new Map<string, number>();
+const UNION_REFRESH_TRACKED_NODES = 50_000;
+
+function unionRepairDue(workspaceId: string, nodeId: string, now: Date): boolean {
+  const key = JSON.stringify([workspaceId, nodeId]);
+  const last = lastUnionRefreshAt.get(key);
+  if (last !== undefined && now.getTime() - last < NODE_UNION_REPAIR_INTERVAL_MS) return false;
+  lastUnionRefreshAt.delete(key);
+  lastUnionRefreshAt.set(key, now.getTime());
+  for (const oldest of lastUnionRefreshAt.keys()) {
+    if (lastUnionRefreshAt.size <= UNION_REFRESH_TRACKED_NODES) break;
+    lastUnionRefreshAt.delete(oldest);
+  }
+  return true;
 }
 
 export async function heartbeatNode(
@@ -1106,6 +1221,9 @@ export async function heartbeatNode(
   let updated: NodeRow | undefined;
   await runAtomic(db, async (tx) => {
     const now = new Date();
+    // Only a heartbeat that changes its provider's capability set can change
+    // the node's union manifest; most heartbeats carry none or the same set.
+    let capabilitiesChanged = false;
     if (message.capabilities !== undefined) {
       const [existingProvider] = await tx
         .select()
@@ -1120,6 +1238,8 @@ export async function heartbeatNode(
         existingProvider?.capabilities ?? [],
       );
       assertActionTaskMode(caps);
+      capabilitiesChanged = existingProvider === undefined
+        || !sameCapabilities(existingProvider.capabilities ?? [], caps);
       const maxAgents = message.max_agents ?? existingProvider?.maxAgents ?? 0;
       // heartbeatProvider's load rule folded in here: a numeric load only
       // counts as a measurement when the provider opts in via load_reported
@@ -1191,6 +1311,7 @@ export async function heartbeatNode(
       ...(message.name !== undefined ? { name: message.name } : {}),
       ...(message.version !== undefined ? { version: message.version } : {}),
       provenLiveAt: now,
+      capabilities: capabilitiesChanged || unionRepairDue(workspaceId, nodeId, now),
     });
   });
 
@@ -1214,7 +1335,7 @@ export async function claimNodeOffline(
   expected: { lastHeartbeatAt: Date | null; livenessRevision: number },
 ): Promise<{ name: string; claimAt: Date; claimRevision: number } | undefined> {
   const claimAt = new Date();
-  const nextRevision = sql<number>`MAX(
+  const nextRevision = sql<number>`${sql.raw(sqlx.dialectOf(db) === 'pg' ? 'GREATEST' : 'MAX')}(
     ${nodes.livenessRevision},
     COALESCE((
       SELECT MAX(np.liveness_revision)
@@ -1342,9 +1463,15 @@ export async function settleNodeOffline(
     ));
 
   if (opts.detachOnly && claimRevision !== undefined) {
-    await detachInvocationsFromLostNode(db, workspaceId, nodeId, { claimRevision });
+    await detachInvocationsFromLostNode(db, workspaceId, nodeId, {
+      claimRevision,
+      completionDeps: opts.deps,
+    });
   } else {
-    await rescheduleInvocationsForLostNode(db, registry, workspaceId, nodeId, { claimRevision });
+    await rescheduleInvocationsForLostNode(db, registry, workspaceId, nodeId, {
+      claimRevision,
+      completionDeps: opts.deps,
+    });
   }
 
   if (opts.deps && opts.before && opts.before.status === 'online') {
@@ -1705,9 +1832,9 @@ function reserveNodeAgentSlotStatement(
       ? and(
         eq(actionInvocations.dispatchedNodeId, node.id),
         eq(actionInvocations.dispatchedProvider, claim.providerName),
-        sql`json_extract(${actionInvocations.input}, '$.name') = ${claim.agentName}`,
+        sql`${sqlx.jsonGet(db, actionInvocations.input, '$.name')} = ${claim.agentName}`,
       )
-      : sql`0`;
+      : sqlx.bool(db, false);
   const ownsSpawnReservation = claim
     ? sql`EXISTS (
         SELECT 1 FROM ${actionInvocations}
@@ -1721,9 +1848,9 @@ function reserveNodeAgentSlotStatement(
             ${actionInvocations.actionName} = 'spawn'
             OR ${actionInvocations.actionName} LIKE 'spawn:%'
           )
-          AND json_extract(${actionInvocations.input}, '$.name') = ${claim.agentName}
+          AND ${sqlx.jsonGet(db, actionInvocations.input, '$.name')} = ${claim.agentName}
       )`
-    : sql`0`;
+    : sqlx.bool(db, false);
   return db
     .update(nodes)
     .set({
@@ -1792,12 +1919,12 @@ function canceledSpawnTombstoneQuery(
       eq(actionInvocations.id, registration.invocationId),
       eq(actionInvocations.dispatchedNodeId, registration.nodeId),
       providerCorrelation,
-      sql`json_extract(${actionInvocations.input}, '$.name') = ${registration.agentName}`,
+      sql`${sqlx.jsonGet(db, actionInvocations.input, '$.name')} = ${registration.agentName}`,
     )
     : and(
       eq(actionInvocations.dispatchedNodeId, registration.nodeId),
       providerCorrelation,
-      sql`json_extract(${actionInvocations.input}, '$.name') = ${registration.agentName}`,
+      sql`${sqlx.jsonGet(db, actionInvocations.input, '$.name')} = ${registration.agentName}`,
     );
   return db
     .select({ id: actionInvocations.id })
@@ -2062,9 +2189,7 @@ export async function bindAgentToNode(
   // in order inside it instead. Without one, the move has to be a D1 batch, and
   // a handle offering neither is refused before a single statement lands rather
   // than committing half a move it cannot undo.
-  const hasInteractiveTransaction = typeof (db as EngineDb & {
-    withTransaction?: unknown;
-  }).withTransaction === 'function';
+  const hasInteractiveTransaction = hasTransactionCapability(db);
   const bound = await runAtomic(db, async (tx) => {
     const node = await getNodeByName(tx, workspaceId, nodeName);
     if (!node) throw codedError(`Node "${nodeName}" not found`, 'node_not_found', 404);
@@ -2074,6 +2199,13 @@ export async function bindAgentToNode(
       .from(agents)
       .where(and(eq(agents.workspaceId, workspaceId), eq(agents.name, agentName)));
     if (!agent) throw codedError(`Agent "${agentName}" not found`, 'agent_not_found', 404);
+    if (node.id.startsWith(IMPLICIT_DIRECT_NODE_ID_PREFIX) && node.id !== directNodeIdForAgent(agent.id)) {
+      throw codedError(
+        `Agent "${agentName}" cannot be bound to another agent's direct node`,
+        'agent_location_conflict',
+        409,
+      );
+    }
 
     // A bind moves the agent's routable location onto this node. Delivery
     // routing joins bindings only where `agents.location_node_id` matches the
@@ -2361,6 +2493,7 @@ export async function deleteNode(
     await settleNodeOffline(db, registry, workspaceId, current.id, {
       claimRevision: current.livenessRevision,
       detachOnly: true,
+      deps,
     });
     await emitNodeStatusEffects(deps, workspaceId, {
       status: 'offline',
@@ -2487,18 +2620,28 @@ export async function registerAgentViaNode(
   message: FleetAgentRegisterMessage,
   options: { deliveryCursorSupported?: boolean; admitRegistration?: RegistrationAdmission } = {},
 ): Promise<AgentRegisterReplyData> {
-  assertRegistrableAgentName(message.name);
+  const canonicalName = assertRegistrableAgentName(message.name);
   const wantsAutoJoin = message.auto_join_general !== false;
+  let admissionChecked = false;
   if (options.admitRegistration) {
-    // Only a NEW identity is admitted: an established name is answered by the
-    // conflict below, never by a denial.
+    // Only a NEW identity is admitted: an established exact or case-variant
+    // name is answered by the conflict below, never by a denial. If that
+    // incumbent is released before the transactional read, we re-check
+    // admission outside the transaction before inserting (see below).
     const [established] = await db
       .select({ id: agents.id })
       .from(agents)
-      .where(and(eq(agents.workspaceId, workspaceId), eq(agents.name, message.name)));
-    if (!established) await options.admitRegistration('register_agent');
+      .where(activeAgentNameConflictFilter(db, workspaceId, canonicalName))
+      .limit(1);
+    if (!established) {
+      await options.admitRegistration('register_agent');
+      admissionChecked = true;
+    }
   }
-  const registered = await runAtomic(db, async (tx) => {
+  const attemptRegister = async (): Promise<
+    | { kind: 'registered'; reply: AgentRegisterReplyData }
+    | { kind: 'needs_admission' }
+  > => runAtomic(db, async (tx) => {
     // Every awaited statement is a separate D1 round-trip — and this path runs
     // under the node-control liveness deadline whose misses surface as
     // `d1_pressure`. The reads have no interdependencies and the writes split
@@ -2509,7 +2652,7 @@ export async function registerAgentViaNode(
     // sequentially — with results still pushed into the sinks as they land,
     // so the catch below compensates exactly the writes that committed, no
     // more and no less.
-    const hasBatch = typeof (tx as EngineDb & Partial<BatchCapability>).batch === 'function';
+    const hasBatch = typeof (tx as Partial<BatchCapability>).batch === 'function';
     const runStatements = async (
       statements: readonly AtomicWrite[],
       sink: unknown[],
@@ -2553,7 +2696,8 @@ export async function registerAgentViaNode(
       tx
         .select({ id: agents.id })
         .from(agents)
-        .where(and(eq(agents.workspaceId, workspaceId), eq(agents.name, message.name))),
+        .where(activeAgentNameConflictFilter(tx, workspaceId, canonicalName))
+        .limit(1),
       tx
         .select()
         .from(channels)
@@ -2587,7 +2731,7 @@ export async function registerAgentViaNode(
       ) ?? false);
     // Preserve the established identity conflict even when this node is full.
     // A concurrent create after this read is still caught by the unique insert
-    // below, whose reserved slot is then compensated in the catch path.
+    // below, aborting the whole atomic admission group cleanly.
     const [existing] = existingRows;
     if (existing) {
       throw codedError(
@@ -2595,6 +2739,12 @@ export async function registerAgentViaNode(
         'agent_already_exists',
         409,
       );
+    }
+    // Preflight saw an incumbent and skipped admission, but that incumbent was
+    // released before this transactional read. Exit the transaction so the
+    // external/async admission hook runs before any new identity is inserted.
+    if (options.admitRegistration && !admissionChecked) {
+      return { kind: 'needs_admission' };
     }
     const [generalChannel] = channelRows;
 
@@ -2632,8 +2782,9 @@ export async function registerAgentViaNode(
     });
 
     // D1 has no interactive transaction, so the slot and the identity commit
-    // as one batch; any later failure compensates whichever of them landed
-    // rather than leaving a ghost agent or a leaked slot.
+    // as one atomic batch. A unique conflict on `(workspace_id, name)` or
+    // `(workspace_id, canonical_name)` aborts the entire batch so a reserved
+    // node slot can never commit without an identity row (even on lost reply).
     try {
       await runStatements([
         reserveNodeAgentSlotStatement(tx, workspaceId, node, {
@@ -2647,6 +2798,7 @@ export async function registerAgentViaNode(
             id: agentId,
             workspaceId,
             name: message.name,
+            canonicalName,
             handle: `@${message.name}`,
             type: 'agent',
             tokenHash,
@@ -2660,7 +2812,6 @@ export async function registerAgentViaNode(
             resumable: message.resumable ?? false,
             sessionRef: message.session_ref ?? null,
           })
-          .onConflictDoNothing({ target: [agents.workspaceId, agents.name] })
           .returning(),
       ], admissionResults);
 
@@ -2678,13 +2829,33 @@ export async function registerAgentViaNode(
       }
 
       await runStatements(landingWrites(), []);
-      return registeredReply(agent);
+      return { kind: 'registered', reply: registeredReply(agent) };
     } catch (err) {
       // The reserve statement writes NULL into active_agents on a refused
       // admission, aborting the group before the identity insert can run —
       // nothing landed, so there is nothing to compensate.
       if (databaseConstraintKind(err) === 'node_capacity') {
         throw codedError(`Node "${node.name}" is at capacity`, 'node_capacity_exceeded', 409);
+      }
+      // A unique-constraint failure on exact or canonical name aborts an
+      // atomic batch or interactive transaction cleanly (do not issue queries
+      // on an aborted PG transaction); only on non-transactional sequential
+      // handles where the slot statement already committed do we compensate it.
+      const unique = databaseUniqueViolation(err);
+      if (
+        unique?.table === 'agents'
+        && unique.columns.length === 2
+        && unique.columns[0] === 'workspace_id'
+        && (unique.columns[1] === 'name' || unique.columns[1] === 'canonical_name')
+      ) {
+        if (!hasTransactionCapability(db) && (admissionResults[0] as { id: string }[] | undefined)?.[0]) {
+          await runStatements(releaseNodeAgentSlotWrites(tx, workspaceId, [nodeId]), []);
+        }
+        throw codedError(
+          `Agent "${message.name}" already exists; use agent.recover with proof of the immutable id`,
+          'agent_already_exists',
+          409,
+        );
       }
       // A batch is all-or-nothing, but its response is not: D1 can commit the
       // admission group and then drop the reply, leaving the sink empty while
@@ -2707,7 +2878,7 @@ export async function registerAgentViaNode(
         if (landed) {
           try {
             await runStatements(landingWrites(), []);
-            return registeredReply(landed);
+            return { kind: 'registered', reply: registeredReply(landed) };
           } catch (landingErr) {
             // The replayed landing can hit the same lost-reply ambiguity —
             // a committed landing leaves this agent's binding active on the
@@ -2728,7 +2899,7 @@ export async function registerAgentViaNode(
             } catch {
               // Probe inconclusive — treat as not landed and roll back.
             }
-            if (bound) return registeredReply(landed);
+            if (bound) return { kind: 'registered', reply: registeredReply(landed) };
             // Landing never committed: roll the admitted identity back so a
             // retry registers cleanly instead of meeting agent_already_exists.
             await runStatements([
@@ -2757,6 +2928,14 @@ export async function registerAgentViaNode(
       throw err;
     }
   });
+
+  let outcome = await attemptRegister();
+  if (outcome.kind === 'needs_admission') {
+    await options.admitRegistration!('register_agent');
+    admissionChecked = true;
+    outcome = await attemptRegister();
+  }
+  const registered = (outcome as { kind: 'registered'; reply: AgentRegisterReplyData }).reply;
   if (wantsAutoJoin) await invalidateChannelCache(workspaceId, 'general');
   return registered;
 }
@@ -2772,12 +2951,18 @@ export async function recoverAgentViaNode(
   nodeId: string,
   providerName: string,
   message: FleetAgentRecoverMessage,
-  options: { deliveryCursorSupported?: boolean } = {},
+  options: {
+    deliveryCursorSupported?: boolean;
+    connectionDeviceTokenHash?: string | null;
+    onRevokedDeviceTokens?: (hashes: string[]) => void;
+  } = {},
 ): Promise<AgentRegisterReplyData> {
-  assertRegistrableAgentName(message.name);
-  const hasInteractiveTransaction = typeof (db as EngineDb & {
-    withTransaction?: unknown;
-  }).withTransaction === 'function';
+  // Recovery operates on an already-registered identity pinned to immutable
+  // `expected_agent_id` + `origin_node_id`, so keep only reserved-name checks
+  // here; pre-0089 legacy agents with spaces or non-ASCII names must remain
+  // recoverable after a node restart.
+  assertUnreservedAgentName(message.name);
+  const hasInteractiveTransaction = hasTransactionCapability(db);
   const recovered = await runAtomic(db, async (tx) => {
     const [node] = await tx
       .select()
@@ -2805,6 +2990,14 @@ export async function recoverAgentViaNode(
         403,
       );
     }
+    // A node token minted with a person's device token speaks for that device
+    // only: it never recovers (and so never obtains) the shared token. Follow
+    // the same opening-binding rule as `agent.register`: consult the node row
+    // only when the host does not track per-socket binding (`undefined`).
+    if (options.connectionDeviceTokenHash
+      || (options.connectionDeviceTokenHash === undefined && Boolean(node.deviceTokenHash))) {
+      throw codedError('A device token cannot manage agent credentials', 'device_token_forbidden', 403);
+    }
 
     const activeNodeIds = await activeBindingNodeIdsForAgent(tx, workspaceId, target.id);
     const targetWasActive = activeNodeIds.includes(nodeId);
@@ -2822,17 +3015,17 @@ export async function recoverAgentViaNode(
     }
     try {
       const now = new Date().toISOString();
-      const fleetMetadata = sql`json_object(
-        'node_id', ${nodeId},
-        'invocation_id', ${message.invocation_id ?? null},
-        'registered_at', ${now}
-      )`;
+      const fleetMetadata = sqlx.jsonObject(tx, sql`
+        'node_id', ${sqlx.textParam(tx, nodeId)},
+        'invocation_id', ${sqlx.textParam(tx, message.invocation_id ?? null)},
+        'registered_at', ${sqlx.textParam(tx, now)}
+      `);
       const [result] = await tx
         .update(agents)
         .set({
           status: 'active',
           lastSeen: new Date(),
-          metadata: sql`json_patch(COALESCE(${agents.metadata}, '{}'), ${fleetMetadata})`,
+          metadata: sqlx.jsonMerge(tx, sql`COALESCE(${agents.metadata}, '{}')`, fleetMetadata),
           locationType: 'via_node',
           locationNodeId: nodeId,
           providerName,
@@ -2881,6 +3074,7 @@ export async function recoverAgentViaNode(
       }, 'recover', {
         requireAtomic: !hasInteractiveTransaction,
         alreadyAtomic: hasInteractiveTransaction,
+        onRevokedDeviceTokens: options.onRevokedDeviceTokens,
       });
 
       return {
@@ -3126,6 +3320,13 @@ export async function reconcileInventory(
         );
       }
     }
+    if (!rejection && nodeId.startsWith(IMPLICIT_DIRECT_NODE_ID_PREFIX) && nodeId !== directNodeIdForAgent(existing.id)) {
+      rejection = codedError(
+        `Agent "${item.name}" cannot be placed on another agent's direct node`,
+        'agent_location_conflict',
+        409,
+      );
+    }
     if (!rejection && existing.id !== item.agent_id) {
       rejection = codedError(
         `Inventory identity for agent "${item.name}" does not match its registered agent_id`,
@@ -3186,6 +3387,8 @@ export async function reconcileInventory(
       input: actionInvocations.input,
       status: actionInvocations.status,
       dispatchedNodeId: actionInvocations.dispatchedNodeId,
+      dispatchedAt: actionInvocations.dispatchedAt,
+      spawnDispatchGeneration: actionInvocations.spawnDispatchGeneration,
       dispatchedProvider: actionInvocations.dispatchedProvider,
       providerAcceptedAttempt: actionInvocations.providerAcceptedAttempt,
       spawnReservedAt: actionInvocations.spawnReservedAt,
@@ -3275,7 +3478,7 @@ export async function reconcileInventory(
               eq(nodeProviders.workspaceId, workspaceId), eq(nodeProviders.nodeId, nodeId),
               eq(nodeProviders.name, 'broker'), eq(nodeProviders.id, proof.brokerId),
               eq(nodeProviders.livenessRevision, proof.brokerRevision),
-              sql`unixepoch() * 1000 < ${proof.expiresAt}`,
+              sql`${sqlx.now(db)} * 1000 < ${proof.expiresAt}`,
             )));
           }
           const [updated] = await db
@@ -3350,7 +3553,7 @@ export async function reconcileInventory(
         name: sql`${agents.name}`.mapWith(agents.name),
         metadata: sql`${agents.metadata}`.mapWith(agents.metadata),
       })
-      .from(sql`${agents} INDEXED BY idx_agents_location_node_fk`)
+      .from(sql`${agents} ${sqlx.indexedBy(db, 'idx_agents_location_node_fk')}`)
       .where(and(
         eq(agents.workspaceId, workspaceId),
         eq(agents.locationType, 'via_node'),
@@ -3419,9 +3622,13 @@ export async function reconcileInventory(
       // A live broker owns the bounded readiness wait and cleanup. A transient
       // empty inventory during launch/teardown must not redispatch this spawn.
       // Actual provider disconnect and invocation expiry retain their own recovery.
-      if (liveInvocationIds.has(invocation.id) || requiresSpawnReadiness(invocation.input)) continue;
+      if (
+        liveInvocationIds.has(invocation.id)
+        || requiresSpawnReadiness(invocation.input)
+        || isStrictBuiltinSpawnInvocation(invocation)
+      ) continue;
       try {
-        if (await rescheduleNodeInvocation(db, registry, invocation)) {
+        if (await rescheduleNodeInvocation(db, registry, invocation, { completionDeps })) {
           rescheduledInvocations++;
         }
       } catch {
@@ -3521,10 +3728,14 @@ export interface ListNodesHistoryPage {
  * `json_extract` ever sees a bare string, leaving the string-equality branch
  * to match primitive capabilities exactly as before.
  */
-function capabilityMatchCondition(capability: string) {
-  return sql`EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(${nodes.capabilities}) THEN ${nodes.capabilities} ELSE '[]' END) AS cap
+function capabilityMatchCondition(db: object, capability: string) {
+  // jsonb_array_elements refuses a scalar; json_each yields it as one row.
+  const list = sqlx.dialectOf(db) === 'pg'
+    ? sql`CASE WHEN jsonb_typeof(${nodes.capabilities}) = 'array' THEN ${nodes.capabilities} ELSE jsonb_build_array(${nodes.capabilities}) END`
+    : sql`CASE WHEN ${sqlx.jsonValid(db, nodes.capabilities)} THEN ${nodes.capabilities} ELSE '[]' END`;
+  return sql`EXISTS (SELECT 1 FROM ${sqlx.jsonEach(db, list, { alias: ' AS cap', elements: 'text' })}
     WHERE cap.value = ${capability}
-       OR (json_valid(cap.value) AND json_extract(cap.value, '$.name') = ${capability}))`;
+       OR (${sqlx.jsonValid(db, sql.raw('cap.value'))} AND ${sqlx.jsonGet(db, sql.raw('cap.value'), '$.name')} = ${capability}))`;
 }
 
 /**
@@ -3534,11 +3745,11 @@ function capabilityMatchCondition(capability: string) {
  * node, mirroring `observerAllowsAgent`'s fail-closed behavior for an empty
  * allow-list rather than falling open.
  */
-function observerNodeVisibilityCondition(agentIds: string[]) {
-  if (agentIds.length === 0) return sql`0`;
+function observerNodeVisibilityCondition(db: object, agentIds: string[]) {
+  if (agentIds.length === 0) return sqlx.bool(db, false);
   return sql`EXISTS (
     SELECT 1 FROM ${agentNodeBindings} AS b
-    JOIN json_each(${JSON.stringify(agentIds)}) AS allowed
+    JOIN ${sqlx.jsonEach(db, JSON.stringify(agentIds), { alias: ' AS allowed', elements: 'text' })}
       ON allowed.value = b.agent_id
     WHERE b.node_id = ${nodes.id}
       AND b.status = 'active'
@@ -3573,8 +3784,8 @@ async function visibleActiveAgentCounts(
     .where(and(
       eq(agentNodeBindings.workspaceId, workspaceId),
       eq(agentNodeBindings.status, 'active'),
-      sql`${agentNodeBindings.nodeId} IN (SELECT value FROM json_each(${JSON.stringify(nodeIds)}))`,
-      sql`${agentNodeBindings.agentId} IN (SELECT value FROM json_each(${JSON.stringify(agentIds)}))`,
+      sqlx.inJsonArray(db, agentNodeBindings.nodeId, nodeIds),
+      sqlx.inJsonArray(db, agentNodeBindings.agentId, agentIds),
     ))
     .groupBy(agentNodeBindings.nodeId);
   for (const row of rows) counts.set(row.nodeId, Number(row.count));
@@ -3615,7 +3826,7 @@ function onlineCandidateCondition(now: Date) {
 }
 
 /** {@link onlineCandidateCondition} over a fetched row. */
-function isOnlineCandidate(row: Pick<NodeRow, 'lastHeartbeatAt'>, now: number): boolean {
+export function isOnlineCandidate(row: Pick<NodeRow, 'lastHeartbeatAt'>, now: number): boolean {
   return row.lastHeartbeatAt !== null && row.lastHeartbeatAt.getTime() >= now - NODE_ONLINE_CANDIDATE_RECENCY_MS;
 }
 
@@ -3645,7 +3856,7 @@ export async function listNodes(
   const now = new Date();
   const conditions = [eq(nodes.workspaceId, workspaceId)];
   if (filters.name) conditions.push(eq(nodes.name, filters.name));
-  if (filters.capability) conditions.push(capabilityMatchCondition(filters.capability));
+  if (filters.capability) conditions.push(capabilityMatchCondition(db, filters.capability));
   if (filters.status && !nodeLivenessAuthority(db)) conditions.push(livenessCondition(filters.status, now));
   else if (filters.status === 'online') conditions.push(onlineCandidateCondition(now));
   // Observer authorization is a WHERE condition, evaluated in the same query
@@ -3653,7 +3864,7 @@ export async function listNodes(
   // below — a hidden node is excluded from row selection entirely, so it can
   // never land in `nextCursor`, and cursor advancement always tracks "the
   // next authorized row" rather than "the next row, authorized or not".
-  if (filters.observerAgentIds) conditions.push(observerNodeVisibilityCondition(filters.observerAgentIds));
+  if (filters.observerAgentIds) conditions.push(observerNodeVisibilityCondition(db, filters.observerAgentIds));
 
   if (!filters.history) {
     // Legacy/default shape: a bare array, matching every caller that predates
@@ -3731,6 +3942,10 @@ async function readHeartbeatDrainState(
       providerStatus: nodeProviders.status,
       providerHandlersLive: nodeProviders.handlersLive,
       providerLastHeartbeatAt: nodeProviders.lastHeartbeatAt,
+      // The row's binding, for hosts that do not track per-socket bindings.
+      deviceTokenHash: nodes.deviceTokenHash,
+      boundDeviceId: agentDeviceTokens.id,
+      boundDeviceExpiresAt: agentDeviceTokens.expiresAt,
     })
     .from(nodes)
     .leftJoin(nodeProviders, and(
@@ -3738,10 +3953,17 @@ async function readHeartbeatDrainState(
       eq(nodeProviders.nodeId, nodes.id),
       eq(nodeProviders.name, providerName),
     ))
+    .leftJoin(agentDeviceTokens, nodeDeviceJoin())
     .where(and(eq(nodes.workspaceId, workspaceId), eq(nodes.id, nodeId)));
-  if (!row) return { node: undefined, provider: undefined };
-  const { providerId, providerStatus, providerHandlersLive, providerLastHeartbeatAt, ...node } = row;
+  if (!row) return { node: undefined, provider: undefined, rowBindingDead: false };
+  const {
+    providerId, providerStatus, providerHandlersLive, providerLastHeartbeatAt,
+    deviceTokenHash, boundDeviceId, boundDeviceExpiresAt, ...node
+  } = row;
+  const rowBindingDead = deviceTokenHash !== null && (boundDeviceId === null
+    || (boundDeviceExpiresAt !== null && boundDeviceExpiresAt.getTime() <= Date.now()));
   return {
+    rowBindingDead,
     node,
     provider: providerId === null ? undefined : {
       status: providerStatus!,
@@ -3819,12 +4041,13 @@ function sendControl(socket: NodeSocketLike | undefined, payload: Record<string,
  */
 /** Control frames still admitted after the workspace expires (see the gate below). */
 /** Frames that only settle work already dispatched to the socket; a superseded socket may still finish those. */
-const IN_FLIGHT_SETTLING_FRAMES: ReadonlySet<string> = new Set(['action.accept', 'action.result', 'delivery.ack']);
+const IN_FLIGHT_SETTLING_FRAMES: ReadonlySet<string> = new Set(['action.accept', 'action.result', 'delivery.ack', 'delivery.accepted']);
 
 const SETTLING_CONTROL_FRAMES: ReadonlySet<string> = new Set([
   'action.accept',
   'action.result',
   'delivery.ack',
+  'delivery.accepted',
   'node.deregister',
   'agent.deregister',
 ]);
@@ -3849,6 +4072,29 @@ async function assertWorkspaceUnexpired(
   if (isWorkspaceExpired(held)) {
     throw codedError(WORKSPACE_EXPIRED_MESSAGE, WORKSPACE_EXPIRED_CODE, 401);
   }
+}
+
+/**
+ * Tell senders `delivery.replied` for rows whose pending reply link a node's
+ * `delivery.accepted` / `delivery.ack` applied. Best-effort after commit.
+ */
+async function notifyNodeRepliesApplied(
+  args: HandleNodeControlMessageArgs,
+  repliedIds: readonly string[] | undefined,
+): Promise<void> {
+  if (!repliedIds || repliedIds.length === 0 || !args.completionDeps) return;
+  await notifySenderDeliveryReceipts(
+    { db: args.db, engine: args.completionDeps },
+    args.workspaceId,
+    repliedIds,
+    'replied',
+  ).catch((err: unknown) => {
+    console.warn('[node.control] sender delivery.replied notify failed', {
+      workspaceId: args.workspaceId,
+      nodeId: args.nodeId,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  });
 }
 
 export async function handleNodeControlMessage(args: HandleNodeControlMessageArgs) {
@@ -3886,10 +4132,23 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
     ?? ('provider' in message && message.provider ? message.provider.name : undefined)
     ?? DEFAULT_PROVIDER_NAME;
 
+  const cumulativeSubject = message.type === 'delivery.ack' && message.delivery_id === undefined
+    ? cumulativeFrameSubject(args, frameProviderName, message.agent)
+    : undefined;
+
+  // Deferred socket teardowns and pending delivery replays scheduled during
+  // `agent.recover`. Running teardown AFTER `serializeNodeOp` releases avoids a
+  // self-deadlock when an unbound socket on an agent's direct node recovers
+  // that agent while a registered device-bound socket is still open on the same
+  // node (its close handler also takes `serializeNodeOp` for the same nodeId).
+  // Replaying pending deliveries AFTER teardown ensures revoked device sockets
+  // never receive private messages before closing.
+  let postLockDeviceDisconnect: { nodeId: string; revokedDevices: string[] } | null = null;
+  let postLockPendingDelivery: { providerName: string; agentIds: string[] } | null = null;
   // Serialize all control operations for a node so a concurrent register and
   // teardown (or two providers attaching at once) can't race the duplicate
   // check, the provider-row upsert, or the aggregate recompute.
-  return serializeNodeOp(args.workspaceId, args.nodeId, async () => {
+  await serializeNodeOp(args.workspaceId, args.nodeId, async () => {
   try {
     // Decided under the node lock: a frame queued on a socket that a
     // reconnect's `node.register` has since superseded would act on the live
@@ -3925,6 +4184,16 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
     }
     switch (message.type) {
       case 'node.register': {
+        // A socket opened with a device-bound node token registers only while
+        // that device token is live (fresh read: register is rare).
+        // Untracked host (`undefined`) falls back to the node row's binding
+        // with a fresh read; tracked unbound (`null`) stays exempt.
+        if (args.connectionDeviceTokenHash === undefined
+          ? await nodeBindingDead(args.db, args.workspaceId, args.nodeId)
+          : args.connectionDeviceTokenHash !== null && !await deviceTokenLive(args.db, args.connectionDeviceTokenHash)) {
+          closeSocket(args.socket, 'device token revoked');
+          throw codedError('Node token is no longer valid', 'node_token_invalid', 401);
+        }
         const provider = resolveProviderIdentity(message, args.nodeId, args.connectionId);
         if (args.connectionId && args.registry.providerAttachConflict) {
           const conflict = args.registry.providerAttachConflict(
@@ -3942,7 +4211,9 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
         const registered = await registerNode(args.db, args.workspaceId, args.nodeId, message, provider);
         const readinessSupported = supportsProviderDeliveryReadiness(args.registry);
         const acceptance = registered.acceptance.map((capability) => (
-          capability.name === FLEET_DELIVERY_CURSOR_CAPABILITY && !readinessSupported
+          capability.name === FLEET_REPLY_INTENT_CAPABILITY && !args.registry.setProviderReplyIntent
+            ? { ...capability, accepted: false, reason: 'reply_intent_unsupported' }
+            : capability.name === FLEET_DELIVERY_CURSOR_CAPABILITY && !readinessSupported
             ? { ...capability, accepted: false, reason: 'delivery_readiness_unsupported' }
             : capability
         ));
@@ -3971,6 +4242,8 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
             callerAwareActions,
           );
         }
+        args.registry.setProviderReplyIntent?.(args.workspaceId, args.nodeId, provider.name, args.connectionId,
+          acceptance.some(capability => capability.name === FLEET_REPLY_INTENT_CAPABILITY && capability.accepted));
         args.registry.setProviderDeliveryReadiness?.(
           args.workspaceId,
           args.nodeId,
@@ -3987,6 +4260,9 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
             ...registered.node,
             provider: registered.provider,
             accepted_capabilities: acceptance,
+            // Inbound frames this engine understands beyond the baseline, so a
+            // node sends e.g. `delivery.accepted` without parsing versions.
+            capabilities: [...NODE_CAPABILITIES],
             // Only claim authenticated provider registration when this adapter
             // actually bound the connection. Echoed client capabilities are not
             // evidence of a server contract; legacy adapters omit the field.
@@ -4038,6 +4314,22 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
           args.nodeId,
           frameProviderName,
         );
+        // A socket opened with a device-bound node token outlives no device:
+        // once that device token is gone (explicit revocations already closed
+        // the socket; this catches expiry), its heartbeat is refused and this
+        // socket alone is closed. Checked against the token that opened it,
+        // never the row's current binding.
+        if (args.connectionDeviceTokenHash === undefined
+          // Untracked socket: the row's binding, from the drain read, or (on a
+          // checkpoint heartbeat, which skips that read) a per-node cached check.
+          // Only a direct node can be device-bound; a broker checkpoint stays read-free.
+          ? (prior
+            ? prior.rowBindingDead
+            : args.heartbeatCheckpoint?.role === 'direct' && await nodeBindingDeadCached(args.db, args.workspaceId, args.nodeId))
+          : args.connectionDeviceTokenHash !== null && !await deviceTokenLiveCached(args.db, args.connectionDeviceTokenHash)) {
+          closeSocket(args.socket, 'device token revoked');
+          throw codedError('Node token is no longer valid', 'node_token_invalid', 401);
+        }
         const beat = await heartbeatNode(
           args.db,
           args.workspaceId,
@@ -4127,6 +4419,12 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
         return;
       }
       case 'agent.register': {
+        // A socket opened with a device-bound node token never creates an
+        // agent: its token would outlive the device that asked for it.
+        if (args.connectionDeviceTokenHash
+          || (args.connectionDeviceTokenHash === undefined && await nodeIsDeviceBound(args.db, args.workspaceId, args.nodeId))) {
+          throw codedError('A device token cannot manage agent credentials', 'device_token_forbidden', 403);
+        }
         const registered = await registerAgentViaNode(
           args.db,
           args.workspaceId,
@@ -4175,14 +4473,26 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
         return;
       }
       case 'agent.recover': {
+        let revokedDevices: string[] = [];
         const recovered = await recoverAgentViaNode(
           args.db,
           args.workspaceId,
           args.nodeId,
           frameProviderName,
           message,
-          { deliveryCursorSupported: supportsProviderDeliveryReadiness(args.registry) },
+          {
+            deliveryCursorSupported: supportsProviderDeliveryReadiness(args.registry),
+            connectionDeviceTokenHash: args.connectionDeviceTokenHash,
+            onRevokedDeviceTokens: (hashes) => { revokedDevices = hashes; },
+          },
         );
+        // Recovery deletes all device tokens of the recovered agent: close any
+        // open sockets on its direct node bound to those invalidated devices
+        // once this node's `serializeNodeOp` lock has been released.
+        postLockDeviceDisconnect = {
+          nodeId: directNodeIdForAgent(recovered.agent_id),
+          revokedDevices,
+        };
         // Inventory only clears a hold for an agent it newly routes. A
         // presence-only disconnect leaves the binding active, so the next
         // sync would keep the hold. Recovery is the node putting that agent
@@ -4203,14 +4513,10 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
           args.connectionId,
           [recovered.agent_id],
         );
-        await deliverPendingToNode(
-          args.db,
-          args.registry,
-          args.workspaceId,
-          args.nodeId,
-          { providerName: frameProviderName, agentIds: [recovered.agent_id] },
-          args.completionDeps,
-        );
+        postLockPendingDelivery = {
+          providerName: frameProviderName,
+          agentIds: [recovered.agent_id],
+        };
         return;
       }
       case 'agent.deregister':
@@ -4341,15 +4647,69 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
         }
         return;
       }
-      case 'delivery.ack': {
-        const acked = await ackDeliveriesUpToSeq(
+      case 'delivery.accepted': {
+        // The receiving software durably holds the rows: the authoritative
+        // `delivered`. Senders learn it with `accepted: true`; a send parked on
+        // one of these rows (`wait_ms`) is answered. Best-effort after commit.
+        const accepted = await acceptDeliveries(
           args.db,
           args.workspaceId,
           args.nodeId,
           frameProviderName,
           message.agent,
-          message.up_to_seq,
+          { upToSeq: message.up_to_seq, deliveryId: message.delivery_id },
         );
+        if (accepted && accepted.accepted_delivery_ids.length > 0 && args.completionDeps) {
+          await notifySenderDeliveryReceipts(
+            { db: args.db, engine: args.completionDeps },
+            args.workspaceId,
+            accepted.accepted_delivery_ids,
+            'delivered',
+            { accepted: true },
+          ).catch((err: unknown) => {
+            console.warn('[node.control] sender delivery.delivered (accepted) notify failed', {
+              workspaceId: args.workspaceId,
+              nodeId: args.nodeId,
+              message: err instanceof Error ? err.message : String(err),
+            });
+          });
+        }
+        // A reply sent while a row was still queued lands after its `delivered`.
+        await notifyNodeRepliesApplied(args, accepted?.replied_delivery_ids);
+        return;
+      }
+      case 'delivery.ack': {
+        const subject = cumulativeSubject ? await cumulativeSubject : undefined;
+        if (subject?.error !== undefined) throw subject.error;
+        // A named row is consumed on its own (`up_to_seq` ignored, cursor
+        // untouched); only a bare `up_to_seq` moves the cumulative cursor.
+        const result = await Promise.resolve(message.delivery_id !== undefined
+          ? ackNodeDelivery(
+            args.db,
+            args.workspaceId,
+            args.nodeId,
+            frameProviderName,
+            message.agent,
+            message.delivery_id,
+          )
+          : subject?.id ? ackDeliveriesUpToSeq(
+            args.db,
+            args.workspaceId,
+            args.nodeId,
+            frameProviderName,
+            message.agent,
+            message.up_to_seq ?? 0,
+            args.connectionId ? () =>
+              !args.connectionSuperseded?.()
+              && !args.registry.isConnectionSuperseded?.(args.connectionId!)
+              && args.registry.providerConnectionId?.(args.workspaceId, args.nodeId, frameProviderName) === args.connectionId
+              : undefined,
+            subject.id,
+          ) : null).catch((failure: unknown) => {
+            if (!(failure instanceof CumulativeAckCommittedError)) throw failure;
+            return failure;
+          });
+        const acked = result instanceof CumulativeAckCommittedError ? result.committed : result;
         // The senders of every row this cumulative ack settled learn of it in
         // one batch read. Best-effort: the ack itself has committed.
         if (acked && acked.acked_delivery_ids.length > 0 && args.completionDeps) {
@@ -4366,6 +4726,11 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
             });
           });
         }
+        // A reply sent while a row was still queued lands after its `acked`.
+        await notifyNodeRepliesApplied(args, acked?.replied_delivery_ids);
+        // Notification remains best-effort; the database failure is still
+        // returned through the existing error frame/log path, not success.
+        if (result instanceof CumulativeAckCommittedError) throw result.originalFailure;
         return;
       }
     }
@@ -4399,6 +4764,35 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
     });
   }
   });
+  if (postLockDeviceDisconnect !== null) {
+    const { nodeId, revokedDevices } = postLockDeviceDisconnect;
+    await disconnectDeadNodeDeviceSockets(
+      args.db,
+      args.registry,
+      args.workspaceId,
+      nodeId,
+      revokedDevices,
+    );
+  }
+  if (postLockPendingDelivery !== null) {
+    // Recovery reply was already sent; keep post-teardown replay best-effort so
+    // a transient read failure never rejects `handleMessage` unhandled.
+    await deliverPendingToNode(
+      args.db,
+      args.registry,
+      args.workspaceId,
+      args.nodeId,
+      postLockPendingDelivery,
+      args.completionDeps,
+    ).catch((err: unknown) => {
+      console.warn('[node.control] post-recover pending delivery replay failed', {
+        workspaceId: args.workspaceId,
+        nodeId: args.nodeId,
+        provider: postLockPendingDelivery!.providerName,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    });
+  }
 }
 
 async function publicNodes(db: Db, rows: NodeRow[], now: number, status?: 'online' | 'offline', limit?: number) {
@@ -4441,4 +4835,14 @@ async function publicNodes(db: Db, rows: NodeRow[], now: number, status?: 'onlin
 async function reusableMachineNode(db: Db, node: NodeRow): Promise<boolean> {
   const authority = await inspectNodeLiveness(db, node.workspaceId, node.id);
   return authority ? authority.status === 'offline' : isReusableForMachineMatch(node);
+}
+
+/** Close a node socket from a frame handler (best-effort; the transport's close handler cleans up). */
+function closeSocket(socket: NodeSocketLike | undefined, reason: string): void {
+  const closable = socket as (NodeSocketLike & { close?: (code?: number, reason?: string) => void }) | undefined;
+  try {
+    closable?.close?.(1008, reason);
+  } catch {
+    // already closed
+  }
 }

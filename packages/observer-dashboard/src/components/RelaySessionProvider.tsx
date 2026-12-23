@@ -70,10 +70,10 @@ export function RelaySessionProvider({
 
   useEffect(() => {
     const observerIdParam = searchParams.get('observer_id');
-    const queryKey = searchParams.get('key');
+    // Read both Connect keys from the live URL. During Strict Mode replay
+    // useSearchParams can still hold the query we just removed.
+    const queryKey = mode === 'connect' ? new URLSearchParams(window.location.search).get('key') : searchParams.get('key');
     const fragmentKey = mode === 'connect' ? new URLSearchParams(window.location.hash.slice(1)).get('key') : null;
-    // Connect links are fragment-only. A query credential is rejected, never
-    // sent, and still scrubbed so it cannot linger in history or a referrer.
     const acceptedKey = connectObserverCapability(mode, queryKey, fragmentKey);
     const expiresAt = searchParams.get('expires_at');
     const urlHasCredential = queryKey !== null || fragmentKey !== null;
@@ -99,12 +99,6 @@ export function RelaySessionProvider({
     }
     const seq = ++requestSeq.current;
     if (mode === 'connect') capturedCapability.current = keyParam;
-    if (mode === 'connect' && keyParam) {
-      // Capture the capability above, then remove it before any asynchronous
-      // validation so success, rejection, expiry, and network failure all
-      // leave a non-replayable address-bar entry.
-      window.history.replaceState({}, '', connectObserverUrlWithoutCapability(window.location.href));
-    }
     // An identity change is an authorization boundary. Unmount the room view
     // immediately so its message cache cannot survive into another session.
     setChecking(true);

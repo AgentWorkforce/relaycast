@@ -124,7 +124,14 @@ export function createRequestHandler(ctx: GatewayContext, options: RequestHandle
   async function route(req: IncomingMessage, res: ServerResponse, url: URL, requestId: string, signal: AbortSignal, setWorkspace: (id: string) => void): Promise<void> {
     const path = url.pathname;
     if (path === ACTOR_FILE_ROUTE) {
-      return serveFile(req, res, url, { store: ctx.files, secret: ctx.config.fileSigningSecret, maxUploadBytes: ctx.config.maxUploadBytes, logger: ctx.logger });
+      return serveFile(req, res, url, {
+        store: ctx.files,
+        secret: ctx.config.fileSigningSecret,
+        maxUploadBytes: ctx.config.maxUploadBytes,
+        logger: ctx.logger,
+        // A signed key names its workspace first (`<workspace>/<file>/<name>`).
+        recordStored: (key, size) => ctx.actors.fileStored(key.split('/')[0]!, key, size),
+      });
     }
     if (req.method === 'OPTIONS') return sendPreflight(req, res);
     if (path === '/health' || path === '/healthz') return sendJson(res, 200, { ok: true, service: SERVICE_NAME });
@@ -196,9 +203,15 @@ export function createRequestHandler(ctx: GatewayContext, options: RequestHandle
       return sendActorResponse(res, response);
     }
 
-    const token = bearerToken(req);
-    const credential = token ? parseArCredential(token) : undefined;
-    if (!token || !credential || !(await ctx.credentialTags.verify(token))) {
+    // Cloudflare can only send its destination secret in cf-webhook-auth.
+    // Route by it only for hook POSTs. The actor checks the original headers
+    // for disagreement and verifies the token against the specific hook.
+    const useHookHeader = req.headers.authorization === undefined
+      && req.method === 'POST' && /^\/v1\/hooks\/[^/]+$/.test(path);
+    const token = useHookHeader ? req.headers['cf-webhook-auth'] : bearerToken(req);
+    const credential = typeof token === 'string' ? parseArCredential(token) : undefined;
+    if (typeof token !== 'string' || !credential || (useHookHeader && credential.kind !== 'webhook')
+      || !(await ctx.credentialTags.verify(token))) {
       return sendError(res, 401, 'unauthorized', 'An ar_ credential issued by this deployment is required');
     }
     const workspaceId = credential.workspaceId;

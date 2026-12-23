@@ -130,6 +130,17 @@ pub struct RelayCast {
 }
 
 impl RelayCast {
+    /// Create a workspace client from an existing SDK HTTP client, preserving
+    /// its transport and origin options. The API key must be a workspace key.
+    pub fn from_client(client: HttpClient) -> Result<Self> {
+        if client.api_key().trim().is_empty() {
+            return Err(RelayError::InvalidResponse(
+                "RelayCast api_key is required".to_string(),
+            ));
+        }
+        Ok(Self { client })
+    }
+
     /// Create a new RelayCast client with the given options.
     pub fn new(options: RelayCastOptions) -> Result<Self> {
         if options.api_key.trim().is_empty() {
@@ -229,11 +240,13 @@ impl RelayCast {
         // An anonymous Idempotency-Key is a reveal-once recovery capability,
         // so never follow a redirect that could forward it to another origin.
         let client = if anonymous_keyed_request {
-            reqwest::Client::builder()
+            crate::tls::http_client_builder()
+                .await
+                .into_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?
         } else {
-            reqwest::Client::new()
+            crate::tls::http_client_builder().await.into_builder().build()?
         };
         let mut body = serde_json::json!({ "name": name, "provenance": provenance });
         if let Some(metadata) = metadata {
@@ -1110,7 +1123,7 @@ impl RelayCast {
             urlencoding::encode(name)
         );
 
-        let client = reqwest::Client::new();
+        let client = crate::tls::http_client_builder().await.into_builder().build()?;
         let response = client
             .get(&url)
             .header("Content-Type", "application/json")

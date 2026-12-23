@@ -5,7 +5,7 @@ const DM_PAGE_SIZE = 100;
 const MAX_BROWSER_TIMEOUT_MS = 2_147_000_000;
 
 const CONNECT_INVITE_PATTERN =
-  /https?:\/\/(?:www\.)?agentrelay\.com\/(?:connect\/[A-Za-z0-9_-]+(?:\.json|\.md)?|cloud\/connect\/[A-Za-z0-9_-]+\/join)(?:\?[^\s]*)?/gi;
+  /https?:\/\/(?:www\.)?agentrelay\.com\/(?:connect\/[A-Za-z0-9_-]+(?:\.json|\.md)?|cloud\/connect\/[A-Za-z0-9_-]+\/join)(?:[?#][^\s]*)?/gi;
 
 export function sanitizeConnectObserverText(text: string): string {
   return redactCredentials(text.replace(CONNECT_INVITE_PATTERN, '[Relay Connect invite redacted]'), '[credential redacted]');
@@ -29,8 +29,7 @@ export function connectObserverCapability(
   queryCapability: string | null,
   fragmentCapability: string | null,
 ): string | null {
-  // Connect links are fragment-only so legacy query credentials are never
-  // copied into requests, logs, referrers, or server-rendered URLs.
+  // Never forward a Connect query key to the login endpoint.
   return mode === 'connect' ? fragmentCapability : queryCapability;
 }
 

@@ -9,7 +9,7 @@ import { createNodeRuntime } from '../index.js';
 import { claimDueEvents, enqueueEvent } from '../../../engine/eventQueue.js';
 import { deliverEvent, WEBHOOK_RETRY_DELAYS_MS } from '../../../engine/eventDelivery.js';
 import { BackgroundTasks } from '../../../__tests__/backgroundTasks.js';
-import { pendingEvents, webhookDeliveries, workspaces, eventSubscriptions } from '../../../db/schema.js';
+import { pendingEvents, webhookDeliveries, workspaces, eventSubscriptions } from '../../../db/tables.js';
 import { verifyStandardWebhook } from '../../../lib/standardWebhook.js';
 import { createNodeOutboundWebhookFetch } from '../ssrf-fetch.js';
 
@@ -97,6 +97,75 @@ describe('DurableEventQueue', () => {
     const { db } = track(openDb());
     expect(() => new DurableEventQueue(db, undefined, { pollIntervalMs: 0 }))
       .toThrow(/SSRF-safe fetch/);
+  });
+
+  it('waits for the other subscription when a webhook status write fails', async () => {
+    const { db, sqlite } = track(openDb());
+    const workspace = await seedWorkspace(db);
+    const broken = await seedSubscription(db, workspace);
+    const slow = await seedSubscription(db, workspace, { url: HOOK_URL + '/slow' });
+    sqlite.exec(`CREATE TRIGGER reject_status BEFORE UPDATE ON webhook_deliveries
+      WHEN NEW.subscription_id = '${broken}' AND NEW.status = 'succeeded'
+      BEGIN SELECT RAISE(ABORT, 'status write failed'); END;`);
+    const eventId = await enqueueEvent(db, workspace, 'message.created', {});
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const fetch = vi.fn(async (url: RequestInfo | URL) => {
+      if (String(url).endsWith('/slow')) await gate;
+      return new Response('ok');
+    });
+    const failed = vi.fn();
+    const attempt = deliverEvent(db, workspace, 'message.created', {}, { eventId, fetch }).catch(failed);
+    try {
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+      expect(failed).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await attempt;
+    }
+    expect(failed).toHaveBeenCalledOnce();
+    const rows = await db.select().from(webhookDeliveries).where(eq(webhookDeliveries.subscriptionId, slow));
+    expect(rows).toMatchObject([{ status: 'succeeded' }]);
+  });
+
+  it('waits for a claimed sibling after a status write fails during shutdown', async () => {
+    const { db } = track(openDb());
+    const workspace = await seedWorkspace(db);
+    await enqueueEvent(db, workspace, 'message.created', { text: 'first' });
+    await enqueueEvent(db, workspace, 'message.created', { text: 'second' });
+    const onError = vi.fn();
+    const queue = makeQueue(db, {}, onError);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const failure = new Error('status write failed');
+    const processEvent = vi.spyOn(queue as unknown as { process(): Promise<void> }, 'process')
+      .mockRejectedValueOnce(failure)
+      .mockImplementationOnce(() => gate);
+    const done = vi.fn();
+    const poll = queue.poll().then(done);
+    try {
+      await vi.waitFor(() => expect(processEvent).toHaveBeenCalledTimes(2));
+      queue.stop();
+      expect(onError).not.toHaveBeenCalled();
+      expect(done).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await poll;
+    }
+    expect(onError).toHaveBeenCalledWith(failure, { source: 'node.event_queue', op: 'poll' });
+  });
+
+  it('leaves queued events for the next worker once stopped', async () => {
+    const { db } = track(openDb());
+    const workspaceId = await seedWorkspace(db);
+    const queue = makeQueue(db);
+    queue.stop();
+    await queue.send({ type: 'message.created', workspaceId, data: { text: 'later' } });
+    await queue.settle();
+    expect(await pendingRows(db)).toMatchObject([{ status: 'pending', attempts: 0 }]);
+    queue.start();
+    await queue.settle();
+    expect(await pendingRows(db)).toMatchObject([{ status: 'completed' }]);
   });
 
   it('send persists the outbox row before delivery completes', async () => {

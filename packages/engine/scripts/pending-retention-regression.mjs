@@ -4,9 +4,9 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID, createHash } from 'node:crypto';
 import { createNodeRuntime } from '../dist/adapters/node/index.js';
-import { createEngine, schema } from '../dist/index.js';
+import { brandSqliteEngineDb, createEngine, schema } from '../dist/index.js';
 import { drizzle } from 'drizzle-orm/d1';
-import { Miniflare } from 'miniflare';
+import { createD1TestWorker } from './d1-test-worker.mjs';
 import Database from 'better-sqlite3';
 import { resolveWorkspaceDeliveryPolicyFor, resolveWorkspaceDeliveryPolicy } from '../dist/engine/workspaceDeliveryPolicy.js';
 import { sweepPendingA2aEgress } from '../dist/engine/a2aEgress.js';
@@ -18,7 +18,7 @@ const runtimes = [':memory:', `/tmp/finn-capacity-${randomUUID()}.sqlite`].map(d
   config:{environment:'test'},presence:{sweepIntervalMs:0},eventQueue:{pollIntervalMs:0},
 }));
 for(const r of runtimes){r.webhookQueue.stop();r.presence.stop();}
-const mf = new Miniflare({workers:[{modules:true,script:'export default { fetch() { return new Response("fixture") } }', compatibilityDate:'2026-05-11', d1Databases:['DB','UPGRADE']}]});
+const mf = createD1TestWorker();
 const originalFetch = globalThis.fetch;
 try {
  const d1=await mf.getD1Database('DB');
@@ -51,7 +51,7 @@ try {
  }finally{upgradeSqlite.close();}
  for(const adapter of ['node-memory','node-file','workerd-d1']){
   const runtime=runtimes[adapter==='node-file'?1:0];
-  const db=adapter==='workerd-d1'?drizzle(measuredD1,{schema}):runtime.deps.db;
+  const db=adapter==='workerd-d1'?brandSqliteEngineDb(drizzle(measuredD1,{schema})):runtime.deps.db;
   const run=async(sql,...args)=>adapter==='workerd-d1'?d1.prepare(sql).bind(...args).run():runtime.handle.sqlite.prepare(sql).run(...args);
   const rows=async(sql,...args)=>adapter==='workerd-d1'?(await d1.prepare(sql).bind(...args).all()).results:runtime.handle.sqlite.prepare(sql).all(...args);
   const scalar=async(sql,...args)=>Object.values((await rows(sql,...args))[0])[0];
@@ -61,7 +61,7 @@ try {
   const deps={...runtime.deps,db,
     config:{environment:'test',relayfileInboundSecret:'fixture-only',workspaceDelivery:{resolve:async workspace=>{await Promise.resolve();resolves++;assert.deepEqual(Object.keys(workspace),['id']);return policies.get(workspace.id);}}},
     kv:{get:async k=>kvMap.get(k)??null,put:async(k,v)=>{if(failCompletion&&!k.endsWith(':lock'))throw Error('fixture KV completion failure');kvMap.set(k,v);},delete:async k=>{kvMap.delete(k);}},
-    rateLimiter:{check:async()=>({allowed:true,remaining:10000,resetAt:Date.now()+1000}),checkMany:async checks=>checks.map(()=>({allowed:true,count:0,remaining:10000}))},
+    rateLimiter:{check:async()=>({allowed:true,remaining:10000,resetAt:Date.now()+1000})},
     webhookQueue:{send:async()=>{}},
   };
   const app=createEngine(deps);

@@ -203,14 +203,12 @@ public final class AgentClient: @unchecked Sendable {
 
     public func subscribe(_ channels: [String], onMessage: @escaping @Sendable (WsEvent) -> Void) -> Subscription {
         let normalized = normalizedSubscriptionChannels(channels)
-        connect()
+        let socket = webSocket()
+        let stops = ["message.created", "thread.reply", "dm.received", "group_dm.received"].map { type in
+            socket.register(event: type, matching: { Self.event($0, matches: normalized) }, handler: onMessage)
+        }
         subscribe(normalized)
-        let stops = [
-            on.messageCreated { event in if Self.event(event, matches: normalized) { onMessage(event) } },
-            on.threadReply { event in if Self.event(event, matches: normalized) { onMessage(event) } },
-            on.dmReceived { event in if Self.event(event, matches: normalized) { onMessage(event) } },
-            on.groupDMReceived { event in if Self.event(event, matches: normalized) { onMessage(event) } }
-        ]
+        connect()
         return Subscription(channels: normalized) {
             for stop in stops {
                 stop()
@@ -272,6 +270,25 @@ public final class AgentClient: @unchecked Sendable {
             "/v1/dm",
             body: SendDMRequest(to: agent, text: text, attachments: options.attachments, mode: options.mode),
             options: RequestOptions(idempotencyKey: options.idempotencyKey)
+        )
+    }
+
+    /// Send only while `agent` still has the expected immutable identity.
+    /// An older server rejects this distinct route instead of ignoring the guard.
+    public func dmGuarded(
+        _ agent: String,
+        text: String,
+        expectedRecipientId: String,
+        idempotencyKey: String,
+        options: DMOptions = DMOptions()
+    ) async throws -> SendDMResponse {
+        try await client.post(
+            "/v1/dm/guarded",
+            body: GuardedDMRequest(
+                to: agent, text: text, attachments: options.attachments,
+                mode: options.mode, expectedRecipientId: expectedRecipientId
+            ),
+            options: RequestOptions(idempotencyKey: idempotencyKey)
         )
     }
 
@@ -366,9 +383,11 @@ public final class AgentClient: @unchecked Sendable {
         }.filter { !$0.isEmpty }))
     }
 
-    private static func event(_ event: WsEvent, matches channels: [String]) -> Bool {
+    static func event(_ event: WsEvent, matches channels: [String]) -> Bool {
         switch event.type {
         case "dm.received", "group_dm.received":
+            return channels.contains("@self")
+        case "thread.reply" where event.payload["conversation_id"] != nil:
             return channels.contains("@self")
         case "message.created", "thread.reply":
             if case .string(let channel)? = event.payload["channel"] {

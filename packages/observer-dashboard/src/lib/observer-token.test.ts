@@ -163,6 +163,7 @@ describe('revokePreviousObserverStreamToken', () => {
       previousTokenId: 'ot_previous',
       previousEngine: 'https://cast.agentrelay.com',
       candidates: ['https://cast.agentrelay.com'],
+      nextEngine: 'https://cast.agentrelay.com',
       nextApiKey: 'ot_live_next',
       nextTokenId: null,
     });
@@ -187,6 +188,7 @@ describe('revokePreviousObserverStreamToken', () => {
       previousTokenId: 'ot_previous',
       previousEngine: 'https://cast.agentrelay.com',
       candidates: ['https://cast.agentrelay.com'],
+      nextEngine: 'https://cast.agentrelay.com',
       nextApiKey: 'rk_live_current',
       nextTokenId: 'ot_next',
     });
@@ -201,6 +203,25 @@ describe('revokePreviousObserverStreamToken', () => {
     );
   });
 
+  it('does not send the new workspace key to another allowlisted engine', async () => {
+    const fetchMock = mockFetch(jsonResponse({ ok: false }, 401));
+    const previousApiKey = arCredential('workspace', 1);
+    await revokePreviousObserverStreamToken({
+      previousApiKey,
+      previousTokenId: 'ot_previous',
+      previousEngine: 'https://old.test',
+      candidates: ['https://old.test', 'https://current.test'],
+      nextEngine: 'https://current.test',
+      nextApiKey: arCredential('workspace', 2),
+      nextTokenId: 'ot_next',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://old.test/v1/observer-tokens/ot_previous',
+      expect.objectContaining({ headers: { Authorization: `Bearer ${previousApiKey}` } }),
+    );
+  });
+
   it('does not revoke the retained token or trust a forged remembered engine', async () => {
     const fetchMock = mockFetch();
     await revokePreviousObserverStreamToken({
@@ -208,6 +229,7 @@ describe('revokePreviousObserverStreamToken', () => {
       previousTokenId: 'ot_same',
       previousEngine: 'https://cast.agentrelay.com',
       candidates: ['https://cast.agentrelay.com'],
+      nextEngine: 'https://cast.agentrelay.com',
       nextApiKey: 'rk_live_previous',
       nextTokenId: 'ot_same',
     });
@@ -216,6 +238,7 @@ describe('revokePreviousObserverStreamToken', () => {
       previousTokenId: 'ot_previous',
       previousEngine: 'https://attacker.example.com',
       candidates: ['https://cast.agentrelay.com'],
+      nextEngine: 'https://cast.agentrelay.com',
       nextApiKey: 'rk_live_next',
       nextTokenId: null,
     });
@@ -230,6 +253,7 @@ describe('revokePreviousObserverStreamToken', () => {
       previousTokenId: 'ot_reused',
       previousEngine: 'https://cast.agentrelay.com',
       candidates: ['https://cast.agentrelay.com'],
+      nextEngine: 'https://cast.agentrelay.com',
       nextApiKey: 'ot_live_reused',
       nextTokenId: null,
     });

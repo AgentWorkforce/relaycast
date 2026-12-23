@@ -1,4 +1,5 @@
 import { isObserverToken, isWorkspaceKey } from '@relaycast/types';
+import { pickRememberedEngine } from './relay-server';
 
 /**
  * Observer-token minting for workspace-key logins.
@@ -18,8 +19,6 @@ import { isObserverToken, isWorkspaceKey } from '@relaycast/types';
  * re-minting under the engine's unique (workspace_id, name) constraint.
  */
 
-import { pickRememberedEngine } from './relay-server';
-
 /** Name prefix for tokens this dashboard mints; each mint appends a unique id. */
 const DASHBOARD_OBSERVER_TOKEN_PREFIX = 'observer-dashboard';
 
@@ -31,9 +30,11 @@ const DASHBOARD_OBSERVER_TOKEN_TTL_MS = 60 * 60 * 24 * 30 * 1000;
 const OBSERVER_TOKEN_REVOKE_TIMEOUT_MS = 5_000;
 
 /**
- * Full read scope set, mirroring the engine's `OBSERVER_SCOPES`
+ * General dashboard read scopes, drawn from the engine's `OBSERVER_SCOPES`
  * (`packages/engine/src/engine/observerToken.ts`). The dashboard is a firehose
- * observer, so it needs every read scope plus `stream:read` for the stream to
+ * observer. The purpose-specific credential-intake:read scope is deliberately
+ * excluded: it is reserved for the protected credential verifier. These scopes
+ * include stream:read so the stream can
  * deliver all event types the operator could already see with the workspace
  * key. Kept as a local constant to avoid coupling this edge route to the
  * `@relaycast/types` build.
@@ -161,7 +162,8 @@ export async function revokePreviousObserverStreamToken(input: {
   previousTokenId: string | null | undefined;
   previousEngine: string | null | undefined;
   candidates: string[];
-  nextApiKey: string | null | undefined;
+  nextApiKey: string;
+  nextEngine: string;
   nextTokenId: string | null;
 }): Promise<void> {
   if (
@@ -173,10 +175,13 @@ export async function revokePreviousObserverStreamToken(input: {
   }
   const previousEngine = pickRememberedEngine(input.previousEngine, input.candidates);
   if (!previousEngine) return;
-  const adminKeys = [input.previousApiKey, input.nextApiKey]
-    .filter((key): key is string => Boolean(key && isWorkspaceKey(key)))
-    .filter((key, index, keys) => keys.indexOf(key) === index);
-  for (const adminKey of adminKeys) {
-    if (await revokeObserverStreamToken(previousEngine, adminKey, input.previousTokenId)) return;
+  const { previousApiKey, nextApiKey, previousTokenId } = input;
+  if (previousApiKey && isWorkspaceKey(previousApiKey)) {
+    if (await revokeObserverStreamToken(previousEngine, previousApiKey, previousTokenId)) return;
+  }
+  // A newly validated workspace key may replace a rotated key. Only send
+  // it to the engine that accepted it, even if another engine is allowlisted.
+  if (previousEngine === input.nextEngine && nextApiKey !== previousApiKey && isWorkspaceKey(nextApiKey)) {
+    await revokeObserverStreamToken(previousEngine, nextApiKey, previousTokenId);
   }
 }

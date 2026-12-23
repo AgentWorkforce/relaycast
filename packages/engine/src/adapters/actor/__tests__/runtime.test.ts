@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { verifyFileToken } from '../../../lib/fileTokens.js';
 import { sha256Hex } from '../../../lib/crypto.js';
-import { createActorRuntime, nextMaintenanceAt } from '../index.js';
-import { SignedUrlFileStorage } from '../files.js';
+import { FILE_STORED_KV_PREFIX, createActorRuntime, nextMaintenanceAt } from '../index.js';
+import { FILE_STORED_TTL_SECONDS, SignedUrlFileStorage } from '../files.js';
 import type { ActorHttpRequest } from '../http.js';
 import { FAKE_FILE_SECRET, FakeAlarm, FakeWorkspaceActor, TEST_CREDENTIAL_TAGS, jsonRequest } from './fakeActor.js';
 
@@ -57,6 +57,38 @@ describe('workspace actor runtime', () => {
     expect(search.json.data.map((hit) => hit.text)).toContain('hello from a durable actor');
   });
 
+  it('commits settlement and consume through the actor HTTP adapter across activation', async () => {
+    const actor = new FakeWorkspaceActor(WORKSPACE_ID);
+    const { alice, bob } = await workspaceWithAgents(actor);
+    const capabilities = await call(actor, 'GET', '/v1/deliveries/capabilities', undefined, bob);
+    expect(capabilities.json.data).toEqual({ capabilities: ['delivery.settle_without_read.v1'] });
+    const first = await call<{ delivery: { id: string } }>(actor, 'POST', '/v1/dm', { to: 'bob', text: 'one' }, alice);
+    const second = await call<{ id: string; delivery: { id: string } }>(actor, 'POST', '/v1/dm', { to: 'bob', text: 'two' }, alice);
+    const { id: messageId, delivery } = second.json.data;
+    const evidence = {
+      message_id: messageId, evidence_id: 'accepted', kind: 'native_accepted',
+      adapter: 'codex', session_id: 'session', turn_id: 'turn',
+      source_at: null, source_authority: null, observed_at: '2026-11-30T06:15:00Z',
+    };
+    const path = `/v1/deliveries/${delivery.id}`;
+    const settled = await call(actor, 'POST', `${path}/settle`, evidence, bob);
+    expect(settled.status).toBe(200);
+
+    const restarted = actor.restart();
+    expect(await call(restarted, 'POST', `${path}/settle`, evidence, bob)).toEqual(settled);
+    const queue = await call<{ id: string }[]>(restarted, 'GET', '/v1/deliveries', undefined, bob);
+    expect(queue.json.data.map((row) => row.id)).toEqual([first.json.data.delivery.id]);
+    const consumed = await call(restarted, 'POST', `${path}/consume`, {
+      ...evidence, evidence_id: 'consumed', kind: 'explicit_consume',
+    }, bob);
+    expect(consumed.status).toBe(200);
+    const snapshot = await call(restarted, 'GET', `/v1/messages/${messageId}/deliveries`, undefined, alice);
+    expect(snapshot.json.data).toMatchObject({ deliveries: [{
+      id: delivery.id, state: 'consumed', settlement: settled.json.data,
+      explicit_consume: consumed.json.data, read_at: null, acked_at: null,
+    }] });
+  });
+
   it('applies the schema inside the first call and only reads it on later activations', async () => {
     const actor = new FakeWorkspaceActor(WORKSPACE_ID);
     // The constructor runs no SQL: nothing commits outside a call.
@@ -72,7 +104,7 @@ describe('workspace actor runtime', () => {
     expect((await call(woken, 'GET', '/v1/agents', undefined, key)).status).toBe(200);
     const schema = woken.sql.log.filter((statement) => /sqlite_master|_engine_migrations/.test(statement));
     expect(schema).toEqual([
-      expect.stringMatching(/^SELECT name FROM sqlite_master WHERE type = 'table' AND name IN/),
+      expect.stringMatching(/^SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN/),
       'SELECT name FROM _engine_migrations',
     ]);
     expect(woken.sql.log.filter((statement) => /^\s*(CREATE|ALTER|DROP)/i.test(statement))).toEqual([]);
@@ -81,6 +113,24 @@ describe('workspace actor runtime', () => {
     woken.sql.log.length = 0;
     expect((await call(woken, 'GET', '/v1/agents', undefined, key)).status).toBe(200);
     expect(woken.sql.log.filter((statement) => /sqlite_master|_engine_migrations/.test(statement))).toEqual([]);
+  });
+
+  it('adds a column a stored adapter table lacks, once', async () => {
+    const actor = new FakeWorkspaceActor(WORKSPACE_ID);
+    const { key } = await workspaceWithAgents(actor);
+    // A socket table stored before device_token_hash existed.
+    actor.sql.exec('ALTER TABLE _actor_sockets DROP COLUMN device_token_hash');
+    const woken = actor.restart();
+    woken.sql.log.length = 0;
+    expect((await call(woken, 'GET', '/v1/agents', undefined, key)).status).toBe(200);
+    expect(woken.sql.log.filter((statement) => /^\s*ALTER/i.test(statement)))
+      .toEqual(['ALTER TABLE _actor_sockets ADD COLUMN device_token_hash TEXT']);
+    expect(rows(woken, "SELECT COUNT(*) AS n FROM pragma_table_info('_actor_sockets') WHERE name = 'device_token_hash'"))
+      .toEqual([{ n: 1 }]);
+    const again = woken.restart();
+    again.sql.log.length = 0;
+    expect((await call(again, 'GET', '/v1/agents', undefined, key)).status).toBe(200);
+    expect(again.sql.log.filter((statement) => /^\s*(CREATE|ALTER|DROP)/i.test(statement))).toEqual([]);
   });
 
   it('rolls the schema back with a failed first call, leaving no orphan', async () => {
@@ -471,6 +521,106 @@ describe('workspace actor runtime', () => {
     expect(statted).toEqual(['HEAD /_relayfiles']);
   });
 
+  describe("the gateway's stored-size record (fileStored)", () => {
+    // An actor pod that cannot resolve or reach the public origin (customer VPC egress).
+    const unreachable = () => {
+      const attempts: string[] = [];
+      const outboundFetch: typeof globalThis.fetch = async (input, init) => {
+        attempts.push(`${init?.method} ${new URL(new Request(input).url).pathname}`);
+        throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } });
+      };
+      return { attempts, outboundFetch };
+    };
+
+    async function pendingUpload(actor: FakeWorkspaceActor, alice: string, size = 5) {
+      const upload = await call<{ id: string; upload_url: string }>(actor, 'POST', '/v1/files/upload', { filename: 'a.txt', content_type: 'text/plain', size_bytes: size }, alice);
+      expect(upload.status).toBe(201);
+      const token = await verifyFileToken(FAKE_FILE_SECRET, new URL(upload.json.data.upload_url).searchParams.get('token'));
+      return { id: upload.json.data.id, key: token!.key };
+    }
+
+    it('completes an upload without any stat transport once the gateway recorded it', async () => {
+      const { attempts, outboundFetch } = unreachable();
+      const actor = new FakeWorkspaceActor(WORKSPACE_ID, { outboundFetch });
+      const { alice } = await workspaceWithAgents(actor);
+      const { id, key } = await pendingUpload(actor, alice);
+
+      expect(await actor.fileStored(key, 5)).toEqual({ recorded: true });
+      // A retried PUT reports again: the record is refreshed, not refused.
+      expect(await actor.fileStored(key, 5)).toEqual({ recorded: true });
+      expect(rows(actor, 'SELECT COUNT(*) AS n FROM _actor_kv WHERE key = ?', `${FILE_STORED_KV_PREFIX}${key}`)).toEqual([{ n: 1 }]);
+      const [record] = rows(actor, 'SELECT value, expires_at FROM _actor_kv WHERE key = ?', `${FILE_STORED_KV_PREFIX}${key}`);
+      expect(record?.value).toBe('5');
+      expect(Number(record?.expires_at)).toBeGreaterThan(Date.now() + 3600 * 1000);
+      expect(Number(record?.expires_at)).toBeLessThanOrEqual(Date.now() + FILE_STORED_TTL_SECONDS * 1000);
+
+      const complete = await call<{ id: string; size_bytes: number }>(actor, 'POST', `/v1/files/${id}/complete`, {}, alice);
+      expect(complete.status).toBe(200);
+      expect(complete.json.data).toMatchObject({ id, size_bytes: 5 });
+      expect(attempts).toEqual([]);
+      // A completed file takes no further record.
+      expect(await actor.fileStored(key, 5)).toEqual({ recorded: false });
+    });
+
+    it('still verifies the recorded size against the declared one', async () => {
+      const { attempts, outboundFetch } = unreachable();
+      const actor = new FakeWorkspaceActor(WORKSPACE_ID, { outboundFetch });
+      const { alice } = await workspaceWithAgents(actor);
+      const { id, key } = await pendingUpload(actor, alice);
+      await actor.fileStored(key, 3);
+      const complete = await call(actor, 'POST', `/v1/files/${id}/complete`, {}, alice);
+      expect(complete.status).toBe(409);
+      expect(complete.json.error?.code).toBe('upload_size_mismatch');
+      expect(attempts).toEqual([]);
+    });
+
+    // The stat fallback serves only gateways that predate fileStored (rolling deploys).
+    it('falls back to the gateway stat without a record, failing as before when the origin is unreachable', async () => {
+      const { attempts, outboundFetch } = unreachable();
+      const actor = new FakeWorkspaceActor(WORKSPACE_ID, { outboundFetch });
+      const { alice } = await workspaceWithAgents(actor);
+      const { id } = await pendingUpload(actor, alice);
+      const complete = await call(actor, 'POST', `/v1/files/${id}/complete`, {}, alice);
+      expect(complete.status).toBe(500);
+      expect(attempts).toEqual(['HEAD /_relayfiles']);
+      expect(rows(actor, 'SELECT status FROM files WHERE id = ?', id)).toEqual([{ status: 'pending' }]);
+    });
+
+    it('asks the gateway again once the record has expired', async () => {
+      const statted: string[] = [];
+      const actor = new FakeWorkspaceActor(WORKSPACE_ID, {
+        outboundFetch: async (input, init) => {
+          statted.push(`${init?.method} ${new URL(new Request(input).url).pathname}`);
+          return new Response(null, { status: 404 });
+        },
+      });
+      const { alice } = await workspaceWithAgents(actor);
+      const { id, key } = await pendingUpload(actor, alice);
+      await actor.fileStored(key, 5);
+      actor.sql.exec('UPDATE _actor_kv SET expires_at = ? WHERE key = ?', Date.now() - 1, `${FILE_STORED_KV_PREFIX}${key}`);
+      const complete = await call(actor, 'POST', `/v1/files/${id}/complete`, {}, alice);
+      expect(complete.status).toBe(409);
+      expect(complete.json.error?.code).toBe('upload_incomplete');
+      expect(statted).toEqual(['HEAD /_relayfiles']);
+    });
+
+    it("refuses another workspace's key and invalid arguments, and records nothing without a pending upload", async () => {
+      const actor = new FakeWorkspaceActor(WORKSPACE_ID);
+      const { alice } = await workspaceWithAgents(actor);
+      const { id, key } = await pendingUpload(actor, alice);
+      const foreign = key.replace(WORKSPACE_ID, '241764880589606913');
+      await expect(actor.fileStored(foreign, 5)).rejects.toThrow(/another workspace/);
+      await expect(actor.fileStored(`${WORKSPACE_ID}/../a`, 5)).rejects.toThrow(/storage key/);
+      await expect(actor.fileStored(`${WORKSPACE_ID}/${id}`, 5)).rejects.toThrow(/storage key/);
+      for (const size of [0, -1, 1.5, Number.NaN]) await expect(actor.fileStored(key, size)).rejects.toThrow();
+      expect(await actor.fileStored(`${WORKSPACE_ID}/999/a.txt`, 5)).toEqual({ recorded: false });
+      // A deleted file's key takes no record either.
+      expect((await call(actor, 'DELETE', `/v1/files/${id}`, undefined, alice)).status).toBeLessThan(300);
+      expect(await actor.fileStored(key, 5)).toEqual({ recorded: false });
+      expect(rows(actor, 'SELECT key FROM _actor_kv WHERE key LIKE ?', `${FILE_STORED_KV_PREFIX}%`)).toEqual([]);
+    });
+  });
+
   it('arms the alarm when an idempotency record expires', async () => {
     const actor = new FakeWorkspaceActor(WORKSPACE_ID);
     await call(actor, 'POST', '/v1/workspaces', { name: 'kv-expiry' });
@@ -557,5 +707,22 @@ describe('workspace actor runtime', () => {
     expect(actor.alarm.at).not.toBeNull();
     await actor.maintain();
     expect(fetched).toEqual([]);
+  });
+});
+
+describe('workspace actor raw reads', () => {
+  it('answers raw-SQL reads (the inbox) with objects, not positional tuples', async () => {
+    const actor = new FakeWorkspaceActor('241764880589606998');
+    const { key, alice, bob } = await workspaceWithAgents(actor);
+    expect((await call(actor, 'POST', '/v1/channels', { name: 'ops' }, alice)).status).toBe(201);
+    expect((await call(actor, 'POST', '/v1/channels/ops/join', {}, bob)).status).toBe(200);
+    const posted = await call<{ id: string }>(actor, 'POST', '/v1/channels/ops/messages', { text: 'hi @bob' }, alice);
+    expect((await call(actor, 'POST', `/v1/messages/${posted.json.data.id}/reactions`, { emoji: 'tada' }, bob)).status).toBe(201);
+    const inbox = await call<{ unread_channels: unknown[]; recent_reactions: unknown[] }>(actor, 'GET', '/v1/inbox', undefined, alice);
+    expect(inbox.status).toBe(200);
+    expect(key).toBeTruthy();
+    const bobInbox = await call<{ unread_channels: unknown[] }>(actor, 'GET', '/v1/inbox', undefined, bob);
+    expect(bobInbox.json.data.unread_channels).toEqual([{ channel_name: 'ops', unread_count: 1 }]);
+    expect(inbox.json.data.recent_reactions).toEqual([expect.objectContaining({ channel_name: 'ops', emoji: 'tada', agent_name: 'bob' })]);
   });
 });

@@ -10,7 +10,7 @@ import {
   authenticateUnexpired,
   isWorkspaceExpired,
 } from '../auth/workspaceExpiry.js';
-import { workspaces } from '../db/schema.js';
+import { workspaces } from '../db/tables.js';
 import {
   DEFAULT_LEGACY_CREDENTIAL_GRACE_SECONDS,
   upgradeLegacyCredential,
@@ -53,6 +53,10 @@ credentialRoutes.post('/credentials/upgrade', async (c) => {
     if (!parsed) return jsonError(c, 'unauthorized', 'Invalid token format', 401);
     if (parsed.family === 'ar') {
       return jsonError(c, 'credential_not_legacy', 'This credential is already an ar_ credential', 409);
+    }
+    if (parsed.agentDevice) {
+      // Would otherwise mint an ar_ credential for the agent's shared token.
+      return jsonError(c, 'device_token_forbidden', 'A device token cannot manage agent credentials', 403);
     }
 
     const db = c.get('db');

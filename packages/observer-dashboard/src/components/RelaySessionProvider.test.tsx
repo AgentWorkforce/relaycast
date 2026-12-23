@@ -45,6 +45,38 @@ describe('RelaySessionProvider (Connect)', () => {
     vi.useRealTimers();
   });
 
+  it('scrubs rejected query keys before checking the session, even on failure', async () => {
+    search = new URLSearchParams('observer_id=ot_1&key=ot_live_query&key=ot_live_duplicate');
+    window.history.replaceState({}, '', `/observer/connect?${search}`);
+    let urlAtFetch: string | undefined;
+    fetchMock.mockImplementation(async () => {
+      urlAtFetch = window.location.search;
+      return json(401, { authenticated: false });
+    });
+
+    render(<RelaySessionProvider mode="connect"><p>room</p></RelaySessionProvider>);
+    await flush();
+    expect(urlAtFetch).toBe('?observer_id=ot_1');
+    expect(logins()).toHaveLength(0);
+    expect(screen.getByText('Observer link unavailable')).toBeTruthy();
+  });
+
+  it('scrubs query keys on same-room navigation without restarting authentication', async () => {
+    search = new URLSearchParams('observer_id=ot_1');
+    window.history.replaceState({}, '', `/observer/connect?${search}`);
+    fetchMock.mockResolvedValueOnce(json(200, session));
+    const view = render(<RelaySessionProvider mode="connect"><p>room</p></RelaySessionProvider>);
+    await flush();
+
+    search = new URLSearchParams('observer_id=ot_1&key=ot_live_query');
+    window.history.replaceState({}, '', `/observer/connect?${search}`);
+    view.rerender(<RelaySessionProvider mode="connect"><p>room</p></RelaySessionProvider>);
+    await flush();
+    expect(window.location.search).toBe('?observer_id=ot_1');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('room')).toBeTruthy();
+  });
+
   it('shows the revoked state when the engine rejects the capability, without retrying', async () => {
     fetchMock.mockResolvedValue(json(401, { success: false, error: 'Invalid API key' }));
     open();
@@ -103,15 +135,20 @@ describe('RelaySessionProvider (Connect)', () => {
     expect(retrySignal?.aborted).toBe(true);
   });
 
-  it('completes the first open under Strict Mode effect replay', async () => {
+  it.each(['', '&key=ot_live_query'])('uses only the fragment on Strict Mode effect replay (%s)', async (query) => {
     fetchMock.mockImplementation(async (url: string) =>
       url === '/observer/api/auth/login' ? json(200, { success: true }) : json(200, session));
-    search = new URLSearchParams('observer_id=ot_1&expires_at=2999-01-01T00:00:00Z');
+    search = new URLSearchParams(`observer_id=ot_1&expires_at=2999-01-01T00:00:00Z${query}`);
     window.history.replaceState({}, '', `/observer/connect?${search}#key=${CAPABILITY}`);
     render(<StrictMode><RelaySessionProvider mode="connect"><p>room</p></RelaySessionProvider></StrictMode>);
     await flush();
     expect(screen.getByText('room')).toBeTruthy();
     expect(window.location.hash).toBe('');
+    expect(window.location.search).not.toContain('key=');
+    expect(logins().length).toBeGreaterThan(0);
+    for (const [, init] of logins()) {
+      expect(JSON.parse(init.body).apiKey).toBe(CAPABILITY);
+    }
   });
 
   it('shows the expired state when the link expires while retries are paused', async () => {

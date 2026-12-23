@@ -13,6 +13,7 @@ import {
 } from './conformance/harness.js';
 import {
   agentIdentityAudit,
+  senderIncarnations,
   agents,
   channelMembers,
   channels,
@@ -27,19 +28,20 @@ import {
   pendingEvents,
   sessionEvents,
   workspaceEvents,
-} from '../db/schema.js';
+} from '../db/tables.js';
 import { postMessage } from '../engine/message.js';
 import { sendDm } from '../engine/dm.js';
 import { createGroupDm, postGroupMessage } from '../engine/groupDm.js';
 import { postReply } from '../engine/thread.js';
 import { markRead } from '../engine/receipt.js';
-import { ackDelivery, ackDeliveriesUpToSeq, DELIVERY_EXPIRY_BATCH_SIZE } from '../engine/delivery.js';
+import { acceptDeliveries, ackDelivery, ackDeliveriesUpToSeq, CumulativeAckCommittedError, DELIVERY_EXPIRY_BATCH_SIZE, markDeliveriesDelivered } from '../engine/delivery.js';
 import { rotateAgentIdentity } from '../engine/agentIdentity.js';
 import {
   applyStatusEventEffect,
   recordSessionEventWithIdempotency,
 } from '../engine/sessionEvent.js';
 import type { EngineDb, TransactionCapability } from '../ports/database.js';
+import { requireTransactionCapability } from '../ports/database.js';
 
 /**
  * Atomicity of multi-statement write paths.
@@ -76,7 +78,7 @@ describe('atomic write paths', () => {
       expect(joinRes.status).toBeLessThan(300);
     }
 
-    const db = stack.runtime.handle.db as unknown as EngineDb;
+    const db = stack.runtime.handle.db;
     const [channel] = await db
       .select({ id: channels.id })
       .from(channels)
@@ -234,20 +236,32 @@ describe('atomic write paths', () => {
       }
       const bobRows = await db.select().from(deliveries).where(eq(deliveries.agentId, bob.agentId));
       expect(bobRows).toHaveLength(count);
+      // A bare up_to_seq consumes only rows the socket write already recorded.
+      await db.update(deliveries).set({ status: 'delivered' }).where(eq(deliveries.agentId, bob.agentId));
       const upToSeq = Math.max(...bobRows.map((row) => row.seq));
 
       const restore = injectUpdateFailure(db, dmParticipants, 'injected chunk cursor failure', {
         skip: DELIVERY_EXPIRY_BATCH_SIZE,
         times: 1,
       });
-      await expect(ackDeliveriesUpToSeq(
+      const failure = await ackDeliveriesUpToSeq(
         db, ws.workspaceId, 'node_ack_chunk', 'default', 'bob', upToSeq,
-      )).rejects.toThrow('injected chunk cursor failure');
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(CumulativeAckCommittedError);
+      if (!(failure instanceof CumulativeAckCommittedError)) throw new Error('missing committed ACK evidence');
+      expect(failure.originalFailure).toMatchObject({ message: 'injected chunk cursor failure' });
+      expect(failure.committed.acked_delivery_ids).toHaveLength(DELIVERY_EXPIRY_BATCH_SIZE);
+      expect(new Set(failure.committed.acked_delivery_ids)).toEqual(new Set(
+        [...bobRows].sort((a, b) => a.seq - b.seq).slice(0, DELIVERY_EXPIRY_BATCH_SIZE).map(row => row.id),
+      ));
+      expect(failure.message).toBe('Cumulative acknowledgement did not complete after partial settlement');
+      expect(JSON.stringify(failure)).not.toContain('injected chunk cursor failure');
+      expect(JSON.stringify(failure)).not.toContain(bobRows[0]!.id);
       restore();
 
       const mid = await db.select().from(deliveries).where(eq(deliveries.agentId, bob.agentId));
       expect(mid.filter((row) => row.status === 'acked')).toHaveLength(DELIVERY_EXPIRY_BATCH_SIZE);
-      expect(mid.filter((row) => row.status === 'queued')).toHaveLength(1);
+      expect(mid.filter((row) => row.status === 'delivered')).toHaveLength(1);
       const [paused] = await db.select({ seq: agents.deliveryAckSeq }).from(agents).where(eq(agents.id, bob.agentId));
       expect(paused.seq).toBe(0);
 
@@ -282,6 +296,7 @@ describe('atomic write paths', () => {
       const bobRows = (await db.select().from(deliveries).where(eq(deliveries.agentId, bob.agentId)))
         .sort((a, b) => a.seq - b.seq);
       expect(bobRows).toHaveLength(count);
+      await db.update(deliveries).set({ status: 'delivered' }).where(eq(deliveries.agentId, bob.agentId));
       const upToSeq = bobRows[count - 1].seq;
       const endOfChunkOne = bobRows[DELIVERY_EXPIRY_BATCH_SIZE - 1].messageId;
       const endOfBacklog = bobRows[count - 1].messageId;
@@ -290,9 +305,19 @@ describe('atomic write paths', () => {
         skip: DELIVERY_EXPIRY_BATCH_SIZE,
         times: 1,
       });
-      await expect(ackDeliveriesUpToSeq(
+      const failure = await ackDeliveriesUpToSeq(
         db, ws.workspaceId, 'node_ack_dm_chunk', 'default', 'bob', upToSeq,
-      )).rejects.toThrow('injected dm chunk cursor failure');
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(CumulativeAckCommittedError);
+      if (!(failure instanceof CumulativeAckCommittedError)) throw new Error('missing committed ACK evidence');
+      expect(failure.originalFailure).toMatchObject({ message: 'injected dm chunk cursor failure' });
+      expect(failure.committed.acked_delivery_ids).toHaveLength(DELIVERY_EXPIRY_BATCH_SIZE);
+      expect(new Set(failure.committed.acked_delivery_ids)).toEqual(new Set(
+        [...bobRows].sort((a, b) => a.seq - b.seq).slice(0, DELIVERY_EXPIRY_BATCH_SIZE).map(row => row.id),
+      ));
+      expect(failure.message).toBe('Cumulative acknowledgement did not complete after partial settlement');
+      expect(JSON.stringify(failure)).not.toContain('injected dm chunk cursor failure');
+      expect(JSON.stringify(failure)).not.toContain(bobRows[0]!.id);
       restore();
 
       const [paused] = await db.select().from(dmParticipants).where(eq(dmParticipants.agentId, bob.agentId));
@@ -361,6 +386,7 @@ describe('atomic write paths', () => {
         .select({ tokenHash: agents.tokenHash })
         .from(agents)
         .where(eq(agents.id, alice.agentId));
+      await db.insert(senderIncarnations).values({ id: 'si_atomic_fixture', workspaceId: ws.workspaceId, agentId: alice.agentId, publicKey: 'public-test-key', enrollmentRef: 'test-enrollment', enrollmentRevision: 'test-revision', logicalRuntimeId: 'test-runtime', allowedTranslatorId: null, issuedAt: new Date(), observedAt: new Date(), validUntil: new Date(Date.now() + 60000), fence: 7 });
       const batches = attachFakeBatch(db);
 
       const recovered = await rotateAgentIdentity(db, {
@@ -376,9 +402,12 @@ describe('atomic write paths', () => {
 
       expect(recovered.audit_id).toMatch(/^aid_/);
       expect(batches).toHaveLength(1);
-      expect(batches[0]).toHaveLength(2);
+      // Token change, its audit record, dropping the agent's device tokens, and retiring sender incarnations.
+      expect(batches[0]).toHaveLength(4);
+      expectStatementOn(batches[0], 'update', 'sender_incarnations');
       expectStatementOn(batches[0], 'update', 'agents');
       expectStatementOn(batches[0], 'insert', 'agent_identity_audit');
+      expect(batches[0].some((sql) => sql.startsWith('delete from "agent_device_tokens"'))).toBe(true);
       const [after] = await db
         .select({ tokenHash: agents.tokenHash, previousTokenHash: agents.previousTokenHash })
         .from(agents)
@@ -386,6 +415,9 @@ describe('atomic write paths', () => {
       expect(after.tokenHash).not.toBe(before.tokenHash);
       expect(after.previousTokenHash).toBe(before.tokenHash);
       expect(await db.select().from(agentIdentityAudit)).toHaveLength(1);
+      const [retired] = await db.select().from(senderIncarnations).where(eq(senderIncarnations.id, 'si_atomic_fixture'));
+      expect(retired.retiredAt).not.toBeNull();
+      expect(retired.fence).toBe(8);
     });
 
     it('does not append an audit record when the target changes before a D1 batch', async () => {
@@ -490,7 +522,7 @@ describe('atomic write paths', () => {
       expect(delivery.messageId).toBe(sent.message.id);
     });
 
-    it('thread reply issues exactly one batch: reply + deliveries', async () => {
+    it('thread reply issues exactly one batch: reply + deliveries + the parent\'s reply link', async () => {
       const { ws, alice, bob, channelId, db } = await seed();
       const parent = await postMessage(db, ws.workspaceId, channelId, alice.agentId, { text: 'root' });
       const batches = attachFakeBatch(db);
@@ -498,9 +530,11 @@ describe('atomic write paths', () => {
       const reply = await postReply(db, ws.workspaceId, parent.id, bob.agentId, { text: 'on it' });
 
       expect(batches).toHaveLength(1);
-      expect(batches[0]).toHaveLength(2);
+      expect(batches[0]).toHaveLength(3);
       expectStatementOn(batches[0], 'insert', 'messages');
       expectStatementOn(batches[0], 'insert', 'deliveries');
+      // The parent's delivery to the replier is marked inside the reply's batch.
+      expectStatementOn(batches[0], 'update', 'deliveries');
 
       expect(reply.thread_id).toBe(parent.id);
       const [delivery] = await db
@@ -510,7 +544,7 @@ describe('atomic write paths', () => {
       expect(delivery.agentId).toBe(alice.agentId);
     });
 
-    it('markRead issues exactly one batch: receipt + delivery transition + read cursors', async () => {
+    it('markRead issues exactly one batch: pending-reply lock read + receipt + delivery transition + read cursors', async () => {
       const { ws, alice, bob, channelId, db } = await seed();
       const sent = await postMessage(db, ws.workspaceId, channelId, alice.agentId, { text: 'hello' });
       const batches = attachFakeBatch(db);
@@ -518,8 +552,10 @@ describe('atomic write paths', () => {
       const receipt = await markRead(db, ws.workspaceId, sent.id, bob.agentId);
 
       expect(batches).toHaveLength(1);
-      expect(batches[0]).toHaveLength(4);
-      expectStatementOn(batches[0], 'insert', 'read_receipts');
+      expect(batches[0]).toHaveLength(5);
+      // Lock the delivery before generating read evidence, matching legacy ACK.
+      expect(batches[0][0]).toMatch(/^select "id", "reply_message_id", "replied_at" from "deliveries"/);
+      expect(batches[0][1]).toMatch(/^insert into "read_receipts"/);
       expectStatementOn(batches[0], 'update', 'deliveries');
       expectStatementOn(batches[0], 'update', 'channel_members');
       expectStatementOn(batches[0], 'update', 'dm_participants');
@@ -539,10 +575,44 @@ describe('atomic write paths', () => {
 
       expect(acked?.changed).toBe(true);
       expect(batches).toHaveLength(1);
+      expect(batches[0][1]).toMatch(/^select "id", "reply_message_id", "replied_at" from "deliveries"/);
+      expect(batches[0][2]).toMatch(/^insert into "read_receipts"/);
       expectStatementOn(batches[0], 'update', 'deliveries');
       expectStatementOn(batches[0], 'update', 'dm_participants');
       const [cursor] = await db.select().from(dmParticipants).where(eq(dmParticipants.agentId, bob.agentId));
       expect(cursor.lastReadId).toBe(sent.id);
+    });
+
+    it('marks a delivery delivered in one batch: pending-reply read + transition', async () => {
+      const { ws, alice, db } = await seed();
+      const sent = await sendDm(db, ws.workspaceId, alice.agentId, { to: 'bob', text: 'psst' });
+      const [delivery] = await db.select().from(deliveries).where(eq(deliveries.messageId, sent.id));
+      await db.update(deliveries).set({ status: 'queued', deliveredAt: null }).where(eq(deliveries.id, delivery.id));
+      const batches = attachFakeBatch(db);
+
+      expect(await markDeliveriesDelivered(db, ws.workspaceId, [delivery.id])).toEqual({ delivered: [delivery.id], replied: [] });
+
+      expect(batches).toHaveLength(1);
+      expect(batches[0]).toHaveLength(2);
+      expect(batches[0][0]).toMatch(/^select "id", "reply_message_id", "replied_at" from "deliveries"/);
+      expectStatementOn(batches[0], 'update', 'deliveries');
+    });
+
+    it('accepts a node delivery in one batch: pending-reply read + transition', async () => {
+      const { ws, alice, bob, db } = await seed();
+      stack.runtime.handle.sqlite.prepare("INSERT INTO nodes(id,workspace_id,name,token_hash) VALUES ('node_atomic',?,'node','node-key')").run(ws.workspaceId);
+      await db.update(agents).set({ locationType: 'via_node', locationNodeId: 'node_atomic', providerName: 'provider' }).where(eq(agents.id, bob.agentId));
+      const sent = await sendDm(db, ws.workspaceId, alice.agentId, { to: 'bob', text: 'psst' });
+      const [delivery] = await db.select().from(deliveries).where(eq(deliveries.messageId, sent.id));
+      const batches = attachFakeBatch(db);
+
+      const accepted = await acceptDeliveries(db, ws.workspaceId, 'node_atomic', 'provider', 'bob', { deliveryId: delivery.id });
+
+      expect(accepted).toMatchObject({ accepted_delivery_ids: [delivery.id], replied_delivery_ids: [] });
+      expect(batches).toHaveLength(1);
+      expect(batches[0]).toHaveLength(2);
+      expect(batches[0][0]).toMatch(/^select "id", "reply_message_id", "replied_at" from "deliveries"/);
+      expectStatementOn(batches[0], 'update', 'deliveries');
     });
 
     it('a failed batch applies nothing — no orphan message rows', async () => {
@@ -616,7 +686,7 @@ describe('atomic write paths', () => {
     async function seedAgent() {
       const ws = await createWorkspace(stack.app, 'status-atomicity-ws');
       const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
-      const db = stack.runtime.handle.db as unknown as EngineDb;
+      const db = stack.runtime.handle.db;
       return { ws, alice, db };
     }
 
@@ -1024,7 +1094,7 @@ describe('atomic write paths', () => {
       const [first, second] = await Promise.all([postEvent(), postEvent()]);
       expect([first.status, second.status]).toEqual([201, 201]);
 
-      const db = stack.runtime.handle.db as unknown as EngineDb;
+      const db = stack.runtime.handle.db;
       const [agentRow] = await db.select({ status: agents.status }).from(agents).where(eq(agents.id, runner.agentId));
       expect(agentRow!.status).toBe('waiting');
       expect(await db.select().from(sessionEvents).where(eq(sessionEvents.agentId, runner.agentId))).toHaveLength(1);
@@ -1040,8 +1110,8 @@ describe('atomic write paths', () => {
       });
       expect(subscription.status).toBe(201);
 
-      const db = stack.runtime.handle.db as unknown as EngineDb;
-      const handle = db as EngineDb & TransactionCapability;
+      const db = stack.runtime.handle.db;
+      const handle = requireTransactionCapability(db);
       const originalWithTransaction = handle.withTransaction.bind(db);
       let releaseFirstTransaction!: () => void;
       const firstTransactionDelayed = new Promise<void>((resolve) => { releaseFirstTransaction = resolve; });

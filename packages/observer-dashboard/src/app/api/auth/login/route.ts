@@ -129,8 +129,8 @@ export async function POST(request: NextRequest) {
     }
 
     // Revoke the token minted for the browser's previous workspace session,
-    // even when the new login uses a Connect observer capability. Use only the
-    // remembered, allowlisted engine with the previous workspace credential.
+    // even when the new login uses a Connect observer capability. A direct
+    // observer login may reuse the same token, including after rotation.
     await revokePreviousObserverStreamToken({
       previousApiKey,
       previousStreamToken: previousWsToken,
@@ -138,7 +138,8 @@ export async function POST(request: NextRequest) {
       previousEngine,
       candidates,
       nextApiKey: apiKey,
-      nextTokenId: wsTokenId,
+      nextEngine: relayServer,
+      nextTokenId: wsTokenId ?? observerTokenId,
     });
     // Remember the minted token id so logout can revoke it on the engine.
     if (wsTokenId) {
