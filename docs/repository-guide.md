@@ -1504,8 +1504,8 @@ accepted; a wrong secret is `401`).
 
 | Route | Purpose |
 |---|---|
-| `GET /internal/capabilities` | Advertises `workspace_key_push` (hosted gateway contract) and `workspace_admin` |
-| `POST /internal/workspaces` | `{ name, metadata? }` → `201` with `workspace_id`, `api_key` (shown once), `api_key_generation: 0` |
+| `GET /internal/capabilities` | Advertises `workspace_key_push` and `workspace_admin`. Check `workspace_admin.create_idempotency` before relying on keyed creates. |
+| `POST /internal/workspaces` | `{ name, metadata? }` → `201` with `workspace_id` and `api_key`. Retry the same `Idempotency-Key` and body for `200` with the same credentials. Changed bodies and deleted bindings return `409`. See [keyed creates and upgrade notes](self-hosting.md#retrying-internal-workspace-creation). |
 | `DELETE /internal/workspaces/:id` | Idempotently delete by ID with the internal secret (`204`, including when already gone) |
 | `POST /internal/workspaces/:id/api-key` | Push a control-plane-minted key (`{ api_key, key_generation?, grace_ms? }`, upserts a missing workspace with `201`) or omit `api_key` to have the engine mint and return one. Generation-fenced: stale pushes are `409 stale_key_generation`, generationless key changes on a fenced workspace are `409 key_generation_required`, and a key that is live in another workspace (current, or previous within its grace window) is `409 api_key_conflict`. After an internal delete claims this ID, same-process pushes are `410 workspace_deleted`; deleted IDs are not reusable without restarting the engine. |
 | `POST /internal/workspaces/:id/messages/:messageId/owner-approval/redact-quote` | Cloud's quote redaction: sets the stored `owner_approval.quote` to `null` and records `quote_redacted_at`, the only change the immutability trigger allows → `{ message_id, quote_redacted_at, already_redacted }`. Idempotent (a repeat returns the first redaction); no approval or unknown ID is `404 owner_approval_not_found`. Served by the hosted gateway too. |

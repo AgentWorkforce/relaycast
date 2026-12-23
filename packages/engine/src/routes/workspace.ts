@@ -18,6 +18,7 @@ import { parseIdempotencyKey } from '../middleware/idempotency.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import { RATE_LIMIT_WINDOW_MS, rateLimitWindow, rateLimitWindowResetAt, setRetryContract } from '../lib/throttle.js';
 import * as workspaceEngine from '../engine/workspace.js';
+import { INTERNAL_WORKSPACE_CREATE, internalWorkspaceBindingKey } from '../engine/internalCapabilities.js';
 import * as activityEngine from '../engine/activity.js';
 import * as dmAllEngine from '../engine/dmAll.js';
 import * as tokenRotateEngine from '../engine/tokenRotate.js';
@@ -281,7 +282,11 @@ workspaceRoutes.post('/workspaces', async (c) => {
             bootstrapProofRequired: c.get('engine').config.workspaceBootstrapProofRequired,
           }
           : {}),
-        ...(idempotencyKey ? { idempotencyKey } : {}),
+        // Restore the same non-HTTP binding and credential derivation used
+        // by the standalone admin route, including for imported workspaces.
+        ...(idempotencyKey ? {
+          idempotencyKey: INTERNAL_WORKSPACE_CREATE in c.req.raw ? internalWorkspaceBindingKey(idempotencyKey) : idempotencyKey,
+        } : {}),
         ...(requestDigest ? { requestDigest } : {}),
         ...(expiresInSeconds
           ? { expiresAt: new Date(Date.now() + expiresInSeconds * 1_000) }

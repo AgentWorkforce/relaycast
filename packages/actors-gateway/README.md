@@ -95,9 +95,13 @@ prints one line and exits with code 64. Secret values are never logged.
   `GET /internal/capabilities` mirrors the engine's capability shape;
   `POST /internal/workspaces {name, metadata?}` mints the id and tag here and
   calls `create` with a synthesized `POST /v1/workspaces`, answering with the
-  actor's 201 and body (a keyed one is authenticated by the internal secret
-  alone, as the engine's own internal create is: with proof required, the
-  gateway adds the proof itself); `DELETE /internal/workspaces/:id` and
+  actor's 201 and body. With a bootstrap secret the gateway advertises
+  `workspace_admin.create_idempotency`, derives a separate internal actor ID
+  and supplies any required bootstrap proof itself. A matching replay returns
+  200. Upgrade the actors before enabling keyed creates at the gateway.
+  See [upgrade guidance for older raw keys](../../docs/self-hosting.md#retrying-internal-workspace-creation)
+  and [PostgreSQL migration requirements](../../docs/self-host-postgres.md#moving-a-deployment-to-durable-actors).
+  `DELETE /internal/workspaces/:id` and
   `POST /internal/workspaces/:id/api-key` go to `handle` of actor `:id`
   (a 64-bit snowflake; others get 400) with the `Authorization` header intact,
   so the actor checks the same secret.

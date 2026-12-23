@@ -469,6 +469,25 @@ components:
           format: date-time
           description: Explicit workspace expiry; null means the workspace is persistent
 
+    InternalWorkspaceCreateResponse:
+      type: object
+      required: [ok, data]
+      properties:
+        ok:
+          type: boolean
+          enum: [true]
+        data:
+          allOf:
+            - $ref: '#/components/schemas/CreateWorkspaceResponse'
+            - type: object
+              description: The standalone engine also returns the name and initial generation.
+              properties:
+                name:
+                  type: string
+                api_key_generation:
+                  type: integer
+                  enum: [0]
+
     WorkspaceLookup:
       type: object
       required:
@@ -9987,6 +10006,13 @@ paths:
                             type: boolean
                           expiry:
                             type: boolean
+                          create_idempotency:
+                            type: boolean
+                            description: >-
+                              `true` only when `POST /internal/workspaces`
+                              honours `Idempotency-Key`: the create route is
+                              served and `RELAYCAST_WORKSPACE_BOOTSTRAP_SECRET`
+                              is set.
         '401':
           description: Missing or wrong internal secret (`unauthorized`)
           content:
@@ -10009,13 +10035,35 @@ paths:
     post:
       summary: Create workspace (control plane)
       description: >-
-        Create a workspace and reveal its key once. Works even when public
-        workspace creation is disabled. Self-host extension; the hosted
-        control plane creates workspaces implicitly via the key-push upsert.
+        Create a workspace even when public creation is disabled. Without an
+        `Idempotency-Key`, each request creates a workspace and reveals its key once.
+
+        When `workspace_admin.create_idempotency` is true, persist the key and
+        request body before sending. The internal bearer is sufficient. Repeating
+        the same request returns the original workspace and credential while
+        that credential remains current. Public and internal creates have
+        separate bindings. Drain outstanding retries before rotating the
+        bootstrap secret or upgrading a gateway that used raw anonymous keys.
+        For PostgreSQL-to-actors migration, pause provisioning until import is
+        open and retain the bootstrap secret and original ar_ credential tag.
+        Cancel retries for deleted workspaces before cutover because the
+        export omits their bindings.
       tags:
         - Internal Admin
       security:
         - internalSecret: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+            pattern: '^[\x21-\x7E]+$'
+          description: >-
+            Crash-safe create key, scoped to the internal admin API on this
+            deployment. A malformed value is `400 invalid_idempotency_key`.
       requestBody:
         required: true
         content:
@@ -10030,7 +10078,7 @@ paths:
                   type: string
                   description: >-
                     Trimmed of surrounding whitespace, then required to be 1-128
-                    characters. The trimmed name is stored and returned.
+                    characters. The trimmed name is stored and returned by the standalone engine.
                 metadata:
                   $ref: '#/components/schemas/WorkspaceMetadata'
       responses:
@@ -10039,23 +10087,15 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  ok:
-                    type: boolean
-                    enum: [true]
-                  data:
-                    allOf:
-                      - $ref: '#/components/schemas/CreateWorkspaceResponse'
-                      - type: object
-                        properties:
-                          name:
-                            type: string
-                          api_key_generation:
-                            type: integer
-                            enum: [0]
+                $ref: '#/components/schemas/InternalWorkspaceCreateResponse'
+        '200':
+          description: Matching keyed replay with the original workspace ID and API key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InternalWorkspaceCreateResponse'
         '400':
-          description: Invalid body
+          description: Invalid body, or `invalid_idempotency_key`
           content:
             application/json:
               schema:
@@ -10070,6 +10110,26 @@ paths:
           description: >-
             `not_found` — the admin API is disabled (no internal secret
             configured). Indistinguishable from an absent route.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            `workspace_create_idempotency_conflict` for a different request,
+            `workspace_create_idempotency_terminalized` after workspace deletion,
+            `workspace_create_idempotency_unusable` when the original key
+            can no longer be recovered, or `workspace_exists` when another
+            workspace occupies the derived ID. No replacement is created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: >-
+            `workspace_create_idempotency_unavailable` — an `Idempotency-Key`
+            was sent but `RELAYCAST_WORKSPACE_BOOTSTRAP_SECRET` is not set.
+            Nothing is created.
           content:
             application/json:
               schema:

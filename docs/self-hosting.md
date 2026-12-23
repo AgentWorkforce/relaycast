@@ -337,14 +337,57 @@ both.
 
 | Route | Body | Success `data` |
 |---|---|---|
-| `GET /internal/capabilities` | — | `{ workspace_key_push: { generation_cas, generation_required_once_fenced, grace_ms, max_grace_ms: 3600000, revocation_markers, previous_key_slot }, workspace_admin: { create, delete, server_minted_key, expiry } }` (all flags `true`) |
-| `POST /internal/workspaces` | `{ name, metadata? }` | `201 { workspace_id, api_key, name, created_at, expires_at: null, api_key_generation: 0 }` |
+| `GET /internal/capabilities` | — | `workspace_key_push`, `owner_approval`, and `workspace_admin` including `create` and `create_idempotency` |
+| `POST /internal/workspaces` | `{ name, metadata? }`, optional `Idempotency-Key` header | `201` with `workspace_id`, `api_key`, `created_at`, `expires_at` (also `name` and `api_key_generation: 0` on the standalone engine). A keyed replay returns `200`. |
 | `DELETE /internal/workspaces/:id` | — | `204`, including when the workspace is already gone; current/previous workspace keys and agent tokens stop authenticating |
 | `POST /internal/workspaces/:id/api-key` | `{ api_key?, key_generation?, grace_ms?, plan? }` | `{ workspace_id, api_key_generation }` (`201` when the push created the workspace); plus `api_key` when the engine minted it |
 | `POST /internal/workspaces/:id/expiry` | `{ expires_in_seconds: 60..7776000 \| null }` | `{ workspace_id, expires_at }`: moves a live workspace's deadline to that many seconds from now, or clears it (`null`). A workspace already past its deadline (expired, or being deleted) is never revived: `409 workspace_expired`; unknown id `404` |
 | `PUT /internal/workspaces/:id/messaging-policy` | Control's messaging policy snapshot `{ generation, mode, defaultScope, people, guestGrants, agents? }` | `{ workspace_id, generation, mode, replayed }`; a generation at or below the stored one is `409 stale_generation` (an identical replay is `200`, `replayed: true`); optional `expectedGeneration` makes it a compare-and-set (`409 generation_mismatch` unless the stored generation is exactly that). See [`docs/messaging-policy.md`](messaging-policy.md) |
 | `GET /internal/workspaces/:id/messaging-policy` | — | `{ generation, mode }`; `{ 0, "off" }` with no policy |
 | `GET /internal/workspaces/:id/agents?visible_to=<agentName>` | — | The roster; with `visible_to`, only the agents that agent may message (`enforce` mode) |
+
+#### Retrying internal workspace creation
+
+Check `GET /internal/capabilities` for `workspace_admin.create_idempotency: true`
+before relying on retries. The engine and the durable-actors gateway advertise
+it when they serve the create route and have `RELAYCAST_WORKSPACE_BOOTSTRAP_SECRET`.
+A single-workspace actor serves neither create nor keyed create directly.
+Without the bootstrap secret, keyed requests return
+`503 workspace_create_idempotency_unavailable` without creating a workspace.
+
+Persist an `Idempotency-Key` (1–255 visible ASCII characters) with the request
+body before sending it. The internal bearer authenticates the call, so the
+caller needs no additional bootstrap proof. Public and internal creates have
+separate bindings even for the same key. Omitting the header always creates
+a new workspace.
+
+- The first request returns `201`. Retries with the same key and body return
+  `200` with the same `workspace_id` and `api_key`, including concurrent retries.
+- Changing the name or metadata returns `409 workspace_create_idempotency_conflict`.
+- Deleting the workspace leaves a binding that returns
+  `409 workspace_create_idempotency_terminalized`. Rotating away the original
+  credential returns `409 workspace_create_idempotency_unusable` on replay.
+  Neither case creates a replacement.
+
+**Upgrades.** Older engines ignored this header. Older durable-actors gateways
+sent the raw key to the public anonymous actor, whose records cannot
+distinguish internal requests from public ones. Finish outstanding retries on
+the old gateway and save the resulting workspace IDs and credentials before
+upgrading. Existing workspaces remain valid. Reusing an old raw key on the
+new internal route can create a second workspace. Upgrade every replica
+before enabling keyed provisioning and keep the same bootstrap secret across
+gateways and actors. Drain retries before rotating it, since a new secret
+derives a new internal binding.
+
+**Moving from PostgreSQL to durable actors.** Pause provisioning during the
+[cutover](self-host-postgres.md#moving-a-deployment-to-durable-actors).
+This version preserves retries for imported live workspaces when the
+bootstrap secret, original `ar_ws_` credential and its signing tag stay the
+same. Resolve older or legacy-key requests first. Cancel retries for deleted
+workspaces because the migration omits their bindings and a retry could
+recreate them. Resume after the imported workspaces are open.
+
+#### Pushing and rotating workspace keys
 
 `POST /internal/workspaces/:id/api-key` semantics:
 
