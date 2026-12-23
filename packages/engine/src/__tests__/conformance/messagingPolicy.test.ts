@@ -24,6 +24,10 @@ import {
 import {
   assertMayMessage,
   evaluateMessaging,
+  evictionVictim,
+  invalidateMessagingPolicyCache,
+  MAX_CACHED_WORKSPACES,
+  peekMessagingPolicyCache,
   getMessagingPolicyStatus,
   loadMessagingPolicy,
   POLICY_RECHECK_MS,
@@ -242,6 +246,8 @@ describe('messaging policy internal API', () => {
   it('rechecks the stored generation at most every few seconds', async () => {
     w = await world('enforce');
     const db = w.stack.runtime.deps.db;
+    // The push wrote its policy through at push time; read it afresh at `start`.
+    resetMessagingPolicyCache(db);
     const start = Date.now();
     const first = await loadMessagingPolicy(db, w.workspaceId, start);
     expect(first.mode).toBe('enforce');
@@ -1109,6 +1115,8 @@ describe('messaging policy cache', () => {
   it('rechecks the stored generation after exactly 5 seconds', async () => {
     w = await world('enforce');
     const db = w.stack.runtime.deps.db;
+    // The push wrote its policy through at push time; read it afresh at `start`.
+    resetMessagingPolicyCache(db);
     const start = Date.now();
     expect((await loadMessagingPolicy(db, w.workspaceId, start)).mode).toBe('enforce');
     await db.update(messagingPolicies).set({ mode: 'off', generation: 99 }).where(eq(messagingPolicies.workspaceId, w.workspaceId));
@@ -1237,6 +1245,108 @@ describe('messaging policy cache', () => {
         .toEqual({ mode: 'audit', recordReplies: false });
     });
     expect(lines).toEqual([expect.objectContaining({ event: 'messaging_policy.check_failed', surface: 'dm', error: 'Error' })]);
+  });
+});
+
+describe('messaging policy cache write-through and eviction', () => {
+  let w: World;
+  afterEach(() => {
+    vi.restoreAllMocks();
+    return w?.stack.close();
+  });
+
+  function failEverySelect(db: TestStack['runtime']['deps']['db']) {
+    vi.spyOn(db, 'select').mockImplementation((() => {
+      throw Object.assign(new Error('database unavailable'), { code: 'db_unavailable' });
+    }) as unknown as typeof db.select);
+  }
+
+  it('after a push, a failed read still enforces the pushed policy', async () => {
+    w = await world(null);
+    const db = w.stack.runtime.deps.db;
+    // Cold: this process has never read the policy.
+    resetMessagingPolicyCache(db);
+    await push(w, policyBody(w, 'enforce'));
+    expect(peekMessagingPolicyCache(db, w.workspaceId)).toMatchObject({ generation: 1, mode: 'enforce' });
+    failEverySelect(db);
+    const now = Date.now();
+    await expect(assertMayMessage(db, w.workspaceId, w.alice.agentId, w.bob.agentId, { surface: 'dm', recipientName: 'bob-agent' }))
+      .rejects.toMatchObject({ code: 'agent_not_found' });
+    // Past the recheck, the reread fails and the pushed policy is used.
+    const lines = await policyLines(async () => {
+      expect((await loadMessagingPolicy(db, w.workspaceId, now + POLICY_RECHECK_MS + 1)).mode).toBe('enforce');
+    });
+    expect(lines).toEqual([expect.objectContaining({ event: 'messaging_policy.read_failed', using: 'cached_enforce' })]);
+    await expect(assertMayMessage(db, w.workspaceId, w.alice.agentId, w.bob.agentId, { surface: 'dm' }))
+      .rejects.toMatchObject({ code: 'agent_not_found' });
+    vi.restoreAllMocks();
+    // Through the routes, with the policy tables unreadable to this process.
+    failEverySelectFrom(db, [messagingPolicies, messagingPolicyPeople, messagingPolicyAgents]);
+    expect((await dm(w, w.alice, 'bob-agent')).status).toBe(404);
+    expect((await call(w.stack, w.alice.token, '/dm/group', { participants: ['bob-agent'] })).status).toBe(404);
+    expect((await dm(w, w.bob, 'alice-agent')).status).toBe(201);
+  });
+
+  it('a push that is not applied here (a lost race) keeps the cached policy for a failed reread', async () => {
+    w = await world('enforce');
+    const db = w.stack.runtime.deps.db;
+    expect((await putMessagingPolicy(db, w.workspaceId, policyBody(w, 'off', 1))).status).toBe('stale');
+    // What a push that lost its race in the transaction does to this process's cache.
+    invalidateMessagingPolicyCache(db, w.workspaceId);
+    expect(peekMessagingPolicyCache(db, w.workspaceId)).toMatchObject({ mode: 'enforce', checkedAt: Number.NEGATIVE_INFINITY });
+    failEverySelect(db);
+    expect((await loadMessagingPolicy(db, w.workspaceId)).mode).toBe('enforce');
+  });
+
+  /** Fails every read of the given tables, leaving the rest of the database usable. */
+  function failEverySelectFrom(db: TestStack['runtime']['deps']['db'], tables: unknown[]) {
+    const select = db.select.bind(db);
+    vi.spyOn(db, 'select').mockImplementation(((...args: Parameters<typeof db.select>) => {
+      const builder = select(...args) as unknown as { from: (table: unknown, ...rest: unknown[]) => unknown };
+      const from = builder.from.bind(builder);
+      builder.from = (table: unknown, ...rest: unknown[]) => {
+        if (tables.includes(table)) throw new Error('policy table unreadable');
+        return from(table, ...rest);
+      };
+      return builder;
+    }) as unknown as typeof db.select);
+  }
+
+  it('evicts mode-off workspaces first, then the least recently used', () => {
+    const entry = (mode: 'off' | 'audit' | 'enforce') => ({ mode });
+    expect(evictionVictim(new Map([['a', entry('enforce')], ['b', entry('audit')], ['c', entry('off')], ['d', entry('off')]]))).toBe('c');
+    expect(evictionVictim(new Map([['a', entry('enforce')], ['b', entry('audit')]]))).toBe('a');
+    expect(evictionVictim(new Map())).toBeUndefined();
+  });
+
+  it('a full cache keeps an enforcing workspace over mode-off ones, however old', async () => {
+    w = await world('enforce');
+    const db = w.stack.runtime.deps.db;
+    resetMessagingPolicyCache(db);
+    const now = Date.now();
+    // The enforcing workspace is the least recently used entry.
+    expect((await loadMessagingPolicy(db, w.workspaceId, now)).mode).toBe('enforce');
+    for (let index = 1; index < MAX_CACHED_WORKSPACES; index += 1) {
+      await loadMessagingPolicy(db, `ws_cold_${index}`, now);
+    }
+    expect(peekMessagingPolicyCache(db, 'ws_cold_1')).toBeDefined();
+    await loadMessagingPolicy(db, 'ws_cold_new', now);
+    expect(peekMessagingPolicyCache(db, w.workspaceId)).toMatchObject({ mode: 'enforce' });
+    expect(peekMessagingPolicyCache(db, 'ws_cold_1')).toBeUndefined();
+    expect(peekMessagingPolicyCache(db, 'ws_cold_new')).toBeDefined();
+    failEverySelect(db);
+    expect((await loadMessagingPolicy(db, w.workspaceId, now + POLICY_RECHECK_MS + 1)).mode).toBe('enforce');
+  });
+
+  it('a process that never read the policy still admits on a failed read (the documented cold start)', async () => {
+    w = await world('enforce');
+    const db = w.stack.runtime.deps.db;
+    resetMessagingPolicyCache(db);
+    failEverySelect(db);
+    const lines = await policyLines(async () => {
+      expect(await assertMayMessage(db, w.workspaceId, w.alice.agentId, w.bob.agentId, { surface: 'dm' })).toEqual({ mode: 'off', recordReplies: false });
+    });
+    expect(lines).toEqual([expect.objectContaining({ event: 'messaging_policy.read_failed', using: 'off' })]);
   });
 });
 
