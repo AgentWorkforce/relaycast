@@ -24,20 +24,13 @@ RUN npm ci --ignore-scripts --no-audit --no-fund \
 FROM node:24.23.0-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS engine-install
 ARG RELAYCAST_ENGINE_VERSION
 
-# Build-only packages follow the pinned Bookworm base's security repository.
-# hadolint ignore=DL3008
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends build-essential python3 ca-certificates \
-  && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /opt/relaycast
 COPY docker/package.json docker/package-lock.json ./
 
-# The lockfile pins @relaycast/engine to 13.0.0 and the source-build setting
-# exercises the C/C++ toolchain for better-sqlite3 on every target architecture.
-ENV npm_config_build_from_source=true
+# No install scripts run: better-sqlite3 ships prebuilt addons for linux/amd64
+# and linux/arm64, and the query below proves the one for this platform loads.
 RUN test "$(node -p "require('./package.json').dependencies['@relaycast/engine']")" = "$RELAYCAST_ENGINE_VERSION" \
-  && npm ci --omit=dev --no-audit --no-fund \
+  && npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
   && node -e "const Database=require('better-sqlite3'); const db=new Database(':memory:'); db.prepare('select 1').get(); db.close()" \
   && npm cache clean --force
 

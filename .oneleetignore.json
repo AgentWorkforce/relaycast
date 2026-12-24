@@ -1,0 +1,11 @@
+{
+  "$schema": "https://docs.oneleet.com/code-security/oneleetignore.schema.json",
+  "version": 1,
+  "ignores": [
+    {
+      "ruleIds": ["javascript.react.dangerouslysetinnerhtml"],
+      "pathPatterns": ["/packages/observer-dashboard/src/app/layout.tsx"],
+      "reason": "The only use is the inline theme bootstrap script, a compile-time string constant in this file with no interpolated or user-supplied data. It must run before first paint to avoid a theme flash."
+    }
+  ]
+}

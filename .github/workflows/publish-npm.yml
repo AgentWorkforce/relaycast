@@ -113,6 +113,7 @@ jobs:
           # interpolated into the shell script body.
           CUSTOM_VERSION: ${{ github.event.inputs.custom_version }}
           VERSION_TYPE: ${{ github.event.inputs.version }}
+          REQUESTED_TAG: ${{ github.event.inputs.tag }}
         run: |
           # Read current version from types (canonical source)
           CURRENT_VERSION=$(node -p "require('./packages/types/package.json').version")
@@ -144,7 +145,6 @@ jobs:
           esac
           echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
 
-          REQUESTED_TAG="${{ github.event.inputs.tag }}"
           if [ "$IS_PRERELEASE" = "true" ] && [ "$REQUESTED_TAG" = "latest" ]; then
             EFFECTIVE_TAG="next"
             echo "::warning::prerelease version $NEW_VERSION requested npm dist-tag 'latest'; overriding to '$EFFECTIVE_TAG' so it cannot become the default install target"
@@ -255,7 +255,9 @@ jobs:
           NODE
 
       - name: Project release lockfile without dependency resolution
-        run: node scripts/project-release-lock.mjs --version "${{ steps.bump.outputs.new_version }}"
+        env:
+          NEW_VERSION: ${{ steps.bump.outputs.new_version }}
+        run: node scripts/project-release-lock.mjs --version "$NEW_VERSION"
 
       - name: Validate release version, changelog, and generated-source parity
         env:
@@ -324,12 +326,16 @@ jobs:
 
       - name: Prepare and validate release candidate
         id: prepare
+        env:
+          NEW_VERSION: ${{ steps.bump.outputs.new_version }}
+          DIST_TAG: ${{ steps.bump.outputs.effective_tag }}
+          RELEASE_DATE: ${{ steps.bump.outputs.release_date }}
         run: |
           node scripts/prepared-release.mjs prepare \
             --manifest release-provenance.json \
-            --version "${{ steps.bump.outputs.new_version }}" \
-            --dist-tag "${{ steps.bump.outputs.effective_tag }}" \
-            --date "${{ steps.bump.outputs.release_date }}" \
+            --version "$NEW_VERSION" \
+            --dist-tag "$DIST_TAG" \
+            --date "$RELEASE_DATE" \
             --bundle prepared-release.bundle \
             --record prepared-release.json \
             --github-output "$GITHUB_OUTPUT"
@@ -398,6 +404,9 @@ jobs:
           path: .
 
       - name: Validate immutable release artifacts
+        env:
+          NEW_VERSION: ${{ needs.build.outputs.new_version }}
+          DIST_TAG: ${{ needs.build.outputs.effective_tag }}
         run: |
           SOURCE_TREE="$(git rev-parse "$GITHUB_SHA^{tree}")"
           node scripts/release-provenance.mjs source \
@@ -406,17 +415,20 @@ jobs:
             --tree "$SOURCE_TREE"
           node scripts/release-provenance.mjs release \
             --manifest release-provenance.json \
-            --version "${{ needs.build.outputs.new_version }}" \
-            --dist-tag "${{ needs.build.outputs.effective_tag }}"
+            --version "$NEW_VERSION" \
+            --dist-tag "$DIST_TAG"
 
       - name: Dry run check
         if: github.event.inputs.dry_run == 'true'
         working-directory: packages/${{ matrix.package }}
+        env:
+          NEW_VERSION: ${{ needs.build.outputs.new_version }}
+          DIST_TAG: ${{ needs.build.outputs.effective_tag }}
         run: |
           PACKAGE_NAME=$(node -p "require('./package.json').name")
           TARBALL="$(node "$GITHUB_WORKSPACE/scripts/release-provenance.mjs" package --manifest "$GITHUB_WORKSPACE/release-provenance.json" --package "$PACKAGE_NAME" --field tarball)"
-          echo "Dry run - would publish ${PACKAGE_NAME}@${{ needs.build.outputs.new_version }}"
-          npm publish "$GITHUB_WORKSPACE/$TARBALL" --dry-run --access public --tag ${{ needs.build.outputs.effective_tag }} --ignore-scripts
+          echo "Dry run - would publish ${PACKAGE_NAME}@${NEW_VERSION}"
+          npm publish "$GITHUB_WORKSPACE/$TARBALL" --dry-run --access public --tag "$DIST_TAG" --ignore-scripts
 
       # Resumable: if a prior attempt already published this exact tarball,
       # skip it. A same-version package with a different integrity is a hard
@@ -425,9 +437,11 @@ jobs:
       - name: Publish to NPM
         if: github.event.inputs.dry_run != 'true'
         working-directory: packages/${{ matrix.package }}
+        env:
+          NEW_VERSION: ${{ needs.build.outputs.new_version }}
+          DIST_TAG: ${{ needs.build.outputs.effective_tag }}
         run: |
           PACKAGE_NAME=$(node -p "require('./package.json').name")
-          NEW_VERSION="${{ needs.build.outputs.new_version }}"
           TARBALL="$(node "$GITHUB_WORKSPACE/scripts/release-provenance.mjs" package --manifest "$GITHUB_WORKSPACE/release-provenance.json" --package "$PACKAGE_NAME" --field tarball)"
           if npm view "${PACKAGE_NAME}@${NEW_VERSION}" version >/dev/null 2>&1; then
             ACTUAL_INTEGRITY="$(npm view "${PACKAGE_NAME}@${NEW_VERSION}" dist.integrity 2>/dev/null || true)"
@@ -438,7 +452,7 @@ jobs:
               --version "$NEW_VERSION"
             echo "${PACKAGE_NAME}@${NEW_VERSION} already matches this build; skipping (resumed run)"
           else
-            npm publish "$GITHUB_WORKSPACE/$TARBALL" --access public --provenance --tag ${{ needs.build.outputs.effective_tag }} --ignore-scripts
+            npm publish "$GITHUB_WORKSPACE/$TARBALL" --access public --provenance --tag "$DIST_TAG" --ignore-scripts
           fi
           # Dist-tags propagate independently of the immutable package
           # artifact. Do not fail this matrix job on a stale read: the
@@ -476,6 +490,9 @@ jobs:
           path: .
 
       - name: Validate immutable release artifacts
+        env:
+          NEW_VERSION: ${{ needs.build.outputs.new_version }}
+          DIST_TAG: ${{ needs.build.outputs.effective_tag }}
         run: |
           SOURCE_TREE="$(git rev-parse "$GITHUB_SHA^{tree}")"
           node scripts/release-provenance.mjs source \
@@ -484,13 +501,14 @@ jobs:
             --tree "$SOURCE_TREE"
           node scripts/release-provenance.mjs release \
             --manifest release-provenance.json \
-            --version "${{ needs.build.outputs.new_version }}" \
-            --dist-tag "${{ needs.build.outputs.effective_tag }}"
+            --version "$NEW_VERSION" \
+            --dist-tag "$DIST_TAG"
 
       - name: Reconcile published packages against the target version
+        env:
+          NEW_VERSION: ${{ needs.build.outputs.new_version }}
+          DIST_TAG: ${{ needs.build.outputs.effective_tag }}
         run: |
-          NEW_VERSION="${{ needs.build.outputs.new_version }}"
-          DIST_TAG="${{ needs.build.outputs.effective_tag }}"
           PACKAGES=(
             "@relaycast/a2a"
             "@relaycast/types"
@@ -595,6 +613,9 @@ jobs:
           node-version: "22.22.3"
 
       - name: Validate immutable release source
+        env:
+          NEW_VERSION: ${{ needs.build.outputs.new_version }}
+          DIST_TAG: ${{ needs.build.outputs.effective_tag }}
         run: |
           SOURCE_TREE="$(git rev-parse "$GITHUB_SHA^{tree}")"
           node scripts/release-provenance.mjs source \
@@ -603,27 +624,32 @@ jobs:
             --tree "$SOURCE_TREE"
           node scripts/release-provenance.mjs release \
             --manifest release-provenance.json \
-            --version "${{ needs.build.outputs.new_version }}" \
-            --dist-tag "${{ needs.build.outputs.effective_tag }}"
+            --version "$NEW_VERSION" \
+            --dist-tag "$DIST_TAG"
 
       # Import the exact candidate validated before publication. The record
       # digest comes from a job output, independently of the artifact files.
       - name: Restore validated release candidate
+        env:
+          NEW_VERSION: ${{ needs.build.outputs.new_version }}
+          DIST_TAG: ${{ needs.build.outputs.effective_tag }}
+          PREPARED_RECORD_SHA256: ${{ needs.build.outputs.prepared_record_sha256 }}
         run: |
           node scripts/prepared-release.mjs restore \
             --manifest release-provenance.json \
-            --version "${{ needs.build.outputs.new_version }}" \
-            --dist-tag "${{ needs.build.outputs.effective_tag }}" \
+            --version "$NEW_VERSION" \
+            --dist-tag "$DIST_TAG" \
             --bundle prepared-release.bundle \
             --record prepared-release.json \
-            --expected-record-sha256 "${{ needs.build.outputs.prepared_record_sha256 }}" \
+            --expected-record-sha256 "$PREPARED_RECORD_SHA256" \
             --github-env "$GITHUB_ENV"
 
       - name: Publish prepared tag and reconcile main
+        env:
+          NEW_VERSION: ${{ needs.build.outputs.new_version }}
         run: |
           git config user.name "GitHub Actions"
           git config user.email "actions@github.com"
-          NEW_VERSION="${{ needs.build.outputs.new_version }}"
           TAG="v${NEW_VERSION}"
           git push origin "${TAG}"
           # Best-effort: land the same, already-tagged release commit on
@@ -735,23 +761,35 @@ jobs:
 
     steps:
       - name: Summary
+        env:
+          NEW_VERSION: ${{ needs.build.outputs.new_version }}
+          PACKAGE_SET: ${{ github.event.inputs.package }}
+          REQUESTED_TAG: ${{ github.event.inputs.tag }}
+          DIST_TAG: ${{ needs.build.outputs.effective_tag }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          BUILD_STATUS: ${{ needs.build.result == 'success' && '✅' || '❌' }} ${{ needs.build.result }}
+          PUBLISH_STATUS: ${{ needs.publish-packages.result == 'success' && '✅' || (needs.publish-packages.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.publish-packages.result }}
+          VERIFY_STATUS: ${{ needs.verify-publish.result == 'success' && '✅' || (needs.verify-publish.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.verify-publish.result }}
+          RELEASE_STATUS: ${{ needs.create-release.result == 'success' && '✅' || (needs.create-release.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.create-release.result }}
+          BINARIES_STATUS: ${{ needs.engine-binaries.result == 'success' && '✅' || (needs.engine-binaries.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.engine-binaries.result }}
         run: |
           {
             echo "## Publish Summary"
             echo ""
-            echo "**Version**: \`${{ needs.build.outputs.new_version }}\`"
-            echo "**Package**: \`${{ github.event.inputs.package }}\`"
-            echo "**Requested NPM Tag**: \`${{ github.event.inputs.tag }}\`"
-            echo "**Effective NPM Tag**: \`${{ needs.build.outputs.effective_tag }}\`"
-            echo "**Prerelease**: \`${{ needs.build.outputs.is_prerelease }}\`"
-            echo "**Dry Run**: \`${{ github.event.inputs.dry_run }}\`"
+            echo "**Version**: \`${NEW_VERSION}\`"
+            echo "**Package**: \`${PACKAGE_SET}\`"
+            echo "**Requested NPM Tag**: \`${REQUESTED_TAG}\`"
+            echo "**Effective NPM Tag**: \`${DIST_TAG}\`"
+            echo "**Prerelease**: \`${IS_PRERELEASE}\`"
+            echo "**Dry Run**: \`${DRY_RUN}\`"
             echo ""
             echo "### Results"
             echo "| Stage | Status |"
             echo "|-------|--------|"
-            echo "| Build & Version | ${{ needs.build.result == 'success' && '✅' || '❌' }} ${{ needs.build.result }} |"
-            echo "| Publish NPM Packages | ${{ needs.publish-packages.result == 'success' && '✅' || (needs.publish-packages.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.publish-packages.result }} |"
-            echo "| Verify Publish | ${{ needs.verify-publish.result == 'success' && '✅' || (needs.verify-publish.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.verify-publish.result }} |"
-            echo "| Create Release | ${{ needs.create-release.result == 'success' && '✅' || (needs.create-release.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.create-release.result }} |"
-            echo "| Engine Binaries | ${{ needs.engine-binaries.result == 'success' && '✅' || (needs.engine-binaries.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.engine-binaries.result }} |"
+            echo "| Build & Version | ${BUILD_STATUS} |"
+            echo "| Publish NPM Packages | ${PUBLISH_STATUS} |"
+            echo "| Verify Publish | ${VERIFY_STATUS} |"
+            echo "| Create Release | ${RELEASE_STATUS} |"
+            echo "| Engine Binaries | ${BINARIES_STATUS} |"
           } >> "$GITHUB_STEP_SUMMARY"

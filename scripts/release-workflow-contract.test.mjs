@@ -374,7 +374,48 @@ function attemptFreshTagPublish(fixture) {
   return { validation, pushed: true };
 }
 
+/** Shell scripts of all steps: block scalars (any indicator) or one-liners. */
+function runScripts(source) {
+  return [
+    ...source.matchAll(
+      /^ {6}(?:- | {2})run: *(?:[|>].*\n((?: {9,}.*(?:\n|$)|[ \t]*\n)+)|(.*))/gm,
+    ),
+  ].map((match) => match[1] ?? match[2]);
+}
+
 describe("publish workflow safety contract", () => {
+  it("never interpolates expressions into shell scripts", () => {
+    for (const name of ["publish-npm.yml", "publish-rust.yml"]) {
+      const source = readFileSync(
+        new URL(`../.github/workflows/${name}`, import.meta.url),
+        "utf8",
+      );
+      const scripts = runScripts(source);
+      assert.equal(
+        scripts.length,
+        source.match(/^\s*(?:- )?run:/gm).length,
+        `${name}: every run step must be inspected`,
+      );
+      for (const script of scripts) {
+        assert.doesNotMatch(script, /\$\{\{/, `${name}: pass values through env`);
+      }
+    }
+  });
+
+  it("inspects run scripts in every YAML scalar form", () => {
+    const body = "echo ${{ inputs.value }}";
+    for (const header of ["|", "|-", "|+", ">", ">-", "|2-", "| # note"]) {
+      for (const key of ["      - run", "        run"]) {
+        const [script] = runScripts(
+          `${key}: ${header}\n          echo first\n\n          ${body}\n      - name: Next\n`,
+        );
+        assert.ok(script.includes(body), `${key}: ${header}`);
+        assert.ok(!script.includes("Next"), `${key}: ${header}`);
+      }
+    }
+    assert.deepEqual(runScripts(`        run: ${body}\n`), [body]);
+  });
+
   it("offers lockstep publication only", () => {
     const packageInput = workflow.slice(
       workflow.indexOf("      package:"),
@@ -419,7 +460,7 @@ describe("publish workflow safety contract", () => {
       assert.match(jobBlock(job), /release-provenance\.mjs release/);
       assert.match(
         jobBlock(job),
-        /--dist-tag "\$\{\{ needs\.build\.outputs\.effective_tag \}\}"/,
+        /DIST_TAG: \$\{\{ needs\.build\.outputs\.effective_tag \}\}\n[\s\S]*?release-provenance\.mjs release[\s\S]*?--dist-tag "\$DIST_TAG"/,
       );
     }
   });
@@ -535,14 +576,18 @@ describe("publish workflow safety contract", () => {
     const publishPackages = jobBlock("publish-packages");
     // The actual npm publish invocations must use the computed effective
     // tag, not the raw, unguarded workflow_dispatch input.
-    assert.doesNotMatch(
-      publishPackages,
-      /npm publish[^\n]*--tag \$\{\{ github\.event\.inputs\.tag \}\}/,
-    );
-    assert.match(
-      publishPackages,
-      /npm publish[^\n]*--tag \$\{\{ needs\.build\.outputs\.effective_tag \}\}/,
-    );
+    assert.doesNotMatch(publishPackages, /github\.event\.inputs\.tag/);
+    const publishSteps = publishPackages
+      .split(/\n(?= {6}- name: )/)
+      .filter((step) => /^\s+npm publish /m.test(step));
+    assert.equal(publishSteps.length, 2, "dry-run and real publish steps");
+    for (const step of publishSteps) {
+      assert.match(
+        step,
+        /DIST_TAG: \$\{\{ needs\.build\.outputs\.effective_tag \}\}/,
+      );
+      assert.match(step, /npm publish[^\n]*--tag "\$DIST_TAG"/);
+    }
   });
 
   it("resumes a partially published matrix without making tag propagation a matrix failure", () => {
@@ -710,7 +755,7 @@ describe("publish workflow safety contract", () => {
     );
     assert.match(
       createRelease,
-      /--expected-record-sha256 "\$\{\{ needs\.build\.outputs\.prepared_record_sha256 \}\}"/,
+      /PREPARED_RECORD_SHA256: \$\{\{ needs\.build\.outputs\.prepared_record_sha256 \}\}\n[\s\S]*?--expected-record-sha256 "\$PREPARED_RECORD_SHA256"/,
     );
     assert.match(createRelease, /--github-env "\$GITHUB_ENV"/);
     assert.match(createRelease, /fetch-depth: 1/);
@@ -1145,7 +1190,7 @@ describe("Rust SDK changelog release", () => {
 
   it("cuts the changelog before publishing and commits it with the version", () => {
     const cutStep = rustWorkflow.indexOf(
-      'node scripts/cut-changelog.mjs --package sdk-rust --version "${{ steps.bump.outputs.new_version }}"',
+      'node scripts/cut-changelog.mjs --package sdk-rust --version "$NEW_VERSION"',
     );
     const publishStep = rustWorkflow.indexOf("- name: Publish to crates.io");
     assert.notEqual(cutStep, -1);

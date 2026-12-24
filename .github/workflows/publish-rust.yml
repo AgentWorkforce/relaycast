@@ -56,9 +56,10 @@ jobs:
       - name: Determine and set version
         id: bump
         shell: bash
+        env:
+          CUSTOM_VERSION: ${{ github.event.inputs.custom_version }}
+          VERSION_TYPE: ${{ github.event.inputs.version }}
         run: |
-          CUSTOM_VERSION="${{ github.event.inputs.custom_version }}"
-          VERSION_TYPE="${{ github.event.inputs.version }}"
           CARGO_TOML="packages/sdk-rust/Cargo.toml"
 
           CURRENT_VERSION=$(awk -F '"' '/^\[package\]/{in_pkg=1;next} in_pkg && /^version = / { print $2; exit }' "$CARGO_TOML")
@@ -171,7 +172,9 @@ jobs:
           echo "New version: $NEW_VERSION"
 
       - name: Cut changelog
-        run: node scripts/cut-changelog.mjs --package sdk-rust --version "${{ steps.bump.outputs.new_version }}"
+        env:
+          NEW_VERSION: ${{ steps.bump.outputs.new_version }}
+        run: node scripts/cut-changelog.mjs --package sdk-rust --version "$NEW_VERSION"
 
       - name: Run tests
         run: cargo test --manifest-path packages/sdk-rust/Cargo.toml
@@ -192,9 +195,9 @@ jobs:
 
       - name: Commit and tag
         if: github.event.inputs.dry_run != 'true'
+        env:
+          NEW_VERSION: ${{ steps.bump.outputs.new_version }}
         run: |
-          NEW_VERSION="${{ steps.bump.outputs.new_version }}"
-
           git config user.name "GitHub Actions"
           git config user.email "actions@github.com"
 
@@ -271,14 +274,17 @@ jobs:
 
       - name: Summary
         if: always()
+        env:
+          NEW_VERSION: ${{ steps.bump.outputs.new_version }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
           echo "## Rust SDK Publish Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Version**: \`${{ steps.bump.outputs.new_version }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Dry Run**: \`${{ github.event.inputs.dry_run }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Version**: \`${NEW_VERSION}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Dry Run**: \`${DRY_RUN}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             echo "Dry run completed. No publish or tag was created." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "Published crate and created tag \`sdk-rust-v${{ steps.bump.outputs.new_version }}\`." >> "$GITHUB_STEP_SUMMARY"
+            echo "Published crate and created tag \`sdk-rust-v${NEW_VERSION}\`." >> "$GITHUB_STEP_SUMMARY"
           fi
