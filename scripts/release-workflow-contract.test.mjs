@@ -374,6 +374,15 @@ function attemptFreshTagPublish(fixture) {
   return { validation, pushed: true };
 }
 
+/** Shell scripts of all steps: block scalars (any indicator) or one-liners. */
+function runScripts(source) {
+  return [
+    ...source.matchAll(
+      /^ {6}(?:- | {2})run: *(?:[|>].*\n((?: {9,}.*(?:\n|$)|[ \t]*\n)+)|(.*))/gm,
+    ),
+  ].map((match) => match[1] ?? match[2]);
+}
+
 describe("publish workflow safety contract", () => {
   it("never interpolates expressions into shell scripts", () => {
     for (const name of ["publish-npm.yml", "publish-rust.yml"]) {
@@ -381,14 +390,30 @@ describe("publish workflow safety contract", () => {
         new URL(`../.github/workflows/${name}`, import.meta.url),
         "utf8",
       );
-      const scripts = [
-        ...source.matchAll(/^ {8}run: (?:\|\n((?: {10}.*\n|\n)+)|(.*))/gm),
-      ].map((match) => match[1] ?? match[2]);
-      assert.ok(scripts.length > 0, `${name}: no run scripts found`);
+      const scripts = runScripts(source);
+      assert.equal(
+        scripts.length,
+        source.match(/^\s*(?:- )?run:/gm).length,
+        `${name}: every run step must be inspected`,
+      );
       for (const script of scripts) {
         assert.doesNotMatch(script, /\$\{\{/, `${name}: pass values through env`);
       }
     }
+  });
+
+  it("inspects run scripts in every YAML scalar form", () => {
+    const body = "echo ${{ inputs.value }}";
+    for (const header of ["|", "|-", "|+", ">", ">-", "|2-", "| # note"]) {
+      for (const key of ["      - run", "        run"]) {
+        const [script] = runScripts(
+          `${key}: ${header}\n          echo first\n\n          ${body}\n      - name: Next\n`,
+        );
+        assert.ok(script.includes(body), `${key}: ${header}`);
+        assert.ok(!script.includes("Next"), `${key}: ${header}`);
+      }
+    }
+    assert.deepEqual(runScripts(`        run: ${body}\n`), [body]);
   });
 
   it("offers lockstep publication only", () => {
