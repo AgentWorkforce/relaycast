@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isObserverTokenNameConflict } from './observerToken.js';
+import { isObserverTokenNameConflict } from '../observerToken.js';
 
 /**
  * Regression coverage for the D1-vs-better-sqlite3 driver mismatch: a name-collision
