@@ -21,6 +21,11 @@ npm run lint
 npm test
 ```
 
+`.npmrc` sets `ignore-scripts=true`, so npm runs no lifecycle scripts, neither
+those of dependencies nor `pre*`/`post*`/`prepare`/`prepublishOnly` hooks in our
+own `package.json` files. Put required steps in the script or workflow that needs
+them, and run `npm run build` before `npm pack` or `npm publish`.
+
 Run these checks before you open a pull request. CI (see `.github/workflows/`)
 runs its own set of checks, which can differ slightly from this list; a green
 CI run is required before merge.
