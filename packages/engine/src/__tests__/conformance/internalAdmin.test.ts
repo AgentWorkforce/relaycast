@@ -569,7 +569,7 @@ describe('internal admin API', () => {
         // 401 with a wrong secret is logged as a client error.
         expect((await internal('/capabilities', { secret: `${SECRET}-wrong` })).status).toBe(401);
         // A public route with a bearer still gets a fingerprint (unchanged behaviour).
-        await stack.app.request('/v1/workspace', { headers: { authorization: 'Bearer rk_live_unknownkey' } });
+        await stack.app.request('/v1/workspace', { headers: { authorization: 'Bearer rk_live_unknown_key' } });
       } finally {
         for (const spy of spies) spy.mockRestore();
       }

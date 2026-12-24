@@ -64,7 +64,7 @@ describe('MCP → SDK → HTTP integration', () => {
       if (path === '/v1/workspaces' && req.method === 'POST') {
         data = {
           workspace_id: 'ws_created',
-          api_key: 'rk_live_created123',
+          api_key: 'rk_live_created_123',
           created_at: new Date().toISOString(),
         };
       } else if (path === '/v1/workspace' && req.method === 'GET') {
