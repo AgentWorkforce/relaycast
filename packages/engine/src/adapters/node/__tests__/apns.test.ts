@@ -94,7 +94,8 @@ describe('ApnsClient', () => {
     const gone = await FakeApns.start();
     const unreachable = new ApnsClient(gone.config());
     await gone.close();
-    expect(await unreachable.send(push())).toMatchObject({ result: 'retry', reason: expect.stringContaining('ECONNREFUSED') });
+    // Bun names a refused HTTP/2 connection ECONNRESET.
+    expect(await unreachable.send(push())).toMatchObject({ result: 'retry', reason: expect.stringMatching(/ECONN(REFUSED|RESET)/) });
     unreachable.close();
   });
 });
