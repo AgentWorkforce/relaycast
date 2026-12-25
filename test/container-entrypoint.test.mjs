@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { generateKeyPairSync } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,6 +12,7 @@ import {
   BaseUrlError,
   baseUrlPolicy,
   buildEngineConfig,
+  containerApnsConfig,
   containerEngineConfig,
   installPublicAuthorityMarker,
   isHelpRequest,
@@ -311,6 +313,34 @@ test('the container config path reads the credential keyring and format through 
   ]) {
     assert.throws(() => containerEngineConfig(env, {}, engine), (error) =>
       error instanceof BaseUrlError && error.code === 'invalid_credential_config' && !/short"/.test(error.message));
+  }
+});
+
+test('the container reads the APNs key from env or files and refuses an incomplete or malformed one', async (t) => {
+  const engine = await import('@relaycast/engine/node');
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const pem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const dir = mkdtempSync(join(tmpdir(), 'relaycast-apns-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const keyFile = join(dir, 'key');
+  writeFileSync(keyFile, `${Buffer.from(pem).toString('base64')}\n`);
+  const complete = {
+    RELAYCAST_APNS_PRIVATE_KEY_BASE64_FILE: keyFile,
+    RELAYCAST_APNS_KEY_ID: 'ABCDE12345',
+    RELAYCAST_APNS_TEAM_ID: 'TEAM123456',
+  };
+
+  assert.equal(containerApnsConfig({}, engine), undefined);
+  assert.deepEqual(containerApnsConfig(complete, engine), { privateKey: pem, keyId: 'ABCDE12345', teamId: 'TEAM123456' });
+  const notAKey = Buffer.from('not-a-signing-key').toString('base64');
+  for (const env of [
+    { ...complete, RELAYCAST_APNS_TEAM_ID: '' },
+    { ...complete, RELAYCAST_APNS_KEY_ID: 'short' },
+    { ...complete, RELAYCAST_APNS_PRIVATE_KEY_BASE64_FILE: undefined, RELAYCAST_APNS_PRIVATE_KEY_BASE64: notAKey },
+  ]) {
+    assert.throws(() => containerApnsConfig(env, engine), (error) =>
+      error instanceof BaseUrlError && error.code === 'invalid_apns_config'
+        && !error.message.includes(notAKey) && !error.message.includes('not-a-signing-key'));
   }
 });
 

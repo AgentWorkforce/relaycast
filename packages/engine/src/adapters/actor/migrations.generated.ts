@@ -979,6 +979,23 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
       "ALTER TABLE event_subscriptions ADD COLUMN payload_mode TEXT NOT NULL DEFAULT 'full'",
       "ALTER TABLE event_subscriptions ADD COLUMN signal_agent_id TEXT"
     ]
+  ],
+  [
+    "0098_mobile_push.sql",
+    [
+      "CREATE TABLE mobile_push_devices (\n  device_token TEXT PRIMARY KEY NOT NULL,\n  workspace_id TEXT NOT NULL,\n  agent_id TEXT NOT NULL,\n  environment TEXT NOT NULL,\n  apns_topic TEXT NOT NULL,\n  registration_generation TEXT NOT NULL,\n  updated_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,\n  FOREIGN KEY (workspace_id, agent_id) REFERENCES agents(workspace_id, id) ON DELETE CASCADE\n)",
+      "CREATE INDEX idx_mobile_push_devices_recipient ON mobile_push_devices(workspace_id, agent_id)",
+      "CREATE TABLE owner_inbox_alert_scopes (\n  id TEXT PRIMARY KEY NOT NULL,\n  workspace_id TEXT NOT NULL,\n  recipient_id TEXT NOT NULL,\n  authority_ref TEXT NOT NULL,\n  expires_at INTEGER NOT NULL,\n  revoked_at INTEGER,\n  created_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,\n  FOREIGN KEY (workspace_id, recipient_id) REFERENCES agents(workspace_id, id) ON DELETE CASCADE\n)",
+      "CREATE INDEX idx_owner_inbox_alert_scopes_recipient ON owner_inbox_alert_scopes(workspace_id, recipient_id)",
+      "CREATE TABLE owner_inbox_alert_credentials (\n  token_hash TEXT PRIMARY KEY NOT NULL,\n  scope_id TEXT NOT NULL,\n  expires_at INTEGER NOT NULL,\n  revoked_at INTEGER,\n  FOREIGN KEY (scope_id) REFERENCES owner_inbox_alert_scopes(id) ON DELETE CASCADE\n)",
+      "CREATE INDEX idx_owner_inbox_alert_credentials_scope ON owner_inbox_alert_credentials(scope_id)",
+      "CREATE TABLE owner_inbox_alerts (\n  id TEXT PRIMARY KEY NOT NULL,\n  scope_id TEXT NOT NULL,\n  idempotency_key TEXT NOT NULL,\n  request_id TEXT NOT NULL,\n  expires_at INTEGER NOT NULL,\n  created_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  planned_at INTEGER,\n  FOREIGN KEY (scope_id) REFERENCES owner_inbox_alert_scopes(id) ON DELETE CASCADE\n)",
+      "CREATE UNIQUE INDEX owner_inbox_alerts_scope_key_unique ON owner_inbox_alerts(scope_id, idempotency_key)",
+      "CREATE INDEX idx_owner_inbox_alerts_scope_created ON owner_inbox_alerts(scope_id, created_at)",
+      "CREATE INDEX idx_owner_inbox_alerts_expiry ON owner_inbox_alerts(expires_at)",
+      "CREATE TABLE owner_inbox_alert_deliveries (\n  alert_id TEXT NOT NULL,\n  device_token TEXT NOT NULL,\n  environment TEXT NOT NULL,\n  apns_topic TEXT NOT NULL,\n  device_generation TEXT NOT NULL,\n  status TEXT NOT NULL DEFAULT 'pending',\n  lease_id TEXT,\n  lease_until INTEGER NOT NULL,\n  attempts INTEGER NOT NULL DEFAULT 0,\n  settled_at INTEGER,\n  PRIMARY KEY (alert_id, device_token),\n  FOREIGN KEY (alert_id) REFERENCES owner_inbox_alerts(id) ON DELETE CASCADE\n)",
+      "CREATE TRIGGER owner_inbox_alert_scope_immutable\nBEFORE UPDATE OF workspace_id, recipient_id, authority_ref ON owner_inbox_alert_scopes\nBEGIN\n  SELECT RAISE(ABORT, 'owner inbox scope binding is immutable');\nEND"
+    ]
   ]
 ];
 

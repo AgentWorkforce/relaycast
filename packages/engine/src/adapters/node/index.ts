@@ -28,6 +28,8 @@ import { sweepPendingA2aEgress } from '../../engine/a2aEgress.js';
 import { reapExpiredWorkspaces } from '../../engine/workspace.js';
 import { createNodeOutboundWebhookFetch } from './ssrf-fetch.js';
 import { InProcessDeliveryWaiters } from '../../ports/deliveryWaiters.js';
+import { ApnsClient, type ApnsConfig } from './apns.js';
+import { OwnerInboxDispatcher, type OwnerInboxDispatcherOptions } from './ownerInboxDispatcher.js';
 
 export {
   InProcessRealtime,
@@ -48,6 +50,8 @@ export type { EngineSocket, SocketHandle } from './realtime.js';
 export type { SqliteDbHandle } from './database.js';
 export type { InProcessPresenceOptions } from './presence.js';
 export type { DurableEventQueueOptions, InProcessEventQueueOptions } from './event-queue.js';
+export type { ApnsConfig } from './apns.js';
+export type { OwnerInboxDispatcherOptions } from './ownerInboxDispatcher.js';
 
 /** Opt-in self-host analytics producer (see `CollectorTelemetrySink`). */
 export interface NodeTelemetryCollectorOptions {
@@ -117,6 +121,10 @@ export interface NodeRuntimeOptions {
   presence?: InProcessPresenceOptions;
   /** Durable webhook outbox tuning (poll interval, backoff, cleanup cadence). */
   eventQueue?: DurableEventQueueOptions;
+  /** APNs signing key. Unset: devices can register, but the owner-inbox receiver answers 503. */
+  apns?: ApnsConfig;
+  /** Owner-inbox alert delivery tuning. */
+  ownerInbox?: OwnerInboxDispatcherOptions;
 }
 
 /**
@@ -130,6 +138,8 @@ export interface NodeRuntime {
   presence: InProcessPresence;
   /** Durable webhook outbox; already started — exposed for graceful shutdown and tests. */
   webhookQueue: DurableEventQueue;
+  /** Owner-inbox alert delivery; undefined without `apns`. */
+  ownerInbox?: OwnerInboxDispatcher;
   /** `fetch`-style handler for the `${FILE_ROUTE_PREFIX}` upload/download routes. */
   fileHandler: (request: Request) => Promise<Response>;
   handle: SqliteDbHandle;
@@ -297,6 +307,15 @@ function assembleRuntime(
   };
 
   const deliveryWaiters = new InProcessDeliveryWaiters();
+  const apns = options.apns ? new ApnsClient(options.apns) : undefined;
+  const ownerInbox = apns && new OwnerInboxDispatcher(
+    db,
+    apns.send,
+    (level, message, fields) => console[level](`[node.owner_inbox] ${message}`, fields),
+    (err, ctx) => telemetry.captureException(err, ctx),
+    options.ownerInbox,
+  );
+
   const deps: EngineDeps = {
     db,
     realtime,
@@ -310,12 +329,16 @@ function assembleRuntime(
     webhookQueue,
     auth,
     admission: options.admission,
+    mobilePush: { wakeOwnerInbox: ownerInbox && (() => { void ownerInbox.poll(); }) },
     telemetry,
     config,
   };
 
   realtime.setNodeCompletionDeps(deps);
   realtime.setAdmission(options.admission);
+
+  // Resume alerts a previous process accepted but did not deliver.
+  ownerInbox?.start();
 
   const runDeliveryMaintenance = createDeliveryMaintenanceRunner(deps);
 
@@ -338,6 +361,7 @@ function assembleRuntime(
     realtime,
     presence,
     webhookQueue,
+    ownerInbox,
     fileHandler: createFileRouteHandler(fileStorage),
     close() {
       clearInterval(sweepTimer);
@@ -345,6 +369,8 @@ function assembleRuntime(
       deliveryWaiters.close();
       presence.stop();
       webhookQueue.stop();
+      ownerInbox?.stop();
+      apns?.close();
       kv.dispose();
       closeDb();
       void closeTelemetry();

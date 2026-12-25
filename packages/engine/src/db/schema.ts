@@ -1747,3 +1747,89 @@ export const messagingReplyGrants = sqliteTable('messaging_reply_grants', {
   primaryKey({ columns: [table.workspaceId, table.fromAgentId, table.toAgentId, table.conversationId] }),
   index('idx_messaging_reply_grants_granted').on(table.workspaceId, table.grantedAt),
 ]);
+
+/**
+ * APNs device registrations of the iOS app, one row per device token
+ * (`PUT /v1/mobile/push-device`). `registration_generation` is random and
+ * changes on every registration, so a late delivery or an APNs `Unregistered`
+ * answer only ever acts on the exact registration it was sent to.
+ */
+export const mobilePushDevices = sqliteTable('mobile_push_devices', {
+  deviceToken: text('device_token').primaryKey(),
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  agentId: text('agent_id').notNull(),
+  environment: text('environment', { enum: ['production', 'sandbox'] }).notNull(),
+  apnsTopic: text('apns_topic', { enum: ['com.agentworkforce.relayipad', 'com.agentworkforce.relayipad.alpha'] }).notNull(),
+  registrationGeneration: text('registration_generation').notNull(),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (table) => [
+  index('idx_mobile_push_devices_recipient').on(table.workspaceId, table.agentId),
+  foreignKey({
+    columns: [table.workspaceId, table.agentId],
+    foreignColumns: [agents.workspaceId, agents.id],
+    name: 'mobile_push_devices_agent_fk',
+  }).onDelete('cascade'),
+]);
+
+/**
+ * Operator-provisioned grant: hints under this scope alert exactly one person
+ * agent. No route creates one. A trigger makes the workspace, recipient and
+ * authority immutable; revoke the scope and create another instead.
+ */
+export const ownerInboxAlertScopes = sqliteTable('owner_inbox_alert_scopes', {
+  id: text('id').primaryKey(),
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  recipientId: text('recipient_id').notNull(),
+  authorityRef: text('authority_ref').notNull(),
+  expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
+  revokedAt: integer('revoked_at', { mode: 'timestamp' }),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+}, (table) => [
+  index('idx_owner_inbox_alert_scopes_recipient').on(table.workspaceId, table.recipientId),
+  foreignKey({
+    columns: [table.workspaceId, table.recipientId],
+    foreignColumns: [agents.workspaceId, agents.id],
+    name: 'owner_inbox_alert_scopes_recipient_fk',
+  }).onDelete('cascade'),
+]);
+
+/** SHA-256 of an `oia_live_` enqueue credential. It authenticates the owner-inbox route only. */
+export const ownerInboxAlertCredentials = sqliteTable('owner_inbox_alert_credentials', {
+  tokenHash: text('token_hash').primaryKey(),
+  scopeId: text('scope_id').notNull().references(() => ownerInboxAlertScopes.id, { onDelete: 'cascade' }),
+  expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
+  revokedAt: integer('revoked_at', { mode: 'timestamp' }),
+}, (table) => [
+  index('idx_owner_inbox_alert_credentials_scope').on(table.scopeId),
+]);
+
+/** An accepted hint. `planned_at` is set once its recipient's devices are snapshotted. */
+export const ownerInboxAlerts = sqliteTable('owner_inbox_alerts', {
+  id: text('id').primaryKey(),
+  scopeId: text('scope_id').notNull().references(() => ownerInboxAlertScopes.id, { onDelete: 'cascade' }),
+  idempotencyKey: text('idempotency_key').notNull(),
+  requestId: text('request_id').notNull(),
+  expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  plannedAt: integer('planned_at', { mode: 'timestamp' }),
+}, (table) => [
+  uniqueIndex('owner_inbox_alerts_scope_key_unique').on(table.scopeId, table.idempotencyKey),
+  index('idx_owner_inbox_alerts_scope_created').on(table.scopeId, table.createdAt),
+  index('idx_owner_inbox_alerts_expiry').on(table.expiresAt),
+]);
+
+/** One device of a planned alert. A `pending` row is due once `lease_until` passes (a send lease or a retry delay). */
+export const ownerInboxAlertDeliveries = sqliteTable('owner_inbox_alert_deliveries', {
+  alertId: text('alert_id').notNull().references(() => ownerInboxAlerts.id, { onDelete: 'cascade' }),
+  deviceToken: text('device_token').notNull(),
+  environment: text('environment', { enum: ['production', 'sandbox'] }).notNull(),
+  apnsTopic: text('apns_topic', { enum: ['com.agentworkforce.relayipad', 'com.agentworkforce.relayipad.alpha'] }).notNull(),
+  deviceGeneration: text('device_generation').notNull(),
+  status: text('status', { enum: ['pending', 'delivered', 'dropped'] }).notNull().default('pending'),
+  leaseId: text('lease_id'),
+  leaseUntil: integer('lease_until', { mode: 'timestamp' }).notNull(),
+  attempts: integer('attempts').notNull().default(0),
+  settledAt: integer('settled_at', { mode: 'timestamp' }),
+}, (table) => [
+  primaryKey({ columns: [table.alertId, table.deviceToken] }),
+]);

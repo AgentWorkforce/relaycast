@@ -183,6 +183,20 @@
       "when": 1798037402526,
       "tag": "0025_subscription_payload_mode",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1798185955579,
+      "tag": "0026_mobile_push",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1798185955930,
+      "tag": "0027_owner_inbox_scope_immutable",
+      "breakpoints": true
     }
   ]
 }

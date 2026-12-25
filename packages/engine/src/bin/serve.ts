@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { startPostgresServer, startServer } from '../entrypoints/node.js';
+import { apnsConfigFromEnv } from '../config/apnsEnv.js';
 import { credentialConfigFromEnv } from '../config/credentialEnv.js';
 import { ConfigError, secretFromEnv } from './secretEnv.js';
 import { postgresServeRequested } from './postgresServeGuard.js';
@@ -43,6 +44,9 @@ Environment:
                                     How long an upgraded legacy credential keeps working (default 30 days, at most 10 years)
   RELAYCAST_LEGACY_CREDENTIAL_SUNSET
                                     ISO-8601 date sent as Sunset on legacy-authenticated responses
+  RELAYCAST_APNS_PRIVATE_KEY_BASE64(_FILE), RELAYCAST_APNS_KEY_ID(_FILE), RELAYCAST_APNS_TEAM_ID(_FILE)
+                                    Apple push key (.p8, base64), its key ID and team ID: all three
+                                    enable owner-inbox push alerts (docs/mobile-push.md)
   A directly set variable wins over its _FILE variant.
 
 PostgreSQL (any RELAYCAST_DATABASE_* variable selects it; the server then
@@ -183,6 +187,7 @@ async function main(): Promise<void> {
   }
 
   const credentials = credentialConfigFromEnv(process.env);
+  const apns = apnsConfigFromEnv(process.env);
 
   const serverOptions = {
     port: opts.port,
@@ -199,6 +204,7 @@ async function main(): Promise<void> {
       ...(Object.keys(mailbox).length > 0 ? { mailbox } : {}),
     },
     ...(eventQueue ? { eventQueue } : {}),
+    ...(apns ? { apns } : {}),
   };
   const usePostgres = postgresServeRequested(process.env);
   const running = usePostgres
