@@ -9,6 +9,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Use Map for reaction aggregation and validate new reaction emoji keys and lengths.
+
 ## [15.0.0] - 2026-12-21
 
 ### Breaking Changes
