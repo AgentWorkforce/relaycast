@@ -84,7 +84,7 @@ function firstReturnedRow<T>(result: unknown): T | undefined {
 export async function recoverDesktopAgentOwner(
   db: Db,
   target: AgentIdentityTarget,
-  proof: { address: string; sessionId: string; cloudUserId: string; cloudWorkspaceId: string },
+  proof: { address: string; sessionId: string; sessionKind: string; cloudUserId: string; cloudWorkspaceId: string },
   originActor: string,
 ): Promise<{ agent_id: string; recovered: boolean; audit_id?: string }> {
   const ownerHash = await sha256Hex(proof.cloudUserId);
@@ -100,7 +100,8 @@ export async function recoverDesktopAgentOwner(
     eq(agents.type, 'agent'),
     eq(agents.originNodeId, agents.locationNodeId),
     eq(field(db, 'source'), 'relay-desktop'),
-    eq(field(db, 'session_kind'), 'codex'),
+    // Exact match on the stored kind, for the update and the idempotent replay alike.
+    eq(field(db, 'session_kind'), proof.sessionKind),
     eq(field(db, 'session_id'), proof.sessionId),
     exists(db.select({ id: nodes.id }).from(nodes).where(and(
       eq(nodes.id, agents.locationNodeId),
@@ -135,7 +136,7 @@ export async function recoverDesktopAgentOwner(
         action: 'desktop_owner_recovered',
         authority: 'workspace_admin',
         actor: `desktop-owner:${ownerHash}`,
-        reason: 'restore historical ownership of an existing Codex Desktop registration',
+        reason: 'restore historical ownership of an existing Desktop registration',
         sessionRef: proof.sessionId,
         originActor,
       }),

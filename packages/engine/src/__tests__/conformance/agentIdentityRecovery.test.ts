@@ -52,12 +52,16 @@ describe('explicit agent identity recovery', () => {
 
   const desktopBinding = { source: 'relay-desktop', session_kind: 'codex', session_id: 'session' };
 
-  async function ownerlessDesktop(workspaceName: string, sessionId = desktopBinding.session_id) {
+  async function ownerlessDesktop(
+    workspaceName: string,
+    sessionId = desktopBinding.session_id,
+    binding: Record<string, unknown> = {},
+  ) {
     const workspace = await createWorkspace(stack.app, workspaceName);
     const registration = await post('/v1/agents', workspace.workspaceKey, {
       name: 'codex-incumbent',
       direct_machine_prefix: 'original-machine',
-      metadata: { ...desktopBinding, session_id: sessionId, objective: 'keep this' },
+      metadata: { ...desktopBinding, session_id: sessionId, ...binding, objective: 'keep this' },
     });
     expect(registration.status).toBe(201);
     const { data: { id, token } } = await registration.json() as { data: { id: string; token: string } };
@@ -125,6 +129,62 @@ describe('explicit agent identity recovery', () => {
     ] });
     expect(await db.select().from(agentIdentityAudit).where(eq(agentIdentityAudit.agentId, id)))
       .toEqual([expect.objectContaining({ id: auditId, action: 'desktop_owner_recovered', authority: 'workspace_admin' })]);
+  });
+
+  it('matches the stored session kind exactly for recovery and replay', async () => {
+    const { workspace, id, token, path, body } = await ownerlessDesktop('antigravity-owner-recovery', undefined, { session_kind: 'antigravity' });
+    const db = stack.runtime.deps.db;
+    const agentRow = async () => (await db.select({ metadata: agents.metadata }).from(agents).where(eq(agents.id, id)))[0];
+    const auditRows = () => db.select().from(agentIdentityAudit).where(eq(agentIdentityAudit.agentId, id));
+    const before = await agentRow();
+
+    // Invalid kinds are refused before any lookup.
+    for (const expected_session_kind of ['', 'k'.repeat(65), null, 7]) {
+      expect((await post(path, workspace.workspaceKey, { ...body, expected_session_kind })).status).toBe(400);
+    }
+    // Omission means codex, which this registration is not; a different kind conflicts.
+    for (const kind of [{}, { expected_session_kind: 'codex' }, { expected_session_kind: 'Antigravity' }]) {
+      const response = await post(path, workspace.workspaceKey, { ...body, ...kind });
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toMatchObject({ error: { code: 'desktop_owner_conflict' } });
+    }
+    expect(await agentRow()).toEqual(before);
+    expect(await auditRows()).toEqual([]);
+
+    const matching = { ...body, expected_session_kind: 'antigravity' };
+    const recovered = await post(path, workspace.workspaceKey, matching);
+    expect(recovered.status).toBe(200);
+    const { data: receipt } = await recovered.json() as { data: { recovered: boolean; audit_id: string } };
+    expect(receipt.recovered).toBe(true);
+    await expect(post(path, workspace.workspaceKey, matching).then(response => response.json()))
+      .resolves.toMatchObject({ data: { agent_id: id, recovered: false } });
+    const after = await agentRow();
+    // A replay with an omitted or different kind is refused and changes nothing.
+    for (const kind of [{}, { expected_session_kind: 'codex' }]) {
+      expect((await post(path, workspace.workspaceKey, { ...body, ...kind })).status).toBe(409);
+    }
+    expect(await agentRow()).toEqual(after);
+    const auth = await authenticate(token);
+    await expect(auth.json()).resolves.toMatchObject({ data: { id, metadata: {
+      ...desktopBinding, session_kind: 'antigravity', cloud_user_id: 'original-owner',
+      [DESKTOP_OWNER_RECOVERY_AUDIT_KEY]: receipt.audit_id,
+    } } });
+    expect(await auditRows()).toEqual([expect.objectContaining({
+      id: receipt.audit_id,
+      reason: 'restore historical ownership of an existing Desktop registration',
+    })]);
+  });
+
+  it('never defaults a missing stored session kind', async () => {
+    const { workspace, id, path, body } = await ownerlessDesktop('kindless-owner-recovery', undefined, { session_kind: undefined });
+    const db = stack.runtime.deps.db;
+    const [{ metadata: before }] = await db.select({ metadata: agents.metadata }).from(agents).where(eq(agents.id, id));
+    expect(before).not.toHaveProperty('session_kind');
+    for (const kind of [{}, { expected_session_kind: 'codex' }]) {
+      expect((await post(path, workspace.workspaceKey, { ...body, ...kind })).status).toBe(409);
+    }
+    expect((await db.select({ metadata: agents.metadata }).from(agents).where(eq(agents.id, id)))[0].metadata).toEqual(before);
+    expect(await db.select().from(agentIdentityAudit).where(eq(agentIdentityAudit.agentId, id))).toEqual([]);
   });
 
   it('rejects a stale conflicting binding atomically and permits unrelated metadata edits', async () => {
