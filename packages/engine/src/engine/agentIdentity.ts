@@ -1,4 +1,4 @@
-import { and, eq, ne, or, sql, isNull, exists, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, ne, or, sql, isNull, exists, type SQL } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { agentIdentityAudit, agentRecoveryCredentials, agents, nodes, senderIncarnations } from '../db/tables.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
@@ -95,14 +95,20 @@ export async function recoverDesktopAgentOwner(
   };
   const auditId = `aid_${generateId()}`;
   const field = (db: Db, name: string) => sqlx.jsonGet(db, agents.metadata, { bind: `$.${name}` });
+  // The caller's value must equal a stored JSON string (`text` on SQLite, `string`
+  // on PostgreSQL), never the serialized text of a stored array, object or scalar.
+  const storedString = (db: Db, name: string, value: string) => and(
+    inArray(sqlx.jsonType(db, agents.metadata, { bind: `$.${name}` }), ['text', 'string']),
+    eq(field(db, name), value),
+  );
   const registration = (db: Db) => and(
     targetPredicate(target),
     eq(agents.type, 'agent'),
     eq(agents.originNodeId, agents.locationNodeId),
     eq(field(db, 'source'), 'relay-desktop'),
     // Exact match on the stored kind, for the update and the idempotent replay alike.
-    eq(field(db, 'session_kind'), proof.sessionKind),
-    eq(field(db, 'session_id'), proof.sessionId),
+    storedString(db, 'session_kind', proof.sessionKind),
+    storedString(db, 'session_id', proof.sessionId),
     exists(db.select({ id: nodes.id }).from(nodes).where(and(
       eq(nodes.id, agents.locationNodeId),
       eq(nodes.workspaceId, target.workspaceId),

@@ -4551,8 +4551,8 @@ paths:
                   description: >-
                     Must exactly match the registration's stored
                     `metadata.session_kind`. Defaults to `codex` only when
-                    omitted; a registration without a stored kind never
-                    matches.
+                    omitted; a registration whose stored kind is missing or
+                    not a string never matches.
                 expected_workspace_id:
                   type: string
                 cloud_user_id:

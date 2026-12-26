@@ -187,6 +187,25 @@ describe('explicit agent identity recovery', () => {
     expect(await db.select().from(agentIdentityAudit).where(eq(agentIdentityAudit.agentId, id))).toEqual([]);
   });
 
+  it('never matches the serialized text of a stored kind or session that is not a string', async () => {
+    const db = stack.runtime.deps.db;
+    for (const [index, { binding, expected }] of [
+      { binding: { session_kind: ['antigravity'] }, expected: { expected_session_kind: '["antigravity"]' } },
+      { binding: { session_kind: { kind: 'codex' } }, expected: { expected_session_kind: '{"kind":"codex"}' } },
+      { binding: { session_kind: 7 }, expected: { expected_session_kind: '7' } },
+      { binding: { session_kind: true }, expected: { expected_session_kind: 'true' } },
+      { binding: { session_id: ['session'] }, expected: { expected_session_id: '["session"]' } },
+      { binding: { session_id: 7 }, expected: { expected_session_id: '7' } },
+    ].entries()) {
+      const { workspace, id, path, body } = await ownerlessDesktop(`non-string-binding-${index}`, undefined, binding);
+      const [{ metadata: before }] = await db.select({ metadata: agents.metadata }).from(agents).where(eq(agents.id, id));
+      expect(before).toMatchObject(binding);
+      expect((await post(path, workspace.workspaceKey, { ...body, ...expected })).status).toBe(409);
+      expect((await db.select({ metadata: agents.metadata }).from(agents).where(eq(agents.id, id)))[0].metadata).toEqual(before);
+      expect(await db.select().from(agentIdentityAudit).where(eq(agentIdentityAudit.agentId, id))).toEqual([]);
+    }
+  });
+
   it('rejects a stale conflicting binding atomically and permits unrelated metadata edits', async () => {
     const { workspace, id, token, path, body } = await ownerlessDesktop('codex-owner-stale-edit', 'previous-session');
     const db = stack.runtime.deps.db;
