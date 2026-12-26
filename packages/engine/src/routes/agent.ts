@@ -109,6 +109,7 @@ const recoverDesktopOwnerSchema = z.object({
   expected_agent_id: z.string().min(1).max(128),
   expected_address: z.string().min(1).max(256),
   expected_session_id: z.string().min(1).max(128),
+  expected_session_kind: z.string().min(1).max(64).optional(),
   expected_workspace_id: z.string().min(1).max(128),
   cloud_user_id: z.string().min(1).max(128),
   cloud_workspace_id: z.string().min(1).max(128),
@@ -541,6 +542,8 @@ agentRoutes.post('/agents/:name/desktop-owner-recovery', requireWorkspaceKey, ra
     }, {
       address: body.expected_address,
       sessionId: body.expected_session_id,
+      // Only an omitted kind means a legacy Codex caller; a stored kind is never defaulted.
+      sessionKind: body.expected_session_kind ?? 'codex',
       cloudUserId: body.cloud_user_id,
       cloudWorkspaceId: body.cloud_workspace_id,
     }, c.get('originActor'));
