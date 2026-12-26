@@ -26,6 +26,11 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - Messaging policy, dark by default: Control can push a per-workspace snapshot of who may message whose agents (`PUT /internal/workspaces/:id/messaging-policy`; `GET` reports `{ generation, mode }`). With no policy, or mode `off`, nothing changes. Mode `audit` logs `messaging_policy.would_deny` and delivers; `enforce` refuses DMs, group DMs, DM thread replies, posts and webhooks into a DM's backing channel, action invokes and releases with the same `404` a missing agent gets, and hides agents the caller may not message from presence, console, directory and routing results. Replies are allowed only in the conversation the other side started. `GET /v1/agents?visible_to=<agentName>` returns the roster as one agent may see it. See [docs/messaging-policy.md](docs/messaging-policy.md).
 - The messaging policy push takes an optional `expectedGeneration` for compare-and-set: it applies only while the stored generation is exactly that (`0` for none stored), else `409 generation_mismatch` with the stored `{ generation, mode }`, and writes nothing. Control sends the generation it last stored, so another writer's policy is never silently overwritten. Without the field nothing changes; an identical replay still answers `200`.
 
+### Fixed
+
+- Preserve reaction groups for all stored emoji keys and validate new reaction emoji lengths and reserved object keys.
+
+
 ## [15.0.0] - 2026-12-21
 
 ### Breaking Changes

@@ -5830,6 +5830,9 @@ paths:
               properties:
                 emoji:
                   type: string
+                  minLength: 1
+                  maxLength: 128
+                  description: Unicode emoji or custom shortcode; reserved object keys are not accepted.
       responses:
         '201':
           description: Reaction added

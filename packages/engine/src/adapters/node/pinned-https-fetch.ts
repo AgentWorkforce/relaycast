@@ -29,7 +29,7 @@ export function createLookupPinnedHttpsFetch(lookup: LookupFunction): typeof glo
     const body = req.body ? Buffer.from(await req.arrayBuffer()) : undefined;
     // The signal may have aborted while the body was buffered.
     signal?.throwIfAborted();
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = Object.create(null);
     req.headers.forEach((value, key) => {
       headers[key] = value;
     });

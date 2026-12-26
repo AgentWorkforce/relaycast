@@ -23,7 +23,7 @@ function publicHeaders(
   reserved: Set<string> = new Set(),
 ): Record<string, string> {
   if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return {};
-  const result: Record<string, string> = {};
+  const result: Record<string, string> = Object.create(null);
   for (const [name, value] of Object.entries(headers)) {
     if (typeof value === 'string' && !reserved.has(name.toLowerCase())) result[name] = value;
   }
@@ -48,10 +48,10 @@ export async function buildHttpPushHeaders(
     ? config.auth as Record<string, unknown>
     : { type: 'none' };
 
-  const headers: Record<string, string> = {
+  const headers: Record<string, string> = Object.assign(Object.create(null), {
     'Content-Type': 'application/json',
     'X-Relaycast-Event': eventType,
-  };
+  });
   const webhookId = deliveryId ?? `whd_${globalThis.crypto.randomUUID()}`;
   headers['webhook-id'] = webhookId;
   if (deliveryId) headers['X-Relaycast-Delivery'] = deliveryId;
