@@ -1,4 +1,4 @@
-import { and, eq, ne, or, sql, isNull, exists, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, ne, or, sql, isNull, exists, type SQL } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { agentIdentityAudit, agentRecoveryCredentials, agents, nodes, senderIncarnations } from '../db/tables.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
@@ -84,7 +84,7 @@ function firstReturnedRow<T>(result: unknown): T | undefined {
 export async function recoverDesktopAgentOwner(
   db: Db,
   target: AgentIdentityTarget,
-  proof: { address: string; sessionId: string; cloudUserId: string; cloudWorkspaceId: string },
+  proof: { address: string; sessionId: string; sessionKind: string; cloudUserId: string; cloudWorkspaceId: string },
   originActor: string,
 ): Promise<{ agent_id: string; recovered: boolean; audit_id?: string }> {
   const ownerHash = await sha256Hex(proof.cloudUserId);
@@ -95,13 +95,20 @@ export async function recoverDesktopAgentOwner(
   };
   const auditId = `aid_${generateId()}`;
   const field = (db: Db, name: string) => sqlx.jsonGet(db, agents.metadata, { bind: `$.${name}` });
+  // The caller's value must equal a stored JSON string (`text` on SQLite, `string`
+  // on PostgreSQL), never the serialized text of a stored array, object or scalar.
+  const storedString = (db: Db, name: string, value: string) => and(
+    inArray(sqlx.jsonType(db, agents.metadata, { bind: `$.${name}` }), ['text', 'string']),
+    eq(field(db, name), value),
+  );
   const registration = (db: Db) => and(
     targetPredicate(target),
     eq(agents.type, 'agent'),
     eq(agents.originNodeId, agents.locationNodeId),
     eq(field(db, 'source'), 'relay-desktop'),
-    eq(field(db, 'session_kind'), 'codex'),
-    eq(field(db, 'session_id'), proof.sessionId),
+    // Exact match on the stored kind, for the update and the idempotent replay alike.
+    storedString(db, 'session_kind', proof.sessionKind),
+    storedString(db, 'session_id', proof.sessionId),
     exists(db.select({ id: nodes.id }).from(nodes).where(and(
       eq(nodes.id, agents.locationNodeId),
       eq(nodes.workspaceId, target.workspaceId),
@@ -135,7 +142,7 @@ export async function recoverDesktopAgentOwner(
         action: 'desktop_owner_recovered',
         authority: 'workspace_admin',
         actor: `desktop-owner:${ownerHash}`,
-        reason: 'restore historical ownership of an existing Codex Desktop registration',
+        reason: 'restore historical ownership of an existing Desktop registration',
         sessionRef: proof.sessionId,
         originActor,
       }),
