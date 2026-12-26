@@ -420,6 +420,38 @@ describe('agent device tokens', () => {
       expect((await postAs(unbound.token)).status).toBe(201);
     });
 
+    it('revokes an unbound direct-node token for channel posts when an owner takes over the agent', async () => {
+      const { ws, ada } = await seedWithChannel();
+      const unbound = await mintNodeToken(ada.token);
+      expect((await postAs(unbound.token)).status).toBe(201);
+
+      const taken = await post('/v1/agents/ada/takeover', ws.workspaceKey, {
+        expected_agent_id: ada.agentId,
+        actor: 'cloud-user:u1',
+        reason: 'ownerless desktop recovery',
+        session_ref: 'session-1',
+        node_id: 'cloud-dashboard',
+      });
+      expect(taken.status).toBe(200);
+      expect((await postAs(unbound.token)).status).toBe(401);
+    });
+
+    it('revokes an unbound direct-node token for sockets when an owner takes over the agent', async () => {
+      const { ws, ada } = await seedWithChannel();
+      const unbound = await mintNodeToken(ada.token);
+      expect(await authenticateNodeWs(wsDeps(), unbound.token)).toMatchObject({ ok: true });
+
+      const taken = await post('/v1/agents/ada/takeover', ws.workspaceKey, {
+        expected_agent_id: ada.agentId,
+        actor: 'cloud-user:u1',
+        reason: 'ownerless desktop recovery',
+        session_ref: 'session-1',
+        node_id: 'cloud-dashboard',
+      });
+      expect(taken.status).toBe(200);
+      expect(await authenticateNodeWs(wsDeps(), unbound.token)).toMatchObject({ ok: false });
+    });
+
     /** Attach a node socket the way the transport does: it remembers the binding of the token that opened it. */
     async function openSocket(nodeId: string, openedWith: string, ada: { agentId: string }, wsId: string, register = true) {
       const auth = await authenticateNodeWs(wsDeps(), openedWith);
