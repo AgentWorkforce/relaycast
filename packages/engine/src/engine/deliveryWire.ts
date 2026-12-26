@@ -68,7 +68,7 @@ export function toFleetWireJson(value: unknown): FleetWireJsonValue {
   if (Array.isArray(value)) return value.map(toFleetWireJson);
   if (value instanceof Date) return value.toISOString();
   if (value && typeof value === 'object') {
-    const out: Record<string, FleetWireJsonValue> = {};
+    const out: Record<string, FleetWireJsonValue> = Object.create(null);
     for (const [key, nested] of Object.entries(value)) {
       out[key] = toFleetWireJson(nested);
     }

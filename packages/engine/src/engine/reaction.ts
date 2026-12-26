@@ -129,13 +129,14 @@ export async function getReactions(db: Db, workspaceId: string, messageId: strin
     .where(eq(reactions.messageId, messageId));
 
   // Aggregate by emoji
-  const grouped: Record<string, string[]> = {};
+  const grouped = new Map<string, string[]>();
   for (const row of rows) {
-    if (!grouped[row.emoji]) grouped[row.emoji] = [];
-    grouped[row.emoji].push(row.agentName);
+    const agentNames = grouped.get(row.emoji) ?? [];
+    agentNames.push(row.agentName);
+    grouped.set(row.emoji, agentNames);
   }
 
-  return Object.entries(grouped).map(([emoji, agentNames]) => ({
+  return Array.from(grouped).map(([emoji, agentNames]) => ({
     emoji,
     count: agentNames.length,
     agents: agentNames,
