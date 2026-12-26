@@ -191,6 +191,12 @@ components:
         The per-webhook token returned by `POST /webhooks`, sent as a Cloudflare
         Notifications webhook destination secret. If a bearer token is also
         provided, the two tokens must match.
+    ownerInboxAlertCredential:
+      type: http
+      scheme: bearer
+      description: >-
+        Owner-inbox alert credential (`oia_live_*`), provisioned by the
+        operator. Accepted only by `POST /notifications/owner-inbox`.
     internalSecret:
       type: http
       scheme: bearer
@@ -230,6 +236,20 @@ components:
             $ref: '#/components/schemas/ErrorResponse'
 
   schemas:
+    MobilePushDevice:
+      type: object
+      required: [device_token, environment]
+      properties:
+        device_token:
+          type: string
+          pattern: '^[0-9a-f]{64,256}$'
+        environment:
+          type: string
+          enum: [production, sandbox]
+        apns_topic:
+          type: string
+          enum: [com.agentworkforce.relayipad, com.agentworkforce.relayipad.alpha]
+          default: com.agentworkforce.relayipad
     AgentDevice:
       type: object
       description: >-
@@ -11339,6 +11359,119 @@ paths:
               schema:
                 type: object
 
+  # ── Mobile push ─────────────────────────────────────────────────────
+  /mobile/push-device:
+    put:
+      summary: Register this device for push
+      description: >-
+        Self-hosted Node servers only. Registering a device token again moves it to the caller.
+      tags: [Mobile Push]
+      security:
+        - agentToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MobilePushDevice'
+      responses:
+        '200':
+          description: Done; `data.registered` is the new state
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: '`invalid_device`'
+        '401':
+          description: Unauthorized
+        '403':
+          description: '`mobile_agent_required`: the token is not a person''s'
+        '413':
+          description: '`body_too_large`'
+        '429':
+          $ref: '#/components/responses/Throttled'
+    delete:
+      summary: Unregister this device
+      description: >-
+        Self-hosted Node servers only. Removes the registration when it is the caller's.
+      tags: [Mobile Push]
+      security:
+        - agentToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MobilePushDevice'
+      responses:
+        '200':
+          description: Done; `data.registered` is the new state
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: '`invalid_device`'
+        '401':
+          description: Unauthorized
+        '403':
+          description: '`mobile_agent_required`: the token is not a person''s'
+        '413':
+          description: '`body_too_large`'
+        '429':
+          $ref: '#/components/responses/Throttled'
+
+  /notifications/owner-inbox:
+    post:
+      summary: Accept an owner-inbox alert hint
+      description: >-
+        Stores the hint and pushes fixed text to the person's registered
+        devices. `202` means stored, not displayed. An exact retry is accepted
+        again without a second alert. See docs/mobile-push.md.
+      tags: [Mobile Push]
+      security:
+        - ownerInboxAlertCredential: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [idempotency_key, request_id, expires_at]
+              properties:
+                idempotency_key:
+                  type: string
+                  pattern: '^[A-Za-z0-9_-]{1,128}$'
+                request_id:
+                  type: string
+                  pattern: '^(apq_|huq_)[A-Za-z0-9_-]{1,124}$'
+                expires_at:
+                  type: integer
+                  description: Unix seconds, at most 24 hours ahead and within the scope's expiry
+      responses:
+        '202':
+          description: Accepted
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: '`invalid_hint` or `invalid_expiry`'
+        '401':
+          description: Unauthorized
+        '403':
+          description: '`scope_unavailable`'
+        '409':
+          description: '`idempotency_conflict`'
+        '413':
+          description: '`body_too_large`'
+        '429':
+          description: '`not_accepted`: the scope reached its hourly limit'
+        '503':
+          description: '`owner_inbox_unavailable`: no APNs key is configured'
+
   # ── Routing & Skills ────────────────────────────────────────────────
   /route:
     post:
@@ -11468,5 +11601,7 @@ tags:
     description: Observability console endpoints
   - name: Directory
     description: Agent directory and ratings
+  - name: Mobile Push
+    description: Device registration and owner-inbox alerts
   - name: Routing
     description: Smart routing and skills management

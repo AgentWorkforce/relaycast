@@ -498,6 +498,17 @@ export const PG_UNIQUE_CONSTRAINTS: Readonly<Record<string, readonly [table: str
   workspaces_api_key_hash_unique: ['workspaces', ['api_key_hash']],
   workspaces_pkey: ['workspaces', ['id']],
   workspaces_rowid_unique: ['workspaces', ['rowid']],
+  mobile_push_devices_pkey: ['mobile_push_devices', ['device_token']],
+  mobile_push_devices_rowid_unique: ['mobile_push_devices', ['rowid']],
+  owner_inbox_alert_credentials_pkey: ['owner_inbox_alert_credentials', ['token_hash']],
+  owner_inbox_alert_credentials_rowid_unique: ['owner_inbox_alert_credentials', ['rowid']],
+  owner_inbox_alert_deliveries_pk: ['owner_inbox_alert_deliveries', ['alert_id', 'device_token']],
+  owner_inbox_alert_deliveries_rowid_unique: ['owner_inbox_alert_deliveries', ['rowid']],
+  owner_inbox_alert_scopes_pkey: ['owner_inbox_alert_scopes', ['id']],
+  owner_inbox_alert_scopes_rowid_unique: ['owner_inbox_alert_scopes', ['rowid']],
+  owner_inbox_alerts_pkey: ['owner_inbox_alerts', ['id']],
+  owner_inbox_alerts_rowid_unique: ['owner_inbox_alerts', ['rowid']],
+  owner_inbox_alerts_scope_key_unique: ['owner_inbox_alerts', ['scope_id', 'idempotency_key']],
 });
 
 /** Which uniqueness rule a write violated: the table and the columns it covers. */

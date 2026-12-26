@@ -94,6 +94,7 @@ export function makeNodeStack(options?: {
   legacyCredentialSunset?: Date;
   telemetry?: TelemetrySink;
   maxUploadBytes?: number;
+  apns?: NodeRuntimeWithDbOptions['apns'];
 }): TestStack {
   const tasks = new BackgroundTasks();
   observePresence();
@@ -133,6 +134,8 @@ export function makeNodeStack(options?: {
       telemetry: options?.telemetry,
       // Disable the auto-sweep timer; tests drive presence.sweep() explicitly.
       eventQueue: { pollIntervalMs: 0 },
+      apns: options?.apns,
+      ownerInbox: { pollIntervalMs: 0 },
       presence: { ttlMs: options?.ttlMs ?? 60_000, sweepIntervalMs: 0 },
     };
     const pgDb = conformancePgDb();

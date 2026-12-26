@@ -79,6 +79,9 @@ const NON_SDK_OPENAPI_PATHS = new Set([
   // receiving agent's token (relayed by Agent Relay Desktop) to learn who
   // really sent a message. Agent SDKs never need it.
   '/v1/deliveries/by-message/{param}',
+  // Mobile push (docs/mobile-push.md): the iOS app registers its own device, and the control plane sends hints.
+  '/v1/mobile/push-device',
+  '/v1/notifications/owner-inbox',
   // Self-host control-plane admin API (root /internal/*, internal-secret
   // bearer), called by a control plane, never by the agent SDKs.
   '/v1/internal/capabilities',

@@ -97,6 +97,7 @@ Flags take precedence over environment variables.
 | — | `RELAYCAST_CREDENTIAL_FORMAT` | `legacy` | `ar` mints `ar_` credentials (needs the keyring; workspace ids must then be snowflakes). |
 | — | `RELAYCAST_LEGACY_CREDENTIAL_GRACE_SECONDS` | 30 days | How long an upgraded legacy credential keeps working. |
 | — | `RELAYCAST_LEGACY_CREDENTIAL_SUNSET` | unset | ISO-8601 date sent as `Sunset` on legacy-authenticated responses. |
+| — | `RELAYCAST_APNS_PRIVATE_KEY_BASE64`, `RELAYCAST_APNS_KEY_ID`, `RELAYCAST_APNS_TEAM_ID` (each also `_FILE`) | unset (push off) | Apple push key for [mobile push alerts](mobile-push.md). Set all three or none; an incomplete or malformed key stops startup (exit `64`). |
 | — | `RELAYCAST_INTERNAL_SECRET` / `RELAYCAST_INTERNAL_SECRET_FILE` | unset (disabled) | Enables the [internal admin API](#internal-admin-api) for a trusted control plane. Must be at least 32 characters (startup refuses a shorter one). |
 | — | `RELAYCAST_PUBLIC_WORKSPACE_CREATE` | `true` | `false` makes the anonymous `POST /v1/workspaces` answer the generic `404 not_found`; workspaces then come only from `POST /internal/workspaces`. The Helm chart sets `false` when the internal secret is configured. |
 | — | `RELAYCAST_ALLOW_INSECURE_BASE_URL` | `false` | Container image only: accept an `http://` (or IP-literal / single-label) `--base-url` whose host is loopback or private (including `*.svc` and `*.svc.cluster.local`). Public hosts stay HTTPS-only. |

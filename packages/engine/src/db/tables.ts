@@ -83,7 +83,12 @@ type TableName =
   | 'maintenanceCursors'
   | 'a2aEgress'
   | 'a2aEgressContext'
-  | 'a2aInbound';
+  | 'a2aInbound'
+  | 'mobilePushDevices'
+  | 'ownerInboxAlertScopes'
+  | 'ownerInboxAlertCredentials'
+  | 'ownerInboxAlerts'
+  | 'ownerInboxAlertDeliveries';
 
 /**
  * A column re-homed onto drizzle's base `Column`: the engine-visible facts
@@ -228,6 +233,11 @@ export let maintenanceCursors: EngineSchema['maintenanceCursors'] = unbound('mai
 export let a2aEgress: EngineSchema['a2aEgress'] = unbound('a2aEgress');
 export let a2aEgressContext: EngineSchema['a2aEgressContext'] = unbound('a2aEgressContext');
 export let a2aInbound: EngineSchema['a2aInbound'] = unbound('a2aInbound');
+export let mobilePushDevices: EngineSchema['mobilePushDevices'] = unbound('mobilePushDevices');
+export let ownerInboxAlertScopes: EngineSchema['ownerInboxAlertScopes'] = unbound('ownerInboxAlertScopes');
+export let ownerInboxAlertCredentials: EngineSchema['ownerInboxAlertCredentials'] = unbound('ownerInboxAlertCredentials');
+export let ownerInboxAlerts: EngineSchema['ownerInboxAlerts'] = unbound('ownerInboxAlerts');
+export let ownerInboxAlertDeliveries: EngineSchema['ownerInboxAlertDeliveries'] = unbound('ownerInboxAlertDeliveries');
 export let alias: EngineSchema['alias'] = unbound('alias', function unboundAlias() {});
 
 function assign(s: EngineSchema): void {
@@ -287,6 +297,11 @@ function assign(s: EngineSchema): void {
   a2aEgress = s.a2aEgress;
   a2aEgressContext = s.a2aEgressContext;
   a2aInbound = s.a2aInbound;
+  mobilePushDevices = s.mobilePushDevices;
+  ownerInboxAlertScopes = s.ownerInboxAlertScopes;
+  ownerInboxAlertCredentials = s.ownerInboxAlertCredentials;
+  ownerInboxAlerts = s.ownerInboxAlerts;
+  ownerInboxAlertDeliveries = s.ownerInboxAlertDeliveries;
   alias = s.alias;
 }
 

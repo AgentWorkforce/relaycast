@@ -16,6 +16,7 @@ import type { TelemetrySink } from '../ports/telemetry.js';
 import {
   createNodeRuntime,
   FILE_ROUTE_PREFIX,
+  type ApnsConfig,
   type DurableEventQueueOptions,
   type EngineSocket,
   type InProcessPresenceOptions,
@@ -33,6 +34,7 @@ import {
   attachAuthenticatedNodeSocket,
 } from '../engine/wsAuth.js';
 
+export { apnsConfigFromEnv } from '../config/apnsEnv.js';
 export { credentialConfigFromEnv, type CredentialEnvConfig } from '../config/credentialEnv.js';
 import { ConfigError } from '../bin/secretEnv.js';
 import type { FileRow } from '../adapters/node/fileMigration.js';
@@ -59,6 +61,8 @@ export interface StartServerOptions {
   presence?: InProcessPresenceOptions;
   /** Durable webhook outbox + retention pruning tuning. */
   eventQueue?: DurableEventQueueOptions;
+  /** APNs signing key for mobile push (docs/mobile-push.md); see `apnsConfigFromEnv`. */
+  apns?: ApnsConfig;
 }
 
 export interface RunningServer {
@@ -115,6 +119,7 @@ export function startServer(options: StartServerOptions): RunningServer {
     config: options.config,
     presence: options.presence,
     eventQueue: options.eventQueue,
+    apns: options.apns,
   });
 
   return serveRuntime(runtime, options.port, baseUrl);
@@ -191,6 +196,7 @@ export async function startPostgresServer(options: StartPostgresServerOptions): 
       config: options.config,
       presence: options.presence,
       eventQueue: options.eventQueue,
+      apns: options.apns,
     }, () => { void closePool(); });
   } catch (err) {
     await handle.close().catch(() => {});

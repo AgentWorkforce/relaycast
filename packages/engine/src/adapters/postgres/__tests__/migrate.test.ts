@@ -224,6 +224,8 @@ describe("loadBundledPostgresMigrations", () => {
       "0023_messaging_policy.sql",
       "0024_delivery_ack_prefix.sql",
       "0025_subscription_payload_mode.sql",
+      "0026_mobile_push.sql",
+      "0027_owner_inbox_scope_immutable.sql",
     ]);
     expect(bundled.every((m) => m.statements.length > 0)).toBe(true);
   });

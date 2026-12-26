@@ -89,6 +89,9 @@ const DRAIN_STEPS: readonly DrainStep[] = [
   // A person agent can hold many device tokens. Drain them in pages before the
   // agents cascade removes them in one statement.
   { table: 'agent_device_tokens', chunk: 500 },
+  { table: 'mobile_push_devices', chunk: 500 },
+  // Alerts cascade to at most 20 device deliveries each; credentials are few.
+  { table: 'owner_inbox_alert_scopes', chunk: D1_SAFE_IN_QUERY_CHUNK_SIZE, children: [{ table: 'owner_inbox_alerts', key: 'scope_id' }] },
   // Last of the bulk tables: messages, channels and files are NO ACTION
   // references to agents, so an agent still referenced is left to the cascade.
   {
