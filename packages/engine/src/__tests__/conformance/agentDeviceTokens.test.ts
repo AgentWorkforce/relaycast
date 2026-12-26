@@ -282,6 +282,23 @@ describe('agent device tokens', () => {
     expect((await request('GET', '/v1/agent', again)).status).toBe(401);
   });
 
+  it('revokes the old shared agent token immediately when an owner takes over the agent', async () => {
+    const { ws, ada, bob } = await seed();
+    expect((await post('/v1/dm', ada.token, { to: 'bob', text: 'before takeover' })).status).toBe(201);
+
+    const taken = await post('/v1/agents/ada/takeover', ws.workspaceKey, {
+      expected_agent_id: ada.agentId,
+      actor: 'cloud-user:u1',
+      reason: 'ownerless desktop recovery',
+      session_ref: 'session-1',
+      node_id: 'cloud-dashboard',
+    });
+    expect(taken.status).toBe(200);
+    expect((await post('/v1/dm', (await data(taken)).token, { to: 'bob', text: 'new holder' })).status).toBe(201);
+    expect((await request('GET', '/v1/agent', bob.token)).status).toBe(200);
+    expect((await post('/v1/dm', ada.token, { to: 'bob', text: 'after takeover' })).status).toBe(401);
+  });
+
   it('never lets a device token recover the shared token', async () => {
     const { ws, ada } = await seed();
     const laptopToken = await mintToken(ws, ada.agentId, laptop);
