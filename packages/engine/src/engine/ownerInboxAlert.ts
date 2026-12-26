@@ -112,15 +112,17 @@ export async function acceptOwnerInboxHint(
   const id = await sha256Hex(JSON.stringify([scope.id, hint.idempotencyKey]));
   // The grant is checked again in the write: reading the body took time.
   const authorized = sql`EXISTS (${liveScope(db, scope.id)}) AND EXISTS (${liveCredential(db, tokenHash, scope.id)})`;
+  // Concurrent copies can conflict on the deterministic primary key as well as the scope/key index.
   await sqlx.run(db, sql`INSERT INTO owner_inbox_alerts (id, scope_id, idempotency_key, request_id, expires_at)
     SELECT ${sqlx.textParam(db, id)}, ${sqlx.textParam(db, scope.id)}, ${sqlx.textParam(db, hint.idempotencyKey)},
       ${sqlx.textParam(db, hint.requestId)}, ${sqlx.numericParam(db, hint.expiresAt)}
     WHERE ${authorized}
       AND (SELECT count(*) FROM owner_inbox_alerts recent
         WHERE recent.scope_id = ${scope.id} AND recent.created_at > ${sqlx.now(db)} - 3600) < ${OWNER_INBOX_HOURLY_LIMIT}
-    ON CONFLICT (scope_id, idempotency_key) DO NOTHING`);
+    ON CONFLICT DO NOTHING`);
   const [stored] = await db.select({ requestId: ownerInboxAlerts.requestId, expiresAt: ownerInboxAlerts.expiresAt })
-    .from(ownerInboxAlerts).where(eq(ownerInboxAlerts.id, id));
+    .from(ownerInboxAlerts)
+    .where(and(eq(ownerInboxAlerts.scopeId, scope.id), eq(ownerInboxAlerts.idempotencyKey, hint.idempotencyKey)));
   const [live] = await sqlx.all(db, sql`SELECT 1 AS ok WHERE ${authorized}`);
   if (!live) return 'scope_unavailable';
   if (!stored) return 'not_accepted';
@@ -144,7 +146,7 @@ export async function dueOwnerInboxAlerts(db: Db, limit: number): Promise<string
 async function planAlert(db: Db, alertId: string, scope: OwnerInboxScope | undefined): Promise<void> {
   await runAtomic(db, async (tx) => {
     // The update claims the plan: a concurrent planner waits on the row, then matches nothing.
-    const claimed = await tx.update(ownerInboxAlerts).set({ plannedAt: at(epoch()) })
+    const claimed = await tx.update(ownerInboxAlerts).set({ plannedAt: sqlx.now(db) })
       .where(and(eq(ownerInboxAlerts.id, alertId), isNull(ownerInboxAlerts.plannedAt)))
       .returning({ id: ownerInboxAlerts.id });
     if (claimed.length === 0 || !scope) return;
@@ -172,21 +174,23 @@ export interface OwnerInboxLog {
  * several processes: each device is claimed with a lease before it is sent to.
  */
 export async function deliverOwnerInboxAlert(db: Db, alertId: string, send: ApnsSend, log: OwnerInboxLog): Promise<void> {
+  // Use the same database clock as dueOwnerInboxAlerts for expiry, claims and retries.
+  const now = sqlx.now(db);
   const [alert] = await db.select().from(ownerInboxAlerts)
-    .where(and(eq(ownerInboxAlerts.id, alertId), gt(ownerInboxAlerts.expiresAt, at(epoch()))));
+    .where(and(eq(ownerInboxAlerts.id, alertId), gt(ownerInboxAlerts.expiresAt, now)));
   if (!alert) return;
   const scope = await readLiveScope(db, alert.scopeId);
   if (alert.plannedAt === null) await planAlert(db, alert.id, scope);
   const pending = and(eq(ownerInboxAlertDeliveries.alertId, alert.id), eq(ownerInboxAlertDeliveries.status, 'pending'));
   // A lost grant or recipient, or a process that died on the last attempt, settles here.
-  await db.update(ownerInboxAlertDeliveries).set({ status: 'dropped', settledAt: at(epoch()) }).where(and(
+  await db.update(ownerInboxAlertDeliveries).set({ status: 'dropped', settledAt: now }).where(and(
     pending,
-    lte(ownerInboxAlertDeliveries.leaseUntil, at(epoch())),
+    lte(ownerInboxAlertDeliveries.leaseUntil, now),
     ...(scope ? [gte(ownerInboxAlertDeliveries.attempts, OWNER_INBOX_MAX_ATTEMPTS)] : []),
   ));
   if (!scope) return;
   const devices = await db.select().from(ownerInboxAlertDeliveries)
-    .where(and(pending, lte(ownerInboxAlertDeliveries.leaseUntil, at(epoch()))))
+    .where(and(pending, lte(ownerInboxAlertDeliveries.leaseUntil, now)))
     .orderBy(asc(ownerInboxAlertDeliveries.deviceToken)).limit(OWNER_INBOX_DEVICE_LIMIT);
   for (let start = 0; start < devices.length; start += SEND_CONCURRENCY) {
     const outcomes = await Promise.allSettled(devices.slice(start, start + SEND_CONCURRENCY)
@@ -209,18 +213,19 @@ async function deliverToDevice(
     eq(ownerInboxAlertDeliveries.status, 'pending'),
   );
   const leaseId = randomUuid();
-  const claimedAt = epoch();
+  const now = sqlx.now(db);
   const [claimed] = await db.update(ownerInboxAlertDeliveries)
-    .set({ leaseId, leaseUntil: at(claimedAt + SEND_LEASE_SECONDS), attempts: sql`${ownerInboxAlertDeliveries.attempts} + 1` })
-    .where(and(row, lte(ownerInboxAlertDeliveries.leaseUntil, at(claimedAt))))
+    .set({ leaseId, leaseUntil: sql`${now} + ${SEND_LEASE_SECONDS}`, attempts: sql`${ownerInboxAlertDeliveries.attempts} + 1` })
+    .where(and(row, lte(ownerInboxAlertDeliveries.leaseUntil, now)))
     .returning({ attempts: ownerInboxAlertDeliveries.attempts });
   if (!claimed) return;
   // Only the holder of this lease settles the row.
-  const settle = (set: { status: 'pending' | 'delivered' | 'dropped'; leaseUntil?: Date }) =>
+  const settle = (set: { status: 'pending' | 'delivered' | 'dropped'; leaseUntil?: SQL }) =>
     db.update(ownerInboxAlertDeliveries)
-      .set({ ...set, settledAt: set.status === 'pending' ? null : at(epoch()) })
+      .set({ ...set, settledAt: set.status === 'pending' ? null : now })
       .where(and(row, eq(ownerInboxAlertDeliveries.leaseId, leaseId)));
 
+  const expiresAt = Math.floor(alert.expiresAt.getTime() / 1000);
   // Last look before the push: the same registration, a live grant and an unexpired alert.
   const [authorized] = await db.select({ deviceToken: mobilePushDevices.deviceToken }).from(mobilePushDevices).where(and(
     eq(mobilePushDevices.deviceToken, device.deviceToken),
@@ -228,8 +233,9 @@ async function deliverToDevice(
     eq(mobilePushDevices.workspaceId, scope.workspaceId),
     eq(mobilePushDevices.agentId, scope.recipientId),
     sql`EXISTS (${liveScope(db, scope.id)})`,
+    sql`${sqlx.numericParam(db, expiresAt)} > ${now}`,
   ));
-  if (!authorized || alert.expiresAt.getTime() <= Date.now()) {
+  if (!authorized) {
     await settle({ status: 'dropped' });
     return;
   }
@@ -239,7 +245,7 @@ async function deliverToDevice(
     environment: device.environment,
     topic: device.apnsTopic,
     collapseId: alert.id,
-    expiresAt: Math.floor(alert.expiresAt.getTime() / 1000),
+    expiresAt,
     // Fixed text only: a lock screen shows no request content and decides nothing.
     payload: {
       aps: { alert: { title: 'Needs your input', body: 'An agent is waiting for you in Agent Relay.' }, sound: 'default' },
@@ -262,14 +268,14 @@ async function deliverToDevice(
   });
   if (outcome.result === 'unregistered') await removeDeadPushDevice(db, device.deviceToken, device.deviceGeneration);
   await settle(retrying
-    ? { status: 'pending', leaseUntil: at(epoch() + ownerInboxBackoffSeconds(claimed.attempts)) }
+    ? { status: 'pending', leaseUntil: sql`${now} + ${ownerInboxBackoffSeconds(claimed.attempts)}` }
     : { status: 'dropped' });
 }
 
 /** Delete receipts seven days after their alert expired (deliveries cascade). Returns true when more may remain. */
 export async function pruneOwnerInboxAlerts(db: Db): Promise<boolean> {
   const old = db.select({ id: ownerInboxAlerts.id }).from(ownerInboxAlerts)
-    .where(lte(ownerInboxAlerts.expiresAt, at(epoch() - RETENTION_SECONDS)))
+    .where(lte(ownerInboxAlerts.expiresAt, sql`${sqlx.now(db)} - ${RETENTION_SECONDS}`))
     .orderBy(asc(ownerInboxAlerts.expiresAt)).limit(PRUNE_BATCH);
   const removed = await db.delete(ownerInboxAlerts).where(inArray(ownerInboxAlerts.id, old)).returning({ id: ownerInboxAlerts.id });
   return removed.length === PRUNE_BATCH;

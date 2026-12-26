@@ -81,7 +81,12 @@ mobilePushRoutes.on(['PUT', 'DELETE'], '/mobile/push-device', requireAgentToken,
       apnsTopic: parsed.data.apns_topic,
     };
     const registered = c.req.method === 'PUT';
-    await (registered ? registerPushDevice : unregisterPushDevice)(c.get('db'), owner, device);
+    try {
+      await (registered ? registerPushDevice : unregisterPushDevice)(c.get('db'), owner, device);
+    } catch {
+      // The database error can expose the device token in query parameters or a nested cause.
+      throw new Error(registered ? 'Failed to register APNs device' : 'Failed to unregister APNs device');
+    }
     return jsonOk(c, { registered });
   } catch (error) {
     return errorResponse(c, error);

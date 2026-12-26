@@ -1,10 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { eq } from 'drizzle-orm';
+import { inspect } from 'node:util';
+import { DrizzleQueryError, eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { OwnerInboxDispatcher } from '../../adapters/node/ownerInboxDispatcher.js';
 import {
   agents, mobilePushDevices, ownerInboxAlertCredentials, ownerInboxAlertDeliveries, ownerInboxAlerts, ownerInboxAlertScopes,
 } from '../../db/tables.js';
 import { deliverOwnerInboxAlert, OWNER_INBOX_HOURLY_LIMIT, OWNER_INBOX_MAX_ATTEMPTS, pruneOwnerInboxAlerts } from '../../engine/ownerInboxAlert.js';
+import * as ownerInbox from '../../engine/ownerInboxAlert.js';
+import * as mobilePushDevice from '../../engine/mobilePushDevice.js';
 import { createEngine } from '../../engine.js';
 import { sha256Hex } from '../../lib/crypto.js';
 import type { ApnsOutcome } from '../../ports/mobilePush.js';
@@ -28,9 +32,9 @@ describe('mobile push', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
   });
   afterEach(async () => {
-    vi.restoreAllMocks();
     await stack.runtime.ownerInbox?.poll();
     await stack.close();
+    vi.restoreAllMocks();
     await apns.close();
   });
 
@@ -97,6 +101,25 @@ describe('mobile push', () => {
       expect(await db().select().from(mobilePushDevices)).toMatchObject([{ apnsTopic: STANDARD, environment: 'sandbox' }]);
     });
 
+    it('keeps the device token out of logs when a registration query fails', async () => {
+      const { ada } = await seed();
+      const detail = new Error(`Failed row contains ${TOKEN}`);
+      const cause = new Error('Database rejected registration', { cause: detail });
+      const error = new DrizzleQueryError('insert into mobile_push_devices values ($1, ...)', [TOKEN], cause);
+      vi.spyOn(mobilePushDevice, 'registerPushDevice').mockRejectedValueOnce(error);
+
+      const response = await call('PUT', '/v1/mobile/push-device', ada.token, device());
+
+      expect(response.status).toBe(500);
+      expect(await response.text()).not.toContain(TOKEN);
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining('Unhandled request error'),
+        expect.objectContaining({ error_message: 'Failed to register APNs device' }),
+      );
+      expect(inspect([vi.mocked(console.error).mock.calls, vi.mocked(console.warn).mock.calls], { depth: null }))
+        .not.toContain(TOKEN);
+    });
+
     it('refuses other methods, callers and bodies', async () => {
       const { ws, ada } = await seed();
       const bot = await registerAgent(stack.app, ws.workspaceKey, 'bot');
@@ -142,6 +165,19 @@ describe('mobile push', () => {
       await poll();
       expect(apns.requests).toHaveLength(2);
       expect(await code(await post(credential, { ...body, request_id: 'huq_other' }))).toEqual([409, 'idempotency_conflict']);
+    });
+
+    it('accepts concurrent copies of each hint and keeps one receipt per key', async () => {
+      const { ws, ada } = await seed();
+      const { credential } = await provision(ws.workspaceId, ada.id);
+
+      for (let i = 0; i < 5; i += 1) {
+        const body = hint({ idempotency_key: `concurrent-${i}` });
+        const copies = await Promise.all(Array.from({ length: 10 }, () => post(credential, body)));
+        expect(copies.map((response) => response.status)).toEqual(Array<number>(10).fill(202));
+      }
+
+      expect(await db().select().from(ownerInboxAlerts)).toHaveLength(5);
     });
 
     it('accepts only its own live credential', async () => {
@@ -241,6 +277,45 @@ describe('mobile push', () => {
       for (let i = 0; i < OWNER_INBOX_MAX_ATTEMPTS + 2; i += 1) { await makeDue(); await poll(); }
       expect(apns.requests).toHaveLength(OWNER_INBOX_MAX_ATTEMPTS);
       expect(await deliveries()).toMatchObject([{ status: 'dropped', attempts: OWNER_INBOX_MAX_ATTEMPTS }]);
+    });
+
+    it('backs off a full batch when the application clock is behind the database', async () => {
+      const { ws, ada } = await seed();
+      const { scopeId } = await provision(ws.workspaceId, ada.id);
+      await call('PUT', '/v1/mobile/push-device', ada.token, device());
+      const [registered] = await db().select().from(mobilePushDevices);
+      const ids = Array.from({ length: 5 }, (_, i) => `waiting-${i}`);
+      await db().insert(ownerInboxAlerts).values(ids.map((id) => ({
+        id, scopeId, idempotencyKey: id, requestId: 'apq_waiting', expiresAt: inSeconds(600), plannedAt: inSeconds(-30),
+      })));
+      await db().insert(ownerInboxAlertDeliveries).values(ids.map((alertId) => ({
+        alertId, deviceToken: TOKEN, environment: 'production', apnsTopic: ALPHA,
+        deviceGeneration: registered!.registrationGeneration, attempts: 4, leaseUntil: inSeconds(-10),
+      })));
+
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - 120_000);
+      const scan = ownerInbox.dueOwnerInboxAlerts;
+      let scans = 0;
+      const due = vi.spyOn(ownerInbox, 'dueOwnerInboxAlerts').mockImplementation((...args) => {
+        // Bound the test even if a regression keeps returning the same batch.
+        if (++scans > 2) throw new Error('Dispatcher did not back off');
+        return scan(...args);
+      });
+      const send = vi.fn(async (): Promise<ApnsOutcome> => ({ result: 'retry', reason: 'test retry' }));
+      const onError = vi.fn();
+      const dispatcher = new OwnerInboxDispatcher(db(), send, () => {}, onError);
+
+      try {
+        await dispatcher.poll();
+      } finally {
+        due.mockRestore();
+        clock.mockRestore();
+      }
+
+      expect(onError).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledTimes(5);
+      expect(await scan(db(), 5)).toEqual([]);
+      expect(await deliveries()).toMatchObject(ids.map(() => ({ status: 'pending', attempts: 5 })));
     });
 
     it('removes a dead registration, but not one renewed while the push was in flight', async () => {
