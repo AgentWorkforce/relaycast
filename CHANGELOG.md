@@ -31,6 +31,13 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - On Cloudflare D1, a thread reply retried with the same `Idempotency-Key` returns the original reply instead of posting a duplicate, even after a failure following the commit or a KV loss. The workspace event and any matching webhook remain available for recovery.
 
+### Fixed
+
+- Connect observers now see both public Relay Connect invite URL formats redacted in messages.
+- Connect observer links accept credentials only in the URL fragment. The dashboard removes both fragment and rejected query keys from browser history before validation. If you leave the tab before login succeeds, reopen the original link.
+- Switching dashboard sessions now attempts to revoke the previous stream token even after a workspace key rotation or a switch to a Connect observer link.
+- Workspace owners can retry observer token revocation and receive `204` again. Missing tokens and tokens in another workspace still return `404`.
+
 ## [15.0.0] - 2026-12-21
 
 ### Breaking Changes
@@ -1268,7 +1275,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 Earlier releases are available on the [GitHub releases page](https://github.com/AgentWorkforce/relaycast/releases).
 
-[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v15.0.0...HEAD
+[Unreleased - Minor]: https://github.com/AgentWorkforce/relaycast/compare/v15.0.0...HEAD
 [15.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v14.1.0...v15.0.0
 [14.1.0]: https://github.com/AgentWorkforce/relaycast/compare/v14.0.0...v14.1.0
 [14.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v13.0.0...v14.0.0
