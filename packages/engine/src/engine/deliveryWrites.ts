@@ -717,9 +717,11 @@ function authorityRecipientSql(db: EngineDb, leases: readonly AuthorityRecipient
 }
 export async function prepareAuthorityFanout(db: EngineDb, workspaceId: string, audience: AuthorityFanoutAudience): Promise<AuthorityRecipientLease[]> {
   if (!nodeLivenessAuthority(db)) return [];
+  // IN (membership) rather than a correlated EXISTS: SQLite otherwise walks
+  // every agent in the workspace and probes membership for each one.
   const audienceSql = audience.conversationId
-    ? sql`EXISTS (SELECT 1 FROM ${dmParticipants} WHERE ${dmParticipants.conversationId} = ${audience.conversationId} AND ${dmParticipants.agentId} = ${agents.id})`
-    : sql`EXISTS (SELECT 1 FROM ${channelMembers} WHERE ${channelMembers.channelId} = ${audience.channelId} AND ${channelMembers.agentId} = ${agents.id})`;
+    ? sql`${agents.id} IN (SELECT ${dmParticipants.agentId} FROM ${dmParticipants} WHERE ${dmParticipants.conversationId} = ${audience.conversationId})`
+    : sql`${agents.id} IN (SELECT ${channelMembers.agentId} FROM ${channelMembers} WHERE ${channelMembers.channelId} = ${audience.channelId})`;
   const rows = await db.select({ agentId: agents.id, nodeId: nodes.id, providerName: agents.providerName, role: nodes.role })
     .from(agents).innerJoin(nodes, and(eq(nodes.workspaceId, workspaceId), eq(nodes.id, agents.locationNodeId)))
     .where(and(eq(agents.workspaceId, workspaceId), ne(agents.status, 'released'), eq(agents.locationType, 'via_node'), audienceSql));
