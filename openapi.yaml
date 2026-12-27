@@ -4514,12 +4514,13 @@ paths:
 
   /agents/{name}/desktop-owner-recovery:
     post:
-      summary: Restore the historical owner of a Codex Desktop registration
+      summary: Restore the historical owner of a Desktop registration
       description: >-
         The workspace administrator must verify the original owner from a
         historical binding independent of the current agent token. Relaycast
-        checks the exact agent, workspace, machine address, session and owner
-        before changing ownership metadata and recording an audit entry.
+        checks the exact agent, workspace, machine address, session, session
+        kind and owner before changing ownership metadata and recording an
+        audit entry. The same checks apply to an idempotent replay.
       tags: [Agents]
       security:
         - workspaceKey: []
@@ -4543,6 +4544,15 @@ paths:
                   type: string
                 expected_session_id:
                   type: string
+                expected_session_kind:
+                  type: string
+                  minLength: 1
+                  maxLength: 64
+                  description: >-
+                    Must exactly match the registration's stored
+                    `metadata.session_kind`. Defaults to `codex` only when
+                    omitted; a registration whose stored kind is missing or
+                    not a string never matches.
                 expected_workspace_id:
                   type: string
                 cloud_user_id:
