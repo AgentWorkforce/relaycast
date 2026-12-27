@@ -32,6 +32,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - On Cloudflare D1, `POST /v1/messages/:id/replies` with an `Idempotency-Key` commits the reply, its receipt, the workspace event and any matching webhook outbox entry in one atomic batch. A retry within 24 hours returns the original reply even if the first request failed after the commit or KV lost the cached result. Concurrent requests with the same key create one reply. A different payload under the same key still returns `409 idempotency_key_reused`.
 - A keyed thread reply whose receipt survives only in the database (the D1 receipt above, or the unsigned-reply claim kept when sender incarnations are enabled) is replayed while host admission refuses new sends, instead of returning the host's denial.
 
+### Security
+
+- Raised the minimum `ws` to `^8.23.0` (memory exhaustion through automatic pong responses, GHSA-37g9-w4hg-h9qr) and `hono` to `^4.13.26` (unchecked `Host` header in the AWS Lambda adapters, GHSA-fchq-xxfc-3c5m).
+
 ## [15.0.0] - 2026-12-21
 
 ### Breaking Changes

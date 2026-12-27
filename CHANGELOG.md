@@ -31,6 +31,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - On Cloudflare D1, a thread reply retried with the same `Idempotency-Key` returns the original reply instead of posting a duplicate, even after a failure following the commit or a KV loss. The workspace event and any matching webhook remain available for recovery.
 
+### Security
+
+- `@relaycast/engine` requires patched `ws` (`^8.23.0`) and `hono` (`^4.13.26`) releases, and the self-host image installs them.
+
 ## [15.0.0] - 2026-12-21
 
 ### Breaking Changes
