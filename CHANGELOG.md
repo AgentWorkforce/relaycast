@@ -28,7 +28,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Fixed
 
-- Posting to a channel or DM in a workspace with many agents no longer reads every agent in the workspace to find the recipients served by a node. The lookup now starts from the channel's members or the DM's participants.
+- On SQLite and Cloudflare D1, posting to a channel or DM in a workspace with many agents no longer reads every agent in the workspace to find the recipients served by a node. The lookup now starts from the channel's members or the DM's participants.
 
 ## [15.0.0] - 2026-12-21
 
