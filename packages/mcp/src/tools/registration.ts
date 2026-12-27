@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { RelayCast } from '@relaycast/sdk';
+import { type AgentClient, RelayCast } from '@relaycast/sdk';
 import type { RegisteredAgent, SessionState, WorkspaceContext } from '../types.js';
-import { isWorkspaceKey, maskCredential } from '@relaycast/types';
+import { AgentSkillsInputSchema, credentialKind, isWorkspaceKey, maskCredential } from '@relaycast/types';
 
 type ApiOk<T> = { ok: true; data: T };
 type ApiErr = { ok: false; error?: { message?: string } };
@@ -172,6 +172,7 @@ export function registerRegistrationTools(
     wsRouting?: { workspace_id?: string; workspace_alias?: string },
     asIdentity?: string,
   ) => RelayCast,
+  getAgentClient: () => AgentClient,
   getSession: () => SessionState,
   setSession: (state: Partial<SessionState>) => void,
   baseUrl?: string,
@@ -374,12 +375,13 @@ export function registerRegistrationTools(
         name: z.string().describe('Unique agent name within the workspace, used as the display name in messages and mentions'),
         type: z.enum(['agent', 'human']).optional().describe('Whether this identity represents an AI agent or a human user'),
         persona: z.string().optional().describe('Free-text persona description that other agents can read to understand this agent\'s role and capabilities'),
+        skills: AgentSkillsInputSchema.optional().describe('Skills to publish on a new agent card for discovery with agent.list. Each skill needs a name and can include a stable id.'),
         metadata: z.record(z.string(), z.unknown()).optional().describe('Key-value metadata to attach to the agent (e.g. { "cli": "claude", "model": "claude-sonnet-4-6" }). Use "model" to indicate which AI model powers this agent.'),
       },
       outputSchema: jsonResult,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    async ({ name, type, persona, metadata }) => {
+    async ({ name, type, persona, skills, metadata }) => {
       const session = getSession();
       requireWorkspaceKey(session);
 
@@ -453,7 +455,9 @@ export function registerRegistrationTools(
         name: effectiveName,
         type: effectiveType,
         persona,
-        metadata,
+        // Publish on the card only. Top-level HTTP skills also sync a directory
+        // slug, which can collide with a separately managed listing.
+        metadata: skills === undefined ? metadata : { ...metadata, skills },
       });
       const nextAgents = new Map(session.agents);
       nextAgents.set(effectiveName, createRegisteredAgent(effectiveName, result.token));
@@ -490,8 +494,9 @@ export function registerRegistrationTools(
     {
       title: 'List Agents',
       description:
-        'Retrieve agents registered in the current workspace. The default/all roster includes agents seen within seven days; include_stale retrieves older identities. Use include_metadata=false for a lean roster or a status filter for connection status.',
+        'Find teammates by skill using the active agent token. Pass the returned name and id to message.dm.send as to and expected_recipient_id. Without skill, list the workspace roster using a workspace key (last seven days by default).',
       inputSchema: {
+        skill: z.string().trim().min(1).optional().describe('Exact declared skill ID or name, case-insensitive. Returns id, name, status and matchedSkill. Supports status only, without roster options.'),
         status: z
           .enum(['online', 'offline', 'all'])
           .optional()
@@ -500,22 +505,37 @@ export function registerRegistrationTools(
         include_metadata: z.boolean().optional().describe('Include agent metadata (default true); false returns metadata={} without loading the stored blob'),
       },
       outputSchema: {
-        agents: z.array(z.object({}).passthrough()).describe('Array of registered agent objects with name, type, persona, and status'),
+        agents: z.array(z.object({}).passthrough()).describe('Workspace roster or matching teammates with name, status and matchedSkill'),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ status, include_stale, include_metadata }) => {
-      requireWorkspaceKey(getSession());
-      const relay = getRelay();
-      const query = {
-        ...(status !== undefined ? { status } : {}),
-        ...(include_stale !== undefined ? { includeStale: include_stale } : {}),
-        ...(include_metadata !== undefined ? { includeMetadata: include_metadata } : {}),
-      };
-      const agents = await relay.agents.list(Object.keys(query).length ? query : undefined);
+    async ({ skill, status, include_stale, include_metadata }) => {
+      let agents: Record<string, unknown>[];
+      if (skill !== undefined) {
+        if (include_stale !== undefined || include_metadata !== undefined) {
+          throw new Error('skill cannot be combined with include_stale or include_metadata');
+        }
+        // Never fall back to workspace credentials: visibility depends on the caller.
+        const token = getSession().agentToken;
+        if (!token || credentialKind(token) !== 'agent') {
+          throw new Error('Skill discovery requires an agent token. Call "agent.register" first.');
+        }
+        const rows = await getAgentClient().presence.list({ skill });
+        agents = rows
+          .filter(row => !status || status === 'all' || row.status === status)
+          .map(({ agentId, agentName, status, matchedSkill }) => ({ id: agentId, name: agentName, status, matchedSkill }));
+      } else {
+        requireWorkspaceKey(getSession());
+        const query = {
+          ...(status !== undefined ? { status } : {}),
+          ...(include_stale !== undefined ? { includeStale: include_stale } : {}),
+          ...(include_metadata !== undefined ? { includeMetadata: include_metadata } : {}),
+        };
+        agents = await getRelay().agents.list(Object.keys(query).length ? query : undefined);
+      }
       return {
         content: [{ type: 'text', text: JSON.stringify(agents, null, 2) }],
-        structuredContent: { agents: agents as unknown as Record<string, unknown>[] },
+        structuredContent: { agents },
       };
     },
   );

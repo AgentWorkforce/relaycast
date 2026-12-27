@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { RelayCast, AgentClient, JsonValue } from '@relaycast/sdk';
-import { CliTypeSchema, SubscribableEventTypeSchema } from '@relaycast/types';
+import { CliTypeSchema, SubscribableEventTypeSchema, SubscriptionPayloadModeSchema } from '@relaycast/types';
 import {
   identityOverrideInputShape,
   workspaceRoutingInputShape,
@@ -108,21 +108,24 @@ export function registerProgrammabilityTools(
       url: z.string().describe('HTTPS endpoint URL that will receive POST requests with event payloads'),
       headers: z.record(z.string(), z.string()).optional().describe('Optional custom headers to include on outbound delivery requests'),
       filter_channel: z.string().optional().describe('Only fire events that occur in this specific channel'),
+      payload_mode: SubscriptionPayloadModeSchema.optional().describe('full (default) sends event data. signal sends only a wake-up hint.'),
+      filter_recipients: z.array(z.string().min(1)).min(1).max(500).optional().describe('Filter by recipient IDs or names. Use one immutable agent ID for an inbox sequence hint.'),
       filter_mentions: z.string().optional().describe('Only fire events where this agent name is @mentioned in the message'),
       secret: z.string().optional().describe('Shared secret used to generate HMAC-SHA256 signatures for payload verification'),
     },
     outputSchema: jsonResult,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-  }, async ({ events, url, headers, filter_channel, filter_mentions, secret }) => {
+  }, async ({ events, url, headers, filter_channel, filter_mentions, filter_recipients, payload_mode, secret }) => {
     const relay = getRelay();
-    const filter = (filter_channel || filter_mentions)
-      ? { channel: filter_channel, mentions: filter_mentions }
+    const filter = (filter_channel || filter_mentions || filter_recipients)
+      ? { channel: filter_channel, mentions: filter_mentions, recipients: filter_recipients }
       : undefined;
     const result = await relay.subscriptions.create({
       events,
       url,
       headers,
       filter,
+      payloadMode: payload_mode,
       secret,
     });
     return {

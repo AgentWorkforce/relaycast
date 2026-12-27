@@ -14,7 +14,7 @@ import {
   messagingReplyGrants,
   workspaces,
 } from '../db/tables.js';
-import { sha256Hex } from '../lib/crypto.js';
+import { randomHex, sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
 import { rootHandleOf, runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import { canonicalJson } from './messageMetadata.js';
@@ -82,6 +82,11 @@ export const messagingPolicySnapshotSchema = z.object({
   /** Control's own workspace id: accepted for its logs, never read. */
   workspaceId: z.string().min(1).max(MESSAGING_POLICY_LIMITS.idLength).optional(),
   generation: z.number().int().min(1, 'generation must be a positive integer').max(Number.MAX_SAFE_INTEGER),
+  /**
+   * Compare-and-set: apply only if the stored generation is exactly this (0:
+   * no policy stored yet). A precondition, not part of the policy.
+   */
+  expectedGeneration: z.number().int().min(0, 'expectedGeneration must be a non-negative integer').max(Number.MAX_SAFE_INTEGER).optional(),
   mode: z.enum(MESSAGING_POLICY_MODES),
   defaultScope: z.enum(MESSAGING_DEFAULT_SCOPES),
   people: z.array(personSchema).max(MESSAGING_POLICY_LIMITS.people),
@@ -89,6 +94,9 @@ export const messagingPolicySnapshotSchema = z.object({
   // Absent means no agent has a known owner. Any change to it needs a new generation.
   agents: z.array(z.object({ agentId: policyId, personId: policyId }).strict()).max(MESSAGING_POLICY_LIMITS.agents).optional(),
 }).strict().superRefine((body, ctx) => {
+  if (body.expectedGeneration !== undefined && body.expectedGeneration >= body.generation) {
+    ctx.addIssue({ code: 'custom', path: ['expectedGeneration'], message: 'expectedGeneration must be less than generation' });
+  }
   const people = new Map<string, z.infer<typeof personSchema>>();
   body.people.forEach((person, index) => {
     if (people.has(person.personId)) {
@@ -853,8 +861,16 @@ export async function visibleToAgent<T extends { id: string }>(
 
 export type PutMessagingPolicyResult =
   | { status: 'applied' | 'replayed'; generation: number; mode: MessagingPolicyMode }
-  | { status: 'stale'; generation: number; mode: MessagingPolicyMode }
+  /** `generation` and `mode` are the stored ones. */
+  | { status: 'stale' | 'generation_mismatch'; generation: number; mode: MessagingPolicyMode }
   | { status: 'workspace_not_found' };
+
+/**
+ * The fingerprint a compare-and-set push expecting a stored row inserts: never
+ * a sha256, so a row that vanished before the write (a workspace drain) and was
+ * inserted afresh fails the fence instead of applying.
+ */
+const ROW_EXPECTED_FINGERPRINT = 'expected-generation-row-missing';
 
 function rowsPerStatement(db: Db, columns: number): number {
   // D1 binds at most 100 parameters per statement; PostgreSQL has no such cap.
@@ -875,21 +891,32 @@ async function storedPolicy(db: Db, workspaceId: string) {
   return row;
 }
 
-function storedOutcome(row: { generation: number; mode: string; fingerprint: string }, generation: number, fingerprint: string): PutMessagingPolicyResult | null {
-  const mode = isMode(row.mode) ? row.mode : 'off';
-  if (row.generation > generation) return { status: 'stale', generation: row.generation, mode };
-  if (row.generation === generation) {
-    return row.fingerprint === fingerprint
-      ? { status: 'replayed', generation: row.generation, mode }
-      : { status: 'stale', generation: row.generation, mode };
-  }
+/**
+ * What a push answers given the stored row (none: generation 0, mode off), or
+ * null when it may write. In order: an identical replay of the stored
+ * generation (whatever `expectedGeneration` says: it would overwrite nothing);
+ * an `expectedGeneration` other than the stored one; a generation not newer.
+ */
+function storedOutcome(
+  row: { generation: number; mode: string; fingerprint: string } | undefined,
+  generation: number,
+  fingerprint: string,
+  expectedGeneration: number | undefined,
+): PutMessagingPolicyResult | null {
+  const stored = row?.generation ?? 0;
+  const mode = row && isMode(row.mode) ? row.mode : 'off';
+  if (row && stored === generation && row.fingerprint === fingerprint) return { status: 'replayed', generation: stored, mode };
+  if (expectedGeneration !== undefined && stored !== expectedGeneration) return { status: 'generation_mismatch', generation: stored, mode };
+  if (stored >= generation) return { status: 'stale', generation: stored, mode };
   return null;
 }
 
 /**
  * Replace a workspace's whole policy in one transaction. A generation at or
  * below the stored one is stale, except an identical replay of the stored
- * generation, which answers as applied without writing.
+ * generation, which answers as applied without writing. With
+ * `expectedGeneration`, the write applies only while the stored generation is
+ * exactly that (compare-and-set), checked inside the same transaction.
  */
 export async function putMessagingPolicy(
   db: Db,
@@ -899,37 +926,64 @@ export async function putMessagingPolicy(
   const [workspace] = await db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, workspaceId));
   if (!workspace) return { status: 'workspace_not_found' };
   // The fingerprint covers the policy only: Control's own ids are labels.
-  const { relaycastWorkspaceId: _relaycastWorkspaceId, workspaceId: _controlWorkspaceId, ...policy } = snapshot;
+  // `expectedGeneration` is a precondition, not policy: a replay may carry any.
+  const { relaycastWorkspaceId: _relaycastWorkspaceId, workspaceId: _controlWorkspaceId, expectedGeneration, ...policy } = snapshot;
   const normalized = { ...policy, agents: policy.agents ?? [] };
   const fingerprint = await sha256Hex(canonicalJson(normalized));
   const generation = snapshot.generation;
 
-  const before = await storedPolicy(db, workspaceId);
-  const earlier = before ? storedOutcome(before, generation, fingerprint) : null;
+  // A fast answer only: the transaction below decides a race.
+  const earlier = storedOutcome(await storedPolicy(db, workspaceId), generation, fingerprint, expectedGeneration);
   if (earlier) return earlier;
 
   const updatedAt = new Date();
   const expiredBefore = new Date(updatedAt.getTime() - REPLY_GRANT_TTL_MS);
+  // This push's own mark on the row, inside its transaction only: the fence
+  // passes only for the write this transaction made, never for an identical
+  // push another request committed (that one is a replay).
+  const written = `${fingerprint}:${randomHex(16)}`;
   try {
     await runAtomicWrites(db, (writeDb) => {
       const writes: AtomicWrite[] = [
         writeDb.insert(messagingPolicies)
-          .values({ workspaceId, generation, mode: snapshot.mode, defaultScope: snapshot.defaultScope, fingerprint, updatedAt })
+          .values({
+            workspaceId,
+            generation,
+            mode: snapshot.mode,
+            defaultScope: snapshot.defaultScope,
+            // Expecting a stored row (expectedGeneration > 0): a fresh insert
+            // means it is gone, and the fence below rolls this back.
+            fingerprint: expectedGeneration ? ROW_EXPECTED_FINGERPRINT : written,
+            updatedAt,
+          })
           .onConflictDoUpdate({
             target: messagingPolicies.workspaceId,
-            set: { generation, mode: snapshot.mode, defaultScope: snapshot.defaultScope, fingerprint, updatedAt },
-            setWhere: lt(messagingPolicies.generation, generation),
+            set: { generation, mode: snapshot.mode, defaultScope: snapshot.defaultScope, fingerprint: written, updatedAt },
+            // Compare-and-set in the same statement: an existing row is
+            // replaced only while it holds the expected generation. With 0
+            // (nothing stored) only the insert can apply; with more, only
+            // this update.
+            setWhere: and(
+              lt(messagingPolicies.generation, generation),
+              expectedGeneration === undefined ? undefined : eq(messagingPolicies.generation, expectedGeneration),
+            ),
           }),
-        // Fence: unless the row now holds exactly this push (generation and
-        // fingerprint), a concurrent push won (a newer generation, or the
-        // same generation with another body), and this NOT NULL violation
-        // rolls the whole replacement back (a D1 batch cannot branch).
+        // Fence: unless this transaction's upsert wrote the row (this
+        // generation, this push's mark), a concurrent push won (a newer
+        // generation, the same generation with another body or the same body,
+        // or any write that moved the stored generation off
+        // `expectedGeneration`), and this NOT NULL violation rolls the whole
+        // replacement back (a D1 batch cannot branch).
         writeDb.update(messagingPolicies)
           .set({ mode: sql`NULL` })
           .where(and(
             eq(messagingPolicies.workspaceId, workspaceId),
-            or(ne(messagingPolicies.generation, generation), ne(messagingPolicies.fingerprint, fingerprint)),
+            or(ne(messagingPolicies.generation, generation), ne(messagingPolicies.fingerprint, written)),
           )),
+        // The stored fingerprint is the body's alone, before anything commits.
+        writeDb.update(messagingPolicies)
+          .set({ fingerprint })
+          .where(and(eq(messagingPolicies.workspaceId, workspaceId), eq(messagingPolicies.fingerprint, written))),
         writeDb.delete(messagingPolicyPeople).where(eq(messagingPolicyPeople.workspaceId, workspaceId)),
         writeDb.delete(messagingPolicyGuestGrants).where(eq(messagingPolicyGuestGrants.workspaceId, workspaceId)),
         writeDb.delete(messagingPolicyAgents).where(eq(messagingPolicyAgents.workspaceId, workspaceId)),
@@ -959,16 +1013,19 @@ export async function putMessagingPolicy(
     }, { requireAtomic: true });
   } catch (error) {
     // Lost a race to a concurrent push: answer from what it stored
-    // (replayed when it stored this very body, else stale).
-    const after = await storedPolicy(db, workspaceId);
-    const raced = after ? storedOutcome(after, generation, fingerprint) : null;
+    // (replayed when it stored this very body, else a generation mismatch
+    // or stale). Nothing is written, nor written through.
+    // With expectedGeneration > 0 and no row left, that is a mismatch at 0.
+    const raced = storedOutcome(await storedPolicy(db, workspaceId), generation, fingerprint, expectedGeneration);
     if (raced) return raced;
     throw error;
   } finally {
     invalidateMessagingPolicyCache(db, workspaceId);
   }
-  // Write through: this process holds the policy it just stored, so a failed
-  // read right after the push still enforces it. Other processes follow on
+  // Write through, only once the write committed: this process holds the
+  // policy it just stored, so a failed read right after the push still
+  // enforces it. Every refused push (stale, mismatch, a lost race) returned
+  // above and leaves the cached policy alone. Other processes follow on
   // their own recheck. A newer generation already cached here stays.
   const cache = cacheFor(db);
   const held = cache.get(workspaceId);

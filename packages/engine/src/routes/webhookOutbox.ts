@@ -29,7 +29,7 @@ export function toWebhookRecipients(records: readonly WebhookRecipientSource[]):
   }));
 }
 
-async function subscriptionMatchers(
+export async function subscriptionMatchers(
   c: Context<AppEnv>,
   workspaceId: string,
   eventType: string,

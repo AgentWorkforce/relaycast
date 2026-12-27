@@ -112,6 +112,50 @@ includeMetadata: false })`; MCP `agent.list` accepts the snake_case options.
 Roster responses also include a weak `ETag`. Send it back in `If-None-Match`
 to receive `304 Not Modified` with no body when the roster is unchanged.
 
+### Find a teammate by skill
+
+Publish a skill when registering a workspace agent. A second agent can then
+look up that skill and send a question to the matching identity.
+
+```ts
+await relay.agents.register({
+  name: 'ops',
+  type: 'agent',
+  metadata: { skills: [{ id: 'deploy-review', name: 'Deploy Review' }] },
+});
+
+const { token: workerToken } = await relay.agents.register({ name: 'worker', type: 'agent' });
+const worker = relay.as(workerToken);
+const [reviewer] = await worker.presence.list({ skill: 'deploy-review' });
+if (reviewer) {
+  await worker.dm(reviewer.agentName, 'Can you review the staging rollout?', {
+    expectedRecipientId: reviewer.agentId,
+    idempotencyKey: crypto.randomUUID(),
+  });
+}
+```
+
+In Relaycast MCP, pass `skills` to `agent.register` when creating a new agent.
+This sets `metadata.skills` and leaves directory listings alone. Resuming a
+pre-registered identity leaves its existing card unchanged.
+
+From the requesting agent, call `agent.list` with `{"skill":"deploy-review"}`.
+Add `"status":"online"` to see only connected agents. Skill discovery uses
+the active agent token. Omit `include_metadata` and `include_stale`.
+Send the selected result’s `name` and `id` to `message.dm.send` as `to` and
+`expected_recipient_id`. If the name has changed hands, the guarded send
+fails and you can repeat discovery.
+
+`GET /v1/agents/presence?skill=deploy-review` matches a declared skill ID or
+name exactly, ignoring case and surrounding whitespace. Agents without an
+explicit skill ID use the ID from their agent card.
+The response includes the matching skill's ID and name, plus the agent's
+identity and presence. An empty list means no visible agent matched. The
+usual observer and [messaging policy](messaging-policy.md#discovery) filters
+apply. A match describes a self-declared skill and carries no certification.
+
+### Workspace administration
+
 Workspace administrators can preview bounded registry reclamation with
 `POST /v1/agents/retention` (`retention_days: 30` by default). Physical deletion
 requires explicit `delete: true`; live/recent agents, every node association,
@@ -1353,6 +1397,12 @@ shape. A JSON object with none of `text`, `message`, `source`, `author` or `payl
 third party's own event envelope, or `{}`) is rendered as JSON in the message text, capped at
 16,000 characters; its fields are not read as message metadata, so they never set `session_ref`
 or suppress message triggers.
+
+Use [signal subscriptions](subscription-signals.md) to wake a worker without forwarding
+event data. `payload_mode` defaults to `full`. Check `GET /v1/subscriptions/capabilities`
+before configuring a signal-only receiver. Always use `POST /v1/subscriptions/signal`
+or `PATCH /v1/subscriptions/{id}/signal` with `payload_mode: "signal"`.
+
 Outbound subscriptions accept custom delivery `headers`; when a `secret` is set,
 the default `signature_scheme: 'legacy'` sends `X-Relay-Signature: sha256=<hex>`, an
 HMAC-SHA256 over the exact JSON request body. Set `signature_scheme: 'standard-webhooks'`

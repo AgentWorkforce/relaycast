@@ -1195,6 +1195,9 @@ export const eventSubscriptions = sqliteTable(
     url: text('url').notNull(),
     headers: text('headers', { mode: 'json' }).$type<Record<string, string>>(),
     secret: text('secret'),
+    payloadMode: text('payload_mode').$type<'full' | 'signal'>().notNull().default('full'),
+    // Agent-created signals remain pinned to this immutable inbox ID.
+    signalAgentId: text('signal_agent_id'),
     signatureScheme: text('signature_scheme')
       .$type<'legacy' | 'standard-webhooks'>()
       .notNull()

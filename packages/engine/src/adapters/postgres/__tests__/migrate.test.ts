@@ -223,6 +223,7 @@ describe("loadBundledPostgresMigrations", () => {
       "0022_agent_device_tokens.sql",
       "0023_messaging_policy.sql",
       "0024_delivery_ack_prefix.sql",
+      "0025_subscription_payload_mode.sql",
     ]);
     expect(bundled.every((m) => m.statements.length > 0)).toBe(true);
   });

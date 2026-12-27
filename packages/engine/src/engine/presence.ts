@@ -1,9 +1,11 @@
+import type { AgentPresenceInfo } from '@relaycast/types';
 import { nodeLivenessAuthority, inspectNodeLiveness, filterAsync, snapshotOnline } from './nodeLiveness.js';
 import { and, eq, ne, sql } from 'drizzle-orm';
 import { agentNodeBindings, agents, nodeProviders, nodes } from '../db/tables.js';
 import type { getDb } from '../db/index.js';
 import type { PresenceTracker } from '../ports/presence.js';
 import { RELEASED_AGENT_STATUS } from './agent.js';
+import { readDeclaredSkills } from './agentCard.js';
 import { isProviderLive } from './nodeProvider.js';
 import { isNodeLive, NODE_LIVENESS_TTL_MS } from './placement.js';
 import * as sqlx from '../db/sqlx.js';
@@ -111,15 +113,30 @@ export async function getPresence(
   presence: PresenceTracker,
   workspaceId: string,
   now = Date.now(),
-): Promise<Array<{ agent_id: string; agent_name: string; status: 'online' | 'offline' }>> {
+  skill?: string,
+): Promise<AgentPresenceInfo[]> {
+  const target = skill?.trim().toLowerCase();
   const [allAgents, onlineIds, nodeHosted, suppressedIds] = await Promise.all([
     db
-      .select({ id: agents.id, name: agents.name, locationType: agents.locationType, locationNodeId: agents.locationNodeId, nodeRole: nodes.role })
+      .select({
+        id: agents.id,
+        name: agents.name,
+        locationType: agents.locationType,
+        locationNodeId: agents.locationNodeId,
+        nodeRole: nodes.role,
+        // Keep the default presence read lean. Only fetch skills for discovery.
+        ...(target === undefined ? {} : { skills: sqlx.jsonGet(db, agents.metadata, '$.skills') }),
+      })
       .from(agents)
       .leftJoin(nodes, and(eq(nodes.workspaceId, workspaceId), eq(nodes.id, agents.locationNodeId)))
       // Released rows are tombstones kept only so history stays attributable.
       // They are not roster members and must not appear as presence entries.
-      .where(and(eq(agents.workspaceId, workspaceId), ne(agents.status, RELEASED_AGENT_STATUS))),
+      .where(and(
+        eq(agents.workspaceId, workspaceId),
+        ne(agents.status, RELEASED_AGENT_STATUS),
+        target === undefined ? undefined : eq(agents.type, 'agent'),
+        target === undefined ? undefined : eq(sqlx.jsonType(db, agents.metadata, '$.skills'), 'array'),
+      )),
     nodeLivenessAuthority(db) && presence.getTrackedOnline
       ? presence.getTrackedOnline(workspaceId)
       : presence.getOnline(workspaceId),
@@ -142,11 +159,23 @@ export async function getPresence(
     if ('authorityOnline' in row ? row.authorityOnline : nodeHostedAgentOnline(row, now)) onlineSet.add(row.agentId);
   }
 
-  return allAgents.map((agent) => ({
-    agent_id: agent.id,
-    agent_name: agent.name,
-    status: onlineSet.has(agent.id) && !suppressed.has(agent.id) ? ('online' as const) : ('offline' as const),
-  }));
+  const entries: AgentPresenceInfo[] = [];
+  for (const agent of allAgents) {
+    const entry: AgentPresenceInfo = {
+      agent_id: agent.id,
+      agent_name: agent.name,
+      status: onlineSet.has(agent.id) && !suppressed.has(agent.id) ? 'online' : 'offline',
+    };
+    if (target !== undefined) {
+      // Match against the same ids (including derived ones) as the published card.
+      const skills = readDeclaredSkills({ skills: sqlx.parseJsonColumn(agent.skills, []) });
+      const match = skills.find(s => s.id.toLowerCase() === target) ?? skills.find(s => s.name.toLowerCase() === target);
+      if (!match) continue;
+      entry.matched_skill = { id: match.id, name: match.name };
+    }
+    entries.push(entry);
+  }
+  return entries;
 }
 
 /** Catalog bindings survive stale/offline projections; only receipt authority decides. */

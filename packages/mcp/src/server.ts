@@ -463,6 +463,7 @@ export function createRelayMcpServer(options: McpServerOptions): McpServer {
   registerRegistrationTools(
     mcpServer,
     getRelay,
+    getAgentClient,
     getSession,
     setSession,
     options.baseUrl,

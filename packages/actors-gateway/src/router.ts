@@ -203,9 +203,15 @@ export function createRequestHandler(ctx: GatewayContext, options: RequestHandle
       return sendActorResponse(res, response);
     }
 
-    const token = bearerToken(req);
-    const credential = token ? parseArCredential(token) : undefined;
-    if (!token || !credential || !(await ctx.credentialTags.verify(token))) {
+    // Cloudflare can only send its destination secret in cf-webhook-auth.
+    // Route by it only for hook POSTs. The actor checks the original headers
+    // for disagreement and verifies the token against the specific hook.
+    const useHookHeader = req.headers.authorization === undefined
+      && req.method === 'POST' && /^\/v1\/hooks\/[^/]+$/.test(path);
+    const token = useHookHeader ? req.headers['cf-webhook-auth'] : bearerToken(req);
+    const credential = typeof token === 'string' ? parseArCredential(token) : undefined;
+    if (typeof token !== 'string' || !credential || (useHookHeader && credential.kind !== 'webhook')
+      || !(await ctx.credentialTags.verify(token))) {
       return sendError(res, 401, 'unauthorized', 'An ar_ credential issued by this deployment is required');
     }
     const workspaceId = credential.workspaceId;

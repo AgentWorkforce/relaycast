@@ -33,6 +33,7 @@ import type {
   CompleteUploadResponse,
   FileInfo,
   Agent,
+  AgentPresenceQuery,
   TokenRotateResponse,
   InvokeActionResult,
   InvokeActionOptions,
@@ -89,6 +90,7 @@ import type {
 } from './types.js';
 import { HttpClient, type RequestOptions } from './client.js';
 import { SKIP_DELIVERY, WsClient, type WsClientOptions, withInternalWsOrigin } from './ws.js';
+import { listPresence } from './presence.js';
 import type { Subscription } from './subscription.js';
 import { stableRelaycastEventId } from './event-id.js';
 import { SDK_VERSION } from './version.js';
@@ -274,6 +276,8 @@ export class AgentClient {
    * - reader identities should not publish presence.
    */
   presence = {
+    /** Find teammates visible to this agent. Use agentName as a DM target. */
+    list: (query?: AgentPresenceQuery) => listPresence(this.client, query),
     markOnline: async (): Promise<void> => {
       await this.client.post('/v1/agents/heartbeat', {});
     },

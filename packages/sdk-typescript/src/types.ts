@@ -672,6 +672,10 @@ export type AgentStatusEvent = Camelize<Raw.AgentStatusEvent>;
 export type AgentStatusIdleEvent = Camelize<Raw.AgentStatusIdleEvent>;
 export type AgentStatusOfflineEvent = Camelize<Raw.AgentStatusOfflineEvent>;
 export type AgentStatusWaitingEvent = Camelize<Raw.AgentStatusWaitingEvent>;
+export interface AgentPresenceQuery {
+  /** Exact declared skill ID or name, ignoring case and surrounding whitespace. */
+  skill?: string;
+}
 export type AgentPresenceInfo = Camelize<Raw.AgentPresenceInfo>;
 export type Channel = Camelize<Raw.Channel>;
 export type ChannelArchivedEvent = Camelize<Raw.ChannelArchivedEvent>;
@@ -688,6 +692,9 @@ export type CreateGroupDmRequest = Camelize<Raw.CreateGroupDmRequest>;
 export type DmConversation = Camelize<Raw.DmConversation>;
 export type CreateGroupDmResponse = Camelize<Raw.CreateGroupDmResponse>;
 export type CreateSubscriptionRequest = Camelize<Raw.CreateSubscriptionRequest>;
+export type UpdateSubscriptionRequest = Camelize<Raw.UpdateSubscriptionRequest>;
+export type SubscriptionPayloadMode = Raw.SubscriptionPayloadMode;
+export type WebhookSignal = Raw.WebhookSignal;
 export type CreateSubscriptionResponse = Camelize<Raw.CreateSubscriptionResponse>;
 export type CreateWebhookRequest = Camelize<Raw.CreateWebhookRequest>;
 export type CreateWebhookResponse = Camelize<Raw.CreateWebhookResponse>;

@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
-import { UpdateSubscriptionRequestSchema } from '@relaycast/types';
+import { CreateSubscriptionRequestSchema, SubscriptionPayloadModeSchema, UpdateSubscriptionRequestSchema } from '@relaycast/types';
 import type { AppEnv } from '../env.js';
 import { requireAuth } from '../middleware/auth.js';
 import { rateLimit } from '../middleware/rateLimit.js';
@@ -25,22 +25,6 @@ import {
 
 export const eventSubscriptionRoutes = new Hono<AppEnv>();
 
-const headerNameSchema = z.string().regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/);
-const headerValueSchema = z.string().refine((value) => !/[\r\n]/.test(value), 'header values cannot contain CR/LF');
-
-const subscriptionFieldsSchema = z.object({
-  events: z.array(z.string()).min(1),
-  filter: z.object({
-    channel: z.string().optional(),
-    mentions: z.string().optional(),
-    recipients: z.array(z.string().min(1)).min(1).max(500).optional(),
-  }).nullable().optional(),
-  url: z.string().min(1),
-  headers: z.record(headerNameSchema, headerValueSchema).optional(),
-  secret: z.string().nullable().optional(),
-  signature_scheme: z.enum(['legacy', 'standard-webhooks']).default('legacy'),
-});
-
 /** standard-webhooks needs a whsec_ secret; checked against the resulting row. */
 function hasValidSignatureSecret(scheme: string, secret: string | null | undefined): boolean {
   return scheme !== 'standard-webhooks' || (!!secret && isValidStandardWebhookSecret(secret));
@@ -48,8 +32,8 @@ function hasValidSignatureSecret(scheme: string, secret: string | null | undefin
 
 const SIGNATURE_SECRET_MESSAGE = 'standard-webhooks requires a whsec_ secret that decodes to 24-64 bytes';
 
-const createSubscriptionSchema = subscriptionFieldsSchema.superRefine((value, ctx) => {
-  if (!hasValidSignatureSecret(value.signature_scheme, value.secret)) {
+const createSubscriptionSchema = CreateSubscriptionRequestSchema.superRefine((value, ctx) => {
+  if (!hasValidSignatureSecret(value.signature_scheme ?? 'legacy', value.secret)) {
     ctx.addIssue({ code: 'custom', path: ['secret'], message: SIGNATURE_SECRET_MESSAGE });
   }
 });
@@ -61,8 +45,12 @@ function isSafeSubscriptionUrl(c: Context<AppEnv>, url: string): boolean {
   return isSafeExternalUrl(url, { strict, requireHttps: strict });
 }
 
-// POST /v1/subscriptions - create an outbound event subscription
-eventSubscriptionRoutes.post('/subscriptions', requireAuth, rateLimit, async (c) => {
+// Old servers ignore payload_mode on the original paths. Bind signal writes
+// to routes they cannot handle, and reject mode/path mismatches before writing.
+eventSubscriptionRoutes.post('/subscriptions', requireAuth, rateLimit, c => create(c, false));
+eventSubscriptionRoutes.post('/subscriptions/signal', requireAuth, rateLimit, c => create(c, true));
+
+async function create(c: Context<AppEnv>, signal: boolean) {
   try {
     const db = c.get('db');
     const workspace = c.get('workspace');
@@ -79,7 +67,10 @@ eventSubscriptionRoutes.post('/subscriptions', requireAuth, rateLimit, async (c)
     if (!parsed.ok) {
       return parsed.response;
     }
-    const { events, filter, url, headers, secret, signature_scheme } = parsed.data;
+    const { events, filter, url, headers, secret, signature_scheme, payload_mode } = parsed.data;
+    if (signal !== (payload_mode === 'signal')) {
+      return jsonInvalidRequest(c, 'Use /subscriptions/signal only with payload_mode: signal');
+    }
     if (!isSafeSubscriptionUrl(c, url)) {
       return jsonError(c, 'unsafe_subscription_url', 'Subscription URL must use HTTPS and resolve publicly', 400);
     }
@@ -87,7 +78,8 @@ eventSubscriptionRoutes.post('/subscriptions', requireAuth, rateLimit, async (c)
     const result = await eventSubscriptionEngine.createSubscription(
       db,
       workspace.id,
-      { events, filter, url, headers, secret: secret ?? undefined, signatureScheme: signature_scheme },
+      { events, filter, url, headers, secret: secret ?? undefined, signatureScheme: signature_scheme, payloadMode: payload_mode },
+      c.get('agent')?.id,
     );
     emitServerEvent(c, workspace.id, 'subscription.created', {
       subscription_id: result.id,
@@ -97,19 +89,25 @@ eventSubscriptionRoutes.post('/subscriptions', requireAuth, rateLimit, async (c)
   } catch (err: unknown) {
     return errorResponse(c, err);
   }
-});
+}
 
 // GET /v1/subscriptions - list subscriptions
 eventSubscriptionRoutes.get('/subscriptions', requireAuth, rateLimit, async (c) => {
   try {
     const db = c.get('db');
     const workspace = c.get('workspace');
-    const result = await eventSubscriptionEngine.listSubscriptions(db, workspace.id);
+    const result = await eventSubscriptionEngine.listSubscriptions(db, workspace.id, c.get('agent')?.id);
     return jsonOk(c, result);
   } catch (err: unknown) {
     return errorResponse(c, err);
   }
 });
+
+// Older servers silently strip unknown request fields. SDKs check before
+// sending a signal URL to a server that might create a full subscription.
+eventSubscriptionRoutes.get('/subscriptions/capabilities', requireAuth, rateLimit, (c) =>
+  jsonOk(c, { payload_modes: SubscriptionPayloadModeSchema.options }),
+);
 
 // GET /v1/subscriptions/:id - get a single subscription
 eventSubscriptionRoutes.get('/subscriptions/:id', requireAuth, rateLimit, async (c) => {
@@ -120,6 +118,7 @@ eventSubscriptionRoutes.get('/subscriptions/:id', requireAuth, rateLimit, async 
       db,
       workspace.id,
       c.req.param('id'),
+      c.get('agent')?.id,
     );
     if (!result) {
       return jsonNotFound(c, 'subscription_not_found', 'Subscription not found');
@@ -130,8 +129,10 @@ eventSubscriptionRoutes.get('/subscriptions/:id', requireAuth, rateLimit, async 
   }
 });
 
-// PATCH /v1/subscriptions/:id - partially update a subscription
-eventSubscriptionRoutes.patch('/subscriptions/:id', requireAuth, rateLimit, async (c) => {
+eventSubscriptionRoutes.patch('/subscriptions/:id', requireAuth, rateLimit, c => updateById(c, c.req.param('id'), false));
+eventSubscriptionRoutes.patch('/subscriptions/:id/signal', requireAuth, rateLimit, c => updateById(c, c.req.param('id'), true));
+
+async function updateById(c: Context<AppEnv>, id: string, signal: boolean) {
   try {
     const db = c.get('db');
     const workspace = c.get('workspace');
@@ -145,13 +146,19 @@ eventSubscriptionRoutes.patch('/subscriptions/:id', requireAuth, rateLimit, asyn
       return parsed.response;
     }
     const update = parsed.data;
+    if (signal !== (update.payload_mode === 'signal')) {
+      return jsonInvalidRequest(c, 'Use /subscriptions/:id/signal only with payload_mode: signal');
+    }
     if (update.url !== undefined && !isSafeSubscriptionUrl(c, update.url)) {
       return jsonError(c, 'unsafe_subscription_url', 'Subscription URL must use HTTPS and resolve publicly', 400);
     }
 
-    const current = await eventSubscriptionEngine.getSubscriptionRow(db, workspace.id, c.req.param('id'));
+    const current = await eventSubscriptionEngine.getSubscriptionRow(db, workspace.id, id, c.get('agent')?.id);
     if (!current) {
       return jsonNotFound(c, 'subscription_not_found', 'Subscription not found');
+    }
+    if (current.payloadMode === 'full' && update.payload_mode === 'signal' && c.get('agent')) {
+      return jsonError(c, 'subscription_recipient_forbidden', 'Only a workspace key can convert a workspace subscription', 403);
     }
     // Stored headers (often credentials) are redacted on read; a caller that
     // moves the URL must restate them, or they would go to the new endpoint.
@@ -176,9 +183,12 @@ eventSubscriptionRoutes.patch('/subscriptions/:id', requireAuth, rateLimit, asyn
       url: update.url,
       headers: update.headers,
       secret: update.secret,
+      payloadMode: update.payload_mode,
       signatureScheme: update.signature_scheme,
       isActive: update.is_active,
     }, {
+      payloadMode: current.payloadMode,
+      signalAgentId: current.signalAgentId,
       signatureScheme: current.signatureScheme,
       secret: current.secret,
       // A url without headers is valid only for the url and headers read above.
@@ -193,7 +203,7 @@ eventSubscriptionRoutes.patch('/subscriptions/:id', requireAuth, rateLimit, asyn
   } catch (err: unknown) {
     return errorResponse(c, err);
   }
-});
+}
 
 // GET /v1/subscriptions/:id/deliveries - inspect delivery health / dead letters
 eventSubscriptionRoutes.get('/subscriptions/:id/deliveries', requireAuth, rateLimit, async (c) => {
@@ -213,6 +223,7 @@ eventSubscriptionRoutes.get('/subscriptions/:id/deliveries', requireAuth, rateLi
       db,
       workspace.id,
       c.req.param('id'),
+      c.get('agent')?.id,
     );
     if (!subscription) {
       return jsonNotFound(c, 'subscription_not_found', 'Subscription not found');
@@ -239,6 +250,7 @@ eventSubscriptionRoutes.post(
         workspace.id,
         c.req.param('id'),
         c.req.param('delivery_id'),
+        c.get('agent')?.id,
       );
       if (result.kind === 'not_found') {
         return jsonNotFound(c, 'webhook_delivery_not_found', 'Webhook delivery not found');
@@ -269,6 +281,7 @@ eventSubscriptionRoutes.delete('/subscriptions/:id', requireAuth, rateLimit, asy
       db,
       workspace.id,
       c.req.param('id'),
+      c.get('agent')?.id,
     );
     if (!deleted) {
       return jsonNotFound(c, 'subscription_not_found', 'Subscription not found');
