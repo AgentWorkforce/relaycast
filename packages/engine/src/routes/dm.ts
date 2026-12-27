@@ -4,6 +4,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppEnv } from '../env.js';
 import { requireAgentToken } from '../middleware/auth.js';
+import { requireDirectMessageSender } from '../middleware/workloadSender.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import { admitMessage, assertMessageAdmitted } from '../middleware/admission.js';
 import { jsonIdempotentOk, parseIdempotencyKey, runIdempotent } from '../middleware/idempotency.js';
@@ -63,7 +64,7 @@ const markThreadReadSchema = z.object({
 // than silently dropping an unknown expected-recipient field.
 for (const path of ['/dm', '/dm/guarded'] as const) dmRoutes.post(
   path,
-  requireAgentToken,
+  path === '/dm' ? requireDirectMessageSender : requireAgentToken,
   rateLimit,
   captureSenderBody,
   admitMessage,
@@ -99,6 +100,9 @@ for (const path of ['/dm', '/dm/guarded'] as const) dmRoutes.post(
         return jsonError(c, INVALID_OWNER_APPROVAL, ownerApproval.message, 400);
       }
       const owner_approval = ownerApproval.value;
+      if (owner_approval && c.get('workloadSender')) {
+        return jsonError(c, 'approval_step_up_required', 'Workload approval requires an action-bound credential', 403);
+      }
       if (address !== undefined) requireAgentAddress(address);
       // The engine resolves an addressed recipient from `address`; `to` then
       // only names the request in the idempotency fingerprint.
@@ -150,6 +154,7 @@ for (const path of ['/dm', '/dm/guarded'] as const) dmRoutes.post(
       }
 
       const { incarnation, proof: runtimeProof, translation, qualified } = senderQualification(c.req);
+      const workloadSender = c.get('workloadSender');
       if (!qualified) await assertNoProtectedSenderClaim(db, workspace.id, agent!.id, idempotencyKey);
       const mailbox = resolveMailboxConfig(c.get('engine').config, workspace.id);
       const toDmReceivedEventData = (data: Awaited<ReturnType<typeof dmEngine.sendDm>>) => buildDmReceivedEventData(data, {
@@ -199,7 +204,7 @@ for (const path of ['/dm', '/dm/guarded'] as const) dmRoutes.post(
         },
         operation: (tx) => {
           assertMessageAdmitted(c);
-          return dmEngine.sendDm(tx, workspace.id, agent!.id, { to, text, attachments: normalizedAttachments, data, mode, reply_to_message_id: replyToMessageId, ...(reply_required !== undefined ? { reply_required } : {}), ...(owner_approval ? { owner_approval } : {}) }, { mailbox, address, expectedRecipientAgentId: expectedRecipientId, workspaceDeliveryPolicy: qualifiedPolicy, senderDevice: c.get('agentDevice'), senderQualified: true, afterAdmission: (...args) => { capturedAdmission = args; } });
+          return dmEngine.sendDm(tx, workspace.id, agent!.id, { to, text, attachments: normalizedAttachments, data, mode, reply_to_message_id: replyToMessageId, ...(reply_required !== undefined ? { reply_required } : {}), ...(owner_approval ? { owner_approval } : {}) }, { mailbox, address, workloadSender, expectedRecipientAgentId: expectedRecipientId, workspaceDeliveryPolicy: qualifiedPolicy, senderDevice: c.get('agentDevice'), senderQualified: true, afterAdmission: (...args) => { capturedAdmission = args; } });
         },
       }) : undefined;
       const idempotent = protectedResult ? { ...protectedResult, status: 201 } : await runIdempotent({
@@ -232,6 +237,7 @@ for (const path of ['/dm', '/dm/guarded'] as const) dmRoutes.post(
             senderDevice: c.get('agentDevice'),
             hasWebhookSubscriptions,
             afterAdmission,
+            workloadSender,
           });
         },
         afterOperation: async (data) => {
@@ -365,7 +371,7 @@ dmRoutes.get(
         workspace.id,
         conversationId,
         agent!.id,
-        { limit, before, after },
+        { limit, before, after, includeWorkloadSender: c.req.query('include_workload_sender') === 'true' },
       );
       return jsonOk(c, msgs);
     } catch (err: unknown) {

@@ -1,3 +1,4 @@
+import type { WorkloadIntrospector, WorkloadWriteAdmission } from '../auth/workload.js';
 import type { SenderIncarnationConfig } from './senderIncarnation.js';
 export * from './senderIncarnation.js';
 export type { NodeLivenessAuthority, NodeLivenessSnapshot } from './nodeLiveness.js';
@@ -139,6 +140,10 @@ export interface EngineDeps extends EnginePorts, EngineProviders {
 }
 
 export interface EngineConfig {
+  /** Optional resource-bound workload authorization for message sends. */
+  workloadIntrospector?: WorkloadIntrospector;
+  /** Host write admission after workload, workspace, and sender verification. */
+  workloadWriteAdmission?: WorkloadWriteAdmission;
   /** Disabled without an explicit canonical enrollment authority. */
   senderIncarnations?: SenderIncarnationConfig;
   environment?: string;

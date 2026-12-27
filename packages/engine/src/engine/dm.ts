@@ -1,7 +1,7 @@
 import * as sqlx from '../db/sqlx.js';
 import { z } from 'zod';
 import { eq, and, sql, lte, isNull, inArray, desc } from 'drizzle-orm';
-import type { DmMessage, DmThreadReadState } from '@relaycast/types';
+import type { DmMessage, DmThreadReadState, WorkloadSenderRef } from '@relaycast/types';
 import type { getDb } from '../db/index.js';
 import {
   messages,
@@ -59,6 +59,7 @@ import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessi
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
 import { APPROVAL_NOTICE_AGENT_NAME, APPROVAL_NOTICE_ORIGIN, canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
+import { workloadSenderField } from '../auth/workload.js';
 import { newestSnowflakePage } from './snowflakePage.js';
 import { queryInChunks } from '../lib/queryChunks.js';
 import { assertMayMessage, messagingPolicyActive, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
@@ -67,6 +68,7 @@ type Db = ReturnType<typeof getDb>;
 const DIRECT_DM_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 interface SendDmOptions {
+  workloadSender?: WorkloadSenderRef;
   /**
    * The device the sender authenticated as (a person's per-device token).
    * Server-owned: routes pass `c.get('agentDevice')`, never caller input.
@@ -389,6 +391,7 @@ function buildDmMessageWrites(
   inboundRegistration?: { id: string; tokenHash?: string },
   addressedRecipient?: { agentId: string; name: string; nodeId: string; machine: string; anyMachine?: boolean },
   expectedRecipient?: { agentId: string; name?: string },
+  workloadSender?: WorkloadSenderRef,
 ): AtomicWrite[] {
   const hasAttachments = attachments.length > 0;
   const sessionRef = requireSessionRefFromMetadata(metadata);
@@ -436,6 +439,7 @@ function buildDmMessageWrites(
         metadata,
         sessionRef,
         ownerApproval: data.owner_approval ?? null,
+        workloadSender,
         createdAt,
       })
       .returning(),
@@ -940,7 +944,7 @@ export async function sendDm(
       options.expectedRecipientAgentId === undefined ? undefined : {
         agentId: options.expectedRecipientAgentId,
         ...(options.address === undefined && data.to !== '@self' ? { name: data.to } : {}),
-      });
+      }, options.workloadSender);
 
     if (directClaimId) {
       // The unique claim is the first statement in the atomic admission. A
@@ -1323,7 +1327,7 @@ export async function getDmMessages(
   workspaceId: string,
   conversationId: string,
   agentId: string,
-  opts: { limit?: number; before?: string; after?: string } = {},
+  opts: { limit?: number; before?: string; after?: string; includeWorkloadSender?: boolean } = {},
 ): Promise<DmMessage[]> {
   const limit = Math.min(Math.max(opts.limit || 50, 1), 100);
 
@@ -1339,6 +1343,7 @@ export async function getDmMessages(
         agentName: agents.name,
         body: messages.body,
         metadata: messages.metadata,
+        workloadSender: messages.workloadSender,
         threadId: messages.threadId,
         replyToMessageId: messages.replyToMessageId,
         createdAt: messages.createdAt,
@@ -1361,6 +1366,7 @@ export async function getDmMessages(
     agent_id: r.agentId,
     agent_name: r.agentName,
     ...senderFields(r.metadata),
+    ...workloadSenderField(opts.includeWorkloadSender ? r.workloadSender : undefined),
     text: r.body,
     injection_mode: r.metadata?.injection_mode as 'wait' | 'steer' | undefined,
     metadata: publicMessageMetadata(r.metadata),

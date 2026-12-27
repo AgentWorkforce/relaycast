@@ -98,6 +98,30 @@ function ftsCounts(actor: FakeWorkspaceActor) {
 }
 
 describe('workspace actor import', () => {
+  it('copies the immutable workload reference with its message', async () => {
+    const reference = { issuer: 'https://control.example', subject: 'fixture' };
+    let agentId = '';
+    const source = new FakeWorkspaceActor(WORKSPACE_ID, { config: {
+      workloadIntrospector: async () => ({
+        workspaceId: WORKSPACE_ID, agentId, scopes: ['relay:message:send'], expiresAt: Math.floor(Date.now() / 1000) + 60,
+        sender: { ...reference, ownerId: 'owner', controlWorkspaceId: 'workspace', spawnId: 'spawn' },
+      }),
+    } });
+    const created = await call<{ api_key: string }>(source, 'POST', '/v1/workspaces', { name: 'workload' });
+    const agent = await call<{ id: string; token: string }>(source, 'POST', '/v1/agents', { name: 'sender' }, created.json.data.api_key);
+    agentId = agent.json.data.id;
+    const channel = '/v1/channels/general/messages';
+    const sent = await call<{ id: string }>(source, 'POST', channel, { text: 'attributed' }, 'relay_wat_' + 'a'.repeat(43));
+    expect(sent.status).toBe(201);
+
+    const target = new FakeWorkspaceActor(WORKSPACE_ID);
+    expect((await importAll(target, await exportFrom(source))).status).toBe(200);
+    expect((await step(target, { op: 'open', run_id: RUN })).status).toBe(200);
+    const history = await call(target, 'GET', channel + '?include_workload_sender=true', undefined, agent.json.data.token);
+    expect(history.json.data).toMatchObject([{ id: sent.json.data.id, workload_sender: reference }]);
+    expect(() => target.sql.exec('UPDATE messages SET workload_sender = NULL')).toThrow('workload_sender is immutable');
+  });
+
   it('copies a workspace under the same id with identical rows, and its credentials and history keep working', async () => {
     const { source, key, tokens, ids } = await seededSource();
     const exported = await exportFrom(source);
@@ -253,6 +277,7 @@ describe('workspace actor import', () => {
         '0093_op_sender_incarnation.sql',
         '0094_dm_thread_reads.sql',
         '0095_agent_device_tokens.sql',
+        '0096_message_workload_sender.sql',
         '0096_messaging_policy.sql',
         '0097_subscription_payload_mode.sql',
       ]);
@@ -264,7 +289,7 @@ describe('workspace actor import', () => {
       // than reinstall the obsolete begin snapshot or fail on duplicate names.
       if (phase === 'verified') expect((await importer.run({ op: 'finish', run_id: RUN, manifest: exported.manifest }, tag)).status).toBe(200);
       expect((await importer.run({ op: 'abort', run_id: RUN }, tag)).status).toBe(200);
-      const guards = ['sender_epoch_immutable', 'sender_binding_immutable', 'agents_retire_sender_epoch', 'agents_delete_retire_sender_epoch', 'messages_scrub_sender_receipt'];
+      const guards = ['sender_epoch_immutable', 'sender_binding_immutable', 'agents_retire_sender_epoch', 'agents_delete_retire_sender_epoch', 'messages_scrub_sender_receipt', 'messages_workload_sender_immutable'];
       const installed = () => (sql.exec(`SELECT name FROM sqlite_master WHERE type='trigger'`) as {name:string}[]).map((row) => row.name);
       expect(installed()).toEqual(expect.arrayContaining(guards));
       // The recorded upgrade is not replayed on the next activation. A fresh

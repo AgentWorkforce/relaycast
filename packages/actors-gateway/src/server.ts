@@ -5,7 +5,7 @@
  */
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { createCredentialTagSigner } from '@relaycast/engine/gateway';
+import { createCredentialTagSigner, type WorkloadIntrospector } from '@relaycast/engine/gateway';
 import { createActorClient, type ActorClient } from './actors.js';
 import type { GatewayConfig } from './config.js';
 import type { GatewayContext } from './context.js';
@@ -27,6 +27,8 @@ export { SOCKET_GRANT_HEADER } from './socketGrant.js';
 
 export interface GatewayOptions {
   logger?: Logger;
+  /** The actor independently verifies the same opaque bearer before sending. */
+  workloadIntrospector?: WorkloadIntrospector;
   /** Substitute control plane (tests). */
   actors?: ActorClient;
   /** Substitute file store (tests). */
@@ -68,6 +70,7 @@ export function createGateway(config: GatewayConfig, options: GatewayOptions = {
     files,
     credentialTags: createCredentialTagSigner(config.credentialKeyring),
     logger,
+    workloadIntrospector: options.workloadIntrospector,
     fallbackHost: () => {
       const address = server.address();
       return address && typeof address === 'object' ? `127.0.0.1:${address.port}` : '127.0.0.1';
