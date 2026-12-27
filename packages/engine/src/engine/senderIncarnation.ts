@@ -4,7 +4,7 @@ import { configureNodeLiveness, nodeLivenessAuthority } from '../ports/nodeLiven
 import { buildIdempotencyStorageKey, stripDeliveryInternals } from '../middleware/idempotency.js';
 import type { KeyValueStore } from '../ports/kv.js';
 import type { EngineDb } from '../ports/database.js';
-import { DEADLOCK_RETRIES, hasTransactionCapability, isDeadlockError, linkRootHandle, runAtomic } from '../ports/database.js';
+import { DEADLOCK_RETRIES, hasBatchCapability, hasTransactionCapability, isDeadlockError, linkRootHandle, runAtomic, type AtomicWrite } from '../ports/database.js';
 import type { SenderIncarnationConfig, SenderEnrollmentResolution } from '../ports/senderIncarnation.js';
 import { senderEnrollmentResolutionSchema } from '../ports/senderIncarnation.js';
 import { a2aAgents, agents, directDmIdempotency, deliveries, dmConversations, dmParticipants, messages, pendingEvents, senderChallenges, senderEnrollmentOperations, senderIncarnations } from '../db/tables.js';
@@ -341,14 +341,46 @@ export async function senderOutcome(db: EngineDb, workspaceId: string, agentId: 
     return { status: 'accepted', message_id: message.id, outcome: stripDeliveryInternals(outcome) };
   });
 }
+/** A keyed unsigned reply's authoritative receipt, committed in the reply's own D1 batch. */
+export interface UnsignedReplyClaim {
+  /** Workspace, sender, parent path and key scoped `direct_dm_idempotency` row. */
+  id: string;
+  fingerprint: string;
+  ttlMs: number;
+  /** Same-batch writes that must commit with a fresh claim (the namespace marker). */
+  writes?: (writeDb: EngineDb, createdAt: Date) => AtomicWrite[];
+}
 /** Enabled qualification keeps an actor/key fence while unsigned receipts
- * preserve legacy parent scopes and 24-hour TTL. Disabled/unsupported adapters
- * retain the original KV route behavior after the protected-claim check. */
-export async function unqualifiedSenderReply<T extends Record<string, unknown>>(db: EngineDb, workspaceId: string, agentId: string, key: string | undefined, path: string, parsedFingerprint: string, operation: (tx: EngineDb) => Promise<T>, enabled = false): Promise<T> {
+ * preserve legacy parent scopes and 24-hour TTL. A D1 batch handle has no
+ * interactive transaction, so the operation receives the same receipt as a
+ * claim to commit in its own atomic batch. Other disabled adapters retain the
+ * original KV route behavior after the protected-claim check. */
+export async function unqualifiedSenderReply<T extends Record<string, unknown>>(db: EngineDb, workspaceId: string, agentId: string, key: string | undefined, path: string, parsedFingerprint: string, operation: (tx: EngineDb, claim?: UnsignedReplyClaim) => Promise<T>, enabled = false): Promise<T> {
   await assertNoProtectedSenderClaim(db, workspaceId, agentId, key);
-  if (!enabled || !key || !hasTransactionCapability(db)) return operation(db);
+  if (!key) return operation(db);
+  const transactional = hasTransactionCapability(db);
+  if (!transactional && !hasBatchCapability(db)) return operation(db);
+  if (transactional && !enabled) return operation(db);
   const id = `sreply_${await sha256Hex(JSON.stringify([workspaceId, agentId, path, key]))}`;
   const fingerprint = await sha256Hex(JSON.stringify(['unsigned-reply.v3', path, parsedFingerprint]));
+  if (!transactional) {
+    // D1 cannot hold a protected claim (qualified sends need transactions), so
+    // the check above stands; the namespace marker keeps exported data in parity.
+    const namespaceId = `sns_${await sha256Hex(JSON.stringify([workspaceId, agentId, key]))}`;
+    return operation(db, {
+      id, fingerprint, ttlMs: UNSIGNED_REPLY_TTL_MS,
+      writes: enabled ? (writeDb, createdAt) => {
+        const response = { legacy_until: createdAt.getTime() + UNSIGNED_REPLY_TTL_MS };
+        return [writeDb.insert(directDmIdempotency)
+          .values({ id: namespaceId, workspaceId, messageId: '', fingerprint: 'sender-namespace.v3', response, createdAt })
+          .onConflictDoUpdate({
+            target: directDmIdempotency.id,
+            set: { createdAt, response },
+            setWhere: and(isNull(directDmIdempotency.senderBinding), eq(directDmIdempotency.fingerprint, 'sender-namespace.v3')),
+          })];
+      } : undefined,
+    });
+  }
   return atomic(db, async (tx) => {
     const namespace = await lockSenderNamespace(tx, workspaceId, agentId, key);
     await assertNoProtectedSenderClaim(tx, workspaceId, agentId, key);

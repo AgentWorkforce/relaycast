@@ -13,6 +13,7 @@ console.log(`ENGINE regression results: ${resultsDir}`);
 
 for (const name of [
   'capacity-http-regression',
+  'thread-reply-d1-regression',
   'pending-retention-regression',
   'a2a-lifecycle-regression',
   'a2a-review-regression',
