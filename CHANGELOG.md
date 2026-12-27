@@ -28,6 +28,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Fixed
 
+- On Cloudflare D1, a thread reply retried with the same `Idempotency-Key` returns the original reply instead of posting a duplicate, even after a failure following the commit or a KV loss. The workspace event and any matching webhook remain available for recovery.
 - On SQLite and Cloudflare D1, posting to a channel or DM in a workspace with many agents no longer reads every agent in the workspace to find the recipients served by a node. The lookup now starts from the channel's members or the DM's participants.
 
 ## [15.0.0] - 2026-12-21

@@ -7,7 +7,7 @@ import { requireAuth, requireWorkspaceRead } from '../middleware/auth.js';
 import { hideDmMessageFromOutsiders } from '../middleware/dmAccess.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import { admitMessage, assertMessageAdmitted } from '../middleware/admission.js';
-import { jsonIdempotentOk, parseIdempotencyKey, runIdempotent } from '../middleware/idempotency.js';
+import { jsonIdempotentOk, parseIdempotencyKey, runIdempotent, stripDeliveryInternals } from '../middleware/idempotency.js';
 import * as threadEngine from '../engine/thread.js';
 import { resolveMailboxConfig } from '../engine/mailboxConfig.js';
 import { resolveWorkspaceDeliveryPolicyFor } from '../engine/workspaceDeliveryPolicy.js';
@@ -21,7 +21,7 @@ import {
   observerAllowsMessage,
 } from '../engine/observerToken.js';
 import { runInBackground } from './background.js';
-import { sendWebhookEvent } from './webhookOutbox.js';
+import { sendWebhookEvent, subscriptionMatchers } from './webhookOutbox.js';
 import { emitServerEvent } from '../lib/serverTelemetry.js';
 import { errorResponse } from '../lib/httpError.js';
 import { jsonError, jsonOk, parseJsonBody } from '../lib/httpResponse.js';
@@ -71,12 +71,12 @@ threadRoutes.post(
       const parentId = c.req.param('id');
       const mailbox = resolveMailboxConfig(c.get('engine').config, workspace.id);
       let workspaceDeliveryPolicy = qualified ? undefined : await resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace);
-      const toThreadReplyEventData = (data: Awaited<ReturnType<typeof threadEngine.postReply>>) => buildThreadReplyEventData(data, {
+      const toThreadReplyEventData = (data: Awaited<ReturnType<typeof threadEngine.postReply>>) => buildThreadReplyEventData(stripDeliveryInternals(data), {
         channelName: data.channel_name ?? '',
         fromName: agent?.name ?? 'unknown',
       });
 
-      let capturedReplyEvent: { seq: number; payload: Record<string, unknown>; webhookData: Record<string, unknown>; outboxId: string } | undefined;
+      let capturedReplyEvent: threadEngine.CommittedReplyEvent | undefined;
       const protectedResult = qualified ? await protectedSenderSend({
         db, config: c.get('engine').config.senderIncarnations, legacyKv: c.get('engine').kv, legacyScope: `thread-reply:${parentId}`, workspaceId: workspace.id, agentId,
         prepareFresh: async () => { workspaceDeliveryPolicy = await resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace); },
@@ -93,19 +93,23 @@ threadRoutes.post(
         ttlSecondsForResult: (result) => (result as { _idempotency_ttl_seconds?: number })._idempotency_ttl_seconds,
         fingerprint,
         kv: c.get('engine').kv,
-        operation: () => {
-          assertMessageAdmitted(c);
-          return unqualifiedSenderReply(db, workspace.id, agentId, idempotencyKey, c.req.path, fingerprint, (tx) => threadEngine.postReply(
-            tx,
-            workspace.id,
-            parentId,
-            agentId,
-            { text, blocks, data },
-            { mailbox, workspaceDeliveryPolicy, senderDevice: c.get('agentDevice') },
-          ), Boolean(c.get('engine').config.senderIncarnations));
-        },
+        // Admission refuses only a fresh send: a durable receipt (the D1 claim,
+        // or the transactional claim checked before this callback) replays first.
+        operation: () => unqualifiedSenderReply(db, workspace.id, agentId, idempotencyKey, c.req.path, fingerprint, (tx, claim) => threadEngine.postReply(
+          tx,
+          workspace.id,
+          parentId,
+          agentId,
+          { text, blocks, data },
+          {
+            mailbox, workspaceDeliveryPolicy, senderDevice: c.get('agentDevice'), claim,
+            beforeFresh: () => assertMessageAdmitted(c),
+            webhookMatchers: () => subscriptionMatchers(c, workspace.id, 'thread.reply'),
+            captureReplyEvent: (event) => { capturedReplyEvent = event; },
+          },
+        ), Boolean(c.get('engine').config.senderIncarnations)),
         afterOperation: async (data) => {
-          if ((data as { _idempotency_replayed?: boolean })._idempotency_replayed) return;
+          if (data._idempotency_replayed || data._notifications_durable) return;
           await sendWebhookEvent(c, {
             type: 'thread.reply',
             workspaceId: workspace.id,
@@ -117,10 +121,17 @@ threadRoutes.post(
       const effectiveIdempotent = (idempotent.data as { _idempotency_replayed?: boolean })._idempotency_replayed
         ? { ...idempotent, replayed: true } : idempotent;
       const notificationsDurable = Boolean((idempotent.data as { _notifications_durable?: boolean })._notifications_durable);
-      if (protectedResult && !protectedResult.replayed && capturedReplyEvent) {
-        const event = capturedReplyEvent;
-        runInBackground(c, c.get('engine').realtime.publishToWorkspaceStream({ workspaceId: workspace.id, event: { ...event.payload, seq: event.seq } }), 'publish committed qualified reply');
-        runInBackground(c, c.get('engine').webhookQueue.send({ type: 'thread.reply', workspaceId: workspace.id, data: event.webhookData, outboxId: event.outboxId }), 'queue committed qualified reply');
+      if (!effectiveIdempotent.replayed && capturedReplyEvent) {
+        const { payload, seq, webhookData, outboxId } = capturedReplyEvent;
+        // Defer each transport so even synchronous adapter errors stay in its background task.
+        runInBackground(c, Promise.resolve().then(() => c.get('engine').realtime.publishToWorkspaceStream({
+          workspaceId: workspace.id, event: { ...payload, seq },
+        })), 'publish committed reply');
+        if (webhookData && outboxId) {
+          runInBackground(c, Promise.resolve().then(() => c.get('engine').webhookQueue.send({
+            type: 'thread.reply', workspaceId: workspace.id, data: webhookData, outboxId,
+          })), 'queue committed reply');
+        }
       }
       if (protectedResult && !protectedResult.replayed && !notificationsDurable) await sendWebhookEvent(c, { type: 'thread.reply', workspaceId: workspace.id, data: toThreadReplyEventData(protectedResult.data) }, protectedResult.data._deliveries);
 
