@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import WebSocket from 'ws';
 import { startServer, type RunningServer } from '../entrypoints/node.js';
@@ -19,7 +20,7 @@ describe('node control WS upgrade auth (self-host)', () => {
   let base: string;
   let wsBase: string;
 
-  beforeAll(async () => {
+  beforeEach(async () => {
     running = startServer({
       dbPath: ':memory:',
       port: 0,
@@ -31,7 +32,7 @@ describe('node control WS upgrade auth (self-host)', () => {
     wsBase = `ws://127.0.0.1:${addr.port}`;
   });
 
-  afterAll(() => running.stop());
+  afterEach(() => running.stop());
 
   async function api(path: string, init: RequestInit = {}) {
     const res = await fetch(`${base}${path}`, init);
@@ -123,4 +124,29 @@ describe('node control WS upgrade auth (self-host)', () => {
     expect(await tryUpgrade({ authorization: 'Bearer not_a_node_token' })).toBe(401);
   });
 
+  it('closes a connected SQLite peer on the first stop', async () => {
+    const ws = await api('/v1/workspaces', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'ws-node-shutdown' }),
+    });
+    const token = await enrollNode(ws.body.data.api_key, 'shutdown-node');
+    const peer = new WebSocket(`${wsBase}/v1/node/ws?token=${token}`);
+    await once(peer, 'open');
+    const closed = once(peer, 'close');
+    const stopped = running.stop();
+    const timer = setTimeout(() => peer.terminate(), 2500);
+    try {
+      // The peer's close handler still has to persist the offline state.
+      expect(running.runtime.handle.sqlite.open).toBe(true);
+      const [code] = await closed;
+      expect(code).toBe(1012);
+      await stopped;
+      expect(running.runtime.handle.sqlite.open).toBe(false);
+    } finally {
+      clearTimeout(timer);
+      peer.terminate();
+      await stopped;
+    }
+  });
 });

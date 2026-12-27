@@ -7,9 +7,11 @@ import { bindSocketClose, disconnectSockets } from '../socketDrain.js';
 
 afterEach(() => { vi.useRealTimers(); });
 
-it.each([true, false])('drains offline writes including previously closing sockets (early=%s)', async early => {
+it.each([
+  ['pg', true], ['pg', false], ['sqlite', true], ['sqlite', false],
+] as const)('drains %s offline writes including previously closing sockets (early=%s)', async (engineDialect, early) => {
   vi.useFakeTimers();
-  const db = { engineDialect: 'pg' } as EngineDb;
+  const db = { engineDialect } as EngineDb;
   const socket = Object.assign(new EventEmitter(), { close: vi.fn(), terminate: vi.fn() });
   const ws = socket as unknown as WebSocket;
   let finish!: () => void;
@@ -17,7 +19,7 @@ it.each([true, false])('drains offline writes including previously closing socke
   const cleanup = vi.fn(() => pending);
   bindSocketClose(db, ws, cleanup);
   if (early) socket.emit('close');
-  disconnectSockets(db, early ? [] : [ws]);
+  disconnectSockets(early ? [] : [ws]);
   const done = vi.fn();
   const drain = drainDeliveries(db, 5000).then(done);
   if (!early) {
@@ -35,9 +37,8 @@ it.each([true, false])('drains offline writes including previously closing socke
 
 it('terminates an unresponsive peer within the drain budget', async () => {
   vi.useFakeTimers();
-  const db = { engineDialect: 'pg' } as EngineDb;
   const socket = Object.assign(new EventEmitter(), { close: vi.fn(), terminate: vi.fn() });
-  disconnectSockets(db, [socket as unknown as WebSocket]);
+  disconnectSockets([socket as unknown as WebSocket]);
   await vi.advanceTimersByTimeAsync(1000);
   expect(socket.terminate).toHaveBeenCalledOnce();
 });
