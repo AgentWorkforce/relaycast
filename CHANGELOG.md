@@ -30,6 +30,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - On Cloudflare D1, a thread reply retried with the same `Idempotency-Key` returns the original reply instead of posting a duplicate, even after a failure following the commit or a KV loss. The workspace event and any matching webhook remain available for recovery.
 
+### Changed
+
+- Cloudflare D1 now supports recipient settlement and explicit consume and advertises `delivery.settle_without_read.v1`. Settling a delivery leaves the message unread.
+
 ## [15.0.0] - 2026-12-21
 
 ### Breaking Changes
@@ -1267,7 +1271,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 Earlier releases are available on the [GitHub releases page](https://github.com/AgentWorkforce/relaycast/releases).
 
-[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v15.0.0...HEAD
+[Unreleased - Minor]: https://github.com/AgentWorkforce/relaycast/compare/v15.0.0...HEAD
 [15.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v14.1.0...v15.0.0
 [14.1.0]: https://github.com/AgentWorkforce/relaycast/compare/v14.0.0...v14.1.0
 [14.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v13.0.0...v14.0.0
