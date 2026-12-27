@@ -4303,6 +4303,8 @@ paths:
             The name is reserved for an engine-owned sender
             (`invalid_agent_name`), including a different spelling of
             `__relay_approval_notice__` or `__relay_webhook__`.
+        '404':
+          description: Agent not found (agent_not_found)
 
   /agents/{name}/card:
     get:
