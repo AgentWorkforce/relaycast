@@ -57,7 +57,7 @@ import {
 import type { AgentDeviceStamp } from '../ports/auth.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
-import { APPROVAL_NOTICE_AGENT_NAME, APPROVAL_NOTICE_ORIGIN, canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
+import { APPROVAL_NOTICE_AGENT_NAME, APPROVAL_NOTICE_ORIGIN, PRIVATE_NOTICE_AGENT_NAME, PRIVATE_NOTICE_ORIGIN, canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
 import { newestSnowflakePage } from './snowflakePage.js';
 import { queryInChunks } from '../lib/queryChunks.js';
@@ -104,8 +104,8 @@ interface SendDmOptions {
   expectedRecipientAgentId?: string;
   /** A server-selected recipient for a system notice, never a name or address alias. */
   recipientAgentId?: string;
-  /** Set only by the owner-approval notice route. A matching sender name is not enough. */
-  systemNotice?: boolean;
+  /** Set only by protected notice handlers. A matching sender name is not enough. */
+  systemNotice?: true | 'private';
   /**
    * Server-derived material included in the direct-DM idempotency claim and
    * not stored on the message. A retry whose rendered text matches still
@@ -793,8 +793,8 @@ export async function sendDm(
     throw codedError(`Agent "${data.to}" not found`, 'agent_not_found', 404);
   }
   // Messaging policy: a denial is the same 404 as a missing agent. The
-  // owner-approval notice is a server-selected system message, never policy-gated.
-  const messagingGate = options.systemNotice === true || !(await messagingPolicyActive(db, workspaceId))
+  // private notice is a server-selected system message, never policy-gated.
+  const messagingGate = options.systemNotice || !(await messagingPolicyActive(db, workspaceId))
     ? null
     : await assertMayMessage(db, workspaceId, fromAgentId, toAgent.id, {
       surface: 'dm',
@@ -814,13 +814,14 @@ export async function sendDm(
     throw codedError('Sender agent not found', 'internal_error', 500);
   }
   const senderStamp = senderStampMetadata(fromAgent, options.senderDevice);
-  const approvalNotice = options.systemNotice === true
-    && fromAgent.name === APPROVAL_NOTICE_AGENT_NAME
+  const privateNotice = options.systemNotice !== undefined
+    && fromAgent.name === (options.systemNotice === 'private' ? PRIVATE_NOTICE_AGENT_NAME : APPROVAL_NOTICE_AGENT_NAME)
     && fromAgent.type === 'system';
   // A notice is private to its recipient. If the sender row changed after the
   // route resolved it, fail closed: an ordinary DM would publish the decision
   // to the workspace stream and the message log. Nothing has been written yet.
-  if (options.systemNotice === true && !approvalNotice) {
+  if (options.systemNotice && !privateNotice) {
+    if (options.systemNotice === 'private') throw codedError('Private notice sender is unavailable', 'private_notice_unavailable', 503);
     throw codedError('Approval notice sender is unavailable', 'approval_notice_unavailable', 503);
   }
 
@@ -905,7 +906,7 @@ export async function sendDm(
 
   const deliveryId = toAgent.id !== fromAgentId ? `del_${generateId()}` : null;
   const metadata = dmMessageMetadata(data, senderStamp);
-  if (approvalNotice) metadata.__relaycast_origin = APPROVAL_NOTICE_ORIGIN;
+  if (privateNotice) metadata.__relaycast_origin = options.systemNotice === 'private' ? PRIVATE_NOTICE_ORIGIN : APPROVAL_NOTICE_ORIGIN;
 
   const publicResult = buildDmResult({
     id: messageId, agentId: fromAgentId, body: data.text, createdAt,
@@ -918,7 +919,7 @@ export async function sendDm(
   });
   const directClaimId = directRequestId;
   const notificationsDurable = Boolean(options.senderQualified || egressId || options.receivedA2aAgentId || inboundId || directClaimId);
-  const publishWorkspaceEvent = notificationsDurable && !approvalNotice;
+  const publishWorkspaceEvent = notificationsDurable && !privateNotice;
   // Webhook payload only. The subscription pre-filter sees the intended
   // recipient; the stored and delivered copies carry what the committed
   // delivery row says (none for a self-DM or a mailbox rejection).
@@ -983,7 +984,7 @@ export async function sendDm(
       );
     }
 
-    if (!approvalNotice) writes.push(
+    if (!privateNotice) writes.push(
       buildMessageLogWrite(writeDb, {
         workspaceId,
         messageId,

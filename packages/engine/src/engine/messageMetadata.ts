@@ -7,6 +7,13 @@ export const WEBHOOK_AGENT_NAME = '__relay_webhook__';
 export const APPROVAL_NOTICE_AGENT_NAME = '__relay_approval_notice__';
 export const APPROVAL_NOTICE_ORIGIN = 'owner_approval_decision';
 
+export const PRIVATE_NOTICE_AGENT_NAME = '__relay_private_notice__';
+export const PRIVATE_NOTICE_ORIGIN = 'private_notice';
+
+export function isPrivateNotice(metadata: Record<string, unknown> | null | undefined): boolean {
+  return isApprovalDecisionNotice(metadata) || metadata?.__relaycast_origin === PRIVATE_NOTICE_ORIGIN;
+}
+
 export function isApprovalDecisionNotice(metadata: Record<string, unknown> | null | undefined): boolean {
   return metadata?.__relaycast_origin === APPROVAL_NOTICE_ORIGIN;
 }
@@ -14,7 +21,7 @@ export function isApprovalDecisionNotice(metadata: Record<string, unknown> | nul
 /** Names only the engine may send as. External tokens and rotations never own them. */
 export function isEngineOwnedSenderName(name: string): boolean {
   const canonical = canonicalizeAgentName(name);
-  return canonical === WEBHOOK_AGENT_NAME || canonical === APPROVAL_NOTICE_AGENT_NAME;
+  return canonical === WEBHOOK_AGENT_NAME || canonical === APPROVAL_NOTICE_AGENT_NAME || canonical === PRIVATE_NOTICE_AGENT_NAME;
 }
 
 export function sanitizeUserMessageMetadata(

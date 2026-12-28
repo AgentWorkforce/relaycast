@@ -242,6 +242,8 @@ export interface EngineConfig {
    * Unset disables the surface entirely: every `/internal/*` route is 404.
    */
   internalSecret?: string;
+  /** Private notice producers. Dedicated credentials scoped to one workspace. */
+  noticeSenders?: readonly { workspaceId: string; producerId: string; secret: string }[];
   /**
    * Anonymous/public `POST /v1/workspaces`. Defaults to enabled (unset or
    * `true`). Set `false` on a deployment whose workspaces are provisioned by a

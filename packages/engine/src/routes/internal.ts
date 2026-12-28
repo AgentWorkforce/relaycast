@@ -27,6 +27,7 @@ import {
 } from '../engine/internalAdmin.js';
 import { WORKSPACE_KEY_MAX_GRACE_MS } from '../engine/tokenRotate.js';
 import { redactOwnerApprovalQuote } from '../engine/ownerApproval.js';
+import { sendPrivateNotice } from './privateNotice.js';
 import { sendApprovalDecisionNotice } from './approvalDecisionNotice.js';
 import { bindAgentOwner, readOwnerBinding } from '../engine/agentIdentity.js';
 import * as agentEngine from '../engine/agent.js';
@@ -41,7 +42,8 @@ import {
  * Internal admin API for a trusted control plane (self-host).
  *
  * Mounted at `/internal`. Enabled only when `config.internalSecret` is set
- * (RELAYCAST_INTERNAL_SECRET); otherwise every route answers the generic 404
+ * (RELAYCAST_INTERNAL_SECRET). Except for separately authorized private notices,
+ * an unconfigured route answers the generic 404
  * so the surface is indistinguishable from an engine that has none. Callers
  * authenticate with `Authorization: Bearer <secret>`, compared in constant
  * time. Request and response shapes match the hosted gateway's
@@ -65,6 +67,9 @@ const requireInternalSecret = createMiddleware<AppEnv>(async (c, next) => {
   await next();
 });
 
+// Deliberately separate the narrowly scoped notice endpoint from admin auth.
+// It always terminates the request, including when notice delivery is disabled.
+internalRoutes.post('/workspaces/:id/notices', c => sendPrivateNotice(c, c.req.param('id')));
 internalRoutes.use('*', requireInternalSecret);
 
 /**
@@ -93,9 +98,15 @@ internalRoutes.post('/workspaces/:id/owner-approval-decisions', async c => {
 // GET /internal/capabilities — non-mutating capability advertisement. A
 // single-workspace host creates no workspaces (its gateway does), so it does
 // not advertise `create`.
-internalRoutes.get('/capabilities', (c) => jsonOk(c, singleWorkspaceId(c) === undefined
-  ? INTERNAL_CAPABILITIES
-  : { ...INTERNAL_CAPABILITIES, workspace_admin: { ...INTERNAL_CAPABILITIES.workspace_admin, create: false } }));
+internalRoutes.get('/capabilities', (c) => {
+  const id = singleWorkspaceId(c);
+  const notices = c.get('engine').config.noticeSenders?.some(entry => id === undefined || entry.workspaceId === id);
+  return jsonOk(c, {
+    ...INTERNAL_CAPABILITIES,
+    ...(notices ? { private_notices: { version: 1 } } : {}),
+    ...(id === undefined ? {} : { workspace_admin: { ...INTERNAL_CAPABILITIES.workspace_admin, create: false } }),
+  });
+});
 
 const createWorkspaceSchema = z.object({
   name: z.string().trim().min(1).max(128),

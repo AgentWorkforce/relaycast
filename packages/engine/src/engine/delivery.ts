@@ -11,7 +11,7 @@ import type { EngineUpdateSet } from '../ports/engineDb.js';
 import type { DurableDeliveryFrame, NodeConnectionRegistry } from '../ports/realtime.js';
 import { isProviderAgentDeliveryReady } from '../ports/realtime.js';
 import { buildDeliverFrame, buildDeliverPayload, buildMessageCreatedEventData, buildThreadReplyEventData, buildDmReceivedEventData, buildGroupDmReceivedEventData } from './deliveryWire.js';
-import { displayAgentName, isApprovalDecisionNotice, publicMessageMetadata } from './messageMetadata.js';
+import { displayAgentName, isPrivateNotice, publicMessageMetadata } from './messageMetadata.js';
 import { messageHasOwnerApproval, ownerApprovalFlag } from './ownerApproval.js';
 import { senderDeviceField, senderFields } from './address.js';
 import { toIso } from '../lib/serialize.js';
@@ -277,7 +277,7 @@ async function getOwnedDelivery(
   workspaceId: string,
   agentId: string,
   deliveryId: string,
-): Promise<(DeliveryWithChannel & { approvalNotice: boolean }) | null> {
+): Promise<(DeliveryWithChannel & { privateNotice: boolean }) | null> {
   const [row] = await db
     .select({ delivery: deliveries, channelId: messages.channelId, metadata: messages.metadata })
     .from(deliveries)
@@ -289,7 +289,7 @@ async function getOwnedDelivery(
         eq(deliveries.agentId, agentId),
       ),
     );
-  return row ? { ...row.delivery, channelId: row.channelId, approvalNotice: isApprovalDecisionNotice(row.metadata) } : null;
+  return row ? { ...row.delivery, channelId: row.channelId, privateNotice: isPrivateNotice(row.metadata) } : null;
 }
 
 // The outcome of a transition: the (possibly unchanged) delivery plus whether
@@ -298,7 +298,7 @@ async function getOwnedDelivery(
 export type TransitionResult = {
   delivery: ReturnType<typeof serializeDelivery>;
   changed: boolean;
-  approvalNotice?: true;
+  privateNotice?: true;
   /** Set by {@link ackDelivery}: the ack applied the row's pending reply link (see {@link markDeliveriesReplied}). */
   repliedDeliveryIds?: string[];
 };
@@ -1427,7 +1427,7 @@ export async function expireDueDeliveryBatch(
   const updatedIds = new Set(updated.map((row) => row.id));
 
   const notices = due
-    .filter((row) => row.senderAgentId && updatedIds.has(row.delivery.id) && !isApprovalDecisionNotice(row.metadata))
+    .filter((row) => row.senderAgentId && updatedIds.has(row.delivery.id) && !isPrivateNotice(row.metadata))
     .map((row) => ({
       workspace_id: row.delivery.workspaceId,
       delivery_id: row.delivery.id,
@@ -1552,7 +1552,7 @@ export async function deadLetterUnreachableDeliveryBatch(
   const updatedIds = new Set(updated.map((row) => row.id));
 
   const notices = due
-    .filter((row) => row.senderAgentId && updatedIds.has(row.delivery.id) && !isApprovalDecisionNotice(row.metadata))
+    .filter((row) => row.senderAgentId && updatedIds.has(row.delivery.id) && !isPrivateNotice(row.metadata))
     .map((row) => ({
       workspace_id: row.delivery.workspaceId,
       delivery_id: row.delivery.id,
@@ -2191,12 +2191,12 @@ async function resolveTransition(
   agentId: string,
   deliveryId: string,
   updated: DeliveryRow | undefined,
-  existing: { channelId: string; approvalNotice: boolean },
+  existing: { channelId: string; privateNotice: boolean },
 ): Promise<TransitionResult | null> {
   if (updated) return {
     delivery: serializeDelivery({ ...updated, channelId: existing.channelId }),
     changed: true,
-    ...(existing.approvalNotice ? { approvalNotice: true } : {}),
+    ...(existing.privateNotice ? { privateNotice: true } : {}),
   };
   const current = await getOwnedDelivery(db, workspaceId, agentId, deliveryId);
   return current ? { delivery: serializeDelivery(current), changed: false } : null;

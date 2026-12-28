@@ -7,7 +7,6 @@ import {
   AgentMetadataInputSchema,
   AgentSkillsInputSchema,
   AgentTypeSchema,
-  canonicalizeAgentName,
   CliTypeSchema,
 } from '@relaycast/types';
 import type { AppEnv } from '../env.js';
@@ -54,7 +53,7 @@ import {
 } from '../lib/httpResponse.js';
 import { positiveIntQueryParam } from '../lib/httpQuery.js';
 import { agents } from '../db/tables.js';
-import { APPROVAL_NOTICE_AGENT_NAME, isEngineOwnedSenderName, WEBHOOK_AGENT_NAME } from '../engine/messageMetadata.js';
+import { isEngineOwnedSenderName } from '../engine/messageMetadata.js';
 import type { EngineDb } from '../ports/database.js';
 
 
@@ -565,8 +564,7 @@ agentRoutes.post(
       const db = c.get('db');
       const workspace = c.get('workspace');
       const name = c.req.param('name');
-      const canonical = canonicalizeAgentName(name);
-      if (canonical === APPROVAL_NOTICE_AGENT_NAME || canonical === WEBHOOK_AGENT_NAME) {
+      if (isEngineOwnedSenderName(name)) {
         return jsonError(c, 'invalid_agent_name', `Agent name "${name}" is reserved`, 400);
       }
       const target = await identityTargetByName(db, workspace.id, name);

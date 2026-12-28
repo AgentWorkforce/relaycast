@@ -18,7 +18,7 @@ import { isProviderAgentDeliveryReady, type EngineDb, type EngineDeps } from '..
 import { fanoutToAgents } from './fanout.js';
 import { publishEvent, publishEventsToAgents } from '../engine/eventDispatch.js';
 import { notifySenderDeliveryReceipts, type SenderDeliveryReceiptStatus } from '../engine/deliveryReceipts.js';
-import { isApprovalDecisionNotice } from '../engine/messageMetadata.js';
+import { isPrivateNotice } from '../engine/messageMetadata.js';
 type HonoContext = Context<AppEnv>;
 type RoutingEngine = EngineRuntime | EngineDeps;
 type RoutingContext = {
@@ -235,7 +235,7 @@ async function dispatchHttpPush(args: {
   /** Collects rows whose pending reply link a receiver ack applied. */
   repliedIds: string[];
   replyRequired?: boolean | null;
-  approvalNotice: boolean;
+  privateNotice: boolean;
 }): Promise<'delivered' | 'acked' | 'resent' | 'failed'> {
   const config = args.target.deliveryConfig ?? {};
   const url = typeof config.url === 'string' ? config.url : null;
@@ -344,7 +344,7 @@ async function dispatchHttpPush(args: {
       );
       args.repliedIds.push(...(acked?.repliedDeliveryIds ?? []));
       if (!acked?.changed) return 'resent';
-      if (!args.approvalNotice) await fanoutToAgentsForContext(args.ctx, [args.delivery.agentId], 'delivery.delivered', {
+      if (!args.privateNotice) await fanoutToAgentsForContext(args.ctx, [args.delivery.agentId], 'delivery.delivered', {
         delivery_id: args.delivery.id,
         message_id: args.delivery.messageId,
       });
@@ -364,7 +364,7 @@ async function dispatchHttpPush(args: {
           );
           args.repliedIds.push(...(acked?.repliedDeliveryIds ?? []));
           if (!acked?.changed) return 'resent';
-          if (!args.approvalNotice) await fanoutToAgentsForContext(args.ctx, [args.delivery.agentId], 'delivery.delivered', {
+          if (!args.privateNotice) await fanoutToAgentsForContext(args.ctx, [args.delivery.agentId], 'delivery.delivered', {
             delivery_id: args.delivery.id,
             message_id: args.delivery.messageId,
           });
@@ -457,7 +457,7 @@ async function routeOneDeliveryOutcome(
   /** Collects rows whose pending reply link this transition applied. */
   repliedIds: string[],
   replyRequired?: boolean | null,
-  approvalNotice = false,
+  privateNotice = false,
 ): Promise<DeliveryDispatchOutcome> {
   const recordedTarget = recordedTargets.get(delivery.id);
   const liveLocation = liveLocations.get(delivery.agentId);
@@ -522,7 +522,7 @@ async function routeOneDeliveryOutcome(
   }
 
   if (locationType === 'via_node' && locationNodeId && nodeKind === 'http_push' && target) {
-    const result = await dispatchHttpPush({ ctx, delivery, target, eventType, eventData, repliedIds, replyRequired, approvalNotice });
+    const result = await dispatchHttpPush({ ctx, delivery, target, eventType, eventData, repliedIds, replyRequired, privateNotice });
     if (result === 'delivered') {
       // A 2xx is the receiving software's own answer, not a socket write: it
       // counts as acceptance (`accepted_at`), so a parked send is answered
@@ -552,11 +552,11 @@ async function routeDeliveryOutcomesForContext(
   // Read the immutable message fact, scoped by the already-authorized delivery.
   // Do not infer it from event data, body, sender name or reply correlation.
   const messageIds = [...new Set(deliveries.map(delivery => delivery.messageId))];
-  const messageFacts = new Map<string, { intent: boolean | null; approvalNotice: boolean }>();
+  const messageFacts = new Map<string, { intent: boolean | null; privateNotice: boolean }>();
   for (let offset = 0; offset < messageIds.length; offset += 50) {
     const rows = await ctx.db.select({ id: messages.id, intent: messages.replyRequired, metadata: messages.metadata }).from(messages)
       .where(and(eq(messages.workspaceId, ctx.workspaceId), inArray(messages.id, messageIds.slice(offset, offset + 50))));
-    for (const row of rows) messageFacts.set(row.id, { intent: row.intent, approvalNotice: isApprovalDecisionNotice(row.metadata) });
+    for (const row of rows) messageFacts.set(row.id, { intent: row.intent, privateNotice: isPrivateNotice(row.metadata) });
   }
   const liveLocations = await resolveLiveLocations(ctx, deliveries);
   const recordedTargets = await resolveRecordedTargets(ctx, deliveries);
@@ -564,7 +564,7 @@ async function routeDeliveryOutcomesForContext(
   const settled = await Promise.allSettled(deliveries.map((delivery) => {
     const facts = messageFacts.get(delivery.messageId);
     return routeOneDeliveryOutcome(ctx, liveLocations, recordedTargets, delivery, eventType, eventData, repliedIds,
-      facts?.intent, facts?.approvalNotice);
+      facts?.intent, facts?.privateNotice);
   }));
   await notifySendersForOutcomes(ctx, settled.flatMap((result, index) => (
     result.status === 'fulfilled' ? [{ deliveryId: deliveries[index]!.id, outcome: result.value }] : []

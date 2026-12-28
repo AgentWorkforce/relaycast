@@ -157,7 +157,7 @@ deliveryRoutes.post(
       // Only fan out when this call actually transitioned the delivery, so
       // idempotent retries don't emit duplicate notifications. The recipient
       // keeps its `delivery.delivered`; the sender learns of the ack.
-      if (result.changed && !result.approvalNotice) {
+      if (result.changed && !result.privateNotice) {
         runInBackground(
           c,
           fanoutToAgents(c, [agent!.id], 'delivery.delivered', {
@@ -255,7 +255,7 @@ deliveryRoutes.post(
           'wake sends parked on failed delivery',
         );
       }
-      if (result.changed && !result.approvalNotice) {
+      if (result.changed && !result.privateNotice) {
         runInBackground(
           c,
           fanoutToAgents(c, [agent!.id], 'delivery.failed', {
@@ -315,7 +315,7 @@ deliveryRoutes.post(
       if (!result) {
         return jsonNotFound(c, 'delivery_not_found', 'Delivery not found');
       }
-      if (result.changed && !result.approvalNotice) {
+      if (result.changed && !result.privateNotice) {
         runInBackground(
           c,
           fanoutToAgents(c, [agent!.id], 'delivery.deferred', {

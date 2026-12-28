@@ -197,6 +197,12 @@ components:
       description: >-
         Owner-inbox alert credential (`oia_live_*`), provisioned by the
         operator. Accepted only by `POST /notifications/owner-inbox`.
+    privateNoticeSecret:
+      type: http
+      scheme: bearer
+      description: >-
+        Service credential (`pns_live_*`) limited to one producer, one workspace,
+        and the private notice endpoint. Never supply a general control-plane credential.
     internalSecret:
       type: http
       scheme: bearer
@@ -4322,7 +4328,7 @@ paths:
           description: >-
             The name is reserved for an engine-owned sender
             (`invalid_agent_name`), including a different spelling of
-            `__relay_approval_notice__` or `__relay_webhook__`.
+            `__relay_approval_notice__`, `__relay_private_notice__` or `__relay_webhook__`.
         '404':
           description: Agent not found (agent_not_found)
 
@@ -4649,7 +4655,7 @@ paths:
           description: >-
             The name is reserved for an engine-owned sender
             (`invalid_agent_name`), including a different spelling of
-            `__relay_approval_notice__` or `__relay_webhook__`.
+            `__relay_approval_notice__`, `__relay_private_notice__` or `__relay_webhook__`.
         '409':
           description: expected_agent_id does not match the current identity
 
@@ -6536,7 +6542,7 @@ paths:
         '400':
           description: >-
             The authenticated agent is an engine-owned sender
-            (`invalid_agent_name`): `__relay_approval_notice__` or
+            (`invalid_agent_name`): `__relay_approval_notice__`, `__relay_private_notice__` or
             `__relay_webhook__`, including a different spelling of those names.
 
   /workspace/rotate-key:
@@ -9908,6 +9914,88 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
 
   # ── Internal admin (self-host control plane) ─────────────────────────
+  /internal/workspaces/{id}/notices:
+    servers:
+      - url: http://localhost:8787
+        description: Engine root without the /v1 prefix
+    post:
+      tags: [Internal Admin]
+      summary: Enqueue a private system notice
+      description: |
+        Deliver plain text to one immutable agent ID. The engine selects the
+        sender and suppresses workspace events, observer logs and webhook
+        fanout. A notice grants no authority. The request body is limited to
+        16 KiB. The engine allows 600 attempts per producer and workspace
+        per minute. Identical retries within 24 hours replay the receipt.
+      security:
+        - privateNoticeSecret: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9_-]{1,128}$'
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Stable within this workspace and producer, including during credential rotation.
+          schema:
+            type: string
+            pattern: '^[!-~]{1,256}$'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [recipient_agent_id, text]
+              properties:
+                recipient_agent_id:
+                  type: string
+                  pattern: '^[A-Za-z0-9_-]{1,128}$'
+                text:
+                  type: string
+                  description: Nonblank text without a NUL character, at most 2048 UTF-16 code units.
+                  minLength: 1
+                  maxLength: 2048
+      responses:
+        '201':
+          description: The original message and its delivery row ID, or null when no delivery row was admitted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok:
+                    type: boolean
+                    enum: [true]
+                  data:
+                    type: object
+                    required: [message_id, delivery_id]
+                    properties:
+                      message_id:
+                        type: string
+                      delivery_id:
+                        type: string
+                        nullable: true
+        '400':
+          description: Invalid request or idempotency key.
+        '401':
+          description: Missing or invalid private notice credential.
+        '404':
+          description: Workspace, configured route or recipient unavailable.
+        '409':
+          description: Changed recipient or content for an existing idempotency key.
+        '413':
+          description: Request body exceeds 16 KiB.
+        '429':
+          $ref: '#/components/responses/Throttled'
+        '503':
+          description: Private notice sender unavailable.
+
   /internal/workspaces/{id}/owner-approval-decisions:
     servers:
       - url: http://localhost:8787
@@ -10035,6 +10123,13 @@ paths:
                   data:
                     type: object
                     properties:
+                      private_notices:
+                        type: object
+                        description: Present when one or more private notice senders are configured for this host.
+                        properties:
+                          version:
+                            type: integer
+                            enum: [1]
                       workspace_key_push:
                         type: object
                         properties:

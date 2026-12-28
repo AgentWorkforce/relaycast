@@ -34,6 +34,7 @@ import {
   attachAuthenticatedNodeSocket,
 } from '../engine/wsAuth.js';
 
+export { noticeSendersFromEnv } from '../config/noticeEnv.js';
 export { apnsConfigFromEnv } from '../config/apnsEnv.js';
 export { credentialConfigFromEnv, type CredentialEnvConfig } from '../config/credentialEnv.js';
 import { ConfigError } from '../bin/secretEnv.js';

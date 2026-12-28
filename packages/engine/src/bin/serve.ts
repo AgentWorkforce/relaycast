@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { startPostgresServer, startServer } from '../entrypoints/node.js';
+import { noticeSendersFromEnv } from '../config/noticeEnv.js';
 import { apnsConfigFromEnv } from '../config/apnsEnv.js';
 import { credentialConfigFromEnv } from '../config/credentialEnv.js';
 import { ConfigError, secretFromEnv } from './secretEnv.js';
@@ -30,6 +31,7 @@ Options:
   -h, --help         Show this help
 
 Environment:
+  RELAYCAST_NOTICE_SENDERS(_FILE)   JSON list of workspace-scoped private notice senders
   RELAYCAST_INTERNAL_SECRET(_FILE)  Enable the /internal admin API for a trusted
                                     control plane (Authorization: Bearer <secret>;
                                     at least 32 characters)
@@ -198,6 +200,7 @@ async function main(): Promise<void> {
     throw new ConfigError('RELAYCAST_PUBLIC_WORKSPACE_CREATE must be "true" or "false"');
   }
 
+  const noticeSenders = noticeSendersFromEnv(process.env);
   const credentials = credentialConfigFromEnv(process.env);
   const apns = apnsConfigFromEnv(process.env);
 
@@ -207,6 +210,7 @@ async function main(): Promise<void> {
     config: {
       environment: opts.environment,
       ...credentials,
+      ...(noticeSenders ? { noticeSenders } : {}),
       ...(workspaceBootstrapSecret ? { workspaceBootstrapSecret } : {}),
       ...(process.env.RELAYCAST_WORKSPACE_BOOTSTRAP_PROOF_REQUIRED === 'true'
         ? { workspaceBootstrapProofRequired: true }
