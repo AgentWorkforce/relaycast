@@ -744,6 +744,32 @@ describe('explicit agent identity recovery', () => {
     });
   });
 
+  it('does not let the former origin node reclaim an admin-taken-over agent', async () => {
+    const workspace = await createWorkspace(stack.app, 'takeover-fences-origin-node');
+    const { agentId, nodeToken } = await registerViaNode(
+      workspace, 'origin-node', 'origin-node', 'contested',
+    );
+    const taken = await post('/v1/agents/contested/takeover', workspace.workspaceKey, {
+      expected_agent_id: agentId,
+      actor: 'operator-test',
+      reason: 'resolve an unproven holder',
+      session_ref: 'session-test',
+      node_id: 'origin-node',
+    });
+    expect(taken.status).toBe(200);
+    const newToken = await responseToken(taken);
+
+    const reclaimed = await post('/v1/agents/contested/recover', nodeToken, {
+      expected_agent_id: agentId,
+      node_id: 'origin-node',
+    });
+    expect(reclaimed.status).toBe(409);
+    await expect(reclaimed.json()).resolves.toMatchObject({
+      error: { code: 'agent_identity_conflict' },
+    });
+    expect((await authenticate(newToken)).status).toBe(200);
+  });
+
   it('refuses proof enrollment if takeover rotates the token after authentication', async () => {
     const workspace = await createWorkspace(stack.app, 'late-proof-enrollment');
     const incumbent = await registerAgent(stack.app, workspace.workspaceKey, 'contested');
@@ -766,6 +792,46 @@ describe('explicit agent identity recovery', () => {
     });
     expect(await db.select().from(agentRecoveryCredentials)
       .where(eq(agentRecoveryCredentials.agentId, incumbent.agentId))).toEqual([]);
+  });
+
+  const pendingRecoveryModes = conformancePgDb() ? [] : ['agent token', 'work-unit proof'];
+  it.each(pendingRecoveryModes)('does not let a pre-authorized %s recovery undo a takeover', async mode => {
+    const workspace = await createWorkspace(stack.app, `pending-recovery-${mode.replaceAll(' ', '-')}`);
+    const incumbent = await registerAgent(stack.app, workspace.workspaceKey, 'contested');
+    const db = stack.runtime.deps.db;
+    const proof = 'pending-recovery-proof';
+    if (mode === 'work-unit proof') {
+      expect((await post('/v1/agent/recovery-credential', incumbent.token, {
+        recovery_proof_hash: await sha256Hex(proof),
+      })).status).toBe(200);
+    }
+    let raced = false;
+    attachFakeBatch(stack, db, async () => {
+      if (raced) return;
+      raced = true;
+      await db.update(agents).set({
+        tokenHash: await sha256Hex('administrator-replacement-token'),
+        previousTokenHash: null,
+        previousTokenExpiresAt: null,
+      }).where(eq(agents.id, incumbent.agentId));
+      await db.delete(agentRecoveryCredentials)
+        .where(eq(agentRecoveryCredentials.agentId, incumbent.agentId));
+    });
+
+    const attempted = await post('/v1/agents/contested/recover',
+      mode === 'agent token' ? incumbent.token : workspace.workspaceKey,
+      {
+        expected_agent_id: incumbent.agentId,
+        ...(mode === 'work-unit proof' ? { recovery_proof: proof } : {}),
+      });
+    expect(attempted.status).toBe(409);
+    await expect(attempted.json()).resolves.toMatchObject({
+      error: { code: 'agent_identity_conflict' },
+    });
+    expect((await db.select({ tokenHash: agents.tokenHash }).from(agents)
+      .where(eq(agents.id, incumbent.agentId)))[0]?.tokenHash)
+      .toBe(await sha256Hex('administrator-replacement-token'));
+    expect(await db.select().from(agentIdentityAudit)).toEqual([]);
   });
 
   it('immediately revokes both token slots without overloading rollover', async () => {

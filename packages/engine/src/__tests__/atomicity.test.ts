@@ -398,7 +398,7 @@ describe('atomic write paths', () => {
         actor: 'agent:alice',
         reason: 'D1 atomicity test',
         originActor: 'conformance/atomicity',
-      });
+      }, 'recover', { expectedTokenHash: before.tokenHash });
 
       expect(recovered.audit_id).toMatch(/^aid_/);
       expect(batches).toHaveLength(1);
@@ -447,6 +447,8 @@ describe('atomic write paths', () => {
 
     it('does not append an audit record when the target changes before a D1 batch', async () => {
       const { ws, alice, db } = await seed();
+      const [before] = await db.select({ tokenHash: agents.tokenHash })
+        .from(agents).where(eq(agents.id, alice.agentId));
       attachFakeBatch(db, async () => {
         await db
           .update(agents)
@@ -463,7 +465,7 @@ describe('atomic write paths', () => {
         actor: 'agent:alice',
         reason: 'stale target test',
         originActor: 'conformance/atomicity',
-      })).rejects.toMatchObject({ code: 'agent_identity_conflict' });
+      }, 'recover', { expectedTokenHash: before.tokenHash })).rejects.toMatchObject({ code: 'agent_identity_conflict' });
 
       expect(await db.select().from(agentIdentityAudit)).toHaveLength(0);
     });

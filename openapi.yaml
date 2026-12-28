@@ -4520,7 +4520,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
-          description: Identity changed before recovery completed
+          description: Identity or recovery authority changed before recovery completed
 
   /agents/{name}/desktop-owner-recovery:
     post:
@@ -4599,6 +4599,8 @@ paths:
         Workspace-owner escape hatch for lost recovery proof. Requires the
         exact immutable id and complete operator audit context. The incumbent
         receives an agent.identity_taken_over context event when connected.
+        Former shared-agent tokens, recovery proof, and origin-node recovery
+        authority are fenced immediately; the agent id and history remain.
       tags: [Agents]
       security:
         - workspaceKey: []

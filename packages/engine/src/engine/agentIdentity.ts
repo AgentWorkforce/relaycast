@@ -1,4 +1,4 @@
-import { and, eq, inArray, ne, or, sql, isNull, exists, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, ne, or, sql, isNull, exists, notExists, type SQL } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { agentIdentityAudit, agentRecoveryCredentials, agents, nodes, senderIncarnations } from '../db/tables.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
@@ -166,6 +166,7 @@ export async function getRecoveryCredentialByProof(
   workspaceId: string;
   agentId: string;
   agentName: string;
+  tokenHash: string;
   workUnitId: string | null;
 } | null> {
   const verifierHash = await sha256Hex(rawProof);
@@ -174,6 +175,7 @@ export async function getRecoveryCredentialByProof(
       workspaceId: agentRecoveryCredentials.workspaceId,
       agentId: agentRecoveryCredentials.agentId,
       agentName: agents.name,
+      tokenHash: agents.tokenHash,
       workUnitId: agentRecoveryCredentials.workUnitId,
     })
     .from(agentRecoveryCredentials)
@@ -203,8 +205,16 @@ export async function enrollRecoveryCredential(
   )));
   // Authentication happened before the handler. A takeover can rotate the
   // token between that read and this write, so both upsert branches must test
-  // the same live token in the database at write time.
-  await runAtomicWrites(db, writeDb => [
+  // the same live token in the database at write time. Lock the agent row
+  // first: PostgreSQL otherwise lets an INSERT SELECT read the old committed
+  // token while a takeover is deleting the proof in another transaction.
+  const writes = await runAtomicWrites(db, writeDb => [
+    writeDb.update(agents).set({ tokenHash: sql`${agents.tokenHash}` }).where(and(
+      eq(agents.workspaceId, target.workspaceId),
+      eq(agents.id, target.agentId),
+      eq(agents.tokenHash, target.expectedTokenHash),
+      ne(agents.status, RELEASED_AGENT_STATUS),
+    )).returning({ id: agents.id }),
     writeDb.update(agentRecoveryCredentials).set({
       proofKind: input.proofKind ?? 'work_unit',
       verifierHash: input.verifierHash,
@@ -231,6 +241,9 @@ export async function enrollRecoveryCredential(
       ne(agents.status, RELEASED_AGENT_STATUS),
     )), { onConflictDoNothing: true }),
   ], { requireAtomic: true });
+  if (!firstReturnedRow<{ id: string }>(writes[0])) {
+    throw codedError('The agent credential changed before recovery proof enrollment', 'agent_identity_conflict', 409);
+  }
   const [enrolled] = await db.select({ verifierHash: agentRecoveryCredentials.verifierHash })
     .from(agentRecoveryCredentials)
     .innerJoin(agents, and(
@@ -252,8 +265,18 @@ export async function rotateAgentIdentity(
   target: AgentIdentityTarget,
   audit: AgentIdentityAuditContext,
   action: 'recover' | 'takeover' = 'recover',
-  options: { requireAtomic?: boolean; alreadyAtomic?: boolean; onRevokedDeviceTokens?: (hashes: string[]) => void } = {},
+  options: {
+    requireAtomic?: boolean;
+    alreadyAtomic?: boolean;
+    expectedTokenHash?: string;
+    recoveryProofHash?: string;
+    onRevokedDeviceTokens?: (hashes: string[]) => void;
+  } = {},
 ): Promise<{ agent_id: string; name: string; token: string; audit_id: string }> {
+  if (action === 'recover' && (!options.expectedTokenHash
+    || (audit.authority === 'work_unit_proof' && !options.recoveryProofHash))) {
+    throw new Error('Identity recovery requires its authenticated token and proof precondition');
+  }
   const token = await issueCredential(db, 'agent', target.workspaceId);
   const tokenHash = await sha256Hex(token);
   const auditId = `aid_${generateId()}`;
@@ -269,7 +292,26 @@ export async function rotateAgentIdentity(
         previousTokenExpiresAt: action === 'takeover' ? null : sql`${graceExpiresAtSeconds}`,
         tokenHash,
       })
-      .where(targetPredicate(target))
+      .where(and(
+        targetPredicate(target),
+        action === 'recover' ? eq(agents.tokenHash, options.expectedTokenHash!) : undefined,
+        options.recoveryProofHash ? exists(writeDb.select({ id: agentRecoveryCredentials.id })
+          .from(agentRecoveryCredentials).where(and(
+            eq(agentRecoveryCredentials.workspaceId, target.workspaceId),
+            eq(agentRecoveryCredentials.agentId, target.agentId),
+            eq(agentRecoveryCredentials.verifierHash, options.recoveryProofHash),
+          ))) : undefined,
+        // A node that originated the old holder remains a workspace node after
+        // takeover. Its node token must not be enough to reclaim this agent.
+        action === 'recover' && audit.authority === 'origin_node'
+          ? notExists(writeDb.select({ id: agentIdentityAudit.id })
+            .from(agentIdentityAudit).where(and(
+              eq(agentIdentityAudit.workspaceId, target.workspaceId),
+              eq(agentIdentityAudit.agentId, target.agentId),
+              eq(agentIdentityAudit.action, 'takeover'),
+            )))
+          : undefined,
+      ))
       .returning({ id: agents.id }),
     auditInsertAfterIdentityChange(writeDb, target, eq(agents.tokenHash, tokenHash), {
       id: auditId,

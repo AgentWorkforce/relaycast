@@ -3072,6 +3072,7 @@ export async function recoverAgentViaNode(
         nodeId,
         originActor: 'node-control/agent.recover',
       }, 'recover', {
+        expectedTokenHash: target.tokenHash,
         requireAtomic: !hasInteractiveTransaction,
         alreadyAtomic: hasInteractiveTransaction,
         onRevokedDeviceTokens: options.onRevokedDeviceTokens,

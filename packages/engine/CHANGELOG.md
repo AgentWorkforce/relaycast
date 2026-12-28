@@ -11,7 +11,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
-- `POST /v1/agents/:name/takeover` immediately clears both former shared-agent token slots and the former recovery proof while retaining the agent ID and audit. An in-flight recovery-proof enrollment rechecks its token in the atomic write. Proven `/recover` rotations keep their existing short token overlap.
+- `POST /v1/agents/:name/takeover` immediately clears both former shared-agent token slots and the former recovery proof, and fences origin-node recovery, while retaining the agent ID and audit. In-flight proof enrollment and recovery recheck their authority at the atomic write. Proven `/recover` rotations keep their existing short token overlap.
 
 ## [15.1.0] - 2026-12-27
 
