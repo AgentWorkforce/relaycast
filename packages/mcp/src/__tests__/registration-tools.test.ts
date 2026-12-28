@@ -97,7 +97,7 @@ describe('registration tools', () => {
           ok: true,
           data: {
             workspace_id: 'ws_123',
-            api_key: 'rk_live_created123',
+            api_key: 'rk_live_created_123',
           },
         }),
         { status: 201, headers: { 'content-type': 'application/json' } },
@@ -115,7 +115,7 @@ describe('registration tools', () => {
         method: 'POST',
       }),
     );
-    expect(session.workspaceKey).toBe('rk_live_created123');
+    expect(session.workspaceKey).toBe('rk_live_created_123');
     expect(session.agentToken).toBeNull();
     expect(session.agentName).toBeNull();
     expect(result.content).toBeDefined();

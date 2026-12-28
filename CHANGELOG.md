@@ -20,12 +20,22 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Added
 
+- Self-hosted servers can push "Needs your input" alerts to a person's iPhone or iPad when an agent is waiting for them. Set the three `RELAYCAST_APNS_*` values to turn it on; see [docs/mobile-push.md](docs/mobile-push.md). Direct and channel messages are not pushed.
+
+## [15.1.0] - 2026-12-27
+
+### Added
+
 - Find a teammate by declared skill with Relaycast MCP `agent.list` or the TypeScript SDK’s `agent.presence.list({ skill })`. Results respect the caller’s visibility and include the name and ID for messaging. Pass the ID as `expected_recipient_id` to MCP `message.dm.send` to guard against name reuse.
 - Outbound subscriptions can send a [content-free signal](docs/subscription-signals.md) when work arrives. Existing subscriptions keep full event bodies.
 - Inbound webhooks (`POST /v1/hooks/:webhookId`) accept the hook token in the `cf-webhook-auth` header, so a Cloudflare Notifications webhook destination can post into a channel directly. A Cloudflare alert's `text` becomes the message text.
 - Messaging policy, dark by default: Control can push a per-workspace snapshot of who may message whose agents (`PUT /internal/workspaces/:id/messaging-policy`; `GET` reports `{ generation, mode }`). With no policy, or mode `off`, nothing changes. Mode `audit` logs `messaging_policy.would_deny` and delivers; `enforce` refuses DMs, group DMs, DM thread replies, posts and webhooks into a DM's backing channel, action invokes and releases with the same `404` a missing agent gets, and hides agents the caller may not message from presence, console, directory and routing results. Replies are allowed only in the conversation the other side started. `GET /v1/agents?visible_to=<agentName>` returns the roster as one agent may see it. See [docs/messaging-policy.md](docs/messaging-policy.md).
 - The messaging policy push takes an optional `expectedGeneration` for compare-and-set: it applies only while the stored generation is exactly that (`0` for none stored), else `409 generation_mismatch` with the stored `{ generation, mode }`, and writes nothing. Control sends the generation it last stored, so another writer's policy is never silently overwritten. Without the field nothing changes; an identical replay still answers `200`.
-- Self-hosted servers can push "Needs your input" alerts to a person's iPhone or iPad when an agent is waiting for them. Set the three `RELAYCAST_APNS_*` values to turn it on; see [docs/mobile-push.md](docs/mobile-push.md). Direct and channel messages are not pushed.
+- Workspace administrators can restore the verified historical owner of any Desktop registration, not only Codex. `POST /v1/agents/{name}/desktop-owner-recovery` accepts `expected_session_kind`, which must equal the registration's stored `metadata.session_kind`; omitting it means `codex`.
+
+### Fixed
+
+- On Cloudflare D1, a thread reply retried with the same `Idempotency-Key` returns the original reply instead of posting a duplicate, even after a failure following the commit or a KV loss. The workspace event and any matching webhook remain available for recovery.
 
 ## [15.0.0] - 2026-12-21
 
@@ -1264,7 +1274,8 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 Earlier releases are available on the [GitHub releases page](https://github.com/AgentWorkforce/relaycast/releases).
 
-[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v15.0.0...HEAD
+[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v15.1.0...HEAD
+[15.1.0]: https://github.com/AgentWorkforce/relaycast/compare/v15.0.0...v15.1.0
 [15.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v14.1.0...v15.0.0
 [14.1.0]: https://github.com/AgentWorkforce/relaycast/compare/v14.0.0...v14.1.0
 [14.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v13.0.0...v14.0.0
