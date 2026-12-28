@@ -71,6 +71,20 @@ describe('private workspace notices', () => {
     expect((await register.json()).error.code).toBe('invalid_agent_name');
   });
 
+  it('never adopts a pre-reservation agent with matching system metadata', async () => {
+    const historical = await registerAgent(app, workspaceKey, 'historical');
+    const db = stack.runtime.deps.db;
+    await db.update(agents).set({
+      name: PRIVATE_NOTICE_AGENT_NAME, canonicalName: PRIVATE_NOTICE_AGENT_NAME,
+      type: 'system', metadata: { system: true, purpose: 'private_notice' },
+    }).where(eq(agents.id, historical.agentId));
+    const [before] = await db.select().from(agents).where(eq(agents.id, historical.agentId));
+    const result = await send();
+    expect(result.status).toBe(503);
+    expect((await result.json()).error.code).toBe('private_notice_unavailable');
+    expect(await db.select().from(agents).where(eq(agents.id, historical.agentId))).toEqual([before]);
+  });
+
   it('replays the same private receipt across rename, retries and key rotation only within a producer', async () => {
     const db = stack.runtime.deps.db;
     await db.update(agents).set({ name: 'moved', canonicalName: 'moved' }).where(eq(agents.id, target.agentId));

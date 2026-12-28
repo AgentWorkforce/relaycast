@@ -31,6 +31,10 @@ export const LEGACY_APPROVAL_SENDER = {
 const PRIVATE_SENDER = {
   name: PRIVATE_NOTICE_AGENT_NAME, purpose: PRIVATE_NOTICE_ORIGIN, persona: 'Private workspace notices',
 } as const;
+// Human-created agents can have type system and arbitrary public metadata.
+// A normal token digest is hexadecimal and cannot contain this prefix.
+const PRIVATE_SENDER_MARKER = 'unissued:private-notice:';
+
 type NoticeIdentity = typeof LEGACY_APPROVAL_SENDER | typeof PRIVATE_SENDER;
 
 type NoticeNodeConnections = Pick<AppEnv['Variables']['engine']['nodeConnections'], 'disconnectNode'>;
@@ -56,7 +60,10 @@ export async function readNoticeSender(db: AppEnv['Variables']['db'], workspaceI
     // No credential with this hash is issued. Only the engine uses this identity.
     await db.insert(agents).values({
       id: generateId(), workspaceId, name: identity.name, canonicalName: identity.name,
-      type: 'system', tokenHash: await sha256Hex(crypto.randomUUID()), status: 'offline',
+      type: 'system', status: 'offline',
+      tokenHash: identity === PRIVATE_SENDER
+        ? PRIVATE_SENDER_MARKER + crypto.randomUUID()
+        : await sha256Hex(crypto.randomUUID()),
       persona: identity.persona,
       metadata: { system: true, purpose: identity.purpose },
     }).onConflictDoNothing();
@@ -66,7 +73,8 @@ export async function readNoticeSender(db: AppEnv['Variables']['db'], workspaceI
   // A newly reserved generic name must never displace a preexisting account.
   if (identity === PRIVATE_SENDER) {
     if (!sender || rows.length !== 1 || sender.name !== identity.name ||
-        sender.type !== 'system' || sender.metadata?.purpose !== identity.purpose) {
+        sender.type !== 'system' || !sender.tokenHash.startsWith(PRIVATE_SENDER_MARKER) ||
+        sender.metadata?.system !== true || sender.metadata.purpose !== identity.purpose) {
       throw codedError('Private notice sender is unavailable', 'private_notice_unavailable', 503);
     }
   } else if (!sender) {
