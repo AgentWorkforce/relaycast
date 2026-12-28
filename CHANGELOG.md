@@ -22,6 +22,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - Self-hosted servers can push "Needs your input" alerts to a person's iPhone or iPad when an agent is waiting for them. Set the three `RELAYCAST_APNS_*` values to turn it on; see [docs/mobile-push.md](docs/mobile-push.md). Direct and channel messages are not pushed.
 
+### Security
+
+- `@relaycast/engine` requires patched `ws` (`^8.23.0`) and `hono` (`^4.13.26`) releases, and the self-host image installs them.
+
 ## [15.1.0] - 2026-12-27
 
 ### Added
