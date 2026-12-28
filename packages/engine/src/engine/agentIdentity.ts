@@ -390,7 +390,7 @@ export async function rotateAgentIdentity(
         requireAtomic: options.requireAtomic ?? true,
       });
     } catch (err) {
-      if (options.abortBatchOnConflict && /(?:agents[.\"]token_hash|agents\.token_hash)/i.test(String(err))) {
+      if (options.abortBatchOnConflict && /NOT NULL constraint failed:\s*agents\.token_hash/i.test(String(err))) {
         throw codedError(`Agent "${target.agentName}" changed before identity recovery completed`, 'agent_identity_conflict', 409);
       }
       throw err;
