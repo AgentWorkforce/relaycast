@@ -1,4 +1,4 @@
-import { sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { agents, deliveries, pendingEvents } from '../db/tables.js';
 import * as sqlx from '../db/sqlx.js';
 import type { EngineDb } from '../ports/database.js';
@@ -8,6 +8,24 @@ import {
   subscriptionWantsEvent,
 } from './eventDelivery.js';
 import type { SubscriptionMatcher } from './eventSubscription.js';
+
+/**
+ * One reply's delivery rows, still guarded by workspace. Without ANALYZE,
+ * SQLite can seek a workspace-leading deliveries index on `workspace_id = ?`
+ * and filter all retained history. SQLite's unary `+` keeps that term a filter,
+ * so `deliveries_message_agent_unique` seeks the message's rows. PostgreSQL
+ * gets the bare term ({@link sqlx.unindexed}).
+ */
+export function replyDeliveries(db: sqlx.DialectSource, workspaceId: string, messageId: string) {
+  return sql`${sqlx.unindexed(db, deliveries.workspaceId)} = ${workspaceId} AND ${deliveries.messageId} = ${messageId}`;
+}
+
+/** The webhook recipients of a committed reply (the transactional sender path). */
+export function selectReplyRecipients(db: EngineDb, workspaceId: string, messageId: string) {
+  return db.select({ agent_id: deliveries.agentId, agent_name: agents.name, delivery_id: deliveries.id, seq: deliveries.seq })
+    .from(deliveries).innerJoin(agents, eq(agents.id, deliveries.agentId))
+    .where(replyDeliveries(db, workspaceId, messageId));
+}
 
 /**
  * D1 cannot call withStoredRecipients between the delivery INSERT and commit.
@@ -47,7 +65,7 @@ export function buildReplyWebhookWrite(
           ${deliveries.id} AS delivery_id, ${deliveries.seq} AS seq, ${matched} AS matched,
           ROW_NUMBER() OVER (ORDER BY ${deliveries.agentId}) AS position, COUNT(*) OVER () AS total
         FROM ${deliveries} JOIN ${agents} ON ${agents.id} = ${deliveries.agentId}
-        WHERE ${deliveries.workspaceId} = ${workspaceId} AND ${deliveries.messageId} = ${messageId}
+        WHERE ${replyDeliveries(db, workspaceId, messageId)}
       ) WHERE position <= ${MAX_WEBHOOK_RECIPIENTS} OR matched
       ORDER BY position LIMIT ${MAX_STORED_WEBHOOK_RECIPIENTS}
     )

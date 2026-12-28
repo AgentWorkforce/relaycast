@@ -5,6 +5,7 @@ import { compileSqliteQuery } from '../adapters/sqlite-handle.js';
 import * as sqlx from '../db/sqlx.js';
 import { pruneRowidPages } from '../engine/rowidRetention.js';
 import { pruneExpired } from '../engine/retention.js';
+import { replyDeliveries } from '../engine/threadReplyEvents.js';
 
 // Each SQLite expectation is the exact text the call site emitted before the
 // rewrite, taken from `git show db179582:packages/engine/src/<file>` (cited per
@@ -449,5 +450,13 @@ describe('rowid retention cursorStore on PostgreSQL', () => {
     await expect(pruneRowidPages(pgHandle, { cursorStore })).rejects.toMatchObject({ code: 'unsupported_on_postgres' });
     await expect(pruneExpired(pgHandle, { cursorStore })).rejects.toBeInstanceOf(sqlx.UnsupportedOnPostgresError);
     expect(touched).toEqual([]);
+  });
+});
+
+describe('thread reply recipient predicate', () => {
+  it('emits the bare workspace term on PostgreSQL', () => {
+    expect(pg(replyDeliveries('pg', 'ws', 'reply'))).toEqual({
+      sql: '"deliveries"."workspace_id" = $1 AND "deliveries"."message_id" = $2', params: ['ws', 'reply'],
+    });
   });
 });
