@@ -78,7 +78,7 @@ describe('agent cards', () => {
       url: 'http://localhost/a2a/rpc',
       preferredTransport: 'JSONRPC',
       version: '2',
-      provider: { organization: 'card-route', url: 'https://agentrelay.com' },
+      provider: { organization: 'card-route', url: 'http://localhost' },
       documentationUrl: 'https://docs.example/infra-ops',
       capabilities: { streaming: false, pushNotifications: false },
       defaultInputModes: ['text/plain'],

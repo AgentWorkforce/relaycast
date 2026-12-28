@@ -20,6 +20,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - if: github.event_name == 'pull_request'
+        run: node scripts/check-product-boundaries.mjs "${{ github.event.pull_request.base.sha }}"
       - uses: ./.github/actions/setup
         with:
           build: "true"

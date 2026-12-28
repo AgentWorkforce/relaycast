@@ -31,7 +31,7 @@ export interface McpTelemetry {
 const TELEMETRY_PATH = path.join(os.homedir(), '.relay', 'telemetry.json');
 const IDENTITY_PATH = path.join(os.homedir(), '.relay', 'telemetry-identity.json');
 const REVOKED_IDENTITIES_PATH = path.join(os.homedir(), '.relay', 'telemetry-revoked-identities.jsonl');
-const DEFAULT_POSTHOG_HOST = 'https://i.agentrelay.com';
+
 
 function isTruthy(value: string | undefined): boolean {
   if (!value) return false;
@@ -49,7 +49,7 @@ function telemetryConsentEnabled(state: TelemetryState): boolean {
 
 function normalizeHost(host: string | undefined): string {
   const value = host?.trim();
-  if (!value) return DEFAULT_POSTHOG_HOST;
+  if (!value) return '';
   return value.endsWith('/') ? value.slice(0, -1) : value;
 }
 
@@ -334,7 +334,7 @@ export function createMcpTelemetry(version = 'unknown', options: McpTelemetryOpt
     // Missing configuration is not an opt-out and must not rotate identity.
     const latestRevoked = loadRevokedIdentities();
     if (!latestRevoked || latestRevoked.has(state.anonymousId)) return;
-    if (!consentEnabled || rotationPending || !posthogApiKey.trim()) return;
+    if (!consentEnabled || rotationPending || !posthogHost || !posthogApiKey.trim()) return;
 
     const parsed = parseTelemetryIngestionEvent({
       event,
