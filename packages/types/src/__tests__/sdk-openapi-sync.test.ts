@@ -42,6 +42,8 @@ const NON_SDK_OPENAPI_PATHS = new Set([
   // Observer-plane backfill: consumed by observer clients (agent-relay SDK
   // observer mode, pear) with observer tokens, not by the agent SDKs.
   '/v1/workspace/events',
+  // Control uses a workspace key to read one page across agent wake hooks.
+  '/v1/subscriptions/deliveries',
   // Caller-only leader membership is consumed by hosted Relay MCP clients
   // with the caller's agent token, rather than by the public agent SDKs.
   '/v1/workspace/leaders/self',
