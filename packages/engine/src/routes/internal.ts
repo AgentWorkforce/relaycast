@@ -273,6 +273,7 @@ internalRoutes.post('/workspaces/:id/expiry', async (c) => {
 const bindingRef = z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/);
 const ownerBindingSchema = z.object({
   expected_registration_revision: z.string().regex(/^[a-f0-9]{64}$/),
+  expected_credential_hash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   principal_ref: bindingRef,
   audit_ref: bindingRef,
   legacy_owner: z.object({

@@ -69,7 +69,8 @@ describe('conditional owner binding', () => {
   it('projects an independently supplied legacy owner without rotating credentials', async () => {
     const { request, body, token, metadata, id } = await fixture('relay-desktop');
     const legacy = { cloud_user_id: 'historical', cloud_workspace_id: 'product' };
-    const input = { ...body, legacy_owner: legacy };
+    expect((await request({ ...body, expected_credential_hash: await sha256Hex('previous') })).status).toBe(409);
+    const input = { ...body, expected_credential_hash: await sha256Hex(token), legacy_owner: legacy };
     const attempts = await Promise.all([request(input), request(input)]);
     const receipts = await Promise.all(attempts.map(r => r.json() as Promise<{ data: { bound: boolean; audit_id: string } }>));
     expect(receipts.map(r => r.data.bound).sort()).toEqual([false, true]);

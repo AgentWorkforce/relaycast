@@ -10535,6 +10535,10 @@ paths:
               required: [expected_registration_revision, principal_ref, audit_ref]
               properties:
                 expected_registration_revision: { type: string, pattern: '^[a-f0-9]{64}$' }
+                expected_credential_hash:
+                  description: SHA-256 of the current registration credential. Excludes grace credentials.
+                  type: string
+                  pattern: '^[a-f0-9]{64}$'
                 principal_ref: { type: string, pattern: '^[A-Za-z0-9_.:-]{1,128}$' }
                 audit_ref: { type: string, pattern: '^[A-Za-z0-9_.:-]{1,128}$' }
                 legacy_owner:

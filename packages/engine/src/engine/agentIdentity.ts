@@ -159,10 +159,19 @@ function bindingConflict() {
 
 export async function bindAgentOwner(
   db: Db, workspaceId: string, agentId: string,
-  input: { expected_registration_revision: string; principal_ref: string; audit_ref: string; legacy_owner?: LegacyOwner },
+  input: {
+    expected_registration_revision: string;
+    expected_credential_hash?: string;
+    principal_ref: string;
+    audit_ref: string;
+    legacy_owner?: LegacyOwner;
+  },
 ) {
   const snapshot = await bindingSnapshot(db, workspaceId, agentId);
-  if (!snapshot || snapshot.revision !== input.expected_registration_revision) throw bindingConflict();
+  if (!snapshot || snapshot.revision !== input.expected_registration_revision ||
+    (input.expected_credential_hash !== undefined && snapshot.tokenHash !== input.expected_credential_hash)) {
+    throw bindingConflict();
+  }
   const ownerHash = await sha256Hex(input.legacy_owner?.cloud_user_id ?? input.principal_ref);
   return writeOwnerBinding(db, snapshot.target, snapshot, ownerHash, input.legacy_owner, {
     action: 'owner_bound', authority: 'internal', actor: input.principal_ref,
