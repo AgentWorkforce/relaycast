@@ -686,6 +686,10 @@ describe('explicit agent identity recovery', () => {
     const incumbent = await registerAgent(stack.app, workspace.workspaceKey, 'contested');
     const db = stack.runtime.deps.db;
     const proof = 'old-holder-work-unit-proof';
+    const peer = await registerAgent(stack.app, workspace.workspaceKey, 'history-peer');
+    const sent = await post('/v1/dm', peer.token, { to: 'contested', text: 'Earlier message' });
+    expect(sent.status).toBe(201);
+    const { data: priorMessage } = await sent.json() as { data: { id: string; conversation_id: string } };
     expect((await post('/v1/agent/recovery-credential', incumbent.token, {
       recovery_proof_hash: await sha256Hex('superseded-proof'),
     })).status).toBe(200);
@@ -709,7 +713,17 @@ describe('explicit agent identity recovery', () => {
       node_id: 'node-test',
     });
     expect(taken.status).toBe(200);
-    expect((await authenticate(await responseToken(taken))).status).toBe(200);
+    const newToken = await responseToken(taken);
+    const current = await authenticate(newToken);
+    expect(current.status).toBe(200);
+    await expect(current.json()).resolves.toMatchObject({ data: { id: incumbent.agentId, name: 'contested' } });
+    const history = await stack.app.request(`/v1/dm/${priorMessage.conversation_id}/messages`, {
+      headers: { authorization: `Bearer ${newToken}` },
+    });
+    expect(history.status).toBe(200);
+    await expect(history.json()).resolves.toMatchObject({ data: [
+      { id: priorMessage.id, text: 'Earlier message' },
+    ] });
     expect((await authenticate(incumbent.token)).status).toBe(401);
     expect((await authenticate(prior)).status).toBe(401);
 
