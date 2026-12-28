@@ -25,6 +25,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 ### Fixed
 
 - On SQLite and D1, thread replies in workspaces with a lot of stored delivery history no longer slow down as that history grows. This applies when a reply queues its `thread.reply` webhook.
+- Checking who has received a message (`GET /v1/messages/:id/deliveries`) no longer reads every retained delivery in the workspace on SQLite. It now reads only that message's deliveries.
 
 ### Security
 

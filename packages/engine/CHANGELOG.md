@@ -16,6 +16,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - SQLite and D1 now look up a thread reply's `thread.reply` webhook recipients through `deliveries_message_agent_unique`. Before, without `ANALYZE`, they could search a workspace-leading deliveries index and filter the workspace's whole delivery history. This affects the D1 `pending_events` `INSERT … SELECT` and the sender-incarnation reply path. The `workspace_id` guard still applies (as a filter on SQLite), and the PostgreSQL SQL is unchanged.
+- `getMessageDeliveries` keeps its workspace term out of SQLite index selection (new `messageDeliveriesQuery`, using `sqlx.unindexed`), so the read starts from `deliveries_message_agent_unique (message_id)`. Without table statistics SQLite could start from a `(workspace_id, ...)` index and walk the workspace's retained deliveries for each call. PostgreSQL emits the term unchanged.
 
 ### Security
 
