@@ -4076,7 +4076,9 @@ paths:
       description: >-
         Enroll or rotate the authenticated agent's server-owned work-unit
         recovery verifier. The raw proof is never sent to or stored by this
-        operation.
+        operation. Enrollment checks the authenticated agent's live token again
+        in the same atomic write, so a concurrent admin takeover cannot leave
+        a former holder's proof enrolled.
       tags: [Agents]
       security:
         - agentToken: []
@@ -4106,6 +4108,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
+        '409':
+          description: The agent credential changed before enrollment completed (`agent_identity_conflict`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /agents/retention:
     post:

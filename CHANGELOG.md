@@ -20,7 +20,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Fixed
 
-- An explicit workspace-admin agent takeover now rejects the former agent tokens and enrolled recovery proof immediately. The agent ID and message history remain in place.
+- An explicit workspace-admin agent takeover now rejects the former agent tokens and enrolled recovery proof immediately, including an in-flight proof enrollment. The agent ID and message history remain in place.
 
 ## [15.1.0] - 2026-12-27
 

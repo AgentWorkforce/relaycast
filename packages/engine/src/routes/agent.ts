@@ -405,6 +405,7 @@ agentRoutes.post(
       await agentIdentityEngine.enrollRecoveryCredential(c.get('db'), {
         workspaceId: workspace.id,
         agentId: agent.id,
+        expectedTokenHash: agent.tokenHash,
       }, {
         verifierHash: parsed.data.recovery_proof_hash,
         workUnitId: parsed.data.work_unit_id,

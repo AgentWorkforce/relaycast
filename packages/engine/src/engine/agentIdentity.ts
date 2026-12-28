@@ -187,7 +187,7 @@ export async function getRecoveryCredentialByProof(
 
 export async function enrollRecoveryCredential(
   db: Db,
-  target: Pick<AgentIdentityTarget, 'workspaceId' | 'agentId'>,
+  target: Pick<AgentIdentityTarget, 'workspaceId' | 'agentId'> & { expectedTokenHash: string },
   input: {
     verifierHash: string;
     proofKind?: 'work_unit';
@@ -195,27 +195,56 @@ export async function enrollRecoveryCredential(
   },
 ): Promise<void> {
   const now = new Date();
-  await db
-    .insert(agentRecoveryCredentials)
-    .values({
-      id: `arc_${generateId()}`,
-      workspaceId: target.workspaceId,
-      agentId: target.agentId,
+  const currentHolder = (writeDb: Db) => exists(writeDb.select({ id: agents.id }).from(agents).where(and(
+    eq(agents.workspaceId, target.workspaceId),
+    eq(agents.id, target.agentId),
+    eq(agents.tokenHash, target.expectedTokenHash),
+    ne(agents.status, RELEASED_AGENT_STATUS),
+  )));
+  // Authentication happened before the handler. A takeover can rotate the
+  // token between that read and this write, so both upsert branches must test
+  // the same live token in the database at write time.
+  await runAtomicWrites(db, writeDb => [
+    writeDb.update(agentRecoveryCredentials).set({
       proofKind: input.proofKind ?? 'work_unit',
       verifierHash: input.verifierHash,
       workUnitId: input.workUnitId ?? null,
-      createdAt: now,
       updatedAt: now,
-    })
-    .onConflictDoUpdate({
-      target: [agentRecoveryCredentials.workspaceId, agentRecoveryCredentials.agentId],
-      set: {
-        proofKind: input.proofKind ?? 'work_unit',
-        verifierHash: input.verifierHash,
-        workUnitId: input.workUnitId ?? null,
-        updatedAt: now,
-      },
-    });
+    }).where(and(
+      eq(agentRecoveryCredentials.workspaceId, target.workspaceId),
+      eq(agentRecoveryCredentials.agentId, target.agentId),
+      currentHolder(writeDb),
+    )),
+    sqlx.insertSelect(writeDb, agentRecoveryCredentials, writeDb.select({
+      id: sql<string>`${`arc_${generateId()}`}`.as('id'),
+      workspaceId: agents.workspaceId,
+      agentId: agents.id,
+      proofKind: sql<string>`${input.proofKind ?? 'work_unit'}`.as('proof_kind'),
+      verifierHash: sql<string>`${input.verifierHash}`.as('verifier_hash'),
+      workUnitId: sql<string | null>`${input.workUnitId ?? null}`.as('work_unit_id'),
+      createdAt: sql<Date>`${sqlx.now(writeDb)}`.as('created_at'),
+      updatedAt: sql<Date>`${sqlx.now(writeDb)}`.as('updated_at'),
+    }).from(agents).where(and(
+      eq(agents.workspaceId, target.workspaceId),
+      eq(agents.id, target.agentId),
+      eq(agents.tokenHash, target.expectedTokenHash),
+      ne(agents.status, RELEASED_AGENT_STATUS),
+    )), { onConflictDoNothing: true }),
+  ], { requireAtomic: true });
+  const [enrolled] = await db.select({ verifierHash: agentRecoveryCredentials.verifierHash })
+    .from(agentRecoveryCredentials)
+    .innerJoin(agents, and(
+      eq(agents.workspaceId, agentRecoveryCredentials.workspaceId),
+      eq(agents.id, agentRecoveryCredentials.agentId),
+    ))
+    .where(and(
+      eq(agents.workspaceId, target.workspaceId),
+      eq(agents.id, target.agentId),
+      eq(agents.tokenHash, target.expectedTokenHash),
+    ));
+  if (enrolled?.verifierHash !== input.verifierHash) {
+    throw codedError('The agent credential changed before recovery proof enrollment', 'agent_identity_conflict', 409);
+  }
 }
 
 export async function rotateAgentIdentity(

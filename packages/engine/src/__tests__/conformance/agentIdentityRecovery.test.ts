@@ -4,7 +4,6 @@ import { agentIdentityAudit, agentRecoveryCredentials, agents } from '../../db/t
 import * as sqlx from '../../db/sqlx.js';
 import { sha256Hex } from '../../lib/crypto.js';
 import { DESKTOP_OWNER_RECOVERY_AUDIT_KEY, RELEASED_AGENT_STATUS, updateAgentById } from '../../engine/agent.js';
-import { enrollRecoveryCredential } from '../../engine/agentIdentity.js';
 import { conformancePgDb } from './pgMode.js';
 import {
   attachDirectNodeSocket,
@@ -687,10 +686,12 @@ describe('explicit agent identity recovery', () => {
     const incumbent = await registerAgent(stack.app, workspace.workspaceKey, 'contested');
     const db = stack.runtime.deps.db;
     const proof = 'old-holder-work-unit-proof';
-    await enrollRecoveryCredential(db, {
-      workspaceId: workspace.workspaceId,
-      agentId: incumbent.agentId,
-    }, { verifierHash: await sha256Hex(proof) });
+    expect((await post('/v1/agent/recovery-credential', incumbent.token, {
+      recovery_proof_hash: await sha256Hex('superseded-proof'),
+    })).status).toBe(200);
+    expect((await post('/v1/agent/recovery-credential', incumbent.token, {
+      recovery_proof_hash: await sha256Hex(proof),
+    })).status).toBe(200);
 
     const rolled = await post('/v1/agents/contested/recover', incumbent.token, {
       expected_agent_id: incumbent.agentId,
@@ -727,6 +728,30 @@ describe('explicit agent identity recovery', () => {
     await expect(oldProof.json()).resolves.toMatchObject({
       error: { code: 'agent_recovery_not_authorized' },
     });
+  });
+
+  it('refuses proof enrollment if takeover rotates the token after authentication', async () => {
+    const workspace = await createWorkspace(stack.app, 'late-proof-enrollment');
+    const incumbent = await registerAgent(stack.app, workspace.workspaceKey, 'contested');
+    const db = stack.runtime.deps.db;
+    let raced = false;
+    attachFakeBatch(stack, db, async () => {
+      if (raced) return;
+      raced = true;
+      await db.update(agents).set({ tokenHash: await sha256Hex('admin-replacement-token') })
+        .where(eq(agents.id, incumbent.agentId));
+    });
+
+    const enrolled = await post('/v1/agent/recovery-credential', incumbent.token, {
+      recovery_proof_hash: await sha256Hex('former-holder-proof'),
+      work_unit_id: 'former-holder',
+    });
+    expect(enrolled.status).toBe(409);
+    await expect(enrolled.json()).resolves.toMatchObject({
+      error: { code: 'agent_identity_conflict' },
+    });
+    expect(await db.select().from(agentRecoveryCredentials)
+      .where(eq(agentRecoveryCredentials.agentId, incumbent.agentId))).toEqual([]);
   });
 
   it('immediately revokes both token slots without overloading rollover', async () => {
