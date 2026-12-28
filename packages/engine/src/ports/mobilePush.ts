@@ -17,6 +17,8 @@ export interface MobilePush {
 export const APNS_TOPICS = ['com.agentworkforce.relayipad', 'com.agentworkforce.relayipad.alpha'] as const;
 export type ApnsTopic = (typeof APNS_TOPICS)[number];
 export type ApnsEnvironment = 'production' | 'sandbox';
+/** Lease held while a worker sends a notification and records its result. */
+export const APNS_SEND_LEASE_SECONDS = 60;
 
 /** One APNs notification to one device. */
 export interface ApnsNotification {

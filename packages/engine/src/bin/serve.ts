@@ -13,6 +13,7 @@ Usage:
   relaycast-engine [--db <path>] [--port <n>] [--base-url <url>] [--env <name>]
   relaycast-engine migrate      Apply PostgreSQL migrations (owner identity)
   relaycast-engine verify-db    Check PostgreSQL runtime identity and migrations
+  relaycast-engine verify-apns  Check APNs settings without opening a database or sending a push
   relaycast-engine migration-preflight [--workspace <id>]... [--file-dir <dir>] [--ar-since <epoch s>]
                                 Per-workspace counts before a move to durable-actors (read-only)
   relaycast-engine export-for-actors --out <dir> --run-id <id> [--workspace <id>]... [--block-rows <n>]
@@ -109,6 +110,17 @@ const IDENTITY_EXIT_CODE = 65;
 
 async function main(): Promise<void> {
   const command = process.argv[2];
+  if (command === 'verify-apns') {
+    try {
+      if (!apnsConfigFromEnv(process.env)) throw new ConfigError('APNs push settings are not set');
+      process.stdout.write('ok\n');
+    } catch (error) {
+      if (!(error instanceof ConfigError)) throw error;
+      process.stderr.write(`${error.message}\n`);
+      process.exitCode = CONFIG_EXIT_CODE;
+    }
+    return;
+  }
   if (command === 'migrate' || command === 'verify-db') {
     // Loaded lazily so the SQLite server path never imports pg.
     const cli = await import('../adapters/postgres/cli.js');

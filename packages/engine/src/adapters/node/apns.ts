@@ -1,6 +1,6 @@
 import { createPrivateKey, sign, type KeyObject } from 'node:crypto';
 import { connect, constants, type ClientHttp2Session } from 'node:http2';
-import type { ApnsEnvironment, ApnsNotification, ApnsOutcome } from '../../ports/mobilePush.js';
+import { APNS_SEND_LEASE_SECONDS, type ApnsEnvironment, type ApnsNotification, type ApnsOutcome } from '../../ports/mobilePush.js';
 
 /** An APNs token-signing key (Apple Developer > Keys), restricted there to the topics and environments it may push to. */
 export interface ApnsConfig {
@@ -10,7 +10,7 @@ export interface ApnsConfig {
   teamId: string;
   /** Test override of the APNs origins. */
   origins?: Partial<Record<ApnsEnvironment, string>>;
-  /** Longest one push may take, connecting included. Default 10 s. */
+  /** Longest one push may take, connecting included. Default 10 s, at most 59 s. */
   requestTimeoutMs?: number;
 }
 
@@ -19,6 +19,8 @@ const ORIGINS: Record<ApnsEnvironment, string> = {
   sandbox: 'https://api.sandbox.push.apple.com',
 };
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+// Leases are stored in whole database seconds.
+const MAX_REQUEST_TIMEOUT_MS = (APNS_SEND_LEASE_SECONDS - 1) * 1_000;
 /** APNs refuses provider tokens older than an hour, and ones renewed more often than every 20 minutes. */
 const TOKEN_LIFETIME_SECONDS = 50 * 60;
 const MAX_RESPONSE_BYTES = 4096;
@@ -42,11 +44,17 @@ const base64url = (value: object) => Buffer.from(JSON.stringify(value)).toString
  */
 export class ApnsClient {
   private readonly key: KeyObject;
+  private readonly requestTimeoutMs: number;
   private readonly sessions = new Map<string, ClientHttp2Session>();
   private token: { value: string; issuedAt: number } | undefined;
   private closed = false;
 
   constructor(private readonly config: ApnsConfig) {
+    const timeout = config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > MAX_REQUEST_TIMEOUT_MS) {
+      throw new Error(`APNs requestTimeoutMs must be an integer from 1 to ${MAX_REQUEST_TIMEOUT_MS}`);
+    }
+    this.requestTimeoutMs = timeout;
     this.key = parseApnsPrivateKey(config.privateKey);
   }
 
@@ -133,7 +141,7 @@ export class ApnsClient {
         reject(new Error('timed out'));
         // The connection may be half open: the next push gets a new one.
         session.destroy();
-      }, this.config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+      }, this.requestTimeoutMs);
       let status = 0;
       let text = '';
       stream.setEncoding('utf8');

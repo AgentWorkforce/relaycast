@@ -177,7 +177,7 @@ export function makeNodeStack(options?: {
         await tasks.drain();
       } finally {
         try {
-          runtime.close();
+          await runtime.close();
         } finally {
           stacks.delete(stack);
           rmSync(fileDir, { recursive: true, force: true });

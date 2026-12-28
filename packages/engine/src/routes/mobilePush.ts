@@ -82,7 +82,13 @@ mobilePushRoutes.on(['PUT', 'DELETE'], '/mobile/push-device', requireAgentToken,
     };
     const registered = c.req.method === 'PUT';
     try {
-      await (registered ? registerPushDevice : unregisterPushDevice)(c.get('db'), owner, device);
+      if (registered) {
+        const credentialHash = c.get('agentCredentialHash');
+        if (!credentialHash) return jsonError(c, 'unauthorized', 'An agent credential is required', 401);
+        await registerPushDevice(c.get('db'), owner, device, credentialHash);
+      } else {
+        await unregisterPushDevice(c.get('db'), owner, device);
+      }
     } catch {
       // The database error can expose the device token in query parameters or a nested cause.
       throw new Error(registered ? 'Failed to register APNs device' : 'Failed to unregister APNs device');

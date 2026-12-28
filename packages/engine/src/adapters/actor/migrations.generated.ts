@@ -996,6 +996,14 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
       "CREATE TABLE owner_inbox_alert_deliveries (\n  alert_id TEXT NOT NULL,\n  device_token TEXT NOT NULL,\n  environment TEXT NOT NULL,\n  apns_topic TEXT NOT NULL,\n  device_generation TEXT NOT NULL,\n  status TEXT NOT NULL DEFAULT 'pending',\n  lease_id TEXT,\n  lease_until INTEGER NOT NULL,\n  attempts INTEGER NOT NULL DEFAULT 0,\n  settled_at INTEGER,\n  PRIMARY KEY (alert_id, device_token),\n  FOREIGN KEY (alert_id) REFERENCES owner_inbox_alerts(id) ON DELETE CASCADE\n)",
       "CREATE TRIGGER owner_inbox_alert_scope_immutable\nBEFORE UPDATE OF workspace_id, recipient_id, authority_ref ON owner_inbox_alert_scopes\nBEGIN\n  SELECT RAISE(ABORT, 'owner inbox scope binding is immutable');\nEND"
     ]
+  ],
+  [
+    "0099_mobile_push_credentials_and_queue.sql",
+    [
+      "ALTER TABLE mobile_push_devices ADD COLUMN credential_hash text",
+      "CREATE INDEX idx_owner_inbox_alerts_unplanned ON owner_inbox_alerts(created_at, id) WHERE planned_at IS NULL",
+      "CREATE INDEX idx_owner_inbox_deliveries_due ON owner_inbox_alert_deliveries(lease_until, alert_id) WHERE status = 'pending'"
+    ]
   ]
 ];
 

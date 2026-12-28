@@ -395,13 +395,11 @@ function serveRuntime<R extends NodeRuntimeWithDb>(
       stopping = true;
       disconnectSockets(db, wss.clients);
       wss.close();
-      runtime.close();
       await Promise.all([
         new Promise<void>((resolve) => {
           (server as unknown as { close: (cb: () => void) => void }).close(() => resolve());
         }),
-        // Bounded by the collector's shutdown timeout; immediate without one.
-        runtime.closeTelemetry(),
+        runtime.close(),
       ]);
     },
   };

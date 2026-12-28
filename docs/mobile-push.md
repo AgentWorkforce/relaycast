@@ -53,6 +53,10 @@ Authorization: Bearer <the person's agent token>
   device registered with. Accepted: `com.agentworkforce.relayipad` (the default
   when omitted) and `com.agentworkforce.relayipad.alpha`.
 - A device token belongs to one person. Registering it again moves it.
+- The server checks the credential used to register the device before each
+  send. After replacing a credential, register again using the new one.
+  Older registrations without a recorded credential also need to register
+  again.
 - An agent token that is not a person's gets `403 mobile_agent_required`.
 - A device Apple reports as gone is deleted.
 
@@ -87,8 +91,10 @@ Delivery:
 
 - An alert goes to at most 20 devices, chosen when it is first processed. A
   device registered later gets only new alerts.
-- A failed push is retried per device, up to 10 attempts, 5 seconds to 5 minutes
-  apart, until the alert expires. Retries continue after a restart.
+- A retryable failure is retried per device, up to 10 attempts, 5 seconds to
+  5 minutes apart, until the alert expires. Retries continue after a restart.
+  Permanent APNs rejections and unregistered-device outcomes end delivery for
+  that device.
 - A lost reply from Apple can cause a repeat push. Both carry the same collapse
   ID, so the device replaces the first with the second.
 - The push holds fixed text and an opaque ID, never the request's content:
@@ -137,34 +143,64 @@ SQL
 
 If `must_be_1` is `0`, no live person matched and nothing was added.
 
+On SQLite, open the server database with `sqlite3 /path/to/relaycast.db`.
+Use a new scope ID, the verified workspace and agent IDs, and the contents of
+`alert-credential.sha256`. Replace the placeholders inside their SQL string
+literals and double any single quote in a value:
+
+```sql
+.bail on
+PRAGMA foreign_keys = ON;
+BEGIN IMMEDIATE;
+INSERT INTO owner_inbox_alert_scopes (id, workspace_id, recipient_id, authority_ref, expires_at)
+SELECT '<new scope id>', a.workspace_id, a.id, '<verification reference>', unixepoch('now', '+90 days')
+  FROM agents a
+ WHERE a.workspace_id = '<workspace id>' AND a.id = '<agent id>'
+   AND a.type = 'human' AND a.status <> 'released';
+INSERT INTO owner_inbox_alert_credentials (token_hash, scope_id, expires_at)
+SELECT '<sha256 hash>', id, expires_at FROM owner_inbox_alert_scopes WHERE id = '<new scope id>';
+SELECT count(*) AS must_be_1 FROM owner_inbox_alert_credentials WHERE scope_id = '<new scope id>';
+COMMIT;
+```
+
 A scope cannot be moved to another person or workspace; a trigger refuses it.
 Revoke it and create a new one. To rotate a credential, add a second one to the
 same scope, switch the control plane over, then revoke the first.
 
 ```sql
+-- PostgreSQL
 -- Stop one credential:
 UPDATE owner_inbox_alert_credentials SET revoked_at = extract(epoch FROM now())::bigint WHERE token_hash = '<hash>';
 -- Stop the whole grant, including alerts not yet sent:
 UPDATE owner_inbox_alert_scopes SET revoked_at = extract(epoch FROM now())::bigint WHERE id = '<scope id>';
 ```
 
+```sql
+-- SQLite
+UPDATE owner_inbox_alert_credentials SET revoked_at = unixepoch() WHERE token_hash = '<hash>';
+UPDATE owner_inbox_alert_scopes SET revoked_at = unixepoch() WHERE id = '<scope id>';
+```
+
 ## Check the key before a rollout
 
 A bad key stops the server, so check the three values where they are stored.
-This prints only `ok` or which value is wrong:
+Run `relaycast-engine verify-apns` with the same environment the server will
+use. For a global install or standalone binary, the command is available on
+your PATH. To check replacement files, unset the corresponding direct values
+for this invocation so they cannot override the files:
 
 ```sh
-RELAYCAST_APNS_PRIVATE_KEY_BASE64_FILE=./p8.b64 \
-RELAYCAST_APNS_KEY_ID_FILE=./key-id \
-RELAYCAST_APNS_TEAM_ID_FILE=./team-id \
-  node --input-type=module -e '
-    const { apnsConfigFromEnv } = await import("@relaycast/engine/node");
-    try { console.log(apnsConfigFromEnv(process.env) ? "ok" : "not set"); }
-    catch (error) { console.log(error.message); process.exitCode = 1; }'
+env -u RELAYCAST_APNS_PRIVATE_KEY_BASE64 -u RELAYCAST_APNS_KEY_ID -u RELAYCAST_APNS_TEAM_ID \
+  RELAYCAST_APNS_PRIVATE_KEY_BASE64_FILE=./p8.b64 \
+  RELAYCAST_APNS_KEY_ID_FILE=./key-id \
+  RELAYCAST_APNS_TEAM_ID_FILE=./team-id \
+  relaycast-engine verify-apns
 ```
 
-This checks the format only. That Apple accepts the key for a topic shows only
-on a real push.
+For a one-off npm installation, replace the last line with
+`npx --package=@relaycast/engine -- relaycast-engine verify-apns`. The command
+prints `ok` or a configuration error and never prints the values. This checks
+the format. Apple verifies key and topic access on a real push.
 
 ## When a push does not arrive
 

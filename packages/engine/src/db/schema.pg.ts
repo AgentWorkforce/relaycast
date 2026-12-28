@@ -1983,6 +1983,7 @@ export const messagingReplyGrants = pgTable('messaging_reply_grants', {
 export const mobilePushDevices = pgTable('mobile_push_devices', {
   rowid: rowid(),
   deviceToken: text('device_token').primaryKey(),
+  credentialHash: text('credential_hash'),
   workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
   agentId: text('agent_id').notNull(),
   environment: text('environment', { enum: ['production', 'sandbox'] }).notNull(),
@@ -2050,6 +2051,7 @@ export const ownerInboxAlerts = pgTable('owner_inbox_alerts', {
   uniqueIndex('owner_inbox_alerts_scope_key_unique').on(table.scopeId, table.idempotencyKey),
   index('idx_owner_inbox_alerts_scope_created').on(table.scopeId, table.createdAt),
   index('idx_owner_inbox_alerts_expiry').on(table.expiresAt),
+  index('idx_owner_inbox_alerts_unplanned').on(table.createdAt, table.id).where(sql`${table.plannedAt} IS NULL`),
 ]);
 
 /** One device of a planned alert. A `pending` row is due once `lease_until` passes (a send lease or a retry delay). */
@@ -2068,4 +2070,5 @@ export const ownerInboxAlertDeliveries = pgTable('owner_inbox_alert_deliveries',
 }, (table) => [
   uniqueIndex('owner_inbox_alert_deliveries_rowid_unique').on(table.rowid),
   primaryKey({ name: 'owner_inbox_alert_deliveries_pk', columns: [table.alertId, table.deviceToken] }),
+  index('idx_owner_inbox_deliveries_due').on(table.leaseUntil, table.alertId).where(sql`${table.status} = 'pending'`),
 ]);

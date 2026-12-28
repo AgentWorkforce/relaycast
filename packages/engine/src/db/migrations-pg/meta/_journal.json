@@ -197,6 +197,13 @@
       "when": 1798185955930,
       "tag": "0027_owner_inbox_scope_immutable",
       "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1798452977602,
+      "tag": "0028_mobile_push_credentials_and_queue",
+      "breakpoints": true
     }
   ]
 }

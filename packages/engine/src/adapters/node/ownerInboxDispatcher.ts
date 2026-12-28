@@ -23,54 +23,60 @@ export class OwnerInboxDispatcher {
 
   constructor(
     private readonly db: EngineDb,
-    private readonly send: ApnsSend,
+    private readonly send: ApnsSend | undefined,
     private readonly log: OwnerInboxLog,
     private readonly onError: (err: unknown, ctx: Record<string, unknown>) => void,
     private readonly options: OwnerInboxDispatcherOptions = {},
   ) {}
 
   start(): void {
-    const interval = this.options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    const interval = this.options.pollIntervalMs ?? (this.send ? DEFAULT_POLL_INTERVAL_MS : PRUNE_INTERVAL_MS);
     if (interval > 0) {
       this.timer = setInterval(() => { void this.poll(); }, interval);
       (this.timer as { unref?: () => void }).unref?.();
-      void this.poll();
+      if (this.send) void this.poll();
     }
   }
 
-  stop(): void {
+  stop(): Promise<void> | undefined {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    return this.running;
   }
 
   /** Deliver everything due now. A call during a pass extends it, so an alert accepted meanwhile is not left to the timer. */
   poll(): Promise<void> {
     if (this.stopped) return Promise.resolve();
     this.again = true;
-    this.running ??= trackDelivery(this.db, this.run()).finally(() => { this.running = undefined; });
+    this.running ??= trackDelivery(this.db, this.run()).finally(() => {
+      this.running = undefined;
+      if (this.again && !this.stopped) return this.poll();
+    });
     return this.running;
   }
 
   private async run(): Promise<void> {
     try {
+      const send = this.send;
       while (this.again && !this.stopped) {
         this.again = false;
-        while (!this.stopped) {
+        while (send && !this.stopped) {
           const due = await dueOwnerInboxAlerts(this.db, ALERT_BATCH);
-          const outcomes = await Promise.allSettled(due.map((id) => deliverOwnerInboxAlert(this.db, id, this.send, this.log)));
+          const outcomes = await Promise.allSettled(due.map((id) => deliverOwnerInboxAlert(this.db, id, send, this.log)));
           // A database error leaves the alert due; the timer retries it rather than this loop.
           for (const outcome of outcomes) if (outcome.status === 'rejected') throw outcome.reason;
           if (due.length < ALERT_BATCH) break;
         }
+        if (!this.stopped && Date.now() - this.lastPruneAt >= PRUNE_INTERVAL_MS) {
+          this.lastPruneAt = Date.now();
+          while (!this.stopped && await pruneOwnerInboxAlerts(this.db)) { /* next batch */ }
+        }
       }
-      if (!this.stopped && Date.now() - this.lastPruneAt >= PRUNE_INTERVAL_MS) {
-        this.lastPruneAt = Date.now();
-        while (!this.stopped && await pruneOwnerInboxAlerts(this.db)) { /* next batch */ }
-      }
-    } catch (error) {
+    } catch {
       this.again = false;
-      this.onError(error, { source: 'node.owner_inbox', op: 'poll' });
+      // Driver errors may include device tokens in query parameters or causes.
+      this.onError(new Error('Owner inbox dispatch failed'), { source: 'node.owner_inbox', op: 'poll' });
     }
   }
 }

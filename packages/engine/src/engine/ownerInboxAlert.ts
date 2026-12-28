@@ -5,12 +5,13 @@ import {
   ownerInboxAlertCredentials,
   ownerInboxAlertDeliveries,
   ownerInboxAlerts,
+  ownerInboxAlertScopes,
 } from '../db/tables.js';
 import * as sqlx from '../db/sqlx.js';
 import { randomUuid, sha256Hex } from '../lib/crypto.js';
-import { runAtomic } from '../ports/database.js';
-import type { ApnsSend } from '../ports/mobilePush.js';
-import { removeDeadPushDevice } from './mobilePushDevice.js';
+import { requireTransactionCapability, runAtomic } from '../ports/database.js';
+import { APNS_SEND_LEASE_SECONDS, type ApnsSend } from '../ports/mobilePush.js';
+import { livePushRegistration, removeDeadPushDevice } from './mobilePushDevice.js';
 
 /**
  * Generic "an agent is waiting for you" alerts for one person's inbox
@@ -27,7 +28,6 @@ export const OWNER_INBOX_MAX_TTL_SECONDS = 86_400;
 export const OWNER_INBOX_HOURLY_LIMIT = 400 * 60;
 export const OWNER_INBOX_DEVICE_LIMIT = 20;
 export const OWNER_INBOX_MAX_ATTEMPTS = 10;
-const SEND_LEASE_SECONDS = 60;
 const RETENTION_SECONDS = 7 * 86_400;
 const PRUNE_BATCH = 500;
 /** Devices of one alert sent to at once. */
@@ -110,19 +110,34 @@ export async function acceptOwnerInboxHint(
     return 'invalid_expiry';
   }
   const id = await sha256Hex(JSON.stringify([scope.id, hint.idempotencyKey]));
+  if (sqlx.engineDialectOf(db) === 'pg') {
+    return requireTransactionCapability(db).withTransaction(async (tx) => {
+      // Count in a fresh statement after the per-scope lock sees the previous
+      // writer's commit. SQLite serializes its single INSERT statement.
+      await sqlx.lockSelectedRows(tx, tx.select({ id: ownerInboxAlertScopes.id })
+        .from(ownerInboxAlertScopes).where(eq(ownerInboxAlertScopes.id, scope.id)));
+      return storeOwnerInboxHint(tx, scope.id, tokenHash, id, hint);
+    });
+  }
+  return storeOwnerInboxHint(db, scope.id, tokenHash, id, hint);
+}
+
+async function storeOwnerInboxHint(
+  db: Db, scopeId: string, tokenHash: string, id: string, hint: OwnerInboxHint,
+): Promise<AcceptHintResult> {
   // The grant is checked again in the write: reading the body took time.
-  const authorized = sql`EXISTS (${liveScope(db, scope.id)}) AND EXISTS (${liveCredential(db, tokenHash, scope.id)})`;
+  const authorized = sql`EXISTS (${liveScope(db, scopeId)}) AND EXISTS (${liveCredential(db, tokenHash, scopeId)})`;
   // Concurrent copies can conflict on the deterministic primary key as well as the scope/key index.
   await sqlx.run(db, sql`INSERT INTO owner_inbox_alerts (id, scope_id, idempotency_key, request_id, expires_at)
-    SELECT ${sqlx.textParam(db, id)}, ${sqlx.textParam(db, scope.id)}, ${sqlx.textParam(db, hint.idempotencyKey)},
+    SELECT ${sqlx.textParam(db, id)}, ${sqlx.textParam(db, scopeId)}, ${sqlx.textParam(db, hint.idempotencyKey)},
       ${sqlx.textParam(db, hint.requestId)}, ${sqlx.numericParam(db, hint.expiresAt)}
     WHERE ${authorized}
       AND (SELECT count(*) FROM owner_inbox_alerts recent
-        WHERE recent.scope_id = ${scope.id} AND recent.created_at > ${sqlx.now(db)} - 3600) < ${OWNER_INBOX_HOURLY_LIMIT}
+        WHERE recent.scope_id = ${scopeId} AND recent.created_at > ${sqlx.now(db)} - 3600) < ${OWNER_INBOX_HOURLY_LIMIT}
     ON CONFLICT DO NOTHING`);
   const [stored] = await db.select({ requestId: ownerInboxAlerts.requestId, expiresAt: ownerInboxAlerts.expiresAt })
     .from(ownerInboxAlerts)
-    .where(and(eq(ownerInboxAlerts.scopeId, scope.id), eq(ownerInboxAlerts.idempotencyKey, hint.idempotencyKey)));
+    .where(and(eq(ownerInboxAlerts.scopeId, scopeId), eq(ownerInboxAlerts.idempotencyKey, hint.idempotencyKey)));
   const [live] = await sqlx.all(db, sql`SELECT 1 AS ok WHERE ${authorized}`);
   if (!live) return 'scope_unavailable';
   if (!stored) return 'not_accepted';
@@ -132,13 +147,25 @@ export async function acceptOwnerInboxHint(
   return 'accepted';
 }
 
-/** Alerts with something to do now, oldest first: not planned yet, or a device whose lease or retry delay is over. */
+/** Choose a bounded batch from the two indexes of unfinished work. */
 export async function dueOwnerInboxAlerts(db: Db, limit: number): Promise<string[]> {
-  const rows = await sqlx.all<{ id: string }>(db, sql`SELECT a.id FROM owner_inbox_alerts a
-    WHERE a.expires_at > ${sqlx.now(db)} AND (a.planned_at IS NULL OR EXISTS (
-      SELECT 1 FROM owner_inbox_alert_deliveries d
-      WHERE d.alert_id = a.id AND d.status = 'pending' AND d.lease_until <= ${sqlx.now(db)}))
-    ORDER BY a.created_at, a.id LIMIT ${limit}`);
+  const now = sqlx.now(db);
+  // Each alert has at most OWNER_INBOX_DEVICE_LIMIT deliveries. Bound the
+  // indexed read before deduplication while still finding a full batch.
+  const rows = await sqlx.all<{ id: string }>(db, sql`
+    WITH unplanned AS (
+      SELECT id, created_at FROM owner_inbox_alerts
+      WHERE planned_at IS NULL AND expires_at > ${now}
+      ORDER BY created_at, id LIMIT ${limit}
+    ), pending AS (
+      SELECT a.id, a.created_at FROM owner_inbox_alert_deliveries d
+      JOIN owner_inbox_alerts a ON a.id = d.alert_id
+      WHERE d.status = 'pending' AND d.lease_until <= ${now} AND a.expires_at > ${now}
+      ORDER BY d.lease_until, d.alert_id LIMIT ${limit * OWNER_INBOX_DEVICE_LIMIT}
+    ), candidates AS (
+      SELECT id, created_at FROM unplanned UNION SELECT id, created_at FROM pending
+    )
+    SELECT id FROM candidates ORDER BY created_at, id LIMIT ${limit}`);
   return rows.map((row) => row.id);
 }
 
@@ -151,7 +178,8 @@ async function planAlert(db: Db, alertId: string, scope: OwnerInboxScope | undef
       .returning({ id: ownerInboxAlerts.id });
     if (claimed.length === 0 || !scope) return;
     const devices = await tx.select().from(mobilePushDevices)
-      .where(and(eq(mobilePushDevices.workspaceId, scope.workspaceId), eq(mobilePushDevices.agentId, scope.recipientId)))
+      .where(and(eq(mobilePushDevices.workspaceId, scope.workspaceId), eq(mobilePushDevices.agentId, scope.recipientId),
+        livePushRegistration(db)))
       .orderBy(asc(mobilePushDevices.deviceToken)).limit(OWNER_INBOX_DEVICE_LIMIT);
     if (devices.length === 0) return;
     await tx.insert(ownerInboxAlertDeliveries).values(devices.map((device) => ({
@@ -215,7 +243,7 @@ async function deliverToDevice(
   const leaseId = randomUuid();
   const now = sqlx.now(db);
   const [claimed] = await db.update(ownerInboxAlertDeliveries)
-    .set({ leaseId, leaseUntil: sql`${now} + ${SEND_LEASE_SECONDS}`, attempts: sql`${ownerInboxAlertDeliveries.attempts} + 1` })
+    .set({ leaseId, leaseUntil: sql`${now} + ${APNS_SEND_LEASE_SECONDS}`, attempts: sql`${ownerInboxAlertDeliveries.attempts} + 1` })
     .where(and(row, lte(ownerInboxAlertDeliveries.leaseUntil, now)))
     .returning({ attempts: ownerInboxAlertDeliveries.attempts });
   if (!claimed) return;
@@ -232,6 +260,7 @@ async function deliverToDevice(
     eq(mobilePushDevices.registrationGeneration, device.deviceGeneration),
     eq(mobilePushDevices.workspaceId, scope.workspaceId),
     eq(mobilePushDevices.agentId, scope.recipientId),
+    livePushRegistration(db),
     sql`EXISTS (${liveScope(db, scope.id)})`,
     sql`${sqlx.numericParam(db, expiresAt)} > ${now}`,
   ));

@@ -138,13 +138,13 @@ export interface NodeRuntime {
   presence: InProcessPresence;
   /** Durable webhook outbox; already started — exposed for graceful shutdown and tests. */
   webhookQueue: DurableEventQueue;
-  /** Owner-inbox alert delivery; undefined without `apns`. */
+  /** Owner-inbox alert delivery and receipt cleanup. */
   ownerInbox?: OwnerInboxDispatcher;
   /** `fetch`-style handler for the `${FILE_ROUTE_PREFIX}` upload/download routes. */
   fileHandler: (request: Request) => Promise<Response>;
   handle: SqliteDbHandle;
-  /** Release timers + the database connection. Starts the telemetry drain (see `closeTelemetry`). */
-  close(): void;
+  /** Stop intake, allow in-flight pushes to settle within the shutdown budget, then close. */
+  close(): Promise<void>;
   /** Drain the built-in collector sink, bounded by its shutdown timeout; resolves at once without one. Idempotent. */
   closeTelemetry(): Promise<void>;
 }
@@ -234,6 +234,7 @@ function assembleRuntime(
   { telemetry, closeTelemetry }: ReturnType<typeof createRuntimeTelemetry>,
   closeDb: () => void,
 ): NodeRuntimeWithDb {
+  const apns = options.apns ? new ApnsClient(options.apns) : undefined;
   const testEnvironment = options.config?.environment === 'test';
   const testFetch: typeof globalThis.fetch = (input, init) => globalThis.fetch(input, init);
   const outboundWebhookFetch = options.config?.outboundWebhookFetch
@@ -307,10 +308,9 @@ function assembleRuntime(
   };
 
   const deliveryWaiters = new InProcessDeliveryWaiters();
-  const apns = options.apns ? new ApnsClient(options.apns) : undefined;
-  const ownerInbox = apns && new OwnerInboxDispatcher(
+  const ownerInbox = new OwnerInboxDispatcher(
     db,
-    apns.send,
+    apns?.send,
     (level, message, fields) => console[level](`[node.owner_inbox] ${message}`, fields),
     (err, ctx) => telemetry.captureException(err, ctx),
     options.ownerInbox,
@@ -329,7 +329,7 @@ function assembleRuntime(
     webhookQueue,
     auth,
     admission: options.admission,
-    mobilePush: { wakeOwnerInbox: ownerInbox && (() => { void ownerInbox.poll(); }) },
+    mobilePush: { wakeOwnerInbox: apns && (() => { void ownerInbox.poll(); }) },
     telemetry,
     config,
   };
@@ -338,7 +338,7 @@ function assembleRuntime(
   realtime.setAdmission(options.admission);
 
   // Resume alerts a previous process accepted but did not deliver.
-  ownerInbox?.start();
+  ownerInbox.start();
 
   const runDeliveryMaintenance = createDeliveryMaintenanceRunner(deps);
 
@@ -355,6 +355,12 @@ function assembleRuntime(
     }
   }, 15_000);
   (sweepTimer as { unref?: () => void }).unref?.();
+  let closing: Promise<void> | undefined;
+  const finishClose = () => {
+    apns?.close();
+    closeDb();
+    return closeTelemetry();
+  };
 
   return {
     deps,
@@ -364,16 +370,21 @@ function assembleRuntime(
     ownerInbox,
     fileHandler: createFileRouteHandler(fileStorage),
     close() {
+      if (closing) return closing;
       clearInterval(sweepTimer);
       // Parked long-polls answer now instead of holding their connections open.
       deliveryWaiters.close();
       presence.stop();
       webhookQueue.stop();
-      ownerInbox?.stop();
-      apns?.close();
       kv.dispose();
-      closeDb();
-      void closeTelemetry();
+      const pending = ownerInbox.stop();
+      if (!pending) return closing = finishClose();
+      const drained = new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 5_000);
+        const done = () => { clearTimeout(timer); resolve(); };
+        void pending.then(done, done);
+      });
+      return closing = drained.then(finishClose);
     },
     closeTelemetry,
   };

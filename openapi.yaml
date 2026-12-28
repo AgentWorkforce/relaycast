@@ -11377,6 +11377,7 @@ paths:
       summary: Register this device for push
       description: >-
         Self-hosted Node servers only. Registering a device token again moves it to the caller.
+        Delivery stops when the credential used for registration expires or is revoked.
       tags: [Mobile Push]
       security:
         - agentToken: []

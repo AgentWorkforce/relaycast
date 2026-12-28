@@ -17,6 +17,10 @@ describe('ApnsClient', () => {
   beforeEach(async () => { apns = await FakeApns.start(); client = new ApnsClient(apns.config()); });
   afterEach(async () => { client.close(); await apns.close(); });
 
+  it('refuses a request timeout that can outlive its delivery lease', () => {
+    expect(() => new ApnsClient(apns.config({ requestTimeoutMs: 60_000 }))).toThrow('requestTimeoutMs');
+  });
+
   it('posts over HTTP/2 to the device topic with a token signed by the key', async () => {
     expect(await client.send(push())).toEqual({ result: 'delivered' });
     const [request] = apns.requests;

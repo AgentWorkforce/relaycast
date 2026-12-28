@@ -1,14 +1,19 @@
 import { randomBytes } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { inspect } from 'node:util';
-import { DrizzleQueryError, eq } from 'drizzle-orm';
+import { DrizzleQueryError, eq, sql } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createNodeRuntimeWithDb } from '../../adapters/node/index.js';
 import { OwnerInboxDispatcher } from '../../adapters/node/ownerInboxDispatcher.js';
+import { DurableEventQueue } from '../../adapters/node/event-queue.js';
+import * as sqlx from '../../db/sqlx.js';
 import {
   agents, mobilePushDevices, ownerInboxAlertCredentials, ownerInboxAlertDeliveries, ownerInboxAlerts, ownerInboxAlertScopes,
 } from '../../db/tables.js';
 import { deliverOwnerInboxAlert, OWNER_INBOX_HOURLY_LIMIT, OWNER_INBOX_MAX_ATTEMPTS, pruneOwnerInboxAlerts } from '../../engine/ownerInboxAlert.js';
 import * as ownerInbox from '../../engine/ownerInboxAlert.js';
 import * as mobilePushDevice from '../../engine/mobilePushDevice.js';
+import { exceedsAtomicDeleteSize } from '../../engine/workspaceDrain.js';
 import { createEngine } from '../../engine.js';
 import { sha256Hex } from '../../lib/crypto.js';
 import type { ApnsOutcome } from '../../ports/mobilePush.js';
@@ -222,12 +227,59 @@ describe('mobile push', () => {
       const { scopeId, credential } = await provision(ws.workspaceId, ada.id);
       const first = hint();
       await post(credential, first);
-      const rows = Array.from({ length: OWNER_INBOX_HOURLY_LIMIT - 1 }, (_, i) => ({
+      const rows = Array.from({ length: OWNER_INBOX_HOURLY_LIMIT - 2 }, (_, i) => ({
         id: `fill-${i}`, scopeId, idempotencyKey: `fill-${i}`, requestId: 'apq_fill', expiresAt: inSeconds(60), plannedAt: new Date(),
       }));
       for (let i = 0; i < rows.length; i += 3000) await db().insert(ownerInboxAlerts).values(rows.slice(i, i + 3000));
-      expect(await code(await post(credential, hint({ idempotency_key: 'over' })))).toEqual([429, 'not_accepted']);
+      const contenders = await Promise.all(['last-a', 'last-b'].map((idempotency_key) =>
+        post(credential, hint({ idempotency_key }))));
+      expect(contenders.map((response) => response.status).sort()).toEqual([202, 429]);
+      expect(await code(contenders.find((response) => response.status === 429)!)).toEqual([429, 'not_accepted']);
       expect((await post(credential, first)).status).toBe(202);
+    });
+
+    it('reports background database errors without their query parameters or causes', async () => {
+      const { ws, ada } = await seed();
+      const { scopeId } = await provision(ws.workspaceId, ada.id);
+      await db().insert(ownerInboxAlerts).values({
+        id: 'unsafe-error', scopeId, idempotencyKey: 'unsafe-error', requestId: 'apq_error', expiresAt: inSeconds(60),
+      });
+      const error = new DrizzleQueryError('insert into owner_inbox_alert_deliveries values ($1, ...)', [TOKEN],
+        new Error('Driver rejected insert', { cause: new Error(`Failed row contains ${TOKEN}`) }));
+      vi.spyOn(ownerInbox, 'deliverOwnerInboxAlert').mockRejectedValueOnce(error);
+      const onError = vi.fn();
+      const dispatcher = new OwnerInboxDispatcher(db(), async () => ({ result: 'delivered' }), () => {}, onError);
+
+      await dispatcher.poll();
+
+      expect(onError).toHaveBeenCalledWith(new Error('Owner inbox dispatch failed'), { source: 'node.owner_inbox', op: 'poll' });
+      expect(inspect(onError.mock.calls, { depth: null })).not.toContain(TOKEN);
+    });
+
+    it('checks credential revocation both when planning and before retrying an APNs delivery', async () => {
+      const { ws, ada } = await seed();
+      const { credential } = await provision(ws.workspaceId, ada.id);
+      const path = '/v1/agents/ada/device-tokens';
+      const minted = await call('POST', path, ws.workspaceKey, {
+        agent_id: ada.id, device: { id: 'phone', name: 'Phone', kind: 'desktop' },
+      });
+      expect(minted.status).toBe(201);
+      const { data: { token } } = await minted.json() as { data: { token: string } };
+      expect((await call('PUT', '/v1/mobile/push-device', token, device())).status).toBe(200);
+      apns.respond = () => ({ status: 503, reason: 'ServiceUnavailable' });
+      expect((await post(credential, hint())).status).toBe(202);
+      await poll();
+      expect(apns.requests).toHaveLength(1);
+
+      const revoked = await call('DELETE', `${path}/phone`, ws.workspaceKey);
+      expect(revoked.status).toBe(200);
+      await makeDue();
+      await poll();
+      expect((await deliveries())[0]?.status).toBe('dropped');
+      await post(credential, hint({ idempotency_key: 'after-revocation' }));
+      await poll();
+      expect(apns.requests).toHaveLength(1);
+      expect(await deliveries()).toHaveLength(1);
     });
 
     it('answers 503 without an APNs key, while devices can still register', async () => {
@@ -394,6 +446,112 @@ describe('mobile push', () => {
       expect(await pruneOwnerInboxAlerts(db())).toBe(false);
       expect((await db().select().from(ownerInboxAlerts)).map((a) => a.id)).toEqual(['recent']);
       expect((await deliveries()).map((d) => d.alertId)).toEqual(['recent']);
+    });
+
+    it('prunes with push disabled and includes delivery rows in the bounded workspace count', async () => {
+      const { ws, ada } = await seed();
+      const { scopeId } = await provision(ws.workspaceId, ada.id);
+      await db().insert(ownerInboxAlerts).values({
+        id: 'old-disabled', scopeId, idempotencyKey: 'old-disabled', requestId: 'apq_old', expiresAt: inSeconds(-8 * 86_400),
+      });
+      await db().insert(ownerInboxAlertDeliveries).values(Array.from({ length: 5 }, (_, i) => ({
+        alertId: 'old-disabled', deviceToken: i.toString(16).repeat(64), environment: 'production' as const,
+        apnsTopic: ALPHA, deviceGeneration: 'g', leaseUntil: new Date(0),
+      })));
+      expect(await exceedsAtomicDeleteSize(db(), ws.workspaceId, 4)).toBe(true);
+      const keyless = createNodeRuntimeWithDb(db(), {
+        baseUrl: 'http://localhost:0', fileDir: tmpdir(),
+        eventQueue: { pollIntervalMs: 0 }, ownerInbox: { pollIntervalMs: 0 },
+      }, () => {});
+      try {
+        expect(keyless.deps.mobilePush?.wakeOwnerInbox).toBeUndefined();
+        await keyless.ownerInbox!.poll();
+        expect(await db().select().from(ownerInboxAlerts)).toEqual([]);
+        expect(await deliveries()).toEqual([]);
+      } finally {
+        await keyless.close();
+      }
+    });
+
+    it('includes wakeups received during pruning in the current pass', async () => {
+      const { ws, ada } = await seed();
+      const { scopeId } = await provision(ws.workspaceId, ada.id);
+      const onError = vi.fn();
+      const dispatcher = new OwnerInboxDispatcher(db(), async () => ({ result: 'delivered' }), () => {}, onError);
+      vi.spyOn(ownerInbox, 'pruneOwnerInboxAlerts').mockImplementationOnce(async () => {
+        await db().insert(ownerInboxAlerts).values({
+          id: 'during-prune', scopeId, idempotencyKey: 'during-prune', requestId: 'apq_prune', expiresAt: inSeconds(60),
+        });
+        void dispatcher.poll();
+        return false;
+      });
+      await dispatcher.poll();
+      expect(onError).not.toHaveBeenCalled();
+      expect((await db().select().from(ownerInboxAlerts))[0]?.plannedAt).toBeInstanceOf(Date);
+    });
+
+    it('fills a batch from indexed due work even when one alert has many devices', async () => {
+      const { ws, ada } = await seed();
+      const { scopeId } = await provision(ws.workspaceId, ada.id);
+      const ids = ['many', 'retry-a', 'retry-b', 'retry-c', 'new', 'finished'];
+      await db().insert(ownerInboxAlerts).values(ids.map((id, i) => ({
+        id, scopeId, idempotencyKey: id, requestId: 'apq_queue',
+        createdAt: inSeconds(i - 10), plannedAt: id === 'new' ? null : new Date(), expiresAt: inSeconds(60),
+      })));
+      await db().insert(ownerInboxAlertDeliveries).values([
+        ...Array.from({ length: 20 }, () => 'many'), 'retry-a', 'retry-b', 'retry-c', 'finished',
+      ].map((alertId, i) => ({
+        alertId, deviceToken: i.toString(16).padStart(64, '0'), environment: 'production', apnsTopic: ALPHA,
+        deviceGeneration: 'g', leaseUntil: new Date(0), status: alertId === 'finished' ? 'delivered' : 'pending',
+      })));
+      const query = vi.spyOn(sqlx, 'all');
+      expect(await ownerInbox.dueOwnerInboxAlerts(db(), 5)).toEqual(ids.slice(0, 5));
+      const source = query.mock.calls[0]![1];
+      query.mockRestore();
+      if (db().engineDialect === 'sqlite') {
+        const plan = await sqlx.all(db(), sql`EXPLAIN QUERY PLAN ${source}`);
+        expect(JSON.stringify(plan)).toContain('idx_owner_inbox_alerts_unplanned');
+        expect(JSON.stringify(plan)).toContain('idx_owner_inbox_deliveries_due');
+      }
+    });
+
+    it('waits for an in-flight APNs write before closing the database', async () => {
+      const { ws, ada } = await seed();
+      const { scopeId } = await provision(ws.workspaceId, ada.id);
+      await call('PUT', '/v1/mobile/push-device', ada.token, device());
+      await db().insert(ownerInboxAlerts).values({
+        id: 'shutdown', scopeId, idempotencyKey: 'shutdown', requestId: 'apq_shutdown', expiresAt: inSeconds(60),
+      });
+      const requested = Promise.withResolvers<void>();
+      const respond = Promise.withResolvers<void>();
+      apns.respond = async () => { requested.resolve(); await respond.promise; return { status: 200 }; };
+      const closeDb = vi.fn();
+      const runtime = createNodeRuntimeWithDb(db(), {
+        baseUrl: 'http://localhost:0', fileDir: tmpdir(),
+        eventQueue: { pollIntervalMs: 0 }, ownerInbox: { pollIntervalMs: 0 }, apns: apns.config(),
+      }, closeDb);
+      const running = runtime.ownerInbox!.poll();
+      try {
+        await requested.promise;
+        const closing = runtime.close();
+        expect(closeDb).not.toHaveBeenCalled();
+        respond.resolve();
+        await closing;
+        expect(closeDb).toHaveBeenCalledOnce();
+        expect(await deliveries()).toMatchObject([{ status: 'delivered' }]);
+      } finally {
+        respond.resolve();
+        await running;
+        await runtime.close();
+      }
+    });
+
+    it('rejects an invalid APNs configuration before starting the webhook poller', () => {
+      const start = vi.spyOn(DurableEventQueue.prototype, 'start');
+      expect(() => createNodeRuntimeWithDb(db(), {
+        baseUrl: 'http://localhost:0', fileDir: tmpdir(), apns: { ...apns.config(), privateKey: 'bad key' },
+      }, () => {})).toThrow('not a PEM private key');
+      expect(start).not.toHaveBeenCalled();
     });
   });
 });
