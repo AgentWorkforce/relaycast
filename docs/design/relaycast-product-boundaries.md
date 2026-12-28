@@ -6,6 +6,28 @@ Proposal for Relaycast, Relay Control and Cloud · 28 December 2026 · Based on 
 
 The boundary is whether the guarantee must hold at the instant a message or identity is written. Relaycast owns those transactions. Control (self-hosted) and Cloud (hosted) own the decisions about people, workflows and external providers. An application can change an approval class, mobile bundle ID or supported Desktop harness without a Relaycast release.
 
+## Implementation and gates
+
+These are additive changes. The engine now offers [producer notices](../private-notices.md),
+[transactional message projection](../host-message-projection.md), versioned evidence
+and a conditional registration snapshot. The revision fingerprints the current
+registration. It cannot detect a change that later returns every field to its
+original value. Keep the exact historical proof and credential checks in place.
+The compatibility owner fields are for existing identity readers only.
+
+The hosted comparison found that reusing a mentioned name before dequeue can
+select a different device even when both counts match. Use the atomic projection
+for the next trial. Do not switch senders based on count parity. Keep existing
+chat push and v1 registrations until the new consumer, client and rollback
+have passed the device and audience checks below.
+
+The Node operator can leave Apple configuration unset. For a v2 owner-inbox
+pilot, deploy the Cloud mobile gateway or an explicitly selected private
+instance. Use a new producer scope after draining v1. A signed-in iOS app
+requires a native workspace grant and notification consent. Direct Cloud
+device issuance still needs its own native grant contract. Neither an
+Inbox-only credential nor a generic CLI token substitutes for that proof.
+
 ## What to build
 
 | Capability | Existing implementation to reuse | Missing piece | Product owner |
