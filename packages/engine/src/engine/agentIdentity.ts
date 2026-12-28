@@ -1,6 +1,6 @@
-import { and, eq, inArray, ne, or, sql, isNull, exists, type SQL } from 'drizzle-orm';
+import { and, eq, gt, inArray, ne, or, sql, isNull, exists, type SQL } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
-import { agentIdentityAudit, agentRecoveryCredentials, agents, nodes, senderIncarnations } from '../db/tables.js';
+import { agentIdentityAudit, agentRecoveryCredentials, agents, nodes, senderIncarnations, workspaces } from '../db/tables.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
 import { deleteAgentDeviceTokens } from './agentDevice.js';
@@ -77,36 +77,117 @@ function firstReturnedRow<T>(result: unknown): T | undefined {
   return Array.isArray(result) ? result[0] as T | undefined : undefined;
 }
 
-/** Restore the historically established owner of an exact Desktop agent.
- * The workspace administrator supplies the historical attribution. The
- * engine fences the identity and refuses to replace any conflicting owner.
- */
-export async function recoverDesktopAgentOwner(
+type LegacyOwner = { cloud_user_id: string; cloud_workspace_id: string };
+
+interface BindingSnapshot {
+  target: AgentIdentityTarget;
+  nodeId: string;
+  tokenHash: string;
+  source: string;
+  sessionId: string;
+  sessionKind: string;
+  address: string;
+  revision: string;
+  principal: string | null;
+}
+
+function metadataField(db: Db, name: string) {
+  return sqlx.jsonGet(db, agents.metadata, { bind: `$.${name}` });
+}
+
+// PostgreSQL json text extraction alone would also accept arrays and scalars.
+function storedString(db: Db, name: string, value: string) {
+  return and(
+    inArray(sqlx.jsonType(db, agents.metadata, { bind: `$.${name}` }), ['text', 'string']),
+    eq(metadataField(db, name), value),
+  );
+}
+
+function activeWorkspace(db: Db, workspaceId: string) {
+  return exists(db.select({ id: workspaces.id }).from(workspaces).where(and(
+    eq(workspaces.id, workspaceId),
+    or(isNull(workspaces.expiresAt), gt(workspaces.expiresAt, new Date())),
+  )));
+}
+
+// Only direct session registrations are eligible. The revision identifies the
+// exact registration snapshot, not presence, profile or owner changes. Repeat
+// every predicate in the write to cover changes after this read.
+async function bindingSnapshot(db: Db, workspaceId: string, agentId: string): Promise<BindingSnapshot | null> {
+  const [row] = await db.select({
+    name: agents.name, tokenHash: agents.tokenHash, nodeId: nodes.id, machineId: nodes.machineId,
+    metadata: agents.metadata, principal: agentIdentityAudit.actor,
+  }).from(agents).innerJoin(nodes, and(
+    eq(nodes.id, agents.locationNodeId), eq(nodes.workspaceId, workspaceId), eq(nodes.role, 'direct'),
+  )).leftJoin(agentIdentityAudit, and(
+    eq(agentIdentityAudit.id, metadataField(db, DESKTOP_OWNER_RECOVERY_AUDIT_KEY)),
+    eq(agentIdentityAudit.workspaceId, workspaceId), eq(agentIdentityAudit.agentId, agentId),
+    eq(agentIdentityAudit.action, 'owner_bound'),
+  )).where(and(
+    eq(agents.workspaceId, workspaceId), eq(agents.id, agentId), eq(agents.type, 'agent'),
+    ne(agents.status, RELEASED_AGENT_STATUS), eq(agents.originNodeId, agents.locationNodeId),
+    activeWorkspace(db, workspaceId),
+  ));
+  if (!row?.machineId) return null;
+  const { source, session_id: sessionId, session_kind: sessionKind } = row.metadata ?? {};
+  if (typeof source !== 'string' || typeof sessionId !== 'string' || typeof sessionKind !== 'string'
+    || !source || !sessionId || !sessionKind) return null;
+  const target = { workspaceId, agentId, agentName: row.name };
+  const address = `${row.name}@${row.machineId}`;
+  const revision = await sha256Hex(JSON.stringify([
+    workspaceId, agentId, row.name, row.tokenHash, row.nodeId, address, source, sessionKind, sessionId,
+  ]));
+  return {
+    target, nodeId: row.nodeId, tokenHash: row.tokenHash, address, source, sessionId,
+    sessionKind, revision, principal: row.principal,
+  };
+}
+
+export async function readOwnerBinding(db: Db, workspaceId: string, agentId: string) {
+  const snapshot = await bindingSnapshot(db, workspaceId, agentId);
+  if (!snapshot) throw codedError('Registration not found', 'not_found', 404);
+  return {
+    workspace_id: workspaceId, agent_id: agentId, name: snapshot.target.agentName, address: snapshot.address,
+    source: snapshot.source, session_kind: snapshot.sessionKind, session_id: snapshot.sessionId,
+    registration_revision: snapshot.revision, principal_ref: snapshot.principal,
+  };
+}
+
+function bindingConflict() {
+  return codedError('The registration or its owner has changed', 'owner_binding_conflict', 409);
+}
+
+export async function bindAgentOwner(
+  db: Db, workspaceId: string, agentId: string,
+  input: { expected_registration_revision: string; principal_ref: string; audit_ref: string; legacy_owner?: LegacyOwner },
+) {
+  const snapshot = await bindingSnapshot(db, workspaceId, agentId);
+  if (!snapshot || snapshot.revision !== input.expected_registration_revision) throw bindingConflict();
+  const ownerHash = await sha256Hex(input.legacy_owner?.cloud_user_id ?? input.principal_ref);
+  return writeOwnerBinding(db, snapshot.target, snapshot, ownerHash, input.legacy_owner, {
+    action: 'owner_bound', authority: 'internal', actor: input.principal_ref,
+    reason: input.audit_ref, originActor: `identity-service:${snapshot.revision}`,
+  });
+}
+
+async function writeOwnerBinding(
   db: Db,
   target: AgentIdentityTarget,
-  proof: { address: string; sessionId: string; sessionKind: string; cloudUserId: string; cloudWorkspaceId: string },
-  originActor: string,
-): Promise<{ agent_id: string; recovered: boolean; audit_id?: string }> {
-  const ownerHash = await sha256Hex(proof.cloudUserId);
-  const metadata = {
-    owner_hash: ownerHash,
-    cloud_user_id: proof.cloudUserId,
-    cloud_workspace_id: proof.cloudWorkspaceId,
-  };
+  proof: Pick<BindingSnapshot, 'address' | 'source' | 'sessionKind' | 'sessionId'> &
+    Partial<Pick<BindingSnapshot, 'nodeId' | 'tokenHash'>>,
+  ownerHash: string,
+  legacy: LegacyOwner | undefined,
+  receipt: { action: string; authority: string; actor: string; reason: string; originActor: string },
+) {
+  const metadata = { owner_hash: ownerHash, ...legacy };
   const auditId = `aid_${generateId()}`;
-  const field = (db: Db, name: string) => sqlx.jsonGet(db, agents.metadata, { bind: `$.${name}` });
-  // The caller's value must equal a stored JSON string (`text` on SQLite, `string`
-  // on PostgreSQL), never the serialized text of a stored array, object or scalar.
-  const storedString = (db: Db, name: string, value: string) => and(
-    inArray(sqlx.jsonType(db, agents.metadata, { bind: `$.${name}` }), ['text', 'string']),
-    eq(field(db, name), value),
-  );
   const registration = (db: Db) => and(
-    targetPredicate(target),
+    targetPredicate(target), activeWorkspace(db, target.workspaceId),
     eq(agents.type, 'agent'),
     eq(agents.originNodeId, agents.locationNodeId),
-    eq(field(db, 'source'), 'relay-desktop'),
-    // Exact match on the stored kind, for the update and the idempotent replay alike.
+    proof.nodeId === undefined ? undefined : eq(agents.originNodeId, proof.nodeId),
+    proof.tokenHash === undefined ? undefined : eq(agents.tokenHash, proof.tokenHash),
+    storedString(db, 'source', proof.source),
     storedString(db, 'session_kind', proof.sessionKind),
     storedString(db, 'session_id', proof.sessionId),
     exists(db.select({ id: nodes.id }).from(nodes).where(and(
@@ -117,46 +198,68 @@ export async function recoverDesktopAgentOwner(
     ))),
   );
   const results = await runAtomicWrites(db, writeDb => {
-    const hash = field(writeDb, 'owner_hash');
-    const user = field(writeDb, 'cloud_user_id');
-    const workspace = field(writeDb, 'cloud_workspace_id');
-    const audit = field(writeDb, DESKTOP_OWNER_RECOVERY_AUDIT_KEY);
+    const audit = metadataField(writeDb, DESKTOP_OWNER_RECOVERY_AUDIT_KEY);
+    const unbound = (name: string, compatible?: string) => or(
+      isNull(metadataField(writeDb, name)), storedString(writeDb, name, ''),
+      compatible === undefined ? undefined : storedString(writeDb, name, compatible),
+    );
     return [
       writeDb.update(agents).set({
         metadata: sqlx.jsonMerge(writeDb, agents.metadata, sql`${JSON.stringify({
-          ...metadata,
-          [DESKTOP_OWNER_RECOVERY_AUDIT_KEY]: auditId,
+          ...metadata, [DESKTOP_OWNER_RECOVERY_AUDIT_KEY]: auditId,
         })}`),
       }).where(and(
-        registration(writeDb),
-        or(isNull(hash), eq(hash, '')),
-        or(isNull(user), eq(user, ''), eq(user, proof.cloudUserId)),
-        or(isNull(workspace), eq(workspace, ''), eq(workspace, proof.cloudWorkspaceId)),
-        isNull(audit),
+        registration(writeDb), isNull(audit), unbound('owner_hash'),
+        unbound('cloud_user_id', legacy?.cloud_user_id),
+        unbound('cloud_workspace_id', legacy?.cloud_workspace_id),
       )).returning({ id: agents.id }),
       auditInsertAfterIdentityChange(writeDb, target, eq(audit, auditId), {
-        id: auditId,
-        workspaceId: target.workspaceId,
-        agentId: target.agentId,
-        agentName: target.agentName,
-        action: 'desktop_owner_recovered',
-        authority: 'workspace_admin',
-        actor: `desktop-owner:${ownerHash}`,
-        reason: 'restore historical ownership of an existing Desktop registration',
-        sessionRef: proof.sessionId,
-        originActor,
+        id: auditId, workspaceId: target.workspaceId, agentId: target.agentId,
+        agentName: target.agentName, sessionRef: proof.sessionId, ...receipt,
       }),
     ];
   }, { requireAtomic: true });
-  if (firstReturnedRow(results[0])) {
-    return { agent_id: target.agentId, recovered: true, audit_id: auditId };
-  }
-  const [sameOwner] = await db.select({ id: agents.id }).from(agents).where(and(
+  if (firstReturnedRow(results[0])) return { agent_id: target.agentId, bound: true, audit_id: auditId };
+  const sameOwner = and(
     registration(db),
-    ...Object.entries(metadata).map(([name, value]) => eq(field(db, name), value)),
-  ));
-  if (sameOwner) return { agent_id: target.agentId, recovered: false };
-  throw codedError('The Desktop registration or its owner has changed', 'desktop_owner_conflict', 409);
+    ...Object.entries(metadata).map(([name, value]) => storedString(db, name, value)),
+  );
+  if (receipt.action === 'desktop_owner_recovered') {
+    // v1 also accepts an already-owned registration without a receipt.
+    const [existing] = await db.select({ id: agents.id }).from(agents).where(sameOwner);
+    if (existing) return { agent_id: target.agentId, bound: false, audit_id: null };
+    throw codedError('The Desktop registration or its owner has changed', 'desktop_owner_conflict', 409);
+  }
+  const [existing] = await db.select({ id: agentIdentityAudit.id }).from(agents)
+    .innerJoin(agentIdentityAudit, eq(agentIdentityAudit.id, metadataField(db, DESKTOP_OWNER_RECOVERY_AUDIT_KEY)))
+    .where(and(
+      sameOwner, eq(agentIdentityAudit.workspaceId, target.workspaceId), eq(agentIdentityAudit.agentId, target.agentId),
+      eq(agentIdentityAudit.action, receipt.action), eq(agentIdentityAudit.actor, receipt.actor),
+      eq(agentIdentityAudit.reason, receipt.reason), eq(agentIdentityAudit.originActor, receipt.originActor),
+      legacy ? undefined : and(
+        or(isNull(metadataField(db, 'cloud_user_id')), storedString(db, 'cloud_user_id', '')),
+        or(isNull(metadataField(db, 'cloud_workspace_id')), storedString(db, 'cloud_workspace_id', '')),
+      ),
+    ));
+  if (existing) return { agent_id: target.agentId, bound: false, audit_id: existing.id };
+  throw bindingConflict();
+}
+
+/** v1 adapter for a workspace administrator's historical Desktop attribution. */
+export async function recoverDesktopAgentOwner(
+  db: Db,
+  target: AgentIdentityTarget,
+  proof: { address: string; sessionId: string; sessionKind: string; cloudUserId: string; cloudWorkspaceId: string },
+  originActor: string,
+): Promise<{ agent_id: string; recovered: boolean; audit_id?: string }> {
+  const ownerHash = await sha256Hex(proof.cloudUserId);
+  const result = await writeOwnerBinding(db, target, { ...proof, source: 'relay-desktop' }, ownerHash, {
+    cloud_user_id: proof.cloudUserId, cloud_workspace_id: proof.cloudWorkspaceId,
+  }, {
+    action: 'desktop_owner_recovered', authority: 'workspace_admin', actor: `desktop-owner:${ownerHash}`,
+    reason: 'restore historical ownership of an existing Desktop registration', originActor,
+  });
+  return { agent_id: target.agentId, recovered: result.bound, ...(result.audit_id && { audit_id: result.audit_id }) };
 }
 
 export async function getRecoveryCredentialByProof(

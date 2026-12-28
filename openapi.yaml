@@ -10051,6 +10051,10 @@ paths:
                             type: boolean
                           previous_key_slot:
                             type: boolean
+                      owner_binding:
+                        type: object
+                        properties:
+                          revision: { type: integer, enum: [1] }
                       workspace_admin:
                         type: object
                         properties:
@@ -10375,6 +10379,99 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /internal/workspaces/{id}/agents/{agent_id}/owner-binding:
+    servers:
+      - url: http://localhost:8787
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, pattern: '^[A-Za-z0-9_-]{1,128}$' } }
+      - { name: agent_id, in: path, required: true, schema: { type: string, pattern: '^[A-Za-z0-9_-]{1,128}$' } }
+    get:
+      summary: Read the current direct session registration for owner verification
+      description: >-
+        Restricted to the trusted identity service. The opaque revision covers the
+        workspace, agent ID, name, location, credential, address and session fields.
+        It compares current values and does not imply uninterrupted history.
+        A null principal_ref means no verified binding receipt is available.
+        Existing legacy metadata can still block the write.
+      tags: [Internal Admin]
+      security: [{ internalSecret: [] }]
+      responses:
+        '200':
+          description: Current registration
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok: { type: boolean, enum: [true] }
+                  data:
+                    type: object
+                    required: [workspace_id, agent_id, name, address, source, session_kind, session_id, registration_revision, principal_ref]
+                    properties:
+                      workspace_id: { type: string }
+                      agent_id: { type: string }
+                      name: { type: string }
+                      address: { type: string }
+                      source: { type: string }
+                      session_kind: { type: string }
+                      session_id: { type: string }
+                      registration_revision: { type: string, pattern: '^[a-f0-9]{64}$' }
+                      principal_ref: { type: string, nullable: true }
+        '400': { description: Invalid identifier }
+        '401': { description: Invalid internal credential }
+        '404': { description: Route disabled or registration unavailable }
+    put:
+      summary: Bind a verified principal to an unowned direct session registration
+      description: >-
+        The identity service independently verifies ownership against the GET
+        snapshot before supplying an opaque principal and stable audit reference.
+        An identical retry returns the original audit_id with bound false.
+        The operation never transfers ownership or issues a credential.
+      tags: [Internal Admin]
+      security: [{ internalSecret: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_registration_revision, principal_ref, audit_ref]
+              properties:
+                expected_registration_revision: { type: string, pattern: '^[a-f0-9]{64}$' }
+                principal_ref: { type: string, pattern: '^[A-Za-z0-9_.:-]{1,128}$' }
+                audit_ref: { type: string, pattern: '^[A-Za-z0-9_.:-]{1,128}$' }
+                legacy_owner:
+                  type: object
+                  deprecated: true
+                  description: Preserve historical fields and owner_hash for v1 readers.
+                  additionalProperties: false
+                  required: [cloud_user_id, cloud_workspace_id]
+                  properties:
+                    cloud_user_id: { type: string, pattern: '^[A-Za-z0-9_.:-]{1,128}$' }
+                    cloud_workspace_id: { type: string, pattern: '^[A-Za-z0-9_.:-]{1,128}$' }
+      responses:
+        '200':
+          description: Binding audit receipt
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, data]
+                properties:
+                  ok: { type: boolean, enum: [true] }
+                  data:
+                    type: object
+                    required: [agent_id, bound, audit_id]
+                    properties:
+                      agent_id: { type: string }
+                      bound: { type: boolean }
+                      audit_id: { type: string }
+        '400': { description: Invalid request }
+        '401': { description: Invalid internal credential }
+        '404': { description: Route disabled or workspace unavailable }
+        '409': { description: Stale snapshot or conflicting ownership or audit reference }
   /internal/workspaces/{id}/messaging-policy:
     servers:
       - url: http://localhost:8787

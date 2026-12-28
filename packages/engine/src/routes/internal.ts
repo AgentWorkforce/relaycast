@@ -28,6 +28,7 @@ import {
 import { WORKSPACE_KEY_MAX_GRACE_MS } from '../engine/tokenRotate.js';
 import { redactOwnerApprovalQuote } from '../engine/ownerApproval.js';
 import { sendApprovalDecisionNotice } from './approvalDecisionNotice.js';
+import { bindAgentOwner, readOwnerBinding } from '../engine/agentIdentity.js';
 import * as agentEngine from '../engine/agent.js';
 import {
   getMessagingPolicyStatus,
@@ -253,6 +254,34 @@ internalRoutes.post('/workspaces/:id/expiry', async (c) => {
         : jsonNotFound(c, 'not_found', 'Workspace not found');
     }
     return jsonOk(c, { workspace_id: result.workspaceId, expires_at: result.expiresAt?.toISOString() ?? null });
+  } catch (err: unknown) {
+    return errorResponse(c, err);
+  }
+});
+
+const bindingRef = z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/);
+const ownerBindingSchema = z.object({
+  expected_registration_revision: z.string().regex(/^[a-f0-9]{64}$/),
+  principal_ref: bindingRef,
+  audit_ref: bindingRef,
+  legacy_owner: z.object({
+    cloud_user_id: bindingRef,
+    cloud_workspace_id: bindingRef,
+  }).strict().optional(),
+}).strict();
+
+internalRoutes.on(['GET', 'PUT'], '/workspaces/:id/agents/:agentId/owner-binding', async c => {
+  const { id, agentId } = c.req.param();
+  if (!WORKSPACE_ID_PATTERN.test(id) || !WORKSPACE_ID_PATTERN.test(agentId)) {
+    return jsonError(c, 'invalid_request', 'Invalid workspace or agent id', 400);
+  }
+  if (foreignWorkspace(c, id)) return jsonNotFound(c, 'not_found', 'Workspace not found');
+  c.header('Cache-Control', 'no-store');
+  try {
+    if (c.req.method === 'GET') return jsonOk(c, await readOwnerBinding(c.get('db'), id, agentId));
+    const parsed = await parseJsonBody(c, ownerBindingSchema, 'Invalid owner binding');
+    if (!parsed.ok) return parsed.response;
+    return jsonOk(c, await bindAgentOwner(c.get('db'), id, agentId, parsed.data));
   } catch (err: unknown) {
     return errorResponse(c, err);
   }

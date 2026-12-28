@@ -35,6 +35,7 @@ export const INTERNAL_CAPABILITIES = {
     server_minted_key: true,
     expiry: true,
   },
+  owner_binding: { revision: 1 },
   owner_approval: {
     redact_quote: true,
   },
