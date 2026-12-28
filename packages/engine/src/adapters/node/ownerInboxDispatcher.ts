@@ -63,7 +63,7 @@ export class OwnerInboxDispatcher {
         this.again = false;
         while (send && !this.stopped) {
           const due = await dueOwnerInboxAlerts(this.db, ALERT_BATCH);
-          const outcomes = await Promise.allSettled(due.map((id) => deliverOwnerInboxAlert(this.db, id, send, this.log)));
+          const outcomes = await Promise.allSettled(due.map((id) => deliverOwnerInboxAlert(this.db, id, send, this.log, () => this.stopped)));
           // A database error leaves the alert due; the timer retries it rather than this loop.
           for (const outcome of outcomes) if (outcome.status === 'rejected') throw outcome.reason;
           if (due.length < ALERT_BATCH) break;

@@ -91,7 +91,12 @@ const DRAIN_STEPS: readonly DrainStep[] = [
   { table: 'agent_device_tokens', chunk: 500 },
   { table: 'mobile_push_devices', chunk: 500 },
   // Limit each alert delete to at most 500 cascading delivery rows.
-  { table: 'owner_inbox_alert_scopes', chunk: D1_SAFE_IN_QUERY_CHUNK_SIZE, children: [{ table: 'owner_inbox_alerts', key: 'scope_id', chunk: 25 }] },
+  {
+    table: 'owner_inbox_alert_scopes', chunk: D1_SAFE_IN_QUERY_CHUNK_SIZE, children: [
+      { table: 'owner_inbox_alerts', key: 'scope_id', chunk: 25 },
+      { table: 'owner_inbox_alert_credentials', key: 'scope_id' },
+    ],
+  },
   // Last of the bulk tables: messages, channels and files are NO ACTION
   // references to agents, so an agent still referenced is left to the cascade.
   {

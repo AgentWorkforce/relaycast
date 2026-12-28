@@ -46,6 +46,7 @@ export class ApnsClient {
   private readonly key: KeyObject;
   private readonly requestTimeoutMs: number;
   private readonly sessions = new Map<string, ClientHttp2Session>();
+  private readonly activeRequests = new Set<() => void>();
   private token: { value: string; issuedAt: number } | undefined;
   private closed = false;
 
@@ -67,11 +68,20 @@ export class ApnsClient {
     }
   };
 
-  close(): void {
+  stopAccepting(): void {
     this.closed = true;
+  }
+
+  close(): void {
+    this.stopAccepting();
     // Requests in flight finish; the connection closes after the last one.
     for (const session of this.sessions.values()) session.close();
     this.sessions.clear();
+  }
+
+  /** End each stream still in flight after the graceful shutdown window. */
+  cancelInFlight(): void {
+    for (const cancel of this.activeRequests) cancel();
   }
 
   private outcome({ environment, topic }: ApnsNotification, status: number, reason: string): ApnsOutcome {
@@ -137,19 +147,33 @@ export class ApnsClient {
     const session = this.session(this.config.origins?.[notification.environment] ?? ORIGINS[notification.environment]);
     return new Promise((resolve, reject) => {
       const stream = session.request(headers);
+      let status = 0;
+      let text = '';
+      const cleanup = () => {
+        clearTimeout(timer);
+        this.activeRequests.delete(cancel);
+      };
+      const cancel = () => {
+        cleanup();
+        // A successful status already received is an acknowledged delivery,
+        // even if cancellation interrupts the remaining stream events.
+        if (status === 200) resolve({ status, reason: '' });
+        else reject(new Error('shutdown'));
+        stream.destroy();
+      };
       const timer = setTimeout(() => {
+        cleanup();
         reject(new Error('timed out'));
         // The connection may be half open: the next push gets a new one.
         session.destroy();
       }, this.requestTimeoutMs);
-      let status = 0;
-      let text = '';
+      this.activeRequests.add(cancel);
       stream.setEncoding('utf8');
       stream.on('response', (response) => { status = Number(response[constants.HTTP2_HEADER_STATUS] ?? 0); });
       stream.on('data', (chunk: string) => { if (text.length < MAX_RESPONSE_BYTES) text += chunk; });
-      stream.on('error', (error) => { clearTimeout(timer); reject(error); });
+      stream.on('error', (error) => { cleanup(); reject(error); });
       stream.on('close', () => {
-        clearTimeout(timer);
+        cleanup();
         if (status === 0) reject(new Error('connection closed before a response'));
         else resolve({ status, reason: reasonOf(text) });
       });

@@ -378,10 +378,14 @@ function assembleRuntime(
       webhookQueue.stop();
       kv.dispose();
       const pending = ownerInbox.stop();
+      apns?.stopAccepting();
       if (!pending) return closing = finishClose();
       const drained = new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 5_000);
-        const done = () => { clearTimeout(timer); resolve(); };
+        // Leave time to persist the outcome of canceled requests. SQLite
+        // settles locally once the only outstanding network IO is canceled.
+        const cancel = setTimeout(() => apns?.cancelInFlight(), 4_000);
+        const timeout = db.engineDialect === 'pg' ? setTimeout(resolve, 5_000) : undefined;
+        const done = () => { clearTimeout(cancel); clearTimeout(timeout); resolve(); };
         void pending.then(done, done);
       });
       return closing = drained.then(finishClose);

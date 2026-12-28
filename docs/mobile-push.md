@@ -185,8 +185,8 @@ UPDATE owner_inbox_alert_scopes SET revoked_at = unixepoch() WHERE id = '<scope 
 
 A bad key stops the server, so check the three values where they are stored.
 Run `relaycast-engine verify-apns` with the same environment the server will
-use. For a global install or standalone binary, the command is available on
-your PATH. To check replacement files, unset the corresponding direct values
+use. For a global install, the command is available on your PATH. To check
+replacement files, unset the corresponding direct values
 for this invocation so they cannot override the files:
 
 ```sh
@@ -197,9 +197,11 @@ env -u RELAYCAST_APNS_PRIVATE_KEY_BASE64 -u RELAYCAST_APNS_KEY_ID -u RELAYCAST_A
   relaycast-engine verify-apns
 ```
 
-For a one-off npm installation, replace the last line with
-`npx --package=@relaycast/engine -- relaycast-engine verify-apns`. The command
-prints `ok` or a configuration error and never prints the values. This checks
+For a standalone binary downloaded into the current directory, replace the
+last line with `./relaycast-engine-$V-$T verify-apns` using the version and
+platform from the filename (include `.exe` on Windows). For a one-off npm
+installation, use `npx --package=@relaycast/engine -- relaycast-engine verify-apns`.
+The command prints `ok` or a configuration error and never prints the values. This checks
 the format. Apple verifies key and topic access on a real push.
 
 ## When a push does not arrive

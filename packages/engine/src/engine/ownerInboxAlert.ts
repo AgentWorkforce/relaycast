@@ -201,7 +201,10 @@ export interface OwnerInboxLog {
  * Plan (once) and send one alert to each device that is due. Safe to run from
  * several processes: each device is claimed with a lease before it is sent to.
  */
-export async function deliverOwnerInboxAlert(db: Db, alertId: string, send: ApnsSend, log: OwnerInboxLog): Promise<void> {
+export async function deliverOwnerInboxAlert(
+  db: Db, alertId: string, send: ApnsSend, log: OwnerInboxLog, stopping?: () => boolean,
+): Promise<void> {
+  if (stopping?.()) return;
   // Use the same database clock as dueOwnerInboxAlerts for expiry, claims and retries.
   const now = sqlx.now(db);
   const [alert] = await db.select().from(ownerInboxAlerts)
@@ -220,9 +223,9 @@ export async function deliverOwnerInboxAlert(db: Db, alertId: string, send: Apns
   const devices = await db.select().from(ownerInboxAlertDeliveries)
     .where(and(pending, lte(ownerInboxAlertDeliveries.leaseUntil, now)))
     .orderBy(asc(ownerInboxAlertDeliveries.deviceToken)).limit(OWNER_INBOX_DEVICE_LIMIT);
-  for (let start = 0; start < devices.length; start += SEND_CONCURRENCY) {
+  for (let start = 0; start < devices.length && !stopping?.(); start += SEND_CONCURRENCY) {
     const outcomes = await Promise.allSettled(devices.slice(start, start + SEND_CONCURRENCY)
-      .map((device) => deliverToDevice(db, alert, scope, device, send, log)));
+      .map((device) => deliverToDevice(db, alert, scope, device, send, log, stopping)));
     for (const outcome of outcomes) if (outcome.status === 'rejected') throw outcome.reason;
   }
 }
@@ -234,6 +237,7 @@ async function deliverToDevice(
   device: typeof ownerInboxAlertDeliveries.$inferSelect,
   send: ApnsSend,
   log: OwnerInboxLog,
+  stopping?: () => boolean,
 ): Promise<void> {
   const row = and(
     eq(ownerInboxAlertDeliveries.alertId, alert.id),
@@ -266,6 +270,12 @@ async function deliverToDevice(
   ));
   if (!authorized) {
     await settle({ status: 'dropped' });
+    return;
+  }
+  if (stopping?.()) {
+    await db.update(ownerInboxAlertDeliveries)
+      .set({ leaseId: null, leaseUntil: now, attempts: sql`${ownerInboxAlertDeliveries.attempts} - 1` })
+      .where(and(row, eq(ownerInboxAlertDeliveries.leaseId, leaseId)));
     return;
   }
 

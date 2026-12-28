@@ -454,11 +454,13 @@ describe('mobile push', () => {
       await db().insert(ownerInboxAlerts).values({
         id: 'old-disabled', scopeId, idempotencyKey: 'old-disabled', requestId: 'apq_old', expiresAt: inSeconds(-8 * 86_400),
       });
+      const rowLimit = 8;
+      expect(await exceedsAtomicDeleteSize(db(), ws.workspaceId, rowLimit)).toBe(false);
       await db().insert(ownerInboxAlertDeliveries).values(Array.from({ length: 5 }, (_, i) => ({
         alertId: 'old-disabled', deviceToken: i.toString(16).repeat(64), environment: 'production' as const,
         apnsTopic: ALPHA, deviceGeneration: 'g', leaseUntil: new Date(0),
       })));
-      expect(await exceedsAtomicDeleteSize(db(), ws.workspaceId, 4)).toBe(true);
+      expect(await exceedsAtomicDeleteSize(db(), ws.workspaceId, rowLimit)).toBe(true);
       const keyless = createNodeRuntimeWithDb(db(), {
         baseUrl: 'http://localhost:0', fileDir: tmpdir(),
         eventQueue: { pollIntervalMs: 0 }, ownerInbox: { pollIntervalMs: 0 },
@@ -471,6 +473,16 @@ describe('mobile push', () => {
       } finally {
         await keyless.close();
       }
+    });
+
+    it('counts alert scope credentials in the bounded workspace probe', async () => {
+      const { ws, ada } = await seed();
+      const { scopeId } = await provision(ws.workspaceId, ada.id);
+      expect(await exceedsAtomicDeleteSize(db(), ws.workspaceId, 6)).toBe(false);
+      await db().insert(ownerInboxAlertCredentials).values(Array.from({ length: 6 }, (_, i) => ({
+        scopeId, tokenHash: `old-hash-${i}`, expiresAt: inSeconds(86_400), revokedAt: new Date(),
+      })));
+      expect(await exceedsAtomicDeleteSize(db(), ws.workspaceId, 6)).toBe(true);
     });
 
     it('includes wakeups received during pruning in the current pass', async () => {
@@ -515,7 +527,7 @@ describe('mobile push', () => {
       }
     });
 
-    it('waits for an in-flight APNs write before closing the database', async () => {
+    it.each(['completed', 'canceled'] as const)('settles a %s APNs send before closing the database', async (outcome) => {
       const { ws, ada } = await seed();
       const { scopeId } = await provision(ws.workspaceId, ada.id);
       await call('PUT', '/v1/mobile/push-device', ada.token, device());
@@ -524,7 +536,10 @@ describe('mobile push', () => {
       });
       const requested = Promise.withResolvers<void>();
       const respond = Promise.withResolvers<void>();
-      apns.respond = async () => { requested.resolve(); await respond.promise; return { status: 200 }; };
+      apns.respond = () => {
+        requested.resolve();
+        return outcome === 'canceled' ? 'hang' : respond.promise.then(() => ({ status: 200 }));
+      };
       const closeDb = vi.fn();
       const runtime = createNodeRuntimeWithDb(db(), {
         baseUrl: 'http://localhost:0', fileDir: tmpdir(),
@@ -533,13 +548,19 @@ describe('mobile push', () => {
       const running = runtime.ownerInbox!.poll();
       try {
         await requested.promise;
+        if (outcome === 'canceled') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
         const closing = runtime.close();
         expect(closeDb).not.toHaveBeenCalled();
-        respond.resolve();
+        if (outcome === 'canceled') await vi.advanceTimersByTimeAsync(4_000);
+        else respond.resolve();
         await closing;
         expect(closeDb).toHaveBeenCalledOnce();
-        expect(await deliveries()).toMatchObject([{ status: 'delivered' }]);
+        expect(await deliveries()).toMatchObject([{ status: outcome === 'canceled' ? 'pending' : 'delivered', attempts: 1 }]);
+        if (outcome === 'canceled') expect(console.error).toHaveBeenCalledWith(
+          expect.stringContaining('owner inbox push not delivered'), expect.objectContaining({ reason: 'APNs request failed: shutdown', retrying: true }),
+        );
       } finally {
+        vi.useRealTimers();
         respond.resolve();
         await running;
         await runtime.close();
