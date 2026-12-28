@@ -936,6 +936,8 @@ export const messages = pgTable(
     // refuses any UPDATE that changes it. Only the recipient's by-message
     // proof route returns the content; payloads carry `has_owner_approval`.
     ownerApproval: jsonb('owner_approval').$type<Record<string, unknown>>(),
+    // Only a pending recipient may read this immutable attachment.
+    privateEvidence: jsonb('private_evidence').$type<Record<string, unknown>>(),
     createdAt: epochSeconds('created_at').notNull().default(epochNow),
     updatedAt: epochSeconds('updated_at'),
     // FTS5 search handled via separate virtual table + triggers

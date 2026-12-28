@@ -12,6 +12,7 @@ import type { DurableDeliveryFrame, NodeConnectionRegistry } from '../ports/real
 import { isProviderAgentDeliveryReady } from '../ports/realtime.js';
 import { buildDeliverFrame, buildDeliverPayload, buildMessageCreatedEventData, buildThreadReplyEventData, buildDmReceivedEventData, buildGroupDmReceivedEventData } from './deliveryWire.js';
 import { displayAgentName, isPrivateNotice, publicMessageMetadata } from './messageMetadata.js';
+import { messageHasPrivateEvidence, privateEvidenceFlag } from './privateEvidence.js';
 import { messageHasOwnerApproval, ownerApprovalFlag } from './ownerApproval.js';
 import { senderDeviceField, senderFields } from './address.js';
 import { toIso } from '../lib/serialize.js';
@@ -74,6 +75,7 @@ type PendingDeliveryRow = {
   senderAgentName: string | null;
   /** 1 when the message carries an owner approval; its content is never read here. */
   hasOwnerApproval: number;
+  hasPrivateEvidence: number;
 };
 
 export interface RoutableDeliveryEvent {
@@ -198,6 +200,7 @@ async function listDeliveriesUnlabeled(
       createdAt: messages.createdAt,
       hasAttachments: messages.hasAttachments,
       hasOwnerApproval: messageHasOwnerApproval(),
+      hasPrivateEvidence: messageHasPrivateEvidence(),
       replyRequired: messages.replyRequired,
       conversationId: dmConversations.id,
     })
@@ -233,6 +236,7 @@ async function listDeliveriesUnlabeled(
           created_at: msg.createdAt.toISOString(),
           attachments: attachmentsByMessageId.get(msg.id) ?? [],
           ...ownerApprovalFlag(msg.hasOwnerApproval),
+          ...privateEvidenceFlag(msg.hasPrivateEvidence),
           ...replyIntentField(msg.replyRequired, opts.include_reply_intent === true),
         }
         : null,
@@ -247,11 +251,12 @@ export async function pendingDeliveryForMessage(
   db: Db, workspaceId: string, recipientAgentId: string, messageId: string,
 ): Promise<{
   message_id: string; sender_agent_id: string | null; workspace_id: string; channel_id: string;
+  created_at?: string; updated_at?: string | null; private_evidence?: Record<string, unknown>;
   delivery_reason: string | null; owner_approval: Record<string, unknown> | null;
 } | null> {
   const [row] = await db.select({ messageId: deliveries.messageId, senderAgentId: messages.agentId,
     workspaceId: deliveries.workspaceId, channelId: messages.channelId, reason: deliveries.reason,
-    ownerApproval: messages.ownerApproval })
+    ownerApproval: messages.ownerApproval, privateEvidence: messages.privateEvidence, createdAt: messages.createdAt, updatedAt: messages.updatedAt })
     .from(deliveries)
     .innerJoin(messages, and(eq(messages.id, deliveries.messageId), eq(messages.workspaceId, deliveries.workspaceId)))
     .where(and(
@@ -265,6 +270,7 @@ export async function pendingDeliveryForMessage(
   return row ? { message_id: row.messageId, sender_agent_id: row.senderAgentId,
     workspace_id: row.workspaceId, channel_id: row.channelId, delivery_reason: row.reason,
     // The stored server-side object, read from this column only (never metadata).
+    ...(row.privateEvidence ? { private_evidence: row.privateEvidence, created_at: row.createdAt.toISOString(), updated_at: row.updatedAt?.toISOString() ?? null } : {}),
     owner_approval: row.ownerApproval ?? null } : null;
 }
 
@@ -1578,7 +1584,7 @@ function buildRoutableDeliveryEvent(
 ): { eventType: string; eventData: Record<string, unknown> } {
   const senderName = displayAgentName(row.metadata as Record<string, unknown> | null, row.senderAgentName);
   const injectionMode = row.delivery.mode === 'next-tool-call' ? 'steer' : 'wait';
-  const approvalFlag = ownerApprovalFlag(row.hasOwnerApproval);
+  const approvalFlag = { ...ownerApprovalFlag(row.hasOwnerApproval), ...privateEvidenceFlag(row.hasPrivateEvidence) };
   // Thread replies route as `thread.reply` in the live path even inside a DM /
   // group DM (see routes/thread.ts fanout), so a missed thread reply must
   // replay with the same event type/shape. Check `threadId` before `dmType`.
@@ -1759,6 +1765,7 @@ export async function fetchDueNodeDeliveryEvents(
         SELECT a.name FROM agents a WHERE a.id = ${messages.agentId}
       )`,
       hasOwnerApproval: messageHasOwnerApproval(),
+      hasPrivateEvidence: messageHasPrivateEvidence(),
     })
     .from(sql`${deliveries} ${sqlx.indexedBy(db, 'idx_deliveries_id_lookup')}`)
     .innerJoin(agents, eq(deliveries.agentId, agents.id))
@@ -1898,6 +1905,7 @@ export async function fetchQueuedWsBacklogEvents(
         SELECT a.name FROM agents a WHERE a.id = ${messages.agentId}
       )`,
       hasOwnerApproval: messageHasOwnerApproval(),
+      hasPrivateEvidence: messageHasPrivateEvidence(),
     })
     .from(deliveries)
     .innerJoin(agents, eq(deliveries.agentId, agents.id))
@@ -2107,6 +2115,7 @@ async function replayPendingToNode(
           SELECT a.name FROM agents a WHERE a.id = ${messages.agentId}
         )`,
         hasOwnerApproval: messageHasOwnerApproval(),
+        hasPrivateEvidence: messageHasPrivateEvidence(),
       }).from(sql`${deliveries} ${sqlx.indexedBy(db, 'idx_deliveries_id_lookup')}`)
         .innerJoin(agents, eq(deliveries.agentId, agents.id))
         .innerJoin(messages, eq(deliveries.messageId, messages.id))

@@ -204,6 +204,20 @@
       "when": 1798452977602,
       "tag": "0028_mobile_push_credentials_and_queue",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1798491135117,
+      "tag": "0029_private_evidence",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1798491135729,
+      "tag": "0030_private_evidence_immutable",
+      "breakpoints": true
     }
   ]
 }

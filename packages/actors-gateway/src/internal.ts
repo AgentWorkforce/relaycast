@@ -21,7 +21,7 @@ import { BOOTSTRAP_PROOF_HEADER, IDEMPOTENCY_KEY_HEADER, chooseWorkspaceId, isWo
 export { INTERNAL_CAPABILITIES };
 
 const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
-const WORKSPACE_ROUTE = /^\/internal\/workspaces\/([^/]+)(\/api-key|\/expiry|\/messaging-policy|\/agents|\/agents\/[^/]+\/owner-binding|\/messages\/[^/]+\/owner-approval\/redact-quote)?$/;
+const WORKSPACE_ROUTE = /^\/internal\/workspaces\/([^/]+)(\/api-key|\/expiry|\/messaging-policy|\/agents|\/agents\/[^/]+\/owner-binding|\/messages\/[^/]+\/(?:owner-approval\/redact-quote|private-evidence\/redact-excerpt))?$/;
 const IMPORT_ROUTE = /^\/internal\/workspaces\/([^/]+)\/import$/;
 /** Admin bodies are small; this is not the upload cap. */
 const MAX_INTERNAL_BODY_BYTES = 64 * 1024;

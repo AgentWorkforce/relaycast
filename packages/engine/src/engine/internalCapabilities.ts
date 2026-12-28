@@ -36,6 +36,7 @@ export const INTERNAL_CAPABILITIES = {
     expiry: true,
   },
   owner_binding: { revision: 1 },
+  private_evidence: { redact_excerpt: true },
   owner_approval: {
     redact_quote: true,
   },

@@ -227,6 +227,8 @@ describe("loadBundledPostgresMigrations", () => {
       "0026_mobile_push.sql",
       "0027_owner_inbox_scope_immutable.sql",
       "0028_mobile_push_credentials_and_queue.sql",
+      "0029_private_evidence.sql",
+      "0030_private_evidence_immutable.sql",
     ]);
     expect(bundled.every((m) => m.statements.length > 0)).toBe(true);
   });

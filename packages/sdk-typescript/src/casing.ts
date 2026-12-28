@@ -46,6 +46,8 @@ function toSnakeKey(key: string): string {
  * signed must survive a round trip unmodified.
  */
 const VERBATIM_VALUE_KEYS = new Set([
+  // Never rewrite application-defined keys inside a private evidence payload.
+  'private_evidence', 'privateEvidence',
   'headers',
   'input',
   'output',

@@ -58,6 +58,8 @@ import type { AgentDeviceStamp } from '../ports/auth.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
 import { APPROVAL_NOTICE_AGENT_NAME, APPROVAL_NOTICE_ORIGIN, PRIVATE_NOTICE_AGENT_NAME, PRIVATE_NOTICE_ORIGIN, canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
+import type { PrivateEvidence } from '@relaycast/types';
+import { messageHasPrivateEvidence, privateEvidenceFlag } from './privateEvidence.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
 import { newestSnowflakePage } from './snowflakePage.js';
 import { queryInChunks } from '../lib/queryChunks.js';
@@ -381,6 +383,7 @@ function buildDmMessageWrites(
     reply_to_message_id?: string;
     reply_required?: boolean;
     owner_approval?: OwnerApproval | null;
+    private_evidence?: PrivateEvidence;
   },
   attachments: AttachmentRow[],
   messageId: string,
@@ -436,6 +439,7 @@ function buildDmMessageWrites(
         metadata,
         sessionRef,
         ownerApproval: data.owner_approval ?? null,
+        privateEvidence: data.private_evidence ?? null,
         createdAt,
       })
       .returning(),
@@ -473,12 +477,12 @@ function buildDmMessageWrites(
 
 function buildDmResult(
   message: Pick<typeof messages.$inferSelect, 'id' | 'agentId' | 'body' | 'metadata' | 'createdAt'>
-    & Partial<Pick<typeof messages.$inferSelect, 'ownerApproval'>>,
+    & Partial<Pick<typeof messages.$inferSelect, 'ownerApproval' | 'privateEvidence'>>,
   conv: { id: string }, fromAgent: { name: string }, data: { to: string; mode?: 'wait' | 'steer'; reply_to_message_id?: string },
   attachments: AttachmentRow[],
 ) {
   const injectionMode = data.mode ?? 'wait';
-  const approvalFlag = ownerApprovalFlag(message.ownerApproval);
+  const approvalFlag = { ...ownerApprovalFlag(message.ownerApproval), ...privateEvidenceFlag(message.privateEvidence) };
   return {
     // Canonical converged shape (new)
     conversation_id: conv.id,
@@ -645,6 +649,7 @@ export async function sendDm(
     reply_to_message_id?: string;
     reply_required?: boolean;
     owner_approval?: OwnerApproval | null;
+    private_evidence?: PrivateEvidence;
   },
   options: SendDmOptions = {},
 ): Promise<SendDmResult> {
@@ -841,6 +846,9 @@ export async function sendDm(
   if (data.reply_required !== undefined && (a2aTarget || options.receivedA2aAgentId)) {
     throw codedError('Explicit reply intent is not supported for A2A transport', 'reply_intent_not_allowed', 400);
   }
+  if (data.private_evidence && a2aTarget) {
+    throw codedError('private_evidence cannot be sent to an external A2A agent', 'invalid_private_evidence', 400);
+  }
   if (data.owner_approval && a2aTarget) {
     throw codedError('owner_approval cannot be sent to an external A2A agent', 'invalid_owner_approval', 400);
   }
@@ -912,6 +920,7 @@ export async function sendDm(
     id: messageId, agentId: fromAgentId, body: data.text, createdAt,
     metadata,
     ownerApproval: data.owner_approval ?? null,
+    privateEvidence: data.private_evidence ?? null,
   }, conv, fromAgent, options.address !== undefined ? { ...data, to: toAgent.name } : data, attachments);
   const eventData = buildDmReceivedEventData(publicResult, { fromName: fromAgent.name });
   const workspacePayload = transformForClient({
@@ -1076,7 +1085,7 @@ export async function sendDm(
       ));
     }
     return writes;
-  }, { requireAtomic: Boolean(workspacePolicy || a2aTarget || options.receivedA2aAgentId || inboundId || directClaimId) || data.reply_required !== undefined });
+  }, { requireAtomic: Boolean(data.private_evidence) || Boolean(workspacePolicy || a2aTarget || options.receivedA2aAgentId || inboundId || directClaimId) || data.reply_required !== undefined });
   let admittedEventSeq: number | undefined;
   let repliedDeliveryIds: string[] | undefined;
   try {
@@ -1340,6 +1349,7 @@ export async function getDmMessages(
         agentName: agents.name,
         body: messages.body,
         metadata: messages.metadata,
+        hasPrivateEvidence: messageHasPrivateEvidence(),
         threadId: messages.threadId,
         replyToMessageId: messages.replyToMessageId,
         createdAt: messages.createdAt,
@@ -1362,6 +1372,7 @@ export async function getDmMessages(
     agent_id: r.agentId,
     agent_name: r.agentName,
     ...senderFields(r.metadata),
+    ...privateEvidenceFlag(r.hasPrivateEvidence),
     text: r.body,
     injection_mode: r.metadata?.injection_mode as 'wait' | 'steer' | undefined,
     metadata: publicMessageMetadata(r.metadata),

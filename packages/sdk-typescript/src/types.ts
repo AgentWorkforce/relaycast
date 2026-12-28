@@ -740,6 +740,8 @@ export type MessageUpdatedEvent = Camelize<Raw.MessageUpdatedEvent>;
 export type MessageWithMeta = Camelize<Raw.MessageWithMeta>;
 export type SessionMessagesResult = Camelize<Raw.SessionMessagesResult>;
 export type PostMessageRequest = Camelize<Raw.PostMessageRequest>;
+export type PrivateEvidence = Raw.PrivateEvidence;
+
 /** A delegate's owner approval claim (`owner_approval` on the wire). */
 export type OwnerApproval = Camelize<Raw.OwnerApproval>;
 export type OwnerApprovalAction = Camelize<Raw.OwnerApprovalAction>;

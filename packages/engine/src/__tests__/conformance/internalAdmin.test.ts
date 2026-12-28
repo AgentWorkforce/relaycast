@@ -91,6 +91,7 @@ describe('internal admin API', () => {
         },
         workspace_admin: { create: true, delete: true, server_minted_key: true, expiry: true },
         owner_binding: { revision: 1 },
+        private_evidence: { redact_excerpt: true },
         owner_approval: { redact_quote: true },
       });
     });

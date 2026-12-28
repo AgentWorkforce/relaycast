@@ -28,6 +28,9 @@ import {
   observerAllowsMessage,
 } from '../engine/observerToken.js';
 import { runInBackground } from './background.js';
+import { canonicalJson } from '../engine/messageMetadata.js';
+import { sha256Hex } from '../lib/crypto.js';
+import { parsePrivateEvidence } from '../engine/privateEvidence.js';
 import { INVALID_OWNER_APPROVAL, parseOwnerApproval } from '../engine/ownerApproval.js';
 import { sendWebhookEvent } from './webhookOutbox.js';
 import { emitServerEvent, type TelemetryActor } from '../lib/serverTelemetry.js';
@@ -66,6 +69,7 @@ const postMessageSchema = z.object({
   wait_ms: sendWaitMsSchema.optional(),
   // Validated separately so a bad approval is `invalid_owner_approval`.
   owner_approval: z.unknown().optional(),
+  private_evidence: z.unknown().optional(),
 });
 
 const sessionMessagesQuerySchema = z.object({
@@ -88,8 +92,8 @@ function postMessageInvalidMessage(failure: ValidationFailure) {
 }
 
 // POST /v1/channels/:name/messages - post a message
-messageRoutes.post(
-  '/channels/:name/messages',
+for (const path of ['/channels/:name/messages', '/channels/:name/messages/with-evidence'] as const) messageRoutes.post(
+  path,
   requireSender,
   rateLimit,
   admitMessage,
@@ -109,6 +113,11 @@ messageRoutes.post(
       }
       const wait = resolveSendWaitMs(c, parsed.data.wait_ms);
       if (!wait.ok) return wait.response;
+      const evidence = parsePrivateEvidence(path.endsWith('/with-evidence'), parsed.data);
+      if (!evidence.ok) {
+        return jsonError(c, 'invalid_private_evidence', 'Use the with-evidence path and supply one valid private_evidence envelope without owner_approval', 400);
+      }
+      const private_evidence = evidence.value;
       const ownerApproval = parseOwnerApproval(parsed.data.owner_approval);
       if (!ownerApproval.ok) {
         return jsonError(c, INVALID_OWNER_APPROVAL, ownerApproval.message, 400);
@@ -164,6 +173,9 @@ messageRoutes.post(
         // The by-message proof names this agent as the sender, and Cloud trusts
         // that id for the delegation check. A node may attach an approval only
         // for an agent it hosts, never for any agent name in the workspace.
+        if (private_evidence && fromAgent.locationNodeId !== node.id) {
+          return jsonError(c, 'private_evidence_not_allowed', 'A node can attach evidence only for a locally hosted sender', 403);
+        }
         if (owner_approval && fromAgent.locationNodeId !== node.id) {
           return jsonError(c, 'owner_approval_not_allowed',
             'A node token may attach owner_approval only for an agent hosted on that node', 403);
@@ -183,6 +195,9 @@ messageRoutes.post(
       }
       // Owner approvals ride on channel posts and `POST /v1/dm` only; a DM or
       // group DM's backing channel never stores one through this route.
+      if (private_evidence && dmAccess !== 'not_dm') {
+        return jsonError(c, 'invalid_private_evidence', 'Use /v1/dm/with-evidence for a direct message', 400);
+      }
       if (owner_approval && dmAccess !== 'not_dm') {
         return jsonError(c, INVALID_OWNER_APPROVAL,
           'owner_approval is accepted on channel posts and POST /v1/dm only, not on a DM channel', 400);
@@ -206,7 +221,7 @@ messageRoutes.post(
         scope: `channel-message:${channel.id}`,
         key: idempotencyKey,
         status: 201,
-        fingerprint: JSON.stringify({ channelId: channel.id, text, blocks, attachments, data, content_type, mode, from, owner_approval, ...(reply_required !== undefined ? { reply_required } : {}) }),
+        fingerprint: JSON.stringify({ channelId: channel.id, text, blocks, attachments, data, content_type, mode, from, owner_approval, ...(private_evidence ? { private_evidence_sha256: await sha256Hex(canonicalJson(private_evidence)) } : {}), ...(reply_required !== undefined ? { reply_required } : {}) }),
         kv: c.get('engine').kv,
         operation: () => {
           assertMessageAdmitted(c);
@@ -215,7 +230,7 @@ messageRoutes.post(
             workspace.id,
             channel.id,
             senderAgentId,
-            { text, blocks, attachments, data, content_type, mode, owner_approval, ...(reply_required !== undefined ? { reply_required } : {}) },
+            { text, blocks, attachments, data, content_type, mode, owner_approval, private_evidence, ...(reply_required !== undefined ? { reply_required } : {}) },
             // An agent posting as itself carries its token's device. A node posting
             // as `from` carries the device its token is bound to, but only for the
             // person whose direct node it is; otherwise the device is unknown.

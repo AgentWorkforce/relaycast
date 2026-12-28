@@ -26,6 +26,7 @@ import {
   setWorkspaceExpiry,
 } from '../engine/internalAdmin.js';
 import { WORKSPACE_KEY_MAX_GRACE_MS } from '../engine/tokenRotate.js';
+import { redactPrivateExcerpt } from '../engine/privateEvidence.js';
 import { redactOwnerApprovalQuote } from '../engine/ownerApproval.js';
 import { sendPrivateNotice } from './privateNotice.js';
 import { sendApprovalDecisionNotice } from './approvalDecisionNotice.js';
@@ -321,6 +322,25 @@ internalRoutes.post('/workspaces/:id/messages/:messageId/owner-approval/redact-q
     if (foreignWorkspace(c, workspaceId)) return jsonNotFound(c, 'not_found', 'Workspace not found');
     const result = await redactOwnerApprovalQuote(c.get('db'), workspaceId, messageId);
     if (!result) return jsonNotFound(c, 'owner_approval_not_found', 'Message has no owner approval');
+    return jsonOk(c, result);
+  } catch (err: unknown) {
+    return errorResponse(c, err);
+  }
+});
+
+internalRoutes.post('/workspaces/:id/messages/:messageId/private-evidence/redact-excerpt', async (c) => {
+  try {
+    const workspaceId = c.req.param('id');
+    const messageId = c.req.param('messageId');
+    if (!WORKSPACE_ID_PATTERN.test(workspaceId)) {
+      return jsonError(c, 'invalid_request', 'Invalid workspace id', 400);
+    }
+    if (!MESSAGE_ID_PATTERN.test(messageId)) {
+      return jsonError(c, 'invalid_request', 'Invalid message id', 400);
+    }
+    if (foreignWorkspace(c, workspaceId)) return jsonNotFound(c, 'not_found', 'Workspace not found');
+    const result = await redactPrivateExcerpt(c.get('db'), workspaceId, messageId);
+    if (!result) return jsonNotFound(c, 'private_evidence_not_found', 'Message has no private evidence excerpt');
     return jsonOk(c, result);
   } catch (err: unknown) {
     return errorResponse(c, err);

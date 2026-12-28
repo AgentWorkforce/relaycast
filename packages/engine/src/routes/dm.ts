@@ -23,6 +23,7 @@ import { asCodedError, errorResponse } from '../lib/httpError.js';
 import { jsonError, jsonOk, parseJsonBody, parseQueryParams } from '../lib/httpResponse.js';
 import { parsePaginationQuery, positiveIntQueryParam } from '../lib/httpQuery.js';
 import { canonicalJson } from '../engine/messageMetadata.js';
+import { parsePrivateEvidence } from '../engine/privateEvidence.js';
 import { INVALID_OWNER_APPROVAL, parseOwnerApproval } from '../engine/ownerApproval.js';
 
 export const dmRoutes = new Hono<AppEnv>();
@@ -46,6 +47,7 @@ const sendDmSchema = z.object({
   wait_ms: sendWaitMsSchema.optional(),
   // Validated separately so a bad approval is `invalid_owner_approval`.
   owner_approval: z.unknown().optional(),
+  private_evidence: z.unknown().optional(),
 }).refine((body) => (body.to === undefined) !== (body.address === undefined), {
   path: ['to'],
 });
@@ -61,7 +63,7 @@ const markThreadReadSchema = z.object({
 
 // Guarded sends have a distinct endpoint so older servers return 404 rather
 // than silently dropping an unknown expected-recipient field.
-for (const path of ['/dm', '/dm/guarded'] as const) dmRoutes.post(
+for (const path of ['/dm', '/dm/guarded', '/dm/with-evidence'] as const) dmRoutes.post(
   path,
   requireAgentToken,
   rateLimit,
@@ -87,13 +89,18 @@ for (const path of ['/dm', '/dm/guarded'] as const) dmRoutes.post(
       }
       const { address, text, attachments, data, mode, reply_to_message_id: replyToMessageId, reply_required,
         expected_recipient_id: expectedRecipientId } = parsed.data;
-      if ((path === '/dm/guarded') !== (expectedRecipientId !== undefined)) {
+      if (path !== '/dm/with-evidence' && (path === '/dm/guarded') !== (expectedRecipientId !== undefined)) {
         return jsonError(c, 'invalid_request', path === '/dm/guarded'
           ? 'expected_recipient_id is required for a guarded DM'
           : 'Use /v1/dm/guarded for an expected recipient ID', 400);
       }
       const wait = resolveSendWaitMs(c, parsed.data.wait_ms);
       if (!wait.ok) return wait.response;
+      const evidence = parsePrivateEvidence(path.endsWith('/with-evidence'), parsed.data);
+      if (!evidence.ok) {
+        return jsonError(c, 'invalid_private_evidence', 'Use the with-evidence path and supply one valid private_evidence envelope without owner_approval', 400);
+      }
+      const private_evidence = evidence.value;
       const ownerApproval = parseOwnerApproval(parsed.data.owner_approval);
       if (!ownerApproval.ok) {
         return jsonError(c, INVALID_OWNER_APPROVAL, ownerApproval.message, 400);
@@ -123,6 +130,7 @@ for (const path of ['/dm', '/dm/guarded'] as const) dmRoutes.post(
         // Only when given, so records written before the field existed still replay.
         ...(replyToMessageId !== undefined ? { reply_to_message_id: replyToMessageId } : {}),
         ...(reply_required !== undefined ? { reply_required } : {}),
+        ...(private_evidence ? { private_evidence_sha256: await sha256Hex(canonicalJson(private_evidence)) } : {}),
         // Present only with an approval, so earlier fingerprints still replay.
         ...(owner_approval ? { owner_approval_sha256: await sha256Hex(canonicalJson(owner_approval)) } : {}),
       };
@@ -199,7 +207,7 @@ for (const path of ['/dm', '/dm/guarded'] as const) dmRoutes.post(
         },
         operation: (tx) => {
           assertMessageAdmitted(c);
-          return dmEngine.sendDm(tx, workspace.id, agent!.id, { to, text, attachments: normalizedAttachments, data, mode, reply_to_message_id: replyToMessageId, ...(reply_required !== undefined ? { reply_required } : {}), ...(owner_approval ? { owner_approval } : {}) }, { mailbox, address, expectedRecipientAgentId: expectedRecipientId, workspaceDeliveryPolicy: qualifiedPolicy, senderDevice: c.get('agentDevice'), senderQualified: true, afterAdmission: (...args) => { capturedAdmission = args; } });
+          return dmEngine.sendDm(tx, workspace.id, agent!.id, { to, text, attachments: normalizedAttachments, data, mode, reply_to_message_id: replyToMessageId, ...(reply_required !== undefined ? { reply_required } : {}), ...(private_evidence ? { private_evidence } : {}), ...(owner_approval ? { owner_approval } : {}) }, { mailbox, address, expectedRecipientAgentId: expectedRecipientId, workspaceDeliveryPolicy: qualifiedPolicy, senderDevice: c.get('agentDevice'), senderQualified: true, afterAdmission: (...args) => { capturedAdmission = args; } });
         },
       }) : undefined;
       const idempotent = protectedResult ? { ...protectedResult, status: 201 } : await runIdempotent({
@@ -226,7 +234,7 @@ for (const path of ['/dm', '/dm/guarded'] as const) dmRoutes.post(
             mode,
             reply_to_message_id: replyToMessageId,
             ...(reply_required !== undefined ? { reply_required } : {}),
-            ...(owner_approval ? { owner_approval } : {}),
+            ...(private_evidence ? { private_evidence } : {}), ...(owner_approval ? { owner_approval } : {}),
           }, { mailbox, resolveWorkspaceDeliveryPolicy: () => resolveWorkspaceDeliveryPolicyFor(c.get('engine').config, workspace), idempotencyKey, address,
             expectedRecipientAgentId: expectedRecipientId,
             senderDevice: c.get('agentDevice'),

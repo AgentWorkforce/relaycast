@@ -49,6 +49,7 @@ export const DeliveryMessageSchema = z.object({
   attachments: z.array(FileAttachmentSchema).optional(),
   /** `true` when the sender attached an owner approval; ask Cloud to attest it. Never the approval itself. */
   has_owner_approval: z.literal(true).optional(),
+  has_private_evidence: z.literal(true).optional(),
 });
 export type DeliveryMessage = z.infer<typeof DeliveryMessageSchema>;
 

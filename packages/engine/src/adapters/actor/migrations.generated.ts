@@ -1004,6 +1004,13 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
       "CREATE INDEX idx_owner_inbox_alerts_unplanned ON owner_inbox_alerts(created_at, id) WHERE planned_at IS NULL",
       "CREATE INDEX idx_owner_inbox_deliveries_due ON owner_inbox_alert_deliveries(lease_until, alert_id) WHERE status = 'pending'"
     ]
+  ],
+  [
+    "0100_private_evidence.sql",
+    [
+      "ALTER TABLE messages ADD COLUMN private_evidence TEXT",
+      "CREATE TRIGGER messages_private_evidence_immutable\nBEFORE UPDATE OF private_evidence ON messages\nWHEN OLD.private_evidence IS NOT NEW.private_evidence\n  AND NOT (\n    OLD.private_evidence IS NOT NULL AND NEW.private_evidence IS NOT NULL\n    AND json_type(OLD.private_evidence, '$.excerpt') IS 'text'\n    AND json_type(OLD.private_evidence, '$.excerpt_redacted_at') IS NULL\n    AND json_type(NEW.private_evidence, '$.excerpt_redacted_at') IS 'text'\n    AND NEW.private_evidence IS json_set(\n      json_set(OLD.private_evidence, '$.excerpt', NULL),\n      '$.excerpt_redacted_at', json_extract(NEW.private_evidence, '$.excerpt_redacted_at')\n    )\n  )\nBEGIN\n  SELECT RAISE(ABORT, 'private_evidence is immutable');\nEND"
+    ]
   ]
 ];
 

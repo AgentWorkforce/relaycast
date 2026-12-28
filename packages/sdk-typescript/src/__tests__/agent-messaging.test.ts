@@ -70,6 +70,19 @@ describe('AgentClient', () => {
       expect(init.body).toBe(JSON.stringify({ text: 'hello', mode: 'wait' }));
     });
 
+    it('uses dedicated evidence paths and preserves opaque application keys', async () => {
+      mockFetch.mockImplementation(() => mockResponse({ id: 'm_1', has_private_evidence: true }));
+      const privateEvidence = { kind: 'org.test', version: 2, payload: { KeepThis: { and_this: 5 } } };
+      await me.send('#general', 'hello', { privateEvidence });
+      await me.dm('bob', 'hello', { privateEvidence, expectedRecipientId: 'agent_1', idempotencyKey: 'key' });
+      expect(mockFetch.mock.calls[0]![0]).toContain('/channels/general/messages/with-evidence');
+      expect(mockFetch.mock.calls[1]![0]).toContain('/dm/with-evidence');
+      for (const [, request] of mockFetch.mock.calls) {
+        expect(JSON.parse(request.body).private_evidence).toEqual(privateEvidence);
+      }
+      expect(JSON.parse(mockFetch.mock.calls[1]![1].body).expected_recipient_id).toBe('agent_1');
+    });
+
     it('sends ownerApproval as snake_case owner_approval on channel posts and DMs', async () => {
       mockFetch.mockImplementation(() => mockResponse({ id: 'm_1', has_owner_approval: true }));
       const ownerApproval = {

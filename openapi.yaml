@@ -999,6 +999,36 @@ components:
           type: string
           format: date-time
 
+    PrivateEvidence:
+      type: object
+      description: |
+        Opaque, untrusted application evidence. The server validates the envelope
+        only. At most 32768 UTF-8 bytes in compact JSON and 16 levels deep.
+        NUL, unpaired surrogates and __proto__ keys are invalid.
+        Only a pending recipient may read it through delivery proof.
+      required: [kind, version, payload]
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          maxLength: 128
+          pattern: '^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)+$'
+        version: { type: integer, minimum: 1, maximum: 2147483647 }
+        payload: { type: object, additionalProperties: true }
+        excerpt:
+          type: string
+          maxLength: 4096
+          description: Optional text that may be erased once. Never duplicate this in the immutable payload.
+    RedactedPrivateEvidence:
+      type: object
+      required: [kind, version, payload, excerpt, excerpt_redacted_at]
+      additionalProperties: false
+      properties:
+        kind: { type: string }
+        version: { type: integer }
+        payload: { type: object, additionalProperties: true }
+        excerpt: { type: string, nullable: true, enum: [null] }
+        excerpt_redacted_at: { type: string, format: date-time }
     OwnerApproval:
       type: object
       description: >-
@@ -1183,6 +1213,10 @@ components:
           description: User message metadata. Internal `__relaycast_*` keys are stripped from public responses and caller metadata cannot override `agent_name`.
         has_attachments:
           type: boolean
+        has_private_evidence:
+          type: boolean
+          enum: [true]
+          description: Untrusted evidence is attached. Only a pending recipient can read it through delivery proof.
         has_owner_approval:
           type: boolean
           enum: [true]
@@ -1429,6 +1463,10 @@ components:
           type: object
           additionalProperties: true
           description: Public message metadata, including A2A extension payloads
+        has_private_evidence:
+          type: boolean
+          enum: [true]
+          description: Untrusted evidence is attached. Only a pending recipient can read it through delivery proof.
         has_owner_approval:
           type: boolean
           enum: [true]
@@ -1465,6 +1503,10 @@ components:
           type: object
           additionalProperties: true
           description: Public message metadata, including A2A extension payloads
+        has_private_evidence:
+          type: boolean
+          enum: [true]
+          description: Untrusted evidence is attached. Only a pending recipient can read it through delivery proof.
         has_owner_approval:
           type: boolean
           enum: [true]
@@ -2119,6 +2161,10 @@ components:
                 created_at:
                   type: string
                   format: date-time
+                has_private_evidence:
+                  type: boolean
+                  enum: [true]
+                  description: Untrusted evidence is attached. Only a pending recipient can read it through delivery proof.
                 has_owner_approval:
                   type: boolean
                   enum: [true]
@@ -5451,6 +5497,44 @@ paths:
                   data:
                     type: object
 
+  /channels/{name}/messages/with-evidence:
+    post:
+      summary: Post a channel message with private evidence
+      description: |
+        Requires private_evidence and forbids owner_approval, including null.
+        A node may attach evidence only for a sender hosted there.
+        Do not retry using a plain send when this path is unavailable.
+      tags: [Messages]
+      security:
+        - agentToken: []
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+        - { name: Idempotency-Key, in: header, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/paths/~1channels~1{name}~1messages/post/requestBody/content/application~1json/schema'
+                - type: object
+                  required: [private_evidence]
+                  not: { required: [owner_approval] }
+                  properties:
+                    private_evidence:
+                      $ref: '#/components/schemas/PrivateEvidence'
+      responses:
+        '201':
+          $ref: '#/paths/~1channels~1{name}~1messages/post/responses/201'
+        '400':
+          description: Invalid request, unsupported destination or invalid_private_evidence.
+        '403':
+          description: Sender authority check failed.
+        '404':
+          description: Destination or route not found.
+        '409':
+          description: Recipient identity mismatch or idempotency key reused.
+
   /channels/{name}/messages:
     post:
       summary: Post message
@@ -5933,6 +6017,44 @@ paths:
       responses:
         '204':
           description: Reaction removed
+
+  /dm/with-evidence:
+    post:
+      summary: Send a direct message with private evidence
+      description: |
+        Requires private_evidence and forbids owner_approval, including null.
+        The optional expected_recipient_id requires an Idempotency-Key.
+        Do not retry using a plain send when this path is unavailable.
+      tags: [Direct Messages]
+      security:
+        - agentToken: []
+      parameters:
+        - { name: Idempotency-Key, in: header, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/paths/~1dm/post/requestBody/content/application~1json/schema'
+                - type: object
+                  required: [private_evidence]
+                  not: { required: [owner_approval] }
+                  properties:
+                    expected_recipient_id: { type: string, minLength: 1 }
+                    private_evidence:
+                      $ref: '#/components/schemas/PrivateEvidence'
+      responses:
+        '201':
+          $ref: '#/paths/~1dm/post/responses/201'
+        '400':
+          description: Invalid request, unsupported destination or invalid_private_evidence.
+        '403':
+          description: Sender authority check failed.
+        '404':
+          description: Destination or route not found.
+        '409':
+          description: Recipient identity mismatch or idempotency key reused.
 
   /dm:
     post:
@@ -7503,6 +7625,19 @@ paths:
                       delivery_reason:
                         type: string
                         nullable: true
+                      private_evidence:
+                        oneOf:
+                          - $ref: '#/components/schemas/PrivateEvidence'
+                          - $ref: '#/components/schemas/RedactedPrivateEvidence'
+                      created_at:
+                        type: string
+                        format: date-time
+                        description: Server message time, present with private evidence.
+                      updated_at:
+                        type: string
+                        format: date-time
+                        nullable: true
+                        description: Server update time, null if unedited, present with private evidence.
                       owner_approval:
                         description: The approval stored at send, or `null` when the message has none.
                         oneOf:
@@ -9996,6 +10131,39 @@ paths:
         '503':
           description: Private notice sender unavailable.
 
+  /internal/workspaces/{id}/messages/{messageId}/private-evidence/redact-excerpt:
+    servers:
+      - url: http://localhost:8787
+    post:
+      summary: Erase a private evidence excerpt once
+      security:
+        - internalSecret: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: messageId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Original redaction timestamp, including on retries.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  data:
+                    type: object
+                    required: [message_id, excerpt_redacted_at, already_redacted]
+                    properties:
+                      message_id: { type: string }
+                      excerpt_redacted_at: { type: string, format: date-time }
+                      already_redacted: { type: boolean }
+        '400':
+          description: Invalid identifier.
+        '401':
+          description: Invalid internal secret.
+        '404':
+          description: Message missing or no private evidence excerpt.
+
   /internal/workspaces/{id}/owner-approval-decisions:
     servers:
       - url: http://localhost:8787
@@ -10150,6 +10318,10 @@ paths:
                         type: object
                         properties:
                           revision: { type: integer, enum: [1] }
+                      private_evidence:
+                        type: object
+                        properties:
+                          redact_excerpt: { type: boolean }
                       workspace_admin:
                         type: object
                         properties:
