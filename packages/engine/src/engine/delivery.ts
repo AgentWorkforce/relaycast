@@ -214,25 +214,26 @@ async function listDeliveriesUnlabeled(
     msgRows.filter((m) => m.hasAttachments).map((m) => m.id),
   );
 
-  // Only a recipient poll observes pickup. Background scans and history
-  // queries never advance it. Keep the update below D1's bind limit.
+  // Background scans and terminal history never advance pickup. A single
+  // bound array keeps a full page within D1's parameter budget.
   if (!opts.peek) {
     const unseen = rows.filter(row => !row.firstFetchedAt && !row.settlement &&
       (row.status === 'queued' || row.status === 'delivered') && msgById.has(row.messageId));
-    const at = new Date();
-    for (let i = 0; i < unseen.length; i += 90) {
-      const batch = unseen.slice(i, i + 90);
+    if (unseen.length) {
       const scope = and(eq(deliveries.workspaceId, workspaceId), eq(deliveries.agentId, agentId),
-        inArray(deliveries.id, batch.map(row => row.id)));
-      const fields = { id: deliveries.id, at: deliveries.firstFetchedAt };
-      const stamped = await db.update(deliveries).set({ firstFetchedAt: at })
-        .where(and(scope, isNull(deliveries.firstFetchedAt))).returning(fields);
-      if (opts.include_timing) {
+        sqlx.inJsonArray(db, deliveries.id, unseen.map(row => row.id)));
+      const update = db.update(deliveries).set({ firstFetchedAt: new Date() })
+        .where(and(scope, isNull(deliveries.firstFetchedAt)));
+      if (opts.include_timing === true) {
+        const fields = { id: deliveries.id, at: deliveries.firstFetchedAt };
+        const stamped = await update.returning(fields);
         // A simultaneous reader may have won the conditional update.
-        const observed = stamped.length === batch.length ? stamped :
+        const observed = stamped.length === unseen.length ? stamped :
           await db.select(fields).from(deliveries).where(scope);
         const times = new Map(observed.map(row => [row.id, row.at]));
-        for (const row of batch) row.firstFetchedAt = times.get(row.id) ?? null;
+        for (const row of unseen) row.firstFetchedAt = times.get(row.id) ?? null;
+      } else {
+        await update;
       }
     }
   }

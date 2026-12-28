@@ -2,11 +2,12 @@ import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import { CreateSubscriptionRequestSchema, SubscriptionPayloadModeSchema, UpdateSubscriptionRequestSchema } from '@relaycast/types';
 import type { AppEnv } from '../env.js';
-import { requireAuth } from '../middleware/auth.js';
+import { requireAuth, requireWorkspaceKey } from '../middleware/auth.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import * as eventSubscriptionEngine from '../engine/eventSubscription.js';
 import {
   listWebhookDeliveries,
+  recentSubscriptionDeliveries,
   replayWebhookDelivery,
 } from '../engine/eventDelivery.js';
 import { emitServerEvent } from '../lib/serverTelemetry.js';
@@ -108,6 +109,22 @@ eventSubscriptionRoutes.get('/subscriptions', requireAuth, rateLimit, async (c) 
 eventSubscriptionRoutes.get('/subscriptions/capabilities', requireAuth, rateLimit, (c) =>
   jsonOk(c, { payload_modes: SubscriptionPayloadModeSchema.options }),
 );
+
+const timingQuery = z.array(z.enum(['true', 'false'])).max(1).optional()
+  .transform(values => values?.[0] === 'true');
+
+// GET /v1/subscriptions/deliveries - one page across selected subscriptions.
+eventSubscriptionRoutes.get('/subscriptions/deliveries', requireWorkspaceKey, rateLimit, async (c) => {
+  const ids = z.array(z.string().min(1).max(128)).min(1).max(120)
+    .safeParse(c.req.query('subscription_ids')?.split(','));
+  const timing = timingQuery.safeParse(c.req.queries('include_timing'));
+  if (!ids.success || !timing.success) return jsonInvalidRequest(c, 'Invalid subscription_ids or include_timing');
+  try {
+    return jsonOk(c, await recentSubscriptionDeliveries(c.get('db'), c.get('workspace').id, ids.data, timing.data));
+  } catch (err: unknown) {
+    return errorResponse(c, err);
+  }
+});
 
 // GET /v1/subscriptions/:id - get a single subscription
 eventSubscriptionRoutes.get('/subscriptions/:id', requireAuth, rateLimit, async (c) => {
@@ -213,8 +230,8 @@ eventSubscriptionRoutes.get('/subscriptions/:id/deliveries', requireAuth, rateLi
       .safeParse(c.req.query('status'));
     const limit = z.coerce.number().int().min(1).max(100).default(50)
       .safeParse(c.req.query('limit'));
-    const timing = c.req.queries('include_timing') ?? [];
-    if (timing.length > 1 || timing.some(value => value !== 'true' && value !== 'false')) {
+    const timing = timingQuery.safeParse(c.req.queries('include_timing'));
+    if (!timing.success) {
       return jsonError(c, 'invalid_delivery_query', 'Invalid include_timing flag', 400);
     }
     if (!status.success || !limit.success) {
@@ -234,7 +251,7 @@ eventSubscriptionRoutes.get('/subscriptions/:id/deliveries', requireAuth, rateLi
     }
     return jsonOk(c, await listWebhookDeliveries(db, workspace.id, subscription.id, {
       status: status.data,
-      includeTiming: timing[0] === 'true',
+      includeTiming: timing.data,
       limit: limit.data,
     }));
   } catch (err: unknown) {

@@ -38,6 +38,7 @@ describe('webhook delivery health and replay', () => {
       attempts: 7,
       lastStatus: 503,
       lastError: 'HTTP 503',
+      callbackStartedAt: new Date('2026-01-01T00:00:00.123Z'),
       completedAt: new Date(),
     });
 
@@ -49,6 +50,21 @@ describe('webhook delivery health and replay', () => {
     await expect(list.json()).resolves.toMatchObject({
       data: [{ id: 'whd_dead_letter', event_id: 'evt_dead_letter', status: 'dead_letter', attempts: 7 }],
     });
+
+    const page = async (key: string, flags = '') => {
+      const result = await stack.app.request(
+        `/v1/subscriptions/deliveries?subscription_ids=unknown,${subscription.data.id}${flags}`,
+        { headers: { authorization: `Bearer ${key}` } });
+      expect(result.status).toBe(200);
+      return (await result.json()).data;
+    };
+    const item = { event_id: 'evt_dead_letter', subscription_id: subscription.data.id };
+    expect(await page(workspace.workspaceKey)).toEqual([item]);
+    expect(await page(workspace.workspaceKey, '&include_timing=true')).toEqual([{
+      ...item, timing: { started_at: '2026-01-01T00:00:00.123Z', accepted_at: null },
+    }]);
+    const other = await createWorkspace(stack.app, 'webhook-other');
+    expect(await page(other.workspaceKey, '&include_timing=true')).toEqual([]);
 
     const send = vi.spyOn(stack.runtime.webhookQueue, 'send').mockResolvedValue();
     const replayRequest = () => stack.app.request(
@@ -65,6 +81,9 @@ describe('webhook delivery health and replay', () => {
     await expect(replay.json()).resolves.toMatchObject({
       data: { id: 'whd_dead_letter', status: 'pending' },
     });
+    expect(await page(workspace.workspaceKey, '&include_timing=true')).toEqual([{
+      ...item, timing: { started_at: null, accepted_at: null },
+    }]);
     expect(send).toHaveBeenCalledWith({
       outboxId: 'evt_dead_letter',
       workspaceId: workspace.workspaceId,

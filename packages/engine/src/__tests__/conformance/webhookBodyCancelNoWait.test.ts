@@ -65,6 +65,8 @@ it.each([200, 503])('stores the HTTP attempt on the delivery and projects it on 
   expect((await list())[0]).not.toHaveProperty('timing');
   expect((await list(false))[0]).not.toHaveProperty('timing');
   const [row] = await list(true);
+  if (status === 200) expect(Date.parse(row.completed_at!)).toBeGreaterThanOrEqual(Date.parse(row.timing!.accepted_at!));
+  else expect(row.completed_at).toBeNull();
   expect(row.timing).toEqual({
     started_at: expect.any(String),
     accepted_at: status === 200 ? expect.any(String) : null,

@@ -9418,6 +9418,39 @@ paths:
             signing pair or protected URL/headers changed concurrently (`subscription_update_conflict`),
             read the subscription again before retrying.
 
+  /subscriptions/deliveries:
+    get:
+      summary: List recent webhook deliveries across selected workspace subscriptions
+      description: >
+        Up to 50 deliveries total, newest first. Each item identifies the subscription_id
+        and event_id. Only include_timing=true adds timing.started_at and timing.accepted_at,
+        both nullable UTC timestamps for the most recent HTTP attempt.
+      tags: [Subscriptions]
+      security:
+        - workspaceKey: []
+      parameters:
+        - name: subscription_ids
+          in: query
+          required: true
+          description: Comma-separated subscription IDs in this workspace.
+          style: form
+          explode: false
+          schema:
+            type: array
+            minItems: 1
+            maxItems: 120
+            items: { type: string, minLength: 1, maxLength: 128 }
+        - name: include_timing
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Recent deliveries
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
   /subscriptions/{id}:
     get:
       summary: Get subscription

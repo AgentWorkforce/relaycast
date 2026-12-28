@@ -568,6 +568,7 @@ async function settleDelivery(
   result: AttemptDeliveryResult,
   now: Date,
 ): Promise<void> {
+  const completedAt = new Date();
   const timing = {
     callbackStartedAt: result.startedAt ?? null,
     callbackAcceptedAt: result.acceptedAt ?? null,
@@ -587,7 +588,7 @@ async function settleDelivery(
         ...timing,
         lastStatus: result.status,
         lastError: null,
-        completedAt: now,
+        completedAt,
       })
       .where(ownsClaim);
     return;
@@ -601,7 +602,7 @@ async function settleDelivery(
         ...timing,
         lastStatus: result.status,
         lastError: result.error,
-        completedAt: now,
+        completedAt,
       })
       .where(ownsClaim);
     return;
@@ -615,7 +616,7 @@ async function settleDelivery(
         ...timing,
         lastStatus: result.status,
         lastError: result.error,
-        completedAt: now,
+        completedAt,
       })
       .where(ownsClaim);
     return;
@@ -841,6 +842,32 @@ export async function deliverEvent(
 
 export type WebhookDeliveryStatus = 'pending' | 'succeeded' | 'failed' | 'dead_letter';
 
+// One workspace-scoped page across a forwarding service's subscriptions.
+// A workspace key is required at the route. Never expose headers or payloads.
+export async function recentSubscriptionDeliveries(
+  db: Db, workspaceId: string, ids: string[], includeTiming: boolean,
+) {
+  const rows = await db.select({
+    subscription: webhookDeliveries.subscriptionId,
+    event: webhookDeliveries.eventId,
+    started: webhookDeliveries.callbackStartedAt,
+    accepted: webhookDeliveries.callbackAcceptedAt,
+  }).from(webhookDeliveries)
+    .innerJoin(eventSubscriptions, eq(eventSubscriptions.id, webhookDeliveries.subscriptionId))
+    .where(and(eq(eventSubscriptions.workspaceId, workspaceId),
+      sqlx.inJsonArray(db, webhookDeliveries.subscriptionId, ids)))
+    .orderBy(desc(webhookDeliveries.createdAt), desc(webhookDeliveries.id))
+    .limit(50);
+  return rows.map(row => ({
+    subscription_id: row.subscription,
+    event_id: row.event,
+    ...(includeTiming === true ? { timing: {
+      started_at: row.started?.toISOString() ?? null,
+      accepted_at: row.accepted?.toISOString() ?? null,
+    } } : {}),
+  }));
+}
+
 export async function listWebhookDeliveries(
   db: Db,
   workspaceId: string,
@@ -884,7 +911,10 @@ export async function listWebhookDeliveries(
     last_error: row.lastError,
     last_status: row.lastStatus,
     created_at: row.createdAt.toISOString(),
-    completed_at: row.completedAt?.toISOString() ?? null,
+    // The legacy column truncates to seconds. A terminal attempt cannot
+    // finish before its more precise HTTP observations.
+    completed_at: row.completedAt ? new Date(Math.max(row.completedAt.getTime(),
+      row.callbackAcceptedAt?.getTime() ?? 0, row.callbackStartedAt?.getTime() ?? 0)).toISOString() : null,
     ...(options.includeTiming === true ? { timing: {
       started_at: row.callbackStartedAt?.toISOString() ?? null,
       accepted_at: row.callbackAcceptedAt?.toISOString() ?? null,
