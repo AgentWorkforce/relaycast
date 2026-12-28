@@ -45,7 +45,7 @@ interface DrainStep {
    * than one page's worth, and an overlapping drain of the same workspace
    * finds the page already gone instead of moving on to an undrained one.
    */
-  children?: readonly { table: string; key: string }[];
+  children?: readonly { table: string; key: string; chunk?: number }[];
 }
 
 const CHILD_CHUNK = 500;
@@ -89,6 +89,14 @@ const DRAIN_STEPS: readonly DrainStep[] = [
   // A person agent can hold many device tokens. Drain them in pages before the
   // agents cascade removes them in one statement.
   { table: 'agent_device_tokens', chunk: 500 },
+  { table: 'mobile_push_devices', chunk: 500 },
+  // Limit each alert delete to at most 500 cascading delivery rows.
+  {
+    table: 'owner_inbox_alert_scopes', chunk: D1_SAFE_IN_QUERY_CHUNK_SIZE, children: [
+      { table: 'owner_inbox_alerts', key: 'scope_id', chunk: 25 },
+      { table: 'owner_inbox_alert_credentials', key: 'scope_id' },
+    ],
+  },
   // Last of the bulk tables: messages, channels and files are NO ACTION
   // references to agents, so an agent still referenced is left to the cascade.
   {
@@ -177,6 +185,10 @@ export async function exceedsAtomicDeleteSize(
       // parents than that, the parent count above already decided.
       const parents = pageSql(db, plain, workspaceId, 'id', maxRows + 1);
       if (await count(childPageSql(db, child, parents, maxRows - seen + 1))) return true;
+      if (child.table === 'owner_inbox_alerts') {
+        const alerts = sql`SELECT id FROM owner_inbox_alerts WHERE scope_id IN (${parents}) LIMIT ${maxRows + 1}`;
+        if (await count(childPageSql(db, { table: 'owner_inbox_alert_deliveries', key: 'alert_id' }, alerts, maxRows - seen + 1))) return true;
+      }
     }
   }
   return false;
@@ -256,12 +268,13 @@ export async function drainWorkspaceRows(
         if (ids.length === 0) break;
         const page = sql.join(ids.map(id => sql`${id}`), sql`, `);
         for (const child of step.children) {
+          const chunk = child.chunk ?? CHILD_CHUNK;
           for (;;) {
             const removed = await run(child.table, sql`
-              SELECT ${sqlx.rowid(db)} FROM ${sql.raw(child.table)} WHERE ${sql.raw(child.key)} IN (${page}) LIMIT ${CHILD_CHUNK}
+              SELECT ${sqlx.rowid(db)} FROM ${sql.raw(child.table)} WHERE ${sql.raw(child.key)} IN (${page}) LIMIT ${chunk}
             `);
             if (removed === null) return { complete: false, rows };
-            if (removed < CHILD_CHUNK) break;
+            if (removed < chunk) break;
           }
         }
         // Exactly the parents whose children were drained, guard re-checked.

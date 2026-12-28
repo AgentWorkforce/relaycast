@@ -11,6 +11,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Mobile push alerts on the Node server ([docs/mobile-push.md](../../docs/mobile-push.md)): `PUT|DELETE /v1/mobile/push-device` registers a person's device with its `apns_topic`, and `POST /v1/notifications/owner-inbox` accepts an alert hint under a separate `oia_live_` credential and pushes it through APNs under each device's topic. Needs `RELAYCAST_APNS_PRIVATE_KEY_BASE64`, `RELAYCAST_APNS_KEY_ID` and `RELAYCAST_APNS_TEAM_ID` (or the `apns` option of `createServer`); without them devices can register and the alert endpoint answers `503`. The routes are mounted only when the host sets the `mobilePush` port. New tables `mobile_push_devices` and `owner_inbox_alert_{scopes,credentials,deliveries}` and `owner_inbox_alerts` (SQLite 0098–0099, PostgreSQL 0026–0028, actor bundle). Push registration is tied to the agent credential used to register and stops when that credential expires or is revoked.
+
+### Security
+
+- Raised the minimum `ws` to `^8.23.0` (memory exhaustion through automatic pong responses, GHSA-37g9-w4hg-h9qr) and `hono` to `^4.13.26` (unchecked `Host` header in the AWS Lambda adapters, GHSA-fchq-xxfc-3c5m).
+
+## [15.1.0] - 2026-12-27
+
+### Added
+
 - `GET /v1/agents/presence?skill=` matches a native agent’s declared skill ID or name and returns `matched_skill` alongside presence, subject to the usual observer and messaging filters.
 - Outbound subscriptions accept `payload_mode: signal` on the new `/signal` write paths with recipient-scoped hints, signed delivery, retries and replay. `GET /v1/subscriptions/capabilities` advertises supported modes. Apply SQLite 0097 or PostgreSQL 0025 and upgrade all API servers and webhook workers before enabling signals.
 - `POST /v1/hooks/:webhookId` reads the hook token from `cf-webhook-auth` when no `Authorization` header is sent, and verifies it exactly like a bearer token. Conflicting tokens return 401. The actors gateway also accepts this header for routing webhook POSTs.
@@ -31,10 +41,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `GET /v1/messages/:id/replies` applies an observer token's `agent_ids` filter in SQL before `limit` pagination so disallowed replies cannot hide allowed ones behind an empty page.
 - On Cloudflare D1, `POST /v1/messages/:id/replies` with an `Idempotency-Key` commits the reply, its receipt, the workspace event and any matching webhook outbox entry in one atomic batch. A retry within 24 hours returns the original reply even if the first request failed after the commit or KV lost the cached result. Concurrent requests with the same key create one reply. A different payload under the same key still returns `409 idempotency_key_reused`.
 - A keyed thread reply whose receipt survives only in the database (the D1 receipt above, or the unsigned-reply claim kept when sender incarnations are enabled) is replayed while host admission refuses new sends, instead of returning the host's denial.
-
-### Security
-
-- Raised the minimum `ws` to `^8.23.0` (memory exhaustion through automatic pong responses, GHSA-37g9-w4hg-h9qr) and `hono` to `^4.13.26` (unchecked `Host` header in the AWS Lambda adapters, GHSA-fchq-xxfc-3c5m).
 
 ## [15.0.0] - 2026-12-21
 

@@ -63,6 +63,7 @@ import { consoleRoutes } from './routes/console.js';
 import { directoryRoutes } from './routes/directory.js';
 import { routingRoutes } from './routes/routing.js';
 import { internalRoutes } from './routes/internal.js';
+import { mobilePushRoutes } from './routes/mobilePush.js';
 
 /**
  * Build the platform-agnostic Relaycast engine as a Hono app.
@@ -109,6 +110,7 @@ export function createEngine(deps: EngineDeps): Hono<AppEnv> {
     auth: deps.auth,
     admission: deps.admission,
     deliveryWaiters: deps.deliveryWaiters,
+    mobilePush: deps.mobilePush,
     telemetry: safeTelemetrySink(deps.telemetry ?? new NoopTelemetrySink()),
     config: deps.config ?? {},
   };
@@ -267,6 +269,7 @@ export function createEngine(deps: EngineDeps): Hono<AppEnv> {
   v1.route('/', consoleRoutes);
   v1.route('/', directoryRoutes);
   v1.route('/', routingRoutes);
+  if (deps.mobilePush) v1.route('/', mobilePushRoutes);
 
   app.route('/v1', v1);
 

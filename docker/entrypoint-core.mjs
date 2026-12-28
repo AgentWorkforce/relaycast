@@ -35,6 +35,9 @@ Environment:
   RELAYCAST_CREDENTIAL_KEYRING(_FILE)   {"current":"a","keys":{"a":"<secret>"}}: signs ar_ credential
                                         tags, enabling POST /v1/credentials/upgrade
   RELAYCAST_CREDENTIAL_FORMAT           legacy (default) or ar (needs RELAYCAST_CREDENTIAL_KEYRING)
+  RELAYCAST_APNS_PRIVATE_KEY_BASE64(_FILE), RELAYCAST_APNS_KEY_ID(_FILE), RELAYCAST_APNS_TEAM_ID(_FILE)
+                                        Apple push key (.p8, base64), its key ID and team ID: all three
+                                        enable owner-inbox push alerts (docs/mobile-push.md)
   RELAYCAST_LEGACY_CREDENTIAL_GRACE_SECONDS  Grace of an upgraded legacy credential (default 30 days, at most 10 years)
   RELAYCAST_LEGACY_CREDENTIAL_SUNSET    ISO-8601 date sent as Sunset on legacy-authenticated responses
   RELAYCAST_ALLOW_INSECURE_BASE_URL     Set true to accept http:// (or IP-literal / single-label)
@@ -667,6 +670,16 @@ export function containerEngineConfig(env, mailbox, engine) {
   return { ...buildEngineConfig(env, mailbox), ...credentials };
 }
 
+/** The APNs signing key for mobile push, or undefined when none is set; refused (exit 64) when incomplete or unusable. */
+export function containerApnsConfig(env, engine) {
+  try {
+    return engine.apnsConfigFromEnv(env);
+  } catch (error) {
+    if (error instanceof engine.ConfigError) refusal('invalid_apns_config', `${error.message}.`);
+    throw error;
+  }
+}
+
 /** Plaintext collector hosts: loopback, Kubernetes Services, single-label names. */
 function isPlaintextCollectorHost(hostname) {
   const host = unbracket(hostname).replace(/\.$/, '').toLowerCase();
@@ -924,6 +937,7 @@ async function launchPinnedEngine(args) {
         }
       : undefined;
 
+  const apns = containerApnsConfig(process.env, engine);
   const serverOptions = {
     port: options.port,
     baseUrl: options.baseUrl,
@@ -932,6 +946,7 @@ async function launchPinnedEngine(args) {
       RELAYCAST_ENV: options.environment,
     }, mailbox, engine),
     ...(eventQueue ? { eventQueue } : {}),
+    ...(apns ? { apns } : {}),
     ...(telemetryCollector ? { telemetryCollector, telemetryDestination: 'collector' } : {}),
   };
   const usePostgres = postgresRequested(process.env);

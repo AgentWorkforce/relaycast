@@ -356,7 +356,7 @@ describe('createRelayMcpServer', () => {
 
     const result = await keylessClient.callTool({
       name: 'workspace.set_key',
-      arguments: { api_key: 'rk_live_bootstrap123' },
+      arguments: { api_key: 'rk_live_bootstrap_123' },
     });
 
     expect(result.isError).toBeFalsy();
@@ -364,7 +364,7 @@ describe('createRelayMcpServer', () => {
 
   it('lists the bootstrapped active workspace in workspace.list', async () => {
     const bootstrappedServer = createRelayMcpServer({
-      apiKey: 'rk_live_bootstrap123',
+      apiKey: 'rk_live_bootstrap_123',
       agentToken: 'tok_preregistered',
       agentName: 'pre-registered-bot',
     });
@@ -406,7 +406,7 @@ describe('createRelayMcpServer', () => {
     }) as unknown as ReturnType<typeof createInternalWsClient>);
 
     const bootstrappedServer = createRelayMcpServer({
-      apiKey: 'rk_live_bootstrap123',
+      apiKey: 'rk_live_bootstrap_123',
       agentToken: 'tok_old',
       agentName: 'pre-registered-bot',
     });
