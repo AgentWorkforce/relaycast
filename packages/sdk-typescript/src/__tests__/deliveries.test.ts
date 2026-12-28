@@ -289,6 +289,16 @@ describe('AgentClient durable delivery', () => {
 
 
 describe('reply intent polling compatibility', () => {
+  it('sends explicit timing and peek flags and decodes first pickup', async () => {
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(() => mockResponse([{ timing: { fetched_at: '2026-12-01T00:00:00.123Z' } }]));
+    const client = new AgentClient(new HttpClient({ apiKey: 'at_live_fixture' }));
+    const [item] = await client.deliveries({ includeTiming: true, peek: true });
+    expect(mockFetch.mock.calls[0][0]).toContain('include_timing=true');
+    expect(mockFetch.mock.calls[0][0]).toContain('peek=true');
+    expect(item.timing?.fetchedAt).toBe('2026-12-01T00:00:00.123Z');
+  });
+
   it('serializes explicit false and camelizes known true/false without filling unknown', async () => {
     mockFetch.mockReset();
     mockFetch.mockImplementation(() => mockResponse([

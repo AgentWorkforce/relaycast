@@ -95,6 +95,7 @@ function snapshot(handle: SqliteDbHandle) {
       }
       if (name === 'deliveries') {
         const {
+          first_fetched_at: _firstFetchedAt,
           accepted_at: _acceptedAt,
           replied_at: _repliedAt,
           reply_message_id: _replyMessageId,
@@ -261,6 +262,7 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
         table = {
           ...table,
           sql: table.sql
+            .replace(', first_fetched_at integer', '')
             .replace(', accepted_at INTEGER', '')
             .replace(', replied_at INTEGER', '')
             .replace(', reply_message_id TEXT', '')
@@ -317,6 +319,7 @@ describe('compact maintenance migration path', () => {
     const beforeConstraints = constraints(handle);
     expect(runMigrations(handle).applied).toEqual(files.filter(name => name >= replacement));
     expect(handle.sqlite.pragma('table_info(deliveries)')).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'first_fetched_at', type: 'INTEGER', notnull: 0, dflt_value: null }),
       expect.objectContaining({ name: 'settlement', type: 'TEXT', notnull: 0, dflt_value: null }),
       expect.objectContaining({ name: 'explicit_consume', type: 'TEXT', notnull: 0, dflt_value: null }),
     ]));

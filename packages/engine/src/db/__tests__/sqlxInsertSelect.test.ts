@@ -63,7 +63,7 @@ describe('sqlx.insertSelect on PostgreSQL', () => {
       'id', 'workspace_id', 'message_id', 'agent_id', 'mode', 'reason', 'priority', 'deadline',
       'status', 'seq', 'location_type', 'location_node_id', 'route_node_id', 'route_node_kind',
       'route_node_role', 'delivery_adapter', 'dispatch_attempts', 'next_attempt_at',
-      'last_dispatch_error', 'expires_at', 'delivered_at', 'accepted_at', 'settlement',
+      'last_dispatch_error', 'expires_at', 'first_fetched_at', 'delivered_at', 'accepted_at', 'settlement',
       'explicit_consume', 'acked_at', 'replied_at', 'reply_message_id', 'dead_lettered_at',
       'retryable', 'available_at', 'error', 'idempotency_key', 'created_at', 'updated_at',
     ];

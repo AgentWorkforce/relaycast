@@ -2076,6 +2076,18 @@ components:
         - $ref: '#/components/schemas/Delivery'
         - type: object
           properties:
+            timing:
+              type: object
+              required: [fetched_at, accepted_at]
+              properties:
+                fetched_at:
+                  type: string
+                  format: date-time
+                  nullable: true
+                accepted_at:
+                  type: string
+                  format: date-time
+                  nullable: true
             message:
               nullable: true
               type: object
@@ -7377,12 +7389,22 @@ paths:
         carries the message payload. Expired rows awaiting scheduled cleanup
         are excluded from the default active queue. When `after_seq` is supplied,
         pages are ordered by recipient sequence instead of creation time; advance
-        with the last returned `seq`. This neither acknowledges nor changes rows.
+        with the last returned `seq`. Returning a pending message records its first
+        pickup even when timing is omitted. This does not acknowledge it, change
+        delivery status or establish that a thread started.
       tags:
         - Deliveries
       security:
         - agentToken: []
       parameters:
+        - name: include_timing
+          in: query
+          description: Include first recipient pickup and any separately observed client acceptance in timing.
+          schema: { type: boolean, default: false }
+        - name: peek
+          in: query
+          description: Inspect the queue without recording pickup, for background scans.
+          schema: { type: boolean, default: false }
         - name: include_reply_intent
           in: query
           required: false
@@ -9512,6 +9534,13 @@ paths:
           required: true
           schema:
             type: string
+        - name: include_timing
+          in: query
+          description: >-
+            Return timing.started_at (HTTP dispatch) and timing.accepted_at (2xx response
+            headers) for the current settled attempt. Both are nullable UTC timestamps.
+            Reclaim and replay clear the pair. Only the immediate subscriber is measured.
+          schema: { type: boolean, default: false }
         - name: status
           in: query
           required: false

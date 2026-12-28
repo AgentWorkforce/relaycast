@@ -20,6 +20,8 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Added
 
+- Delivery and subscription lists accept `include_timing=true` for recipient pickup and webhook attempt times. Background readers can use `peek=true` on the recipient queue to leave pickup unrecorded.
+
 - Self-hosted servers can push "Needs your input" alerts to a person's iPhone or iPad when an agent is waiting for them. Set the three `RELAYCAST_APNS_*` values to turn it on; see [docs/mobile-push.md](docs/mobile-push.md). Direct and channel messages are not pushed.
 
 ## [15.1.0] - 2026-12-27

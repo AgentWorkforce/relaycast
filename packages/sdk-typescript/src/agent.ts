@@ -1055,12 +1055,14 @@ export class AgentClient {
    * arrives or the wait expires. A connected agent (`connect()`) receives
    * deliveries over its socket and needs no polling at all.
    */
-  async deliveries(options?: { status?: DeliveryStatus; limit?: number; waitMs?: number; afterSeq?: number; includeReplyIntent?: boolean }): Promise<DeliveryItem[]> {
+  async deliveries(options?: { status?: DeliveryStatus; limit?: number; waitMs?: number; afterSeq?: number; includeTiming?: boolean; peek?: boolean; includeReplyIntent?: boolean }): Promise<DeliveryItem[]> {
     const params: Record<string, string> = {};
     if (options?.status) params.status = options.status;
     if (options?.limit != null) params.limit = String(options.limit);
     if (options?.waitMs != null) params.wait = String(options.waitMs);
     if (options?.afterSeq != null) params.after_seq = String(options.afterSeq);
+    if (options?.includeTiming === true) params.include_timing = 'true';
+    if (options?.peek === true) params.peek = 'true';
     if (options?.includeReplyIntent !== undefined) params.include_reply_intent = String(options.includeReplyIntent);
     return this.client.get('/v1/deliveries', params);
   }

@@ -88,6 +88,24 @@ describe('durable delivery api', () => {
     });
   }
 
+  it('stamps first pickup independently of projection, without consuming or counting scans', async () => {
+    const { bob } = await seed();
+    const peek = '?peek=true&include_timing=true';
+    expect((await listDeliveries(bob.token, peek))[0].timing).toEqual({ fetched_at: null, accepted_at: null });
+    const [plain] = await listDeliveries(bob.token);
+    expect(plain).not.toHaveProperty('timing');
+    const [observed] = await listDeliveries(bob.token, peek);
+    expect(observed.timing).toEqual({ fetched_at: expect.any(String), accepted_at: null });
+    expect(await listDeliveries(bob.token, '?include_timing=true')).toEqual([observed]);
+    expect(await listDeliveries(bob.token, '?include_timing=false')).toEqual([plain]);
+    for (const query of ['include_timing=1', 'peek=1', 'include_timing=true&include_timing=false']) {
+      const res = await stack.app.request('/v1/deliveries?' + query, {
+        headers: { authorization: `Bearer ${bob.token}` },
+      });
+      expect(res.status).toBe(400);
+    }
+  });
+
   it('proves only the recipient token has a pending delivery for a message', async () => {
     const { ws, alice, bob, messageId } = await seed();
     const [seedMessage] = await stack.runtime.deps.db.select({ channelId: messages.channelId })

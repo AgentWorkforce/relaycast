@@ -1439,6 +1439,7 @@ export const deliveries = sqliteTable(
     nextAttemptAt: integer('next_attempt_at', { mode: 'timestamp' }),
     lastDispatchError: text('last_dispatch_error'),
     expiresAt: integer('expires_at', { mode: 'timestamp' }),
+    firstFetchedAt: integer('first_fetched_at', { mode: 'timestamp_ms' }),
     deliveredAt: integer('delivered_at', { mode: 'timestamp' }),
     // The receiving software's acceptance (`delivery.accepted` / http_push 2xx).
     acceptedAt: integer('accepted_at', { mode: 'timestamp' }),
@@ -1554,6 +1555,8 @@ export const webhookDeliveries = sqliteTable(
     lastError: text('last_error'),
     lastStatus: integer('last_status'),
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+    callbackStartedAt: integer('callback_started_at', { mode: 'timestamp_ms' }),
+    callbackAcceptedAt: integer('callback_accepted_at', { mode: 'timestamp_ms' }),
     completedAt: integer('completed_at', { mode: 'timestamp' }),
   },
   (table) => [

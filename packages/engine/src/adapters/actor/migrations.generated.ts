@@ -1004,6 +1004,14 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
       "CREATE INDEX idx_owner_inbox_alerts_unplanned ON owner_inbox_alerts(created_at, id) WHERE planned_at IS NULL",
       "CREATE INDEX idx_owner_inbox_deliveries_due ON owner_inbox_alert_deliveries(lease_until, alert_id) WHERE status = 'pending'"
     ]
+  ],
+  [
+    "0100_delivery_timing.sql",
+    [
+      "ALTER TABLE deliveries ADD COLUMN first_fetched_at integer",
+      "ALTER TABLE webhook_deliveries ADD COLUMN callback_started_at integer",
+      "ALTER TABLE webhook_deliveries ADD COLUMN callback_accepted_at integer"
+    ]
   ]
 ];
 

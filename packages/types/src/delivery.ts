@@ -86,11 +86,17 @@ export type Delivery = z.infer<typeof DeliverySchema>;
 
 // A queued delivery item: the delivery record plus the message it carries.
 export const DeliveryItemSchema = DeliverySchema.extend({
+  timing: z.object({
+    fetched_at: z.string().nullable(),
+    accepted_at: z.string().nullable(),
+  }).optional(),
   message: DeliveryMessageSchema.nullable(),
 });
 export type DeliveryItem = z.infer<typeof DeliveryItemSchema>;
 
 export const ListDeliveriesQuerySchema = z.object({
+  include_timing: z.enum(['true', 'false']).or(z.boolean()).transform(v => v === true || v === 'true').optional(),
+  peek: z.enum(['true', 'false']).or(z.boolean()).transform(v => v === true || v === 'true').optional(),
   include_reply_intent: z.preprocess(value => value === 'true' ? true : value === 'false' ? false : value, z.boolean()).optional(),
   status: DeliveryStatusSchema.optional(),
   // Coerce so the same schema validates both typed callers and raw HTTP query strings.

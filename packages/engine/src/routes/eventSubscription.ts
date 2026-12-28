@@ -213,6 +213,10 @@ eventSubscriptionRoutes.get('/subscriptions/:id/deliveries', requireAuth, rateLi
       .safeParse(c.req.query('status'));
     const limit = z.coerce.number().int().min(1).max(100).default(50)
       .safeParse(c.req.query('limit'));
+    const timing = c.req.queries('include_timing') ?? [];
+    if (timing.length > 1 || timing.some(value => value !== 'true' && value !== 'false')) {
+      return jsonError(c, 'invalid_delivery_query', 'Invalid include_timing flag', 400);
+    }
     if (!status.success || !limit.success) {
       return jsonError(c, 'invalid_delivery_query', 'Invalid delivery status or limit', 400);
     }
@@ -230,6 +234,7 @@ eventSubscriptionRoutes.get('/subscriptions/:id/deliveries', requireAuth, rateLi
     }
     return jsonOk(c, await listWebhookDeliveries(db, workspace.id, subscription.id, {
       status: status.data,
+      includeTiming: timing[0] === 'true',
       limit: limit.data,
     }));
   } catch (err: unknown) {

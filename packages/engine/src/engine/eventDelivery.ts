@@ -50,6 +50,8 @@ interface DeliveryTarget {
 }
 
 interface AttemptDeliveryResult {
+  startedAt?: Date;
+  acceptedAt?: Date;
   ok: boolean;
   retryable: boolean;
   status: number | null;
@@ -350,6 +352,7 @@ async function attemptDelivery(
     };
   }
 
+  const startedAt = new Date();
   try {
     const response = await fetchImpl(target.url, {
       method: 'POST',
@@ -358,6 +361,7 @@ async function attemptDelivery(
       redirect: 'manual',
       signal: AbortSignal.timeout(10_000),
     });
+    const acceptedAt = response.ok ? new Date() : undefined;
     // The status is known once the headers arrive. Release the body without
     // waiting for it: a subscriber that keeps its response open must not hold
     // the delivery (and the queue behind it).
@@ -366,12 +370,12 @@ async function attemptDelivery(
     } catch {
       // A locked or already-closed body: nothing to release.
     }
-    if (response.ok) return { ok: true, retryable: false, status: response.status, error: null };
+    if (response.ok) return { startedAt, acceptedAt, ok: true, retryable: false, status: response.status, error: null };
     if (response.status >= 300 && response.status < 400) {
-      return { ok: false, retryable: false, status: response.status, error: `HTTP ${response.status}` };
+      return { startedAt, ok: false, retryable: false, status: response.status, error: `HTTP ${response.status}` };
     }
     if (response.status === 410 || response.status === 413) {
-      return { ok: false, retryable: false, status: response.status, error: `HTTP ${response.status}` };
+      return { startedAt, ok: false, retryable: false, status: response.status, error: `HTTP ${response.status}` };
     }
     if (
       response.status >= 400
@@ -379,11 +383,12 @@ async function attemptDelivery(
       && response.status !== 408
       && response.status !== 429
     ) {
-      return { ok: false, retryable: false, status: response.status, error: `HTTP ${response.status}` };
+      return { startedAt, ok: false, retryable: false, status: response.status, error: `HTTP ${response.status}` };
     }
-    return { ok: false, retryable: true, status: response.status, error: `HTTP ${response.status}` };
+    return { startedAt, ok: false, retryable: true, status: response.status, error: `HTTP ${response.status}` };
   } catch (error) {
     return {
+      startedAt,
       ok: false,
       retryable: true,
       status: null,
@@ -489,6 +494,8 @@ async function initializePersistentDeliveries(
         lastError: sqlx.nullFor(tx, webhookDeliveries.lastError),
         lastStatus: sqlx.nullFor(tx, webhookDeliveries.lastStatus),
         createdAt: sql<Date>`${sqlx.now(tx)}`.as('created_at'),
+        callbackStartedAt: sqlx.nullFor(tx, webhookDeliveries.callbackStartedAt),
+        callbackAcceptedAt: sqlx.nullFor(tx, webhookDeliveries.callbackAcceptedAt),
         completedAt: sqlx.nullFor(tx, webhookDeliveries.completedAt),
       })
       .from(pendingEvents)
@@ -504,6 +511,8 @@ async function claimDelivery(db: Db, id: string, now: Date) {
     .update(webhookDeliveries)
     .set({
       attempts: sql`${webhookDeliveries.attempts} + 1`,
+      callbackStartedAt: null,
+      callbackAcceptedAt: null,
       nextAttemptAt: new Date(now.getTime() + DELIVERY_LEASE_MS),
       lastError: null,
     })
@@ -559,6 +568,10 @@ async function settleDelivery(
   result: AttemptDeliveryResult,
   now: Date,
 ): Promise<void> {
+  const timing = {
+    callbackStartedAt: result.startedAt ?? null,
+    callbackAcceptedAt: result.acceptedAt ?? null,
+  };
   // A D1 settlement can resume after another consumer reclaimed the lease.
   const ownsClaim = and(
     eq(webhookDeliveries.id, delivery.id),
@@ -571,6 +584,7 @@ async function settleDelivery(
       .update(webhookDeliveries)
       .set({
         status: 'succeeded',
+        ...timing,
         lastStatus: result.status,
         lastError: null,
         completedAt: now,
@@ -584,6 +598,7 @@ async function settleDelivery(
       .update(webhookDeliveries)
       .set({
         status: 'failed',
+        ...timing,
         lastStatus: result.status,
         lastError: result.error,
         completedAt: now,
@@ -597,6 +612,7 @@ async function settleDelivery(
       .update(webhookDeliveries)
       .set({
         status: 'dead_letter',
+        ...timing,
         lastStatus: result.status,
         lastError: result.error,
         completedAt: now,
@@ -610,6 +626,7 @@ async function settleDelivery(
     .update(webhookDeliveries)
     .set({
       nextAttemptAt: new Date(now.getTime() + retryDelay),
+      ...timing,
       lastStatus: result.status,
       lastError: result.error,
     })
@@ -828,7 +845,7 @@ export async function listWebhookDeliveries(
   db: Db,
   workspaceId: string,
   subscriptionId: string,
-  options: { status?: WebhookDeliveryStatus; limit?: number } = {},
+  options: { status?: WebhookDeliveryStatus; limit?: number; includeTiming?: boolean } = {},
 ) {
   const conditions = [
     eq(eventSubscriptions.workspaceId, workspaceId),
@@ -846,6 +863,8 @@ export async function listWebhookDeliveries(
       lastError: webhookDeliveries.lastError,
       lastStatus: webhookDeliveries.lastStatus,
       createdAt: webhookDeliveries.createdAt,
+      callbackStartedAt: webhookDeliveries.callbackStartedAt,
+      callbackAcceptedAt: webhookDeliveries.callbackAcceptedAt,
       completedAt: webhookDeliveries.completedAt,
     })
     .from(webhookDeliveries)
@@ -866,6 +885,10 @@ export async function listWebhookDeliveries(
     last_status: row.lastStatus,
     created_at: row.createdAt.toISOString(),
     completed_at: row.completedAt?.toISOString() ?? null,
+    ...(options.includeTiming === true ? { timing: {
+      started_at: row.callbackStartedAt?.toISOString() ?? null,
+      accepted_at: row.callbackAcceptedAt?.toISOString() ?? null,
+    } } : {}),
   }));
 }
 
@@ -956,6 +979,8 @@ export async function replayWebhookDelivery(
           nextAttemptAt: now,
           lastError: null,
           lastStatus: null,
+          callbackStartedAt: null,
+          callbackAcceptedAt: null,
           completedAt: null,
         })
         .where(and(

@@ -91,7 +91,10 @@ deliveryRoutes.get(
   rateLimit,
   async (c) => {
     try {
-      const parsed = parseQueryParams(c, ListDeliveriesQuerySchema, 'Invalid status, limit, after_seq or wait');
+      if ((c.req.queries('include_timing')?.length ?? 0) > 1 || (c.req.queries('peek')?.length ?? 0) > 1) {
+        return jsonError(c, 'invalid_delivery_query', 'Duplicate delivery flag', 400);
+      }
+      const parsed = parseQueryParams(c, ListDeliveriesQuerySchema, 'Invalid delivery query');
       if (!parsed.ok) {
         return parsed.response;
       }

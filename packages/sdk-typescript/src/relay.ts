@@ -1072,7 +1072,7 @@ export class RelayCast {
 
     deliveries: (
       id: string,
-      query: { status?: WebhookDeliveryStatus; limit?: number } = {},
+      query: { status?: WebhookDeliveryStatus; limit?: number; includeTiming?: boolean } = {},
     ): Promise<WebhookDelivery[]> => {
       if (query.limit != null
         && (!Number.isInteger(query.limit) || query.limit < 1 || query.limit > 100)) {
@@ -1081,6 +1081,7 @@ export class RelayCast {
       const params: Record<string, string> = {};
       if (query.status) params.status = query.status;
       if (query.limit != null) params.limit = String(query.limit);
+      if (query.includeTiming === true) params.include_timing = 'true';
       return this.client.get(`/v1/subscriptions/${encodeURIComponent(id)}/deliveries`, params);
     },
 

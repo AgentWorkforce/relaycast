@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { eventSubscriptions, pendingEvents, webhookDeliveries } from '../../db/tables.js';
-import { deliverEvent } from '../../engine/eventDelivery.js';
+import { deliverEvent, listWebhookDeliveries } from '../../engine/eventDelivery.js';
 import { createWorkspace, makeNodeStack } from './harness.js';
 
 type CancelBehavior = () => Promise<void>;
@@ -37,7 +37,7 @@ async function setup(status: number, cancelBehavior: CancelBehavior) {
   const deliver = () => deliverEvent(db, workspace.workspaceId, 'message.created', {}, {
     eventId: 'evt_cancel', now: new Date(), fetch,
   });
-  return { db, cancel, fetch, deliver };
+  return { db, cancel, fetch, deliver, workspace };
 }
 
 const flush = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
@@ -55,6 +55,21 @@ function within<T>(promise: Promise<T>): Promise<T> {
   });
   return Promise.race([promise, bound]).finally(() => clearTimeout(timer));
 }
+
+it.each([200, 503])('stores the HTTP attempt on the delivery and projects it on demand (%i)', async status => {
+  const { db, deliver, workspace } = await setup(status, async () => {});
+  if (status === 503) await expect(deliver()).rejects.toThrow('Retryable webhook delivery failures');
+  else await deliver();
+  const list = (includeTiming?: boolean) =>
+    listWebhookDeliveries(db, workspace.workspaceId, 'sub_cancel', { includeTiming });
+  expect((await list())[0]).not.toHaveProperty('timing');
+  expect((await list(false))[0]).not.toHaveProperty('timing');
+  const [row] = await list(true);
+  expect(row.timing).toEqual({
+    started_at: expect.any(String),
+    accepted_at: status === 200 ? expect.any(String) : null,
+  });
+});
 
 it('does not wait for a never-settling body cancel on success', async () => {
   const { db, cancel, deliver } = await setup(200, () => new Promise<void>(() => {}));

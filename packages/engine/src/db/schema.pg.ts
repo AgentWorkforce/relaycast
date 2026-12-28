@@ -19,7 +19,7 @@
  *   which maps `Date` <-> seconds exactly like drizzle's SQLite timestamp mode,
  *   so the stored values and engine semantics are unchanged. The SQLite default
  *   `(unixepoch())` becomes `floor(extract(epoch from statement_timestamp()))`.
- *   Sender authority observation endpoints alone use timestamp_ms/epochMilliseconds;
+ *   Sender authority observations and delivery timing use timestamp_ms/epochMilliseconds;
  *   their SQL integer/bigint values preserve the canonical millisecond ordering.
  * - Plain integers: `integer` (int4) only for small, bounded values (enums,
  *   levels, priorities, positions, retry/attempt counters, agent counts, test
@@ -1644,6 +1644,7 @@ export const deliveries = pgTable(
     nextAttemptAt: epochSeconds('next_attempt_at'),
     lastDispatchError: text('last_dispatch_error'),
     expiresAt: epochSeconds('expires_at'),
+    firstFetchedAt: epochMilliseconds('first_fetched_at'),
     deliveredAt: epochSeconds('delivered_at'),
     // The receiving software's acceptance (`delivery.accepted` / http_push 2xx).
     acceptedAt: epochSeconds('accepted_at'),
@@ -1769,6 +1770,8 @@ export const webhookDeliveries = pgTable(
     lastError: text('last_error'),
     lastStatus: integer('last_status'),
     createdAt: epochSeconds('created_at').notNull().default(epochNow),
+    callbackStartedAt: epochMilliseconds('callback_started_at'),
+    callbackAcceptedAt: epochMilliseconds('callback_accepted_at'),
     completedAt: epochSeconds('completed_at'),
   },
   (table) => [

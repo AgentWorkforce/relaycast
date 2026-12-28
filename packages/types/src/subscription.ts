@@ -120,6 +120,10 @@ export const WebhookDeliveryStatusSchema = z.enum(['pending', 'succeeded', 'fail
 export type WebhookDeliveryStatus = z.infer<typeof WebhookDeliveryStatusSchema>;
 
 export const WebhookDeliverySchema = z.object({
+  timing: z.object({
+    started_at: z.string().nullable(),
+    accepted_at: z.string().nullable(),
+  }).optional(),
   id: z.string(),
   event_id: z.string(),
   event_type: z.string(),

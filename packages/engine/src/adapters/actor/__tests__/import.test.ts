@@ -257,6 +257,7 @@ describe('workspace actor import', () => {
         '0097_subscription_payload_mode.sql',
         '0098_mobile_push.sql',
         '0099_mobile_push_credentials_and_queue.sql',
+        '0100_delivery_timing.sql',
       ]);
       sql.exec(`CREATE TRIGGER import_version_guard BEFORE UPDATE ON workspaces BEGIN SELECT RAISE(ABORT, 'new definition'); END`);
       const empty = new FakeWorkspaceActor(WORKSPACE_ID);
