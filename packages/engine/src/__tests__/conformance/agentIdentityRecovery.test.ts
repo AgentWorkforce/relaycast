@@ -5,6 +5,7 @@ import * as sqlx from '../../db/sqlx.js';
 import { sha256Hex } from '../../lib/crypto.js';
 import { DESKTOP_OWNER_RECOVERY_AUDIT_KEY, RELEASED_AGENT_STATUS, updateAgentById } from '../../engine/agent.js';
 import { conformancePgDb } from './pgMode.js';
+import type { PostgresEngineDb } from '../../adapters/postgres/engineDb.js';
 import {
   attachDirectNodeSocket,
   attachFakeBatch,
@@ -807,6 +808,47 @@ describe('explicit agent identity recovery', () => {
     });
     expect(await db.select().from(agentRecoveryCredentials)
       .where(eq(agentRecoveryCredentials.agentId, incumbent.agentId))).toEqual([]);
+  });
+
+  it.skipIf(!conformancePgDb())('serializes PostgreSQL proof enrollment with a takeover token write', async () => {
+    const workspace = await createWorkspace(stack.app, 'pg-takeover-proof-race');
+    const incumbent = await registerAgent(stack.app, workspace.workspaceKey, 'contested');
+    const db = stack.runtime.deps.db as PostgresEngineDb;
+    const holder = await db.$client.connect();
+    const replacementHash = await sha256Hex('administrator-replacement-token');
+    let enrolling: Promise<Response> | undefined;
+    try {
+      await holder.query('BEGIN');
+      await holder.query('UPDATE agents SET token_hash = $1 WHERE id = $2', [replacementHash, incumbent.agentId]);
+      enrolling = post('/v1/agent/recovery-credential', incumbent.token, {
+        recovery_proof_hash: await sha256Hex('former-holder-proof'),
+      });
+      // A blocked agent-row UPDATE proves enrollment reached its write after
+      // authenticating, rather than merely starting after the holder commits.
+      let blocked = false;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const { rows } = await holder.query<{ blocked: boolean }>(`
+          SELECT EXISTS (
+            SELECT 1 FROM pg_locks lock
+            WHERE NOT lock.granted AND lock.pid IS NOT NULL
+              AND pg_backend_pid() = ANY(pg_blocking_pids(lock.pid))
+          ) AS blocked
+        `);
+        if (rows[0]?.blocked) { blocked = true; break; }
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      expect(blocked).toBe(true);
+      await holder.query('DELETE FROM agent_recovery_credentials WHERE agent_id = $1', [incumbent.agentId]);
+      await holder.query('COMMIT');
+      const enrolled = await enrolling;
+      expect(enrolled.status).toBe(409);
+      expect(await db.select().from(agentRecoveryCredentials)
+        .where(eq(agentRecoveryCredentials.agentId, incumbent.agentId))).toEqual([]);
+    } finally {
+      await holder.query('ROLLBACK').catch(() => {});
+      holder.release();
+      await enrolling?.catch(() => {});
+    }
   });
 
   const pendingRecoveryModes = conformancePgDb() ? [] : ['agent token', 'work-unit proof'];
