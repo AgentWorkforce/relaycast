@@ -165,6 +165,7 @@ describe('createRelayMcpServer', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     vi.stubEnv('DO_NOT_TRACK', '1');
+    vi.stubEnv('RELAYCAST_MCP_SERVER_NAME', '');
     // Registration also reads the workspace name through fetch, outside the SDK.
     // Keep this unit test independent of the hosted API and its network latency.
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({
@@ -187,6 +188,18 @@ describe('createRelayMcpServer', () => {
     expect(await toolNames({ apiKey: 'test-key', localFiles: true })).toContain('message.file.download');
     expect(await toolNames({ apiKey: 'test-key', localFiles: true, telemetryTransport: 'http' }))
       .not.toContain('message.file.download');
+  });
+
+  it('defaults to Relaycast and keeps host branding local to one server', async () => {
+    expect(client.getServerVersion()?.name).toBe('relaycast');
+    const server = createRelayMcpServer({ serverName: 'museum', systemPrompt: 'Coordinate the exhibition.' });
+    const other = new Client({ name: 'visitor', version: '1.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([other.connect(ct), server.connect(st)]);
+    expect(other.getServerVersion()?.name).toBe('museum');
+    expect((await other.getPrompt({ name: 'system_prompt' })).messages[0]?.content)
+      .toEqual({ type: 'text', text: 'Coordinate the exhibition.' });
+    expect(client.getServerVersion()?.name).toBe('relaycast');
   });
 
   it('lists all 49 tools', async () => {

@@ -56,6 +56,19 @@ describe('agent cards', () => {
     return row?.metadata as Record<string, unknown>;
   }
 
+  it('supports independent organizations without a product account or provider configuration', async () => {
+    const ws = await createWorkspace(stack.app, 'museum');
+    const curator = await registerAgent(stack.app, ws.workspaceKey, 'curator');
+    await registerAgent(stack.app, ws.workspaceKey, 'registrar');
+    const card = await getCard(ws.workspaceKey, 'curator');
+    expect(card.body.data).toMatchObject({
+      provider: { organization: 'museum', url: 'http://localhost' },
+      description: 'curator in museum',
+    });
+    const response = await send('POST', '/v1/dm', curator.token, { to: 'registrar', text: 'Open the exhibition.' });
+    expect(response.status).toBe(201);
+  });
+
   it('returns the A2A card built from metadata.card and metadata.skills', async () => {
     const ws = await createWorkspace(stack.app, 'card-route');
     const created = await send('POST', '/v1/agents', ws.workspaceKey, {

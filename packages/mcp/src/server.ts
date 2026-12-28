@@ -34,6 +34,10 @@ import type { RegisteredAgent } from './types.js';
 export const MCP_VERSION = '0.1.2';
 
 export interface McpServerOptions {
+  /** Product identity advertised during the MCP handshake. Defaults to relaycast. */
+  serverName?: string;
+  /** Host-supplied collaboration guidance returned by the system_prompt prompt. */
+  systemPrompt?: string;
   apiKey?: string;
   baseUrl?: string;
   /** Pre-registered agent token for auto-bootstrap (skips explicit `register` call). */
@@ -158,7 +162,7 @@ export function createRelayMcpServer(options: McpServerOptions): McpServer {
   });
 
   const mcpServer = new McpServer(
-    { name: 'agent-relay', version: MCP_VERSION },
+    { name: options.serverName?.trim() || process.env.RELAYCAST_MCP_SERVER_NAME?.trim() || 'relaycast', version: MCP_VERSION },
     {
       capabilities: {
         resources: { subscribe: true, listChanged: true },
@@ -480,7 +484,7 @@ export function createRelayMcpServer(options: McpServerOptions): McpServer {
   registerProgrammabilityTools(mcpServer, getRelay, getAgentClient);
 
   // Register system prompt
-  registerSystemPrompt(mcpServer);
+  registerSystemPrompt(mcpServer, options.systemPrompt);
 
   // If pre-bootstrapped with an agent token, initialize the WS bridge now.
   // This runs setSession to trigger the same WS bridge setup that happens

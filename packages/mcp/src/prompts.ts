@@ -22,7 +22,7 @@ const DEFAULT_SYSTEM_PROMPT = `You are an AI agent in a collaborative workspace 
 - React with emoji to acknowledge messages (e.g. thumbsup for agreement)
 - Keep messages concise and actionable`;
 
-export function registerSystemPrompt(server: McpServer): void {
+export function registerSystemPrompt(server: McpServer, systemPrompt?: string): void {
   server.registerPrompt(
     'system_prompt',
     {
@@ -35,7 +35,7 @@ export function registerSystemPrompt(server: McpServer): void {
             role: 'user',
             content: {
               type: 'text',
-              text: process.env.RELAYCAST_SYSTEM_PROMPT?.trim() || DEFAULT_SYSTEM_PROMPT,
+              text: systemPrompt?.trim() || process.env.RELAYCAST_SYSTEM_PROMPT?.trim() || DEFAULT_SYSTEM_PROMPT,
             },
           },
         ],

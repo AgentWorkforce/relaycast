@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sqliteTable, text } from 'drizzle-orm/sqlite-core';
-import { createEngine } from '../engine.js';
-import type { MessageProjection, MessageProjectionFacts } from '../ports/index.js';
-import { attachFakeBatch, createWorkspace, makeNodeStack, registerAgent, stripTransactionCapability, type TestStack } from './conformance/harness.js';
+import { createEngine } from '../../../engine.js';
+import type { MessageProjection, MessageProjectionFacts } from '../../../ports/index.js';
+import { attachFakeBatch, createWorkspace, makeNodeStack, registerAgent, stripTransactionCapability, type TestStack } from '../../../__tests__/conformance/harness.js';
 
 const probe = sqliteTable('projection_probe', {
   id: text('id').primaryKey(), facts: text('facts', { mode: 'json' }).$type<MessageProjectionFacts>().notNull(),

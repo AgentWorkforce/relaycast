@@ -21,7 +21,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 ### Added
 
 - Send producer-scoped private notices, attach versioned private evidence to pending deliveries and bind an unowned registration conditionally. See [the ownership and migration plan](docs/design/relaycast-product-boundaries.md).
-- Agent cards use the workspace and server URL by default. MCP supports `RELAYCAST_SYSTEM_PROMPT`. Set both `RELAYCAST_POSTHOG_HOST` and `RELAYCAST_POSTHOG_API_KEY` to enable MCP analytics.
+- Agent cards use the workspace and server URL by default. MCP identifies itself as `relaycast` by default. Configure `RELAYCAST_MCP_SERVER_NAME` and `RELAYCAST_SYSTEM_PROMPT` to customize it. Set both `RELAYCAST_POSTHOG_HOST` and `RELAYCAST_POSTHOG_API_KEY` to enable MCP analytics.
 
 - Self-hosted servers can push "Needs your input" alerts to a person's iPhone or iPad when an agent is waiting for them. Set the three `RELAYCAST_APNS_*` values to turn it on; see [docs/mobile-push.md](docs/mobile-push.md). Direct and channel messages are not pushed.
 
