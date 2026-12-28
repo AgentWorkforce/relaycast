@@ -377,6 +377,62 @@ export async function sendNodeContextToAgents(
 }
 
 /**
+ * The binding lookup for one chunk of agent-scoped context targets, possibly
+ * spanning workspaces.
+ *
+ * The per-workspace OR alone gives the planner no single indexable term once a
+ * chunk holds more than one workspace: SQLite then drives the join from a scan
+ * of `agents` (every `via_node` agent in the database) instead of the handful
+ * of targets. The top-level `agent_id IN (...)` is redundant for correctness
+ * (every OR arm already restricts `agent_id`) and exists only to be that term,
+ * so the statement stays a set of key lookups however many workspaces a chunk
+ * mixes. Pinned by a query-plan test.
+ */
+export function agentContextBindingsQuery(
+  db: NodeContextDeps['db'],
+  targets: ReadonlyArray<{ workspaceId: string; agentId: string }>,
+) {
+  const agentsByWorkspace = new Map<string, string[]>();
+  for (const target of targets) {
+    const agentIds = agentsByWorkspace.get(target.workspaceId) ?? [];
+    agentIds.push(target.agentId);
+    agentsByWorkspace.set(target.workspaceId, agentIds);
+  }
+  const scopes = [...agentsByWorkspace].map(([workspaceId, agentIds]) => and(
+    eq(agentNodeBindings.workspaceId, workspaceId),
+    inArray(agentNodeBindings.agentId, agentIds),
+  ));
+  return db
+    .select({
+      workspaceId: agentNodeBindings.workspaceId,
+      nodeId: agentNodeBindings.nodeId,
+      agentId: agentNodeBindings.agentId,
+      nodeKind: nodes.kind,
+      nodeRole: nodes.role,
+      providerName: agents.providerName,
+      deliveryAdapter: nodes.deliveryAdapter,
+      deliveryConfig: nodes.deliveryConfig,
+    })
+    .from(agentNodeBindings)
+    .innerJoin(agents, and(
+      eq(agents.workspaceId, agentNodeBindings.workspaceId),
+      eq(agents.id, agentNodeBindings.agentId),
+      eq(agents.locationType, 'via_node'),
+      eq(agents.locationNodeId, agentNodeBindings.nodeId),
+    ))
+    .innerJoin(nodes, and(
+      eq(nodes.workspaceId, agentNodeBindings.workspaceId),
+      eq(nodes.id, agentNodeBindings.nodeId),
+    ))
+    .where(and(
+      eq(agentNodeBindings.status, 'active'),
+      contextReachableNode(),
+      inArray(agentNodeBindings.agentId, [...new Set(targets.map((target) => target.agentId))]),
+      or(...scopes),
+    ));
+}
+
+/**
  * Send many agent-scoped context events after resolving all target bindings in
  * bounded queries. External sends stay serialized per event, so one event's
  * failure never strands the rest; if any event failed, this throws an
@@ -402,43 +458,7 @@ export async function sendNodeContextEventsToAgents(
   const rowsByTarget = new Map<string, ScopedNodeRow[]>();
   for (let offset = 0; offset < targets.length; offset += AGENT_CONTEXT_EVENT_QUERY_CHUNK_SIZE) {
     const chunk = targets.slice(offset, offset + AGENT_CONTEXT_EVENT_QUERY_CHUNK_SIZE);
-    const agentsByWorkspace = new Map<string, string[]>();
-    for (const target of chunk) {
-      const agentIds = agentsByWorkspace.get(target.workspaceId) ?? [];
-      agentIds.push(target.agentId);
-      agentsByWorkspace.set(target.workspaceId, agentIds);
-    }
-    const scopes = [...agentsByWorkspace].map(([workspaceId, agentIds]) => and(
-      eq(agentNodeBindings.workspaceId, workspaceId),
-      inArray(agentNodeBindings.agentId, agentIds),
-    ));
-    const rows = await deps.db
-      .select({
-        workspaceId: agentNodeBindings.workspaceId,
-        nodeId: agentNodeBindings.nodeId,
-        agentId: agentNodeBindings.agentId,
-        nodeKind: nodes.kind,
-        nodeRole: nodes.role,
-        providerName: agents.providerName,
-        deliveryAdapter: nodes.deliveryAdapter,
-        deliveryConfig: nodes.deliveryConfig,
-      })
-      .from(agentNodeBindings)
-      .innerJoin(agents, and(
-        eq(agents.workspaceId, agentNodeBindings.workspaceId),
-        eq(agents.id, agentNodeBindings.agentId),
-        eq(agents.locationType, 'via_node'),
-        eq(agents.locationNodeId, agentNodeBindings.nodeId),
-      ))
-      .innerJoin(nodes, and(
-        eq(nodes.workspaceId, agentNodeBindings.workspaceId),
-        eq(nodes.id, agentNodeBindings.nodeId),
-      ))
-      .where(and(
-        eq(agentNodeBindings.status, 'active'),
-        contextReachableNode(),
-        or(...scopes),
-      ));
+    const rows = await agentContextBindingsQuery(deps.db, chunk);
     for (const row of rows) {
       const key = JSON.stringify([row.workspaceId, row.agentId]);
       const targetRows = rowsByTarget.get(key) ?? [];

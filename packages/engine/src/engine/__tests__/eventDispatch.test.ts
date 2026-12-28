@@ -10,7 +10,7 @@ import {
   workspaces,
 } from '../../db/tables.js';
 import { publishEvent, publishEventsToAgents, type EventDispatchEngine } from '../eventDispatch.js';
-import { NODE_CONTEXT_SEND_CONCURRENCY } from '../nodeContext.js';
+import { NODE_CONTEXT_SEND_CONCURRENCY, agentContextBindingsQuery } from '../nodeContext.js';
 
 
 // The workspace-log append swallows its own DB errors today, so the only way to
@@ -433,6 +433,97 @@ describe('publishEvent', () => {
 });
 
 describe('publishEventsToAgents', () => {
+  /** A second workspace with its own node, agent and active binding. */
+  async function seedOtherWorkspace(db: Awaited<ReturnType<typeof seedFixture>>, suffix: string) {
+    const workspaceId = `ws_other_${suffix}`;
+    const nodeId = `node_other_${suffix}`;
+    const agentId = `ag_other_${suffix}`;
+    await db.insert(workspaces).values({ id: workspaceId, name: `other-${suffix}`, apiKeyHash: `hash_ws_${suffix}` });
+    await db.insert(nodes).values({
+      id: nodeId,
+      workspaceId,
+      name: `other-node-${suffix}`,
+      tokenHash: `hash_node_${suffix}`,
+      kind: 'ws',
+      role: 'broker',
+      deliveryAdapter: 'ws.node.v1',
+      status: 'online',
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      workspaceId,
+      name: `other-agent-${suffix}`,
+      tokenHash: `hash_agent_${suffix}`,
+      locationType: 'via_node',
+      locationNodeId: nodeId,
+      providerName: 'default',
+    });
+    await db.insert(agentNodeBindings).values({
+      id: `bind_other_${suffix}`,
+      workspaceId,
+      agentId,
+      nodeId,
+      status: 'active',
+    });
+    return { workspaceId, nodeId, agentId };
+  }
+
+  it('resolves a batch spanning workspaces to each target\'s own node only', async () => {
+    const db = await seedFixture();
+    const a = await seedOtherWorkspace(db, 'a');
+    const b = await seedOtherWorkspace(db, 'b');
+    const { engine, frames } = makeEngine();
+
+    await publishEventsToAgents({ db, engine }, [
+      { workspaceId: WORKSPACE_ID, agentId: AGENT_ID, type: 'delivery.failed', data: { delivery_id: 'dl_1' } },
+      { workspaceId: a.workspaceId, agentId: a.agentId, type: 'delivery.failed', data: { delivery_id: 'dl_2' } },
+      // An agent id paired with a workspace it does not belong to reaches no node.
+      { workspaceId: a.workspaceId, agentId: b.agentId, type: 'delivery.failed', data: { delivery_id: 'dl_3' } },
+    ]);
+
+    expect(frames.map((frame) => [frame.workspaceId, frame.nodeId]).sort()).toEqual([
+      [a.workspaceId, a.nodeId],
+      [WORKSPACE_ID, NODE_ID],
+    ].sort());
+  });
+
+  it('plans the cross-workspace binding lookup as key lookups, never a table scan', async () => {
+    const db = await seedFixture();
+    const handle = handles[handles.length - 1];
+    // Hosted deployments add foreign-key helper indexes of their own; one of
+    // them is what a scan-driven plan walks.
+    handle.sqlite.exec(`
+      CREATE INDEX IF NOT EXISTS idx_agents_location_node_fk
+        ON agents(location_node_id) WHERE location_node_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_agent_node_bindings_node_fk
+        ON agent_node_bindings(node_id);
+    `);
+
+    // The shape that matters: several workspaces, at least one of them with
+    // more than one agent. Some SQLite builds cannot serve that per-workspace
+    // OR from indexes alone and fall back to scanning `agents`; the top-level
+    // `agent_id IN (...)` gives every build one indexable term. This build may
+    // plan the OR well by itself, so the assertion is on the shipped statement.
+    const shapes = [
+      [['ws_a', 'ag_1'], ['ws_a', 'ag_2'], ['ws_a', 'ag_3'], ['ws_b', 'ag_4'], ['ws_c', 'ag_5']],
+      Array.from({ length: 40 }, (_, index) => [`ws_${index % 7}`, `ag_${index}`]),
+      Array.from({ length: 40 }, (_, index) => [`ws_${index}`, `ag_${index}`]),
+    ];
+    for (const shape of shapes) {
+      const targets = shape.map(([workspaceId, agentId]) => ({ workspaceId, agentId }));
+      const { sql, params } = agentContextBindingsQuery(db, targets).toSQL();
+      expect(sql).toContain(
+        `"agent_node_bindings"."agent_id" in (${targets.map(() => '?').join(', ')}) and (`,
+      );
+      const plan = handle.sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>;
+      const details = plan.map((step) => step.detail).join(' | ');
+      expect(details).not.toMatch(/\bSCAN\b/);
+      expect(details).toMatch(/SEARCH agents USING INDEX sqlite_autoindex_agents_1 \(id=\?\)/);
+      expect(details).toMatch(/SEARCH agent_node_bindings /);
+      expect(details).toMatch(/SEARCH nodes /);
+    }
+  });
+
   it('publishes each event and pushes context-frame ones to their agent nodes', async () => {
     const db = await seedFixture();
     const { engine, published, frames } = makeEngine();
