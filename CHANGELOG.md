@@ -27,6 +27,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - On SQLite and D1, thread replies in workspaces with a lot of stored delivery history no longer slow down as that history grows. This applies when a reply queues its `thread.reply` webhook.
 - Checking who has received a message (`GET /v1/messages/:id/deliveries`) no longer reads every retained delivery in the workspace on SQLite. It now reads only that message's deliveries.
 - Notifying senders of expired deliveries no longer slows down as the number of agents on the server grows. One lookup behind the batched notice could read every agent on the server when the notices spanned several workspaces.
+- Sending a message in a workspace with many node-hosted agents no longer reads every agent in the workspace to find the recipients' nodes. The lookup now reads only the members of the channel or conversation.
 
 ### Security
 
