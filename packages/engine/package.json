@@ -1,6 +1,6 @@
 {
   "name": "@relaycast/engine",
-  "version": "15.1.0-hotfix.2",
+  "version": "15.1.0-hotfix.3",
   "license": "BUSL-1.1",
   "type": "module",
   "engines": {
