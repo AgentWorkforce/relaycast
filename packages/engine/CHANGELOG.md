@@ -11,6 +11,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Added [scoped notices](../../docs/private-notices.md), conditional owner binding and private evidence with excerpt redaction. Apply SQLite migration 0100 or PostgreSQL migrations 0029 and 0030 before upgrading. Existing approval routes remain supported. Agent cards default to the server URL.
+
 - Mobile push alerts on the Node server ([docs/mobile-push.md](../../docs/mobile-push.md)): `PUT|DELETE /v1/mobile/push-device` registers a person's device with its `apns_topic`, and `POST /v1/notifications/owner-inbox` accepts an alert hint under a separate `oia_live_` credential and pushes it through APNs under each device's topic. Needs `RELAYCAST_APNS_PRIVATE_KEY_BASE64`, `RELAYCAST_APNS_KEY_ID` and `RELAYCAST_APNS_TEAM_ID` (or the `apns` option of `createServer`); without them devices can register and the alert endpoint answers `503`. The routes are mounted only when the host sets the `mobilePush` port. New tables `mobile_push_devices` and `owner_inbox_alert_{scopes,credentials,deliveries}` and `owner_inbox_alerts` (SQLite 0098–0099, PostgreSQL 0026–0028, actor bundle). Push registration is tied to the agent credential used to register and stops when that credential expires or is revoked.
 
 ## [15.1.0] - 2026-12-27
