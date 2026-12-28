@@ -1,3 +1,4 @@
+import { messageProjection } from '../ports/messageProjection.js';
 import { buildThreadReplyEventData } from './deliveryWire.js';
 import { buildReplyWebhookWrite } from './threadReplyEvents.js';
 import { buildWorkspaceEventWrite } from './workspaceEvents.js';
@@ -321,6 +322,13 @@ export async function postReply(
 
     writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds, dmConversation?.id));
 
+    writes.push(...(messageProjection(db)?.buildWrites(writeDb, {
+      workspaceId, messageId: replyId, channelId: parent.channelId, senderAgentId: agentId,
+      threadId, replyToMessageId: parent.id,
+      kind: !dmConversation ? 'channel' : dmConversation.dmType === '1:1' ? 'direct' : 'group',
+      ...(dmConversation && { conversationId: dmConversation.id }),
+      mentionHandles: dmConversation ? [] : Array.from(mentionedHandles),
+    }) ?? []));
     if (eventData && payload) {
       // D1 serializes writers. Append both notifications before the claim
       // becomes replayable, even if no post-commit delivery read succeeds.
@@ -339,7 +347,7 @@ export async function postReply(
     }));
 
     return writes;
-  }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy || claim) });
+  }, { requireAtomic: Boolean(messageProjection(db)) || Boolean(options.workspaceDeliveryPolicy || claim) });
   let results: unknown[];
   try {
     results = await persist();

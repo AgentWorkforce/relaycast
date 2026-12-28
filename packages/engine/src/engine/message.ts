@@ -1,3 +1,4 @@
+import { messageProjection } from '../ports/messageProjection.js';
 import { codedError } from '../lib/httpError.js';
 import { assertMayPostToChannel, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 import { prepareAuthorityFanout } from './deliveryWrites.js';
@@ -168,8 +169,12 @@ export async function postMessage(
 
     writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds, messagingConversationId));
 
+    writes.push(...(messageProjection(db)?.buildWrites(writeDb, {
+      workspaceId, messageId, channelId, senderAgentId: agentId,
+      kind: 'channel', mentionHandles: Array.from(mentionedHandles),
+    }) ?? []));
     return writes;
-  }, { requireAtomic: Boolean(data.private_evidence) || Boolean(options.workspaceDeliveryPolicy) || data.reply_required !== undefined });
+  }, { requireAtomic: Boolean(messageProjection(db)) || Boolean(data.private_evidence) || Boolean(options.workspaceDeliveryPolicy) || data.reply_required !== undefined });
   noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds, messagingConversationId);
   const [message] = results[0] as (typeof messages.$inferSelect)[];
   const deliveryOutcomes: DeliveryOutcomeRecords = await fetchChannelDeliveryOutcomes(db, {

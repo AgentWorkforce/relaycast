@@ -1,3 +1,5 @@
+import type { MessageProjection } from './messageProjection.js';
+export type { MessageProjection, MessageProjectionFacts } from './messageProjection.js';
 import type { SenderIncarnationConfig } from './senderIncarnation.js';
 export * from './senderIncarnation.js';
 export type { NodeLivenessAuthority, NodeLivenessSnapshot } from './nodeLiveness.js';
@@ -97,6 +99,8 @@ import type { CredentialTagger } from '../auth/credentialTags.js';
 
 /** Infrastructure ports the engine reads off the request context. */
 export interface EnginePorts {
+  /** Optional host-owned, content-free projection in the message commit. */
+  messageProjection?: MessageProjection;
   db: EngineDb;
   /** Optional message-search backend; omission preserves the existing SQLite/D1 FTS5 behavior. */
   search?: SearchIndex;

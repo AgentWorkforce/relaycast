@@ -1,3 +1,4 @@
+import { messageProjection } from '../ports/messageProjection.js';
 import { prepareAuthorityFanout } from './deliveryWrites.js';
 import { eq, and, isNull } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
@@ -217,8 +218,12 @@ export async function postGroupMessage(
     );
     writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds, conversationId));
 
+    writes.push(...(messageProjection(db)?.buildWrites(writeDb, {
+      workspaceId, messageId, channelId: conv.channelId, conversationId,
+      senderAgentId: agentId, kind: 'group', mentionHandles: [],
+    }) ?? []));
     return writes;
-  }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy) });
+  }, { requireAtomic: Boolean(messageProjection(db)) || Boolean(options.workspaceDeliveryPolicy) });
   noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds, conversationId);
   const [message] = results[0] as (typeof messages.$inferSelect)[];
   const deliveryOutcomes: DeliveryOutcomeRecords = await fetchGroupDeliveryOutcomes(db, {

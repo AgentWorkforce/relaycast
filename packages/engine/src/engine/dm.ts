@@ -1,3 +1,4 @@
+import { messageProjection } from '../ports/messageProjection.js';
 import * as sqlx from '../db/sqlx.js';
 import { z } from 'zod';
 import { eq, and, sql, lte, isNull, inArray, desc } from 'drizzle-orm';
@@ -1049,6 +1050,11 @@ export async function sendDm(
     }
     // Reply exception (mode not off): the recipient may answer this sender.
     if (deliveryId) writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, fromAgentId, [toAgent.id], conv.id));
+    if (!privateNotice) writes.push(...(messageProjection(db)?.buildWrites(writeDb, {
+      workspaceId, messageId, channelId: conv.channelId, conversationId: conv.id,
+      senderAgentId: fromAgentId, kind: 'direct', mentionHandles: [],
+      ...(data.reply_to_message_id ? { replyToMessageId: data.reply_to_message_id } : {}),
+    }) ?? []));
     if (persistWebhookOutbox) {
       // `recipients` is read from the delivery row written earlier in this
       // batch, so the stored copy carries its SQL-assigned `seq`; no row
@@ -1085,7 +1091,7 @@ export async function sendDm(
       ));
     }
     return writes;
-  }, { requireAtomic: Boolean(data.private_evidence) || Boolean(workspacePolicy || a2aTarget || options.receivedA2aAgentId || inboundId || directClaimId) || data.reply_required !== undefined });
+  }, { requireAtomic: Boolean(messageProjection(db)) || Boolean(data.private_evidence) || Boolean(workspacePolicy || a2aTarget || options.receivedA2aAgentId || inboundId || directClaimId) || data.reply_required !== undefined });
   let admittedEventSeq: number | undefined;
   let repliedDeliveryIds: string[] | undefined;
   try {
