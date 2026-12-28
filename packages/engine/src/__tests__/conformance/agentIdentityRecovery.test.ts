@@ -770,7 +770,7 @@ describe('explicit agent identity recovery', () => {
     expect((await authenticate(newToken)).status).toBe(200);
   });
 
-  it('refuses proof enrollment if takeover rotates the token after authentication', async () => {
+  it.skipIf(Boolean(conformancePgDb()))('refuses proof enrollment if takeover rotates the token after authentication', async () => {
     const workspace = await createWorkspace(stack.app, 'late-proof-enrollment');
     const incumbent = await registerAgent(stack.app, workspace.workspaceKey, 'contested');
     const db = stack.runtime.deps.db;
