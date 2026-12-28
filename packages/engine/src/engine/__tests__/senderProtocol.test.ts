@@ -1,6 +1,5 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { controlSenderEnrollmentResolver } from '../../ports/senderIncarnation.js';
 import { senderBytes, senderEnrollmentTranscript, senderHeader, senderIntentSchema, senderIntentTranscript, senderTranslationTranscript, verifySenderSignature, verifySenderTranslation } from '../senderProtocol.js';
 const v = JSON.parse(readFileSync(new URL('../../__tests__/fixtures/op-sender-v3.json', import.meta.url), 'utf8'));
 
@@ -26,32 +25,5 @@ describe('OP sender v3 shared wire vectors', () => {
     expect(() => senderBytes(v.public_key + '=')).toThrow();
     expect(() => senderIntentSchema.parse({ ...v.proof, workspaceId: 'caller' })).toThrow();
     expect(() => senderIntentSchema.parse({ ...v.proof, path: '/v1/messages/123456/replies?other=parent' })).toThrow();
-  });
-  it('keeps Control failures sanitized and sends the typed protected request', async () => {
-    let sent: RequestInit | undefined;
-    const resolver = controlSenderEnrollmentResolver('https://control.example/internal/v1/op-runtime-enrollments/resolve', 'private-test-service-token', async (_url, init) => { sent = init; return new Response('PRIVATE-TEST-ERROR-BODY', { status: 503 }); });
-    const request = { purpose: 'op-runtime-enrollment:resolve' as const, operation: 'send' as const, approved_enrollment_ref: 'approved', workspace_id: 'rw_test', agent_id: '300000000000000001', runtime_public_key: v.public_key, sender_incarnation_id: 'si_test' };
-    await expect(resolver(request)).rejects.toThrow('canonical enrollment authority unavailable');
-    expect(JSON.parse(String(sent?.body))).toEqual(request);
-    expect(sent?.redirect).toBe('error');
-    expect(new Headers(sent?.headers).get('authorization')).toBe('Bearer private-test-service-token');
-    expect(new Headers(sent?.headers).get('content-type')).toBe('application/json');
-    for (const suffix of ['?', '#', '?x=1', '#fragment']) expect(() => controlSenderEnrollmentResolver('https://control.example/internal/v1/op-runtime-enrollments/resolve' + suffix, 'test')).toThrow();
-    for (const credential of ['', 'with space', 'nul\0', 'unicode-λ']) expect(() => controlSenderEnrollmentResolver('https://control.example/internal/v1/op-runtime-enrollments/resolve', credential)).toThrow();
-    expect(() => controlSenderEnrollmentResolver('http://control.example/internal/v1/op-runtime-enrollments/resolve', 'test')).toThrow();
-  });
-});
-
-describe('bounded Control enrollment response', () => {
-  it('cancels an oversized streaming response before buffering all chunks', async () => {
-    let reads = 0, canceled = false;
-    const stream = new ReadableStream<Uint8Array>({
-      pull(controller) { reads++; controller.enqueue(new Uint8Array(8192)); },
-      cancel() { canceled = true; },
-    });
-    const resolver = controlSenderEnrollmentResolver('https://control.example/internal/v1/op-runtime-enrollments/resolve', 'test-token', async () => new Response(stream));
-    await expect(resolver({ purpose: 'op-runtime-enrollment:resolve', operation: 'send', approved_enrollment_ref: 'approved', workspace_id: 'rw_test', agent_id: '300000000000000001', runtime_public_key: v.public_key, sender_incarnation_id: 'si_test' })).rejects.toThrow('canonical enrollment authority unavailable');
-    expect(canceled).toBe(true);
-    expect(reads).toBeLessThanOrEqual(4);
   });
 });

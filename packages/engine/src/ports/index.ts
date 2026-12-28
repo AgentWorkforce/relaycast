@@ -2,6 +2,8 @@ import type { MessageProjection } from './messageProjection.js';
 export type { MessageProjection, MessageProjectionFacts } from './messageProjection.js';
 import type { SenderIncarnationConfig } from './senderIncarnation.js';
 export * from './senderIncarnation.js';
+// Compatibility for existing @relaycast/engine/ports consumers.
+export { controlSenderEnrollmentResolver } from '../adapters/control/senderEnrollment.js';
 export type { NodeLivenessAuthority, NodeLivenessSnapshot } from './nodeLiveness.js';
 import type { NodeLivenessAuthority } from './nodeLiveness.js';
 export type { DeliveryWaiters, DeliveryWaitArgs, DeliveryStateWaitArgs } from './deliveryWaiters.js';

@@ -19,6 +19,10 @@
       "types": "./dist/ports/index.d.ts",
       "import": "./dist/ports/index.js"
     },
+    "./adapters/control": {
+      "types": "./dist/adapters/control/senderEnrollment.d.ts",
+      "import": "./dist/adapters/control/senderEnrollment.js"
+    },
     "./adapters/node": {
       "types": "./dist/adapters/node/index.d.ts",
       "import": "./dist/adapters/node/index.js"

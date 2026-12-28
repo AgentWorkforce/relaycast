@@ -100,7 +100,7 @@ Gate requires an explicit configured Relay workspace pin and stored numeric upst
 
 ## Canonical Control resolver port
 
-Missing configuration returns `sender_incarnation_unavailable` (503). The source adapter calls an exact configured HTTPS endpoint at `/internal/v1/op-runtime-enrollments/resolve`, authenticates with a dedicated service bearer, refuses redirects and uses a five-second timeout. It bounds the response while streaming to 16 KiB. No endpoint or credential is enabled by default.
+Missing configuration returns `sender_incarnation_unavailable` (503). Import `controlSenderEnrollmentResolver` from `@relaycast/engine/adapters/control`. The existing `@relaycast/engine/ports` export remains available. The adapter calls an exact configured HTTPS endpoint at `/internal/v1/op-runtime-enrollments/resolve`, authenticates with a dedicated service bearer, refuses redirects and uses a five-second timeout. It bounds the response while streaming to 16 KiB. No endpoint or credential is enabled by default.
 
 The strict request is:
 

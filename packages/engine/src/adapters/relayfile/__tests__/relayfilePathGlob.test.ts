@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { eventMatchesRelayfileGlob } from '../relayfilePathGlob.js';
+import { eventMatchesRelayfileGlob } from '../pathGlob.js';
 
 // Agreement cases for relayfile-cloud ba817966 webhook-delivery.ts and its
 // locked @relayfile/core 0.10.34 normalizePath contract.
