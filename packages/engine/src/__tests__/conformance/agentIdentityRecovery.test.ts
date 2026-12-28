@@ -4,6 +4,7 @@ import { agentIdentityAudit, agentRecoveryCredentials, agents } from '../../db/t
 import * as sqlx from '../../db/sqlx.js';
 import { sha256Hex } from '../../lib/crypto.js';
 import { DESKTOP_OWNER_RECOVERY_AUDIT_KEY, RELEASED_AGENT_STATUS, updateAgentById } from '../../engine/agent.js';
+import { enrollRecoveryCredential } from '../../engine/agentIdentity.js';
 import { conformancePgDb } from './pgMode.js';
 import {
   attachDirectNodeSocket,
@@ -653,6 +654,7 @@ describe('explicit agent identity recovery', () => {
       },
     });
     expect((await authenticate(await responseToken(taken))).status).toBe(200);
+    expect((await authenticate(incumbent.token)).status).toBe(401);
 
     const auditRows = await stack.runtime.deps.db
       .select()
@@ -677,6 +679,53 @@ describe('explicit agent identity recovery', () => {
       reason: 'lost durable recovery state',
       session_ref: 'session-test',
       node_id: 'node-test',
+    });
+  });
+
+  it('fences both old agent token slots and recovery proof on an admin takeover', async () => {
+    const workspace = await createWorkspace(stack.app, 'takeover-fences-old-holder');
+    const incumbent = await registerAgent(stack.app, workspace.workspaceKey, 'contested');
+    const db = stack.runtime.deps.db;
+    const proof = 'old-holder-work-unit-proof';
+    await enrollRecoveryCredential(db, {
+      workspaceId: workspace.workspaceId,
+      agentId: incumbent.agentId,
+    }, { verifierHash: await sha256Hex(proof) });
+
+    const rolled = await post('/v1/agents/contested/recover', incumbent.token, {
+      expected_agent_id: incumbent.agentId,
+    });
+    expect(rolled.status).toBe(200);
+    const prior = await responseToken(rolled);
+    expect((await authenticate(incumbent.token)).status).toBe(200);
+    expect((await authenticate(prior)).status).toBe(200);
+
+    const taken = await post('/v1/agents/contested/takeover', workspace.workspaceKey, {
+      expected_agent_id: incumbent.agentId,
+      actor: 'operator-test',
+      reason: 'resolve an unproven holder',
+      session_ref: 'session-test',
+      node_id: 'node-test',
+    });
+    expect(taken.status).toBe(200);
+    expect((await authenticate(await responseToken(taken))).status).toBe(200);
+    expect((await authenticate(incumbent.token)).status).toBe(401);
+    expect((await authenticate(prior)).status).toBe(401);
+
+    const [agent] = await db.select({
+      previousTokenHash: agents.previousTokenHash,
+      previousTokenExpiresAt: agents.previousTokenExpiresAt,
+    }).from(agents).where(eq(agents.id, incumbent.agentId));
+    expect(agent).toEqual({ previousTokenHash: null, previousTokenExpiresAt: null });
+    expect(await db.select().from(agentRecoveryCredentials)
+      .where(eq(agentRecoveryCredentials.agentId, incumbent.agentId))).toEqual([]);
+    const oldProof = await post('/v1/agents/contested/recover', workspace.workspaceKey, {
+      expected_agent_id: incumbent.agentId,
+      recovery_proof: proof,
+    });
+    expect(oldProof.status).toBe(403);
+    await expect(oldProof.json()).resolves.toMatchObject({
+      error: { code: 'agent_recovery_not_authorized' },
     });
   });
 

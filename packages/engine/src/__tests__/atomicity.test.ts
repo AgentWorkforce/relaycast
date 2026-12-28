@@ -420,6 +420,31 @@ describe('atomic write paths', () => {
       expect(retired.fence).toBe(8);
     });
 
+    it('revokes an admin-taken-over recovery proof in the same D1 batch', async () => {
+      const { ws, alice, db } = await seed();
+      const batches = attachFakeBatch(db);
+
+      await rotateAgentIdentity(db, {
+        workspaceId: ws.workspaceId,
+        agentId: alice.agentId,
+        agentName: 'alice',
+      }, {
+        authority: 'workspace_admin',
+        actor: 'operator-test',
+        reason: 'unproven legacy registration',
+        originActor: 'conformance/atomicity',
+      }, 'takeover');
+
+      expect(batches).toHaveLength(1);
+      expect(batches[0]).toHaveLength(5);
+      expect(batches[0].some((statement) => statement.startsWith('delete from "agent_recovery_credentials"'))).toBe(true);
+      const [after] = await db.select({
+        previousTokenHash: agents.previousTokenHash,
+        previousTokenExpiresAt: agents.previousTokenExpiresAt,
+      }).from(agents).where(eq(agents.id, alice.agentId));
+      expect(after).toEqual({ previousTokenHash: null, previousTokenExpiresAt: null });
+    });
+
     it('does not append an audit record when the target changes before a D1 batch', async () => {
       const { ws, alice, db } = await seed();
       attachFakeBatch(db, async () => {

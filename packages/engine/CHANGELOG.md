@@ -9,6 +9,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- `POST /v1/agents/:name/takeover` immediately clears both former shared-agent token slots and the former recovery proof while retaining the agent ID and audit. Proven `/recover` rotations keep their existing short token overlap.
+
 ## [15.1.0] - 2026-12-27
 
 ### Added

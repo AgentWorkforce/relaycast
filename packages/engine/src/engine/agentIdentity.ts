@@ -234,8 +234,10 @@ export async function rotateAgentIdentity(
     writeDb
       .update(agents)
       .set({
-        previousTokenHash: sql`${agents.tokenHash}`,
-        previousTokenExpiresAt: sql`${graceExpiresAtSeconds}`,
+        // A proven recovery may overlap its old holder briefly. An admin
+        // takeover must fence every old shared credential immediately.
+        previousTokenHash: action === 'takeover' ? null : sql`${agents.tokenHash}`,
+        previousTokenExpiresAt: action === 'takeover' ? null : sql`${graceExpiresAtSeconds}`,
         tokenHash,
       })
       .where(targetPredicate(target))
@@ -257,6 +259,16 @@ export async function rotateAgentIdentity(
     // the previous one keeps speaking as it (engine/agentDevice.ts). Only when
     // the token change above applied.
     deleteAgentDeviceTokens(writeDb, target.workspaceId, target.agentId, tokenHash),
+    // A former holder must not use an enrolled work-unit proof to recover the
+    // identity after an explicit admin takeover. Keep recovery proofs for
+    // ordinary, proven rotation.
+    ...(action === 'takeover' ? [writeDb.delete(agentRecoveryCredentials).where(and(
+      eq(agentRecoveryCredentials.workspaceId, target.workspaceId),
+      eq(agentRecoveryCredentials.agentId, target.agentId),
+      exists(writeDb.select({ id: agents.id }).from(agents).where(and(
+        targetPredicate(target), eq(agents.tokenHash, tokenHash),
+      ))),
+    ))] : []),
     writeDb.update(senderIncarnations).set({ retiredAt: sqlx.greatest(writeDb, sqlx.now(writeDb), senderIncarnations.issuedAt), fence: sql`${senderIncarnations.fence} + 1` }).where(and(
       eq(senderIncarnations.workspaceId, target.workspaceId), eq(senderIncarnations.agentId, target.agentId), isNull(senderIncarnations.retiredAt),
       exists(writeDb.select({ id: agents.id }).from(agents).where(and(targetPredicate(target), eq(agents.tokenHash, tokenHash)))),
