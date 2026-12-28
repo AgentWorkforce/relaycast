@@ -75,6 +75,8 @@ export type {
   EngineProgressSample,
 } from './diagnostics.js';
 
+export { APNS_TOPICS } from './mobilePush.js';
+export type { ApnsEnvironment, ApnsNotification, ApnsOutcome, ApnsSend, ApnsTopic, MobilePush } from './mobilePush.js';
 export type { SearchIndex, MessageSearchOptions, MessageSearchQuery, MessageSearchResult } from './search.js';
 import type { SearchIndex } from './search.js';
 import type { EngineDb } from './database.js';
@@ -88,6 +90,7 @@ import type { AuthProvider } from './auth.js';
 import type { AdmissionHooks } from './admission.js';
 import type { TelemetrySink } from './telemetry.js';
 import type { EngineDiagnostics } from './diagnostics.js';
+import type { MobilePush } from './mobilePush.js';
 import type { EngineLogExport } from './logging.js';
 import type { CredentialFormat } from '../auth/credentials.js';
 import type { CredentialTagger } from '../auth/credentialTags.js';
@@ -116,6 +119,8 @@ export interface EngineProviders {
    * Omitted: `wait` is accepted and the route answers at once.
    */
   deliveryWaiters?: DeliveryWaiters;
+  /** APNs device registration and the owner-inbox alert receiver (docs/mobile-push.md). Omitted: both routes are 404. */
+  mobilePush?: MobilePush;
   auth: AuthProvider;
   /** Host admission and metering hooks. Omitted: every request is admitted. */
   admission?: AdmissionHooks;

@@ -16,7 +16,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Added
+
+- Self-hosted servers can push "Needs your input" alerts to a person's iPhone or iPad when an agent is waiting for them. Set the three `RELAYCAST_APNS_*` values to turn it on; see [docs/mobile-push.md](docs/mobile-push.md). Direct and channel messages are not pushed.
 
 ## [15.1.0] - 2026-12-27
 

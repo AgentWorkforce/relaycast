@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { startPostgresServer, startServer } from '../entrypoints/node.js';
+import { apnsConfigFromEnv } from '../config/apnsEnv.js';
 import { credentialConfigFromEnv } from '../config/credentialEnv.js';
 import { ConfigError, secretFromEnv } from './secretEnv.js';
 import { postgresServeRequested } from './postgresServeGuard.js';
@@ -12,6 +13,7 @@ Usage:
   relaycast-engine [--db <path>] [--port <n>] [--base-url <url>] [--env <name>]
   relaycast-engine migrate      Apply PostgreSQL migrations (owner identity)
   relaycast-engine verify-db    Check PostgreSQL runtime identity and migrations
+  relaycast-engine verify-apns  Check APNs settings without opening a database or sending a push
   relaycast-engine migration-preflight [--workspace <id>]... [--file-dir <dir>] [--ar-since <epoch s>]
                                 Per-workspace counts before a move to durable-actors (read-only)
   relaycast-engine export-for-actors --out <dir> --run-id <id> [--workspace <id>]... [--block-rows <n>]
@@ -43,6 +45,9 @@ Environment:
                                     How long an upgraded legacy credential keeps working (default 30 days, at most 10 years)
   RELAYCAST_LEGACY_CREDENTIAL_SUNSET
                                     ISO-8601 date sent as Sunset on legacy-authenticated responses
+  RELAYCAST_APNS_PRIVATE_KEY_BASE64(_FILE), RELAYCAST_APNS_KEY_ID(_FILE), RELAYCAST_APNS_TEAM_ID(_FILE)
+                                    Apple push key (.p8, base64), its key ID and team ID: all three
+                                    enable owner-inbox push alerts (docs/mobile-push.md)
   A directly set variable wins over its _FILE variant.
 
 PostgreSQL (any RELAYCAST_DATABASE_* variable selects it; the server then
@@ -105,6 +110,17 @@ const IDENTITY_EXIT_CODE = 65;
 
 async function main(): Promise<void> {
   const command = process.argv[2];
+  if (command === 'verify-apns') {
+    try {
+      if (!apnsConfigFromEnv(process.env)) throw new ConfigError('APNs push settings are not set');
+      process.stdout.write('ok\n');
+    } catch (error) {
+      if (!(error instanceof ConfigError)) throw error;
+      process.stderr.write(`${error.message}\n`);
+      process.exitCode = CONFIG_EXIT_CODE;
+    }
+    return;
+  }
   if (command === 'migrate' || command === 'verify-db') {
     // Loaded lazily so the SQLite server path never imports pg.
     const cli = await import('../adapters/postgres/cli.js');
@@ -183,6 +199,7 @@ async function main(): Promise<void> {
   }
 
   const credentials = credentialConfigFromEnv(process.env);
+  const apns = apnsConfigFromEnv(process.env);
 
   const serverOptions = {
     port: opts.port,
@@ -199,6 +216,7 @@ async function main(): Promise<void> {
       ...(Object.keys(mailbox).length > 0 ? { mailbox } : {}),
     },
     ...(eventQueue ? { eventQueue } : {}),
+    ...(apns ? { apns } : {}),
   };
   const usePostgres = postgresServeRequested(process.env);
   const running = usePostgres
