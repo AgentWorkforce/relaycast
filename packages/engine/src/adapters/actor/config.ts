@@ -31,6 +31,7 @@ const ActorEnvSchema = z.object({
     unsetIfBlank,
     z.string().trim().min(MIN_INTERNAL_SECRET_LENGTH, `must be at least ${MIN_INTERNAL_SECRET_LENGTH} characters`).optional(),
   ),
+  RELAYCAST_DISABLE_LEGACY_OWNER_RECOVERY: z.enum(['true', 'false']).optional(),
   RELAYCAST_ENV: z.preprocess(unsetIfBlank, z.string().trim().min(1).optional()),
   /**
    * The engine's self-host policy: an anonymous keyed create must also send
@@ -78,6 +79,7 @@ export function actorConfigFromEnv(env: Record<string, string | undefined>): Act
     retention: { messageTtlDays: ttlDays !== undefined && ttlDays > 0 ? ttlDays : null },
     ...(values.RELAYCAST_INTERNAL_SECRET !== undefined ? { internalSecret: values.RELAYCAST_INTERNAL_SECRET } : {}),
     ...(workspaceBootstrapSecret !== undefined ? { workspaceBootstrapSecret } : {}),
+    ...(values.RELAYCAST_DISABLE_LEGACY_OWNER_RECOVERY === 'true' ? { disableLegacyOwnerRecovery: true } : {}),
     ...(proofRequired ? { workspaceBootstrapProofRequired: true } : {}),
     ...(values.RELAYCAST_RATE_LIMIT_PER_MINUTE !== undefined ? { rateLimitPerMinute: values.RELAYCAST_RATE_LIMIT_PER_MINUTE } : {}),
     ...(Object.keys(mailbox).length > 0 ? { mailbox } : {}),

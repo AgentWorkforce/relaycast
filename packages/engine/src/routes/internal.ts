@@ -281,7 +281,9 @@ const ownerBindingSchema = z.object({
     cloud_user_id: bindingRef,
     cloud_workspace_id: bindingRef,
   }).strict().optional(),
-}).strict();
+}).strict().refine(input => !input.legacy_owner || input.expected_credential_hash !== undefined, {
+  path: ['expected_credential_hash'], message: 'Required when projecting a legacy owner',
+});
 
 internalRoutes.on(['GET', 'PUT'], '/workspaces/:id/agents/:agentId/owner-binding', async c => {
   const { id, agentId } = c.req.param();

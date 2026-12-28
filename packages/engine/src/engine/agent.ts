@@ -1,8 +1,8 @@
 import { nodeLivenessAuthority, inspectNodeLiveness, inspectNodesLiveness, invalidateDirectPresence } from './nodeLiveness.js';
 import type { NodeLivenessSnapshot } from '../ports/nodeLiveness.js';
-import { eq, and, exists, gt, lt, ne, or, sql, inArray, isNull, type SQL } from 'drizzle-orm';
+import { eq, and, desc, exists, gt, lt, ne, or, sql, inArray, isNull, type SQL } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
-import { agents, agentNodeBindings, agentRecoveryCredentials, channels, channelMembers, dmParticipants, deliveries, nodes } from '../db/tables.js';
+import { agents, agentIdentityAudit, agentNodeBindings, agentRecoveryCredentials, channels, channelMembers, dmParticipants, deliveries, nodes } from '../db/tables.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
 import { generateId } from './snowflake.js';
 import { invalidateChannelCache } from './cache.js';
@@ -38,6 +38,15 @@ export const AGENT_IDENTITY_HASH_PATTERN = /^[a-f0-9]{64}$/;
 const AGENT_IDENTITY_METADATA_JSON_PATH = `$.${AGENT_IDENTITY_METADATA_KEY}`;
 export const DESKTOP_OWNER_RECOVERY_AUDIT_KEY = 'desktop_owner_recovery_audit_id';
 export const DESKTOP_OWNER_METADATA_KEYS = ['owner_hash', 'cloud_user_id', 'cloud_workspace_id'] as const;
+export const OWNER_REVOCATION_AUDIT_KEY = 'owner_binding_revoked_by';
+
+export function withoutOwnerBinding(db: Db, metadata: SQL): SQL {
+  for (const key of [...DESKTOP_OWNER_METADATA_KEYS, DESKTOP_OWNER_RECOVERY_AUDIT_KEY]) {
+    metadata = sqlx.jsonRemove(db, metadata, { bind: `$.${key}` });
+  }
+  return metadata;
+}
+
 const DESKTOP_SESSION_BINDING_KEYS = ['source', 'session_kind', 'session_id'] as const;
 
 function hasValidRegistrationIdentity(
@@ -792,7 +801,17 @@ export async function updateAgentById(
       const path = { bind: `$.${field}` };
       withRecoveredBinding = sqlx.jsonSet(db, withRecoveredBinding, path, sqlx.jsonGet(db, currentMetadata, path), 'text');
     }
+    // A pre-takeover metadata snapshot must never restore the former owner.
+    const revocationPath = { bind: `$.${OWNER_REVOCATION_AUDIT_KEY}` };
+    // Older handlers wrote the takeover audit without clearing the projection.
+    const priorTakeover = db.select({ id: agentIdentityAudit.id }).from(agentIdentityAudit).where(and(
+      eq(agentIdentityAudit.workspaceId, workspaceId), eq(agentIdentityAudit.agentId, agentId),
+      eq(agentIdentityAudit.action, 'takeover'),
+    )).orderBy(desc(agentIdentityAudit.createdAt)).limit(1);
+    const revoked = sql`COALESCE(${sqlx.jsonGet(db, currentMetadata, revocationPath)}, (${priorTakeover}))`;
+    const withRevocation = sqlx.jsonSet(db, withoutOwnerBinding(db, withVerifier), revocationPath, revoked, 'text');
     setClause.metadata = sql`CASE
+      WHEN ${revoked} IS NOT NULL THEN ${withRevocation}
       WHEN ${audit} IS NULL THEN ${withVerifier}
       ELSE ${withRecoveredBinding}
     END`;

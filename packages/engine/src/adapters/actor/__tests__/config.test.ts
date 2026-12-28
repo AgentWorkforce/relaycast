@@ -26,6 +26,12 @@ describe('actorConfigFromEnv', () => {
     expect(actorConfigFromEnv({ RELAYCAST_MESSAGE_TTL_DAYS: '-3' }).retention).toEqual({ messageTtlDays: null });
   });
 
+  it('disables legacy owner repair only on an explicit true and refuses malformed settings', () => {
+    expect(actorConfigFromEnv({ RELAYCAST_DISABLE_LEGACY_OWNER_RECOVERY: 'true' }).disableLegacyOwnerRecovery).toBe(true);
+    expect(actorConfigFromEnv({ RELAYCAST_DISABLE_LEGACY_OWNER_RECOVERY: 'false' }).disableLegacyOwnerRecovery).toBeUndefined();
+    expect(() => actorConfigFromEnv({ RELAYCAST_DISABLE_LEGACY_OWNER_RECOVERY: 'yes' })).toThrow(ConfigError);
+  });
+
   it('reads every self-host variable', () => {
     expect(actorConfigFromEnv({
       RELAYCAST_ENV: 'staging',

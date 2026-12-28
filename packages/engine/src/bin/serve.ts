@@ -31,6 +31,8 @@ Options:
   -h, --help         Show this help
 
 Environment:
+  RELAYCAST_DISABLE_LEGACY_OWNER_RECOVERY
+                                    Set true to disable workspace-key owner repair
   RELAYCAST_NOTICE_SENDERS(_FILE)   JSON list of workspace-scoped private notice senders
   RELAYCAST_INTERNAL_SECRET(_FILE)  Enable the /internal admin API for a trusted
                                     control plane (Authorization: Bearer <secret>;
@@ -200,6 +202,10 @@ async function main(): Promise<void> {
     throw new ConfigError('RELAYCAST_PUBLIC_WORKSPACE_CREATE must be "true" or "false"');
   }
 
+  const disableLegacyOwnerRecovery = process.env.RELAYCAST_DISABLE_LEGACY_OWNER_RECOVERY;
+  if (disableLegacyOwnerRecovery !== undefined && disableLegacyOwnerRecovery !== 'true' && disableLegacyOwnerRecovery !== 'false') {
+    throw new ConfigError('RELAYCAST_DISABLE_LEGACY_OWNER_RECOVERY must be "true" or "false"');
+  }
   const noticeSenders = noticeSendersFromEnv(process.env);
   const credentials = credentialConfigFromEnv(process.env);
   const apns = apnsConfigFromEnv(process.env);
@@ -216,6 +222,7 @@ async function main(): Promise<void> {
         ? { workspaceBootstrapProofRequired: true }
         : {}),
       ...(internalSecret ? { internalSecret } : {}),
+      ...(disableLegacyOwnerRecovery === 'true' ? { disableLegacyOwnerRecovery: true } : {}),
       ...(publicWorkspaceCreate === 'false' ? { publicWorkspaceCreate: false } : {}),
       ...(Object.keys(mailbox).length > 0 ? { mailbox } : {}),
     },

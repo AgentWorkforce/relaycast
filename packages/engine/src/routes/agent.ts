@@ -164,6 +164,7 @@ const legacyIdentityClaimSchema = z.object({
 const RESERVED_AGENT_METADATA_KEYS = new Set([
   agentEngine.AGENT_IDENTITY_METADATA_KEY,
   agentEngine.DESKTOP_OWNER_RECOVERY_AUDIT_KEY,
+  agentEngine.OWNER_REVOCATION_AUDIT_KEY,
 ]);
 
 const sessionEventSchema = z.object({
@@ -348,7 +349,8 @@ agentRoutes.post(
         ...(metadata || {}),
         ...(skills ? { skills } : {}),
       };
-      if (Object.hasOwn(nextMetadata, agentEngine.DESKTOP_OWNER_RECOVERY_AUDIT_KEY)) {
+      if (Object.hasOwn(nextMetadata, agentEngine.DESKTOP_OWNER_RECOVERY_AUDIT_KEY) ||
+          Object.hasOwn(nextMetadata, agentEngine.OWNER_REVOCATION_AUDIT_KEY)) {
         return jsonError(c, 'reserved_agent_metadata_key', 'Desktop owner recovery is managed by Relaycast', 400);
       }
 
@@ -527,6 +529,9 @@ agentRoutes.post(
 // Restore a historically established owner without rotating the agent's token.
 agentRoutes.post('/agents/:name/desktop-owner-recovery', requireWorkspaceKey, rateLimit, async (c) => {
   try {
+    if (c.get('engine').config.disableLegacyOwnerRecovery) {
+      return jsonNotFound(c, 'not_found', 'Not found');
+    }
     const parsed = await parseJsonBody(c, recoverDesktopOwnerSchema, 'invalid Desktop owner recovery body');
     if (!parsed.ok) return parsed.response;
     const body = parsed.data;

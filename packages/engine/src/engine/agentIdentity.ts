@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, ne, or, sql, isNull, exists, type SQL } from 'drizzle-orm';
+import { and, eq, gt, inArray, ne, or, sql, isNull, exists, notExists, type SQL } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { agentIdentityAudit, agentRecoveryCredentials, agents, nodes, senderIncarnations, workspaces } from '../db/tables.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
@@ -7,7 +7,7 @@ import { deleteAgentDeviceTokens } from './agentDevice.js';
 import { runAtomicWrites } from '../ports/database.js';
 import { generateId } from './snowflake.js';
 import { AGENT_TOKEN_GRACE_MS } from './tokenRotate.js';
-import { DESKTOP_OWNER_RECOVERY_AUDIT_KEY, RELEASED_AGENT_STATUS } from './agent.js';
+import { DESKTOP_OWNER_RECOVERY_AUDIT_KEY, RELEASED_AGENT_STATUS, withoutOwnerBinding, OWNER_REVOCATION_AUDIT_KEY } from './agent.js';
 import { issueCredential } from '../auth/credentials.js';
 import * as sqlx from '../db/sqlx.js';
 
@@ -110,6 +110,17 @@ function activeWorkspace(db: Db, workspaceId: string) {
   )));
 }
 
+// A takeover transfers credentials but is never evidence of ownership. This
+// covers existing takeovers too, including those predating projection cleanup.
+function noTakeover(db: Db, workspaceId: string, agentId: string) {
+  return and(isNull(metadataField(db, OWNER_REVOCATION_AUDIT_KEY)),
+    notExists(db.select({ id: agentIdentityAudit.id }).from(agentIdentityAudit).where(and(
+      eq(agentIdentityAudit.workspaceId, workspaceId), eq(agentIdentityAudit.agentId, agentId),
+      eq(agentIdentityAudit.action, 'takeover'),
+    ))),
+  );
+}
+
 // Only direct session registrations are eligible. The revision identifies the
 // exact registration snapshot, not presence, profile or owner changes. Repeat
 // every predicate in the write to cover changes after this read.
@@ -126,7 +137,7 @@ async function bindingSnapshot(db: Db, workspaceId: string, agentId: string): Pr
   )).where(and(
     eq(agents.workspaceId, workspaceId), eq(agents.id, agentId), eq(agents.type, 'agent'),
     ne(agents.status, RELEASED_AGENT_STATUS), eq(agents.originNodeId, agents.locationNodeId),
-    activeWorkspace(db, workspaceId),
+    activeWorkspace(db, workspaceId), noTakeover(db, workspaceId, agentId),
   ));
   if (!row?.machineId) return null;
   const { source, session_id: sessionId, session_kind: sessionKind } = row.metadata ?? {};
@@ -169,6 +180,7 @@ export async function bindAgentOwner(
 ) {
   const snapshot = await bindingSnapshot(db, workspaceId, agentId);
   if (!snapshot || snapshot.revision !== input.expected_registration_revision ||
+    (input.legacy_owner !== undefined && input.expected_credential_hash === undefined) ||
     (input.expected_credential_hash !== undefined && snapshot.tokenHash !== input.expected_credential_hash)) {
     throw bindingConflict();
   }
@@ -182,8 +194,7 @@ export async function bindAgentOwner(
 async function writeOwnerBinding(
   db: Db,
   target: AgentIdentityTarget,
-  proof: Pick<BindingSnapshot, 'address' | 'source' | 'sessionKind' | 'sessionId'> &
-    Partial<Pick<BindingSnapshot, 'nodeId' | 'tokenHash'>>,
+  proof: Pick<BindingSnapshot, 'address' | 'source' | 'sessionKind' | 'sessionId' | 'nodeId' | 'tokenHash'>,
   ownerHash: string,
   legacy: LegacyOwner | undefined,
   receipt: { action: string; authority: string; actor: string; reason: string; originActor: string },
@@ -194,8 +205,10 @@ async function writeOwnerBinding(
     targetPredicate(target), activeWorkspace(db, target.workspaceId),
     eq(agents.type, 'agent'),
     eq(agents.originNodeId, agents.locationNodeId),
-    proof.nodeId === undefined ? undefined : eq(agents.originNodeId, proof.nodeId),
-    proof.tokenHash === undefined ? undefined : eq(agents.tokenHash, proof.tokenHash),
+    // Check the locked row as well as the audit snapshot. PostgreSQL can
+    // wait on a concurrent takeover whose audit isn't in this statement's snapshot.
+    eq(agents.originNodeId, proof.nodeId), eq(agents.tokenHash, proof.tokenHash),
+    noTakeover(db, target.workspaceId, target.agentId),
     storedString(db, 'source', proof.source),
     storedString(db, 'session_kind', proof.sessionKind),
     storedString(db, 'session_id', proof.sessionId),
@@ -261,8 +274,14 @@ export async function recoverDesktopAgentOwner(
   proof: { address: string; sessionId: string; sessionKind: string; cloudUserId: string; cloudWorkspaceId: string },
   originActor: string,
 ): Promise<{ agent_id: string; recovered: boolean; audit_id?: string }> {
+  const snapshot = await bindingSnapshot(db, target.workspaceId, target.agentId);
+  if (!snapshot || snapshot.target.agentName !== target.agentName || snapshot.source !== 'relay-desktop' ||
+      snapshot.address !== proof.address || snapshot.sessionId !== proof.sessionId ||
+      snapshot.sessionKind !== proof.sessionKind) {
+    throw codedError('The Desktop registration or its owner has changed', 'desktop_owner_conflict', 409);
+  }
   const ownerHash = await sha256Hex(proof.cloudUserId);
-  const result = await writeOwnerBinding(db, target, { ...proof, source: 'relay-desktop' }, ownerHash, {
+  const result = await writeOwnerBinding(db, target, snapshot, ownerHash, {
     cloud_user_id: proof.cloudUserId, cloud_workspace_id: proof.cloudWorkspaceId,
   }, {
     action: 'desktop_owner_recovered', authority: 'workspace_admin', actor: `desktop-owner:${ownerHash}`,
@@ -349,6 +368,12 @@ export async function rotateAgentIdentity(
         previousTokenHash: sql`${agents.tokenHash}`,
         previousTokenExpiresAt: sql`${graceExpiresAtSeconds}`,
         tokenHash,
+        // Revoke the projection in the same row write as the takeover.
+        // Keep the old receipt in audit history, never as live authority.
+        ...(action === 'takeover' ? {
+          metadata: sqlx.jsonSet(writeDb, withoutOwnerBinding(writeDb, sql`COALESCE(${agents.metadata}, '{}')`),
+            { bind: `$.${OWNER_REVOCATION_AUDIT_KEY}` }, sql`${auditId}`, 'text'),
+        } : {}),
       })
       .where(targetPredicate(target))
       .returning({ id: agents.id }),

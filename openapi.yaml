@@ -4595,6 +4595,8 @@ paths:
         checks the exact agent, workspace, machine address, session, session
         kind and owner before changing ownership metadata and recording an
         audit entry. The same checks apply to an idempotent replay.
+        An audited takeover permanently disqualifies the registration.
+        Set RELAYCAST_DISABLE_LEGACY_OWNER_RECOVERY=true to disable this route.
       tags: [Agents]
       security:
         - workspaceKey: []
@@ -4653,6 +4655,8 @@ paths:
                         type: boolean
                       audit_id:
                         type: string
+        '404':
+          description: Legacy owner recovery disabled
         '409':
           description: Registration, workspace, or ownership conflict
 
@@ -4663,6 +4667,8 @@ paths:
         Workspace-owner escape hatch for lost recovery proof. Requires the
         exact immutable id and complete operator audit context. The incumbent
         receives an agent.identity_taken_over context event when connected.
+        Takeover clears owner projections and disqualifies this registration
+        from historical owner recovery. Prior audit records remain intact.
       tags: [Agents]
       security:
         - workspaceKey: []
@@ -10659,7 +10665,8 @@ paths:
         workspace, agent ID, name, location, credential, address and session fields.
         It compares current values and does not imply uninterrupted history.
         A null principal_ref means no verified binding receipt is available.
-        Existing legacy metadata can still block the write.
+        Existing legacy metadata can still block the write. Registrations
+        with an audited takeover are unavailable for verification or repair.
       tags: [Internal Admin]
       security: [{ internalSecret: [] }]
       responses:
@@ -10705,10 +10712,13 @@ paths:
               type: object
               additionalProperties: false
               required: [expected_registration_revision, principal_ref, audit_ref]
+              anyOf:
+                - not: { required: [legacy_owner] }
+                - required: [expected_credential_hash]
               properties:
                 expected_registration_revision: { type: string, pattern: '^[a-f0-9]{64}$' }
                 expected_credential_hash:
-                  description: SHA-256 of the current registration credential. Excludes grace credentials.
+                  description: SHA-256 of the current registration credential. Required with legacy_owner. Excludes grace credentials.
                   type: string
                   pattern: '^[a-f0-9]{64}$'
                 principal_ref: { type: string, pattern: '^[A-Za-z0-9_.:-]{1,128}$' }

@@ -248,6 +248,8 @@ export interface EngineConfig {
    * Unset disables the surface entirely: every `/internal/*` route is 404.
    */
   internalSecret?: string;
+  /** Migrated deployments can refuse workspace-key owner repairs while retaining v1 readers. */
+  disableLegacyOwnerRecovery?: boolean;
   /** Private notice producers. Dedicated credentials scoped to one workspace. */
   noticeSenders?: readonly { workspaceId: string; producerId: string; secret: string }[];
   /**
