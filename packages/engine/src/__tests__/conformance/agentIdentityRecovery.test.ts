@@ -297,7 +297,7 @@ describe('explicit agent identity recovery', () => {
     nodeId: string,
     nodeName: string,
     agentName: string,
-  ): Promise<{ agentId: string; nodeToken: string }> {
+  ): Promise<{ agentId: string; nodeToken: string; socket: FakeSocket; send: (raw: string) => Promise<void> }> {
     const enrolled = await stack.app.request('/v1/nodes', {
       method: 'POST',
       headers: {
@@ -341,7 +341,12 @@ describe('explicit agent identity recovery', () => {
       data?: { agent_id?: string };
     } | undefined;
     expect(reply).toMatchObject({ ok: true });
-    return { agentId: reply?.data?.agent_id ?? '', nodeToken };
+    return {
+      agentId: reply?.data?.agent_id ?? '',
+      nodeToken,
+      socket,
+      send: raw => handle.handleMessage(raw),
+    };
   }
 
   it('recovers with the current agent token and refuses another agent token', async () => {
@@ -746,7 +751,7 @@ describe('explicit agent identity recovery', () => {
 
   it('does not let the former origin node reclaim an admin-taken-over agent', async () => {
     const workspace = await createWorkspace(stack.app, 'takeover-fences-origin-node');
-    const { agentId, nodeToken } = await registerViaNode(
+    const { agentId, nodeToken, socket, send } = await registerViaNode(
       workspace, 'origin-node', 'origin-node', 'contested',
     );
     const taken = await post('/v1/agents/contested/takeover', workspace.workspaceKey, {
@@ -766,6 +771,16 @@ describe('explicit agent identity recovery', () => {
     expect(reclaimed.status).toBe(409);
     await expect(reclaimed.json()).resolves.toMatchObject({
       error: { code: 'agent_identity_conflict' },
+    });
+    await send(JSON.stringify({
+      v: 1,
+      id: 'origin-reclaim',
+      type: 'agent.recover',
+      name: 'contested',
+      expected_agent_id: agentId,
+    }));
+    expect(socket.received.findLast(frame => frame.id === 'origin-reclaim')).toMatchObject({
+      type: 'error', ok: false, code: 'agent_identity_conflict',
     });
     expect((await authenticate(newToken)).status).toBe(200);
   });

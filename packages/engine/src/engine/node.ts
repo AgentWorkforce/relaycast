@@ -24,7 +24,7 @@ import {
   parseFleetBrokerToRelaycastMessage,
 } from '@relaycast/types';
 import type { getDb } from '../db/index.js';
-import { actionInvocations, actions, agents, agentDeviceTokens, agentNodeBindings, channelMembers, channels, nodeProviders, nodes, workspaces } from '../db/tables.js';
+import { actionInvocations, actions, agentIdentityAudit, agents, agentDeviceTokens, agentNodeBindings, channelMembers, channels, nodeProviders, nodes, workspaces } from '../db/tables.js';
 import { deviceTokenLive, deviceTokenLiveCached, disconnectDeadNodeDeviceSockets, liveNodeBinding, nodeBindingDead, nodeBindingDeadCached, nodeDeviceJoin, nodeIsDeviceBound } from './agentDevice.js';
 import { isWorkspaceExpired, WORKSPACE_EXPIRED_CODE, WORKSPACE_EXPIRED_MESSAGE } from '../auth/workspaceExpiry.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
@@ -3037,6 +3037,12 @@ export async function recoverAgentViaNode(
           eq(agents.id, message.expected_agent_id),
           eq(agents.name, message.name),
           eq(agents.originNodeId, nodeId),
+          eq(agents.tokenHash, target.tokenHash),
+          notExists(tx.select({ id: agentIdentityAudit.id }).from(agentIdentityAudit).where(and(
+            eq(agentIdentityAudit.workspaceId, workspaceId),
+            eq(agentIdentityAudit.agentId, target.id),
+            eq(agentIdentityAudit.action, 'takeover'),
+          ))),
         ))
         .returning();
       if (!result) {
