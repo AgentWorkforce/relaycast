@@ -64,10 +64,11 @@ function contextReachableNode() {
 // workspace/status/kind/liveness predicates add seven bindings, so 80 agent ids
 // leave comfortable room below D1's 100-bound-parameter limit.
 const AGENT_CONTEXT_QUERY_CHUNK_SIZE = 80;
-// A cross-workspace target can bind both workspace and agent id. Forty worst-
-// case one-agent workspaces plus the status/kind/liveness predicates use 86
-// bindings.
-const AGENT_CONTEXT_EVENT_QUERY_CHUNK_SIZE = 40;
+// A cross-workspace target can bind its agent id twice (once in its workspace's
+// OR arm, once in the top-level agent list) plus its workspace id. Thirty-two
+// worst-case one-agent workspaces bind 96 values, and the location/status
+// predicates two more: 98, under D1's 100-bound-parameter limit.
+export const AGENT_CONTEXT_EVENT_QUERY_CHUNK_SIZE = 32;
 
 /** Collapse the per-kind WebSocket adapter aliases onto the single `ws.node.v1` contract. */
 function normalizeDeliveryAdapter(adapter: string | null | undefined, nodeKind: string | null | undefined): string | null {
@@ -378,15 +379,18 @@ export async function sendNodeContextToAgents(
 
 /**
  * The binding lookup for one chunk of agent-scoped context targets, possibly
- * spanning workspaces.
+ * spanning workspaces. A chunk holds at most
+ * `AGENT_CONTEXT_EVENT_QUERY_CHUNK_SIZE` targets; that cap is what keeps the
+ * statement under D1's bound-parameter limit.
  *
  * The per-workspace OR alone gives the planner no single indexable term once a
- * chunk holds more than one workspace: SQLite then drives the join from a scan
- * of `agents` (every `via_node` agent in the database) instead of the handful
- * of targets. The top-level `agent_id IN (...)` is redundant for correctness
- * (every OR arm already restricts `agent_id`) and exists only to be that term,
- * so the statement stays a set of key lookups however many workspaces a chunk
- * mixes. Pinned by a query-plan test.
+ * chunk holds more than one workspace: some SQLite builds then drive the join
+ * from a scan of `agents` (every `via_node` agent in the database) instead of
+ * the handful of targets. For such a chunk the top-level `agent_id IN (...)`
+ * is redundant for correctness (every OR arm already restricts `agent_id`) and
+ * exists only to be that term, so the statement stays a set of key lookups
+ * however many workspaces it mixes. A single-workspace chunk is already
+ * indexable and is left as it was. Pinned by a query-plan test.
  */
 export function agentContextBindingsQuery(
   db: NodeContextDeps['db'],
@@ -427,9 +431,26 @@ export function agentContextBindingsQuery(
     .where(and(
       eq(agentNodeBindings.status, 'active'),
       contextReachableNode(),
-      inArray(agentNodeBindings.agentId, [...new Set(targets.map((target) => target.agentId))]),
+      ...(scopes.length > 1
+        ? [inArray(agentNodeBindings.agentId, [...new Set(targets.map((target) => target.agentId))])]
+        : []),
       or(...scopes),
     ));
+}
+
+/** One binding lookup per chunk of targets, in target order. */
+export function agentContextBindingsQueries(
+  db: NodeContextDeps['db'],
+  targets: ReadonlyArray<{ workspaceId: string; agentId: string }>,
+) {
+  const queries: Array<ReturnType<typeof agentContextBindingsQuery>> = [];
+  for (let offset = 0; offset < targets.length; offset += AGENT_CONTEXT_EVENT_QUERY_CHUNK_SIZE) {
+    queries.push(agentContextBindingsQuery(
+      db,
+      targets.slice(offset, offset + AGENT_CONTEXT_EVENT_QUERY_CHUNK_SIZE),
+    ));
+  }
+  return queries;
 }
 
 /**
@@ -456,9 +477,8 @@ export async function sendNodeContextEventsToAgents(
   if (targets.length === 0) return;
 
   const rowsByTarget = new Map<string, ScopedNodeRow[]>();
-  for (let offset = 0; offset < targets.length; offset += AGENT_CONTEXT_EVENT_QUERY_CHUNK_SIZE) {
-    const chunk = targets.slice(offset, offset + AGENT_CONTEXT_EVENT_QUERY_CHUNK_SIZE);
-    const rows = await agentContextBindingsQuery(deps.db, chunk);
+  for (const query of agentContextBindingsQueries(deps.db, targets)) {
+    const rows = await query;
     for (const row of rows) {
       const key = JSON.stringify([row.workspaceId, row.agentId]);
       const targetRows = rowsByTarget.get(key) ?? [];
