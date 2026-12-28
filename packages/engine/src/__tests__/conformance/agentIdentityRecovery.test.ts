@@ -786,6 +786,35 @@ describe('explicit agent identity recovery', () => {
     expect((await authenticate(newToken)).status).toBe(200);
   });
 
+  it.skipIf(Boolean(conformancePgDb()))('fences origin-node recovery after takeover in a D1 batch', async () => {
+    const workspace = await createWorkspace(stack.app, 'takeover-fences-d1-node');
+    const { agentId, socket, send } = await registerViaNode(
+      workspace, 'origin-d1', 'origin-d1', 'contested-d1',
+    );
+    const taken = await post('/v1/agents/contested-d1/takeover', workspace.workspaceKey, {
+      expected_agent_id: agentId,
+      actor: 'operator-test',
+      reason: 'resolve an unproven holder',
+      session_ref: 'session-test',
+      node_id: 'origin-d1',
+    });
+    expect(taken.status).toBe(200);
+    const newToken = await responseToken(taken);
+    const db = stack.runtime.deps.db;
+    const [before] = await db.select().from(agents).where(eq(agents.id, agentId));
+    attachFakeBatch(stack, db);
+    await send(JSON.stringify({
+      v: 1, id: 'd1-origin-reclaim', type: 'agent.recover',
+      name: 'contested-d1', expected_agent_id: agentId,
+    }));
+    expect(socket.received.findLast(frame => frame.id === 'd1-origin-reclaim')).toMatchObject({
+      type: 'error', ok: false, code: 'agent_identity_conflict',
+    });
+    const [after] = await db.select().from(agents).where(eq(agents.id, agentId));
+    expect(after).toEqual(before);
+    expect((await authenticate(newToken)).status).toBe(200);
+  });
+
   it.skipIf(Boolean(conformancePgDb()))('refuses proof enrollment if takeover rotates the token after authentication', async () => {
     const workspace = await createWorkspace(stack.app, 'late-proof-enrollment');
     const incumbent = await registerAgent(stack.app, workspace.workspaceKey, 'contested');

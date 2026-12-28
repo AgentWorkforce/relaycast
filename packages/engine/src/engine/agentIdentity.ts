@@ -4,7 +4,7 @@ import { agentIdentityAudit, agentRecoveryCredentials, agents, nodes, senderInca
 import { randomHex, sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
 import { deleteAgentDeviceTokens } from './agentDevice.js';
-import { runAtomicWrites } from '../ports/database.js';
+import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import { generateId } from './snowflake.js';
 import { AGENT_TOKEN_GRACE_MS } from './tokenRotate.js';
 import { DESKTOP_OWNER_RECOVERY_AUDIT_KEY, RELEASED_AGENT_STATUS } from './agent.js';
@@ -271,18 +271,44 @@ export async function rotateAgentIdentity(
     expectedTokenHash?: string;
     recoveryProofHash?: string;
     onRevokedDeviceTokens?: (hashes: string[]) => void;
+    /** Additional writes that must commit with the identity change (D1 batch). */
+    atomicWrites?: (writeDb: Db, newTokenHash: string) => AtomicWrite[];
+    /** Make a stale recovery abort the whole batch before additional writes. */
+    abortBatchOnConflict?: boolean;
   } = {},
 ): Promise<{ agent_id: string; name: string; token: string; audit_id: string }> {
   if (action === 'recover' && (!options.expectedTokenHash
     || (audit.authority === 'work_unit_proof' && !options.recoveryProofHash))) {
     throw new Error('Identity recovery requires its authenticated token and proof precondition');
   }
+  if (options.abortBatchOnConflict && action !== 'recover') {
+    throw new Error('Batch conflict abort is only supported for recovery');
+  }
   const token = await issueCredential(db, 'agent', target.workspaceId);
   const tokenHash = await sha256Hex(token);
   const auditId = `aid_${generateId()}`;
   const graceExpiresAtSeconds = Math.floor((Date.now() + AGENT_TOKEN_GRACE_MS) / 1000);
 
-  const buildWrites = (writeDb: Db) => [
+  const buildWrites = (writeDb: Db) => {
+    const recoveryAllowed = options.abortBatchOnConflict ? and(
+      targetPredicate(target),
+      eq(agents.tokenHash, options.expectedTokenHash!),
+      options.recoveryProofHash ? exists(writeDb.select({ id: agentRecoveryCredentials.id })
+        .from(agentRecoveryCredentials).where(and(
+          eq(agentRecoveryCredentials.workspaceId, target.workspaceId),
+          eq(agentRecoveryCredentials.agentId, target.agentId),
+          eq(agentRecoveryCredentials.verifierHash, options.recoveryProofHash),
+        ))) : undefined,
+      audit.authority === 'origin_node'
+        ? notExists(writeDb.select({ id: agentIdentityAudit.id })
+          .from(agentIdentityAudit).where(and(
+            eq(agentIdentityAudit.workspaceId, target.workspaceId),
+            eq(agentIdentityAudit.agentId, target.agentId),
+            eq(agentIdentityAudit.action, 'takeover'),
+          )))
+        : undefined,
+    ) : undefined;
+    return [
     writeDb
       .update(agents)
       .set({
@@ -290,12 +316,19 @@ export async function rotateAgentIdentity(
         // takeover must fence every old shared credential immediately.
         previousTokenHash: action === 'takeover' ? null : sql`${agents.tokenHash}`,
         previousTokenExpiresAt: action === 'takeover' ? null : sql`${graceExpiresAtSeconds}`,
-        tokenHash,
+        // A D1 batch cannot inspect this statement's returned rows. Force a
+        // constraint failure on a stale recovery so routing/capacity writes in
+        // the same batch roll back too.
+        tokenHash: options.abortBatchOnConflict
+          ? sql`CASE WHEN ${recoveryAllowed} THEN ${tokenHash} ELSE NULL END`
+          : tokenHash,
       })
       .where(and(
-        targetPredicate(target),
-        action === 'recover' ? eq(agents.tokenHash, options.expectedTokenHash!) : undefined,
-        options.recoveryProofHash ? exists(writeDb.select({ id: agentRecoveryCredentials.id })
+        options.abortBatchOnConflict
+          ? and(eq(agents.workspaceId, target.workspaceId), eq(agents.id, target.agentId))
+          : targetPredicate(target),
+        !options.abortBatchOnConflict && action === 'recover' ? eq(agents.tokenHash, options.expectedTokenHash!) : undefined,
+        !options.abortBatchOnConflict && options.recoveryProofHash ? exists(writeDb.select({ id: agentRecoveryCredentials.id })
           .from(agentRecoveryCredentials).where(and(
             eq(agentRecoveryCredentials.workspaceId, target.workspaceId),
             eq(agentRecoveryCredentials.agentId, target.agentId),
@@ -303,7 +336,7 @@ export async function rotateAgentIdentity(
           ))) : undefined,
         // A node that originated the old holder remains a workspace node after
         // takeover. Its node token must not be enough to reclaim this agent.
-        action === 'recover' && audit.authority === 'origin_node'
+        !options.abortBatchOnConflict && action === 'recover' && audit.authority === 'origin_node'
           ? notExists(writeDb.select({ id: agentIdentityAudit.id })
             .from(agentIdentityAudit).where(and(
               eq(agentIdentityAudit.workspaceId, target.workspaceId),
@@ -344,15 +377,24 @@ export async function rotateAgentIdentity(
       eq(senderIncarnations.workspaceId, target.workspaceId), eq(senderIncarnations.agentId, target.agentId), isNull(senderIncarnations.retiredAt),
       exists(writeDb.select({ id: agents.id }).from(agents).where(and(targetPredicate(target), eq(agents.tokenHash, tokenHash)))),
     )),
-  ] as const;
+    ...(options.atomicWrites?.(writeDb, tokenHash) ?? []),
+  ];
+  };
   let results: unknown[];
   if (options.alreadyAtomic) {
     results = [];
     for (const write of buildWrites(db)) results.push(await write);
   } else {
-    results = await runAtomicWrites(db, buildWrites, {
-      requireAtomic: options.requireAtomic ?? true,
-    });
+    try {
+      results = await runAtomicWrites(db, buildWrites, {
+        requireAtomic: options.requireAtomic ?? true,
+      });
+    } catch (err) {
+      if (options.abortBatchOnConflict && /(?:agents[.\"]token_hash|agents\.token_hash)/i.test(String(err))) {
+        throw codedError(`Agent "${target.agentName}" changed before identity recovery completed`, 'agent_identity_conflict', 409);
+      }
+      throw err;
+    }
   }
 
   if (!firstReturnedRow<{ id: string }>(results[0])) {

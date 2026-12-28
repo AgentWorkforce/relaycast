@@ -35,6 +35,7 @@ import { acceptTaskInvocation, completeTaskInvocation } from './taskInvocation.j
 import {
   databaseConstraintKind,
   databaseUniqueViolation,
+  hasBatchCapability,
   hasTransactionCapability,
   runAtomic,
   runAtomicWrites,
@@ -3001,6 +3002,76 @@ export async function recoverAgentViaNode(
 
     const activeNodeIds = await activeBindingNodeIdsForAgent(tx, workspaceId, target.id);
     const targetWasActive = activeNodeIds.includes(nodeId);
+    if (!hasInteractiveTransaction && !hasBatchCapability(tx)) {
+      throw new Error('Atomic write capability required for node identity recovery');
+    }
+    if (!hasInteractiveTransaction && hasBatchCapability(tx)) {
+      // D1 cannot roll back the sequential routing writes below. Commit the
+      // token fence, capacity change, binding move and metadata as one batch.
+      // The identity write uses a NOT NULL sentinel on a stale token so no
+      // later routing statement can commit after a concurrent HTTP recovery.
+      const now = new Date().toISOString();
+      const fleetMetadata = sqlx.jsonObject(tx, sql`
+        'node_id', ${sqlx.textParam(tx, nodeId)},
+        'invocation_id', ${sqlx.textParam(tx, message.invocation_id ?? null)},
+        'registered_at', ${sqlx.textParam(tx, now)}
+      `);
+      let rotated: Awaited<ReturnType<typeof rotateAgentIdentity>>;
+      try {
+        rotated = await rotateAgentIdentity(tx, {
+          workspaceId,
+          agentId: target.id,
+          agentName: target.name,
+        }, {
+          authority: 'origin_node',
+          actor: `node:${node.name}`,
+          reason: 'explicit node identity recovery',
+          sessionRef: message.session_ref ?? target.sessionRef,
+          nodeId,
+          originActor: 'node-control/agent.recover',
+        }, 'recover', {
+          expectedTokenHash: target.tokenHash,
+          requireAtomic: true,
+          abortBatchOnConflict: true,
+          onRevokedDeviceTokens: options.onRevokedDeviceTokens,
+          atomicWrites: (writeDb, newTokenHash) => [
+            ...(!targetWasActive ? [reserveNodeAgentSlotStatement(writeDb, workspaceId, node, {
+              invocationId: message.invocation_id,
+              providerName,
+              agentName: message.name,
+            })] : []),
+            ...agentNodeBindingWrites(writeDb, workspaceId, target, nodeId, {
+              sessionRef: message.session_ref ?? null,
+              deactivateExisting: true,
+            }),
+            writeDb.update(agents).set({
+              metadata: sqlx.jsonMerge(writeDb, sql`COALESCE(${agents.metadata}, '{}')`, fleetMetadata),
+              providerName,
+              resumable: message.resumable ?? false,
+              sessionRef: message.session_ref ?? null,
+            }).where(and(
+              eq(agents.workspaceId, workspaceId),
+              eq(agents.id, target.id),
+              eq(agents.tokenHash, newTokenHash),
+            )),
+            ...releaseNodeAgentSlotWrites(
+              writeDb, workspaceId, activeNodeIds.filter((activeNodeId) => activeNodeId !== nodeId),
+            ),
+          ],
+        });
+      } catch (err) {
+        if (databaseConstraintKind(err) === 'node_capacity') {
+          throw codedError(`Node "${node.name}" is at capacity`, 'node_capacity_exceeded', 409);
+        }
+        throw err;
+      }
+      return {
+        agent_id: target.id,
+        name: target.name,
+        token: rotated.token,
+        ...(cursorHandshake ? { delivery_ack_seq: target.deliveryAckSeq } : {}),
+      };
+    }
     let reservedTargetSlot = false;
     // D1 has no interactive transaction, so capacity must be acquired before
     // any agent/location mutation. A full node now fails with the incumbent
