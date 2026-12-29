@@ -187,9 +187,23 @@ const OLD_STATUS_READ = `SELECT "agents"."id" FROM "agents" LEFT JOIN "nodes" ON
   WHERE "agents"."workspace_id" = ? AND "agents"."status" <> 'released'
     AND ("agents"."status" IN (?, ?) OR ("agents"."status" = 'offline' AND "agents"."status_before_liveness_loss" IN (?, ?)))`;
 
-// Work proxy: visit() runs once per index entry a branch's cursor reaches.
-// rowid is in every index, so SQLite tests it before any table lookup.
+// Work is measured two ways. The range count runs everywhere: for each SEARCH
+// the real plan reports, it counts the entries of that index matching exactly
+// the equality terms the plan seeks on (its own plan must name the same index
+// and terms). Under Node a user function also counts the entries a cursor
+// actually reaches, and the two must agree. bun:sqlite (the standalone
+// binary's driver, under `npm run test:bun`) has no user-defined SQL
+// functions, so there the range count stands alone.
+const userFunctions = !process.versions.bun;
+
+// visit() runs once per index entry a branch's cursor reaches. rowid is in
+// every index, so SQLite tests it before any table lookup.
 const counted = (source: string) => source.replaceAll('"agents"."workspace_id" = ?', '"agents"."workspace_id" = ? AND visit("agents".rowid)');
+
+// One SEARCH step: the index and the equality terms it seeks on, as SQLite
+// prints them (an IN list prints as one `column=?`).
+const SEARCH = /^SEARCH agents USING (?:COVERING )?INDEX (\w+) \((.+)\)$/;
+type Terms = Record<string, readonly unknown[]>;
 
 describe('status reads beside many offline rows', () => {
   // Rows that resolve offline whatever any authority says: dead hosted
@@ -210,10 +224,12 @@ describe('status reads beside many offline rows', () => {
     stack = makeNodeStack();
     ({ workspaceId } = await createWorkspace(stack.app, 'crowded-roster'));
     const sqlite = stack.runtime.handle.sqlite;
-    sqlite.function('visit', { deterministic: false }, (_rowid: unknown) => {
-      visits++;
-      return 1;
-    });
+    if (userFunctions) {
+      sqlite.function('visit', { deterministic: false }, (_rowid: unknown) => {
+        visits++;
+        return 1;
+      });
+    }
     inspected = [];
     configureNodeLiveness(stack.runtime.deps.db, {
       inspect: async (_workspace, nodeId) => {
@@ -288,8 +304,12 @@ describe('status reads beside many offline rows', () => {
     })();
   }
 
-  /** Read `status` through listAgents, then replay its statement and the old one, counting index entries visited. */
-  async function measure(status: string) {
+  /**
+   * Read `status` through listAgents, then replay its statement and the old
+   * one, counting index entries visited. Without the restore index, the
+   * offline branch can seek only (workspace_id, status) of idx_agents_roster.
+   */
+  async function measure(status: string, { index = true }: { index?: boolean } = {}) {
     const db = stack.runtime.deps.db;
     const everything = await listAgents(db, workspaceId, 'all', { includeStale: true });
     const statusOf = new Map(everything.map(row => [row.id, row.status]));
@@ -307,19 +327,57 @@ describe('status reads beside many offline rows', () => {
     vi.mocked(sqlite.prepare).mockRestore();
     const plan = (text: string, args: unknown[]) => (sqlite.prepare(`EXPLAIN QUERY PLAN ${text}`).all(...args) as Array<{ detail: string }>)
       .map(step => step.detail);
-    const replay = (text: string, args: unknown[]) => {
-      visits = 0;
-      const ids = (sqlite.prepare(counted(text)).raw(true).all(...args) as unknown[][]).map(row => row[0] as string);
-      const visited = visits;
-      // The counter measures the work; it does not change the plan.
-      expect(plan(counted(text), args)).toEqual(plan(text, args));
-      return { ids, visits: visited, plan: plan(text, args) };
+    // Entries of `index` (so within its partial predicate) matching `terms`,
+    // counted through a seek on exactly those terms.
+    const entries = (index: string, terms: Terms) => {
+      const { sql: ddl } = sqlite.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?").get(index) as { sql: string };
+      const partial = /\sWHERE\s([\s\S]+)$/i.exec(ddl)?.[1];
+      const where = Object.entries(terms).map(([column, values]) => `"agents"."${column}" IN (${values.map(() => '?').join(', ')})`);
+      const text = `SELECT count(*) AS n FROM agents INDEXED BY ${index} WHERE ${[...where, ...(partial ? [`(${partial})`] : [])].join(' AND ')}`;
+      const args = Object.values(terms).flat();
+      const [step, ...rest] = plan(text, args);
+      expect(rest).toEqual([]);
+      expect(SEARCH.exec(step)?.slice(1)).toEqual([index, Object.keys(terms).map(column => `${column}=?`).join(' AND ')]);
+      return (sqlite.prepare(text).get(...args) as { n: number }).n;
+    };
+    // Per compound branch, in plan order: the one agents step must be a SEARCH
+    // on exactly `terms`; the branch visits that range.
+    const ranges = (steps: string[], branches: Terms[]) => {
+      const split = steps.join('\n').split('\nUNION ALL\n').map(branch => branch.split('\n').filter(step => /^(SCAN|SEARCH) agents\b/.test(step)));
+      expect(split.map(branch => branch.length)).toEqual(branches.map(() => 1));
+      return branches.reduce((total, terms, i) => {
+        const [, index, seek] = SEARCH.exec(split[i][0]) ?? [];
+        expect(seek, split[i][0]).toBe(Object.keys(terms).map(column => `${column}=?`).join(' AND '));
+        return total + entries(index, terms);
+      }, 0);
+    };
+    const replay = (text: string, args: unknown[], branches: Terms[]) => {
+      const steps = plan(text, args);
+      const ranged = ranges(steps, branches);
+      const ids = (sqlite.prepare(text).raw(true).all(...args) as unknown[][]).map(row => row[0] as string);
+      if (userFunctions) {
+        // The counter measures the work; it does not change the plan or rows.
+        expect(plan(counted(text), args)).toEqual(steps);
+        visits = 0;
+        const countedIds = (sqlite.prepare(counted(text)).raw(true).all(...args) as unknown[][]).map(row => row[0] as string);
+        expect(countedIds).toEqual(ids);
+        expect(visits, 'entries the cursors reached').toBe(ranged);
+      }
+      return { ids, visits: ranged, plan: steps };
     };
     const stored = ['active', 'online'];
+    // The statement binds the stored statuses once per branch.
+    expect(params.filter(param => stored.includes(param as string))).toEqual([...stored, ...stored]);
+    const workspace = { workspace_id: [workspaceId] };
     return {
       expected, statusOf, read, params,
-      before: replay(OLD_STATUS_READ, [workspaceId, ...stored, ...stored]),
-      after: replay(source, params),
+      before: replay(OLD_STATUS_READ, [workspaceId, ...stored, ...stored], [workspace]),
+      after: replay(source, params, [
+        { ...workspace, status: stored },
+        index
+          ? { ...workspace, status: ['offline'], status_before_liveness_loss: stored }
+          : { ...workspace, status: ['offline'] },
+      ]),
     };
   }
 
@@ -368,13 +426,13 @@ describe('status reads beside many offline rows', () => {
 
   it('without the restore index (0100 not applied) still answers, from idx_agents_roster', async () => {
     seed({ unrelated: 3_000, restorable: 0, index: false });
-    const { expected, read, before, after } = await measure('active');
+    const { expected, read, before, after } = await measure('active', { index: false });
     expect(read.names).toEqual(expected);
     expect(read.probes).toEqual(probed());
     expect(after.plan.join('\n')).not.toMatch(/idx_agents_liveness_restore/);
     expect(after.plan.join('\n')).toMatch(/^SEARCH agents USING INDEX idx_agents_roster \(workspace_id=\? AND status=\?\)$/m);
     // Every offline row in the workspace, as the old read did.
-    expect(after.visits).toBeLessThanOrEqual(before.visits);
+    expect(after.visits).toBe(before.visits);
   });
 
   it('keeps unrelated rows out of other bounded statuses', async () => {
