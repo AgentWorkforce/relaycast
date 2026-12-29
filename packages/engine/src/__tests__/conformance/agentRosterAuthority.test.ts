@@ -189,6 +189,8 @@ const OLD_STATUS_READ = `SELECT "agents"."id" FROM "agents" LEFT JOIN "nodes" ON
 
 // Work proxy: visit() runs once per index entry a branch's cursor reaches.
 // rowid is in every index, so SQLite tests it before any table lookup.
+// bun:sqlite cannot register SQL functions, so the counting tests skip there.
+const userFunctions = !process.versions.bun;
 const counted = (source: string) => source.replaceAll('"agents"."workspace_id" = ?', '"agents"."workspace_id" = ? AND visit("agents".rowid)');
 
 describe('status reads beside many offline rows', () => {
@@ -210,7 +212,7 @@ describe('status reads beside many offline rows', () => {
     stack = makeNodeStack();
     ({ workspaceId } = await createWorkspace(stack.app, 'crowded-roster'));
     const sqlite = stack.runtime.handle.sqlite;
-    sqlite.function('visit', { deterministic: false }, (_rowid: unknown) => {
+    if (userFunctions) sqlite.function('visit', { deterministic: false }, (_rowid: unknown) => {
       visits++;
       return 1;
     });
@@ -325,7 +327,7 @@ describe('status reads beside many offline rows', () => {
 
   const probed = () => ['nd_edge', 'nd_live', 'nd_unchecked', directNodeIdForAgent('ag_direct')].sort();
 
-  it.each([
+  it.skipIf(!userFunctions).each([
     ['sparse', 'active', 3_000, 0],
     ['sparse', 'online', 3_000, 0],
     ['dense', 'active', 300, 1_500],
@@ -366,7 +368,7 @@ describe('status reads beside many offline rows', () => {
     expect(after.visits).toBeLessThan(before.visits);
   });
 
-  it('without the restore index (0100 not applied) still answers, from idx_agents_roster', async () => {
+  it.skipIf(!userFunctions)('without the restore index (0100 not applied) still answers, from idx_agents_roster', async () => {
     seed({ unrelated: 3_000, restorable: 0, index: false });
     const { expected, read, before, after } = await measure('active');
     expect(read.names).toEqual(expected);
