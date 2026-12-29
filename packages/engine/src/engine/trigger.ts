@@ -104,21 +104,27 @@ function skipCharClass(pattern: string, start: number): { end: number; isWildcar
   return { end: pattern.length, isWildcard: false };
 }
 
+const TRIGGER_REGEX_CACHE_LIMIT = 512;
+const safeTriggerRegexCache = new Map<string, RegExp | null>();
+
 function hasOverlappingAlternation(branches: string[]): boolean {
   if (branches.length < 2) return false;
-  const firstChars = new Set<string>();
   for (const branch of branches) {
     if (branch.length === 0) return true;
-    // If a branch starts with a non-literal atom (escape, class, wildcard, group),
-    // treat it conservatively as potentially overlapping with another branch.
-    const ch = branch[0]!;
-    if (ch === '\\' || ch === '[' || ch === '.' || ch === '(' || ch === '^' || ch === '$') {
+    // Conservatively treat any branch containing regex metacharacters as
+    // potentially overlapping under repetition.
+    if (/[\\[.()^$?*+{}]/.test(branch)) {
       return true;
     }
-    if (firstChars.has(ch)) {
-      return true;
+  }
+  // A finite set of non-empty pure literals is uniquely decodable (zero
+  // ambiguous backtracking) when no branch is a prefix of another.
+  for (let i = 0; i < branches.length; i += 1) {
+    for (let j = i + 1; j < branches.length; j += 1) {
+      if (branches[i]!.startsWith(branches[j]!) || branches[j]!.startsWith(branches[i]!)) {
+        return true;
+      }
     }
-    firstChars.add(ch);
   }
   return false;
 }
@@ -126,7 +132,8 @@ function hasOverlappingAlternation(branches: string[]): boolean {
 interface GroupFrame {
   branchStart: number;
   branches: string[];
-  hasRepeatingQuantifier: boolean;
+  /** True when the group contains any variable quantifier (`?`, `*`, `+`, `{m,}`, `{m,n}` with m !== n). */
+  hasVariableQuantifier: boolean;
   lastAtomWasUnbounded: boolean;
   lastUnboundedAtom: string | null;
   unboundedWildcards: number;
@@ -136,7 +143,7 @@ function createFrame(branchStart: number): GroupFrame {
   return {
     branchStart,
     branches: [],
-    hasRepeatingQuantifier: false,
+    hasVariableQuantifier: false,
     lastAtomWasUnbounded: false,
     lastUnboundedAtom: null,
     unboundedWildcards: 0,
@@ -165,8 +172,8 @@ function assertSafePattern(pattern: string): void {
         i = q.end;
         // Consume optional lazy/possessive marker
         if (pattern[i] === '?') i += 1;
-        if (q.info.repeats && q.info.variable) {
-          frame.hasRepeatingQuantifier = true;
+        if (q.info.variable) {
+          frame.hasVariableQuantifier = true;
         }
         if (q.info.unbounded) {
           if (frame.lastAtomWasUnbounded && (frame.lastUnboundedAtom === atom || frame.lastUnboundedAtom === '.')) {
@@ -190,8 +197,8 @@ function assertSafePattern(pattern: string): void {
       if (q) {
         i = q.end;
         if (pattern[i] === '?') i += 1;
-        if (q.info.repeats && q.info.variable) {
-          frame.hasRepeatingQuantifier = true;
+        if (q.info.variable) {
+          frame.hasVariableQuantifier = true;
         }
         if (q.info.unbounded) {
           if (frame.lastAtomWasUnbounded && (frame.lastUnboundedAtom === atom || cls.isWildcard || frame.lastUnboundedAtom === '.')) {
@@ -256,15 +263,15 @@ function assertSafePattern(pattern: string): void {
         i = q.end;
         if (pattern[i] === '?') i += 1;
         if (q.info.repeats) {
-          if (closed.hasRepeatingQuantifier) {
+          if (closed.hasVariableQuantifier) {
             throw codedError('pattern contains unsafe nested quantifiers', 'invalid_pattern', 400);
           }
           if (closed.branches.length > 1 && hasOverlappingAlternation(closed.branches)) {
             throw codedError('pattern contains unsafe repeated alternation', 'invalid_pattern', 400);
           }
-          if (q.info.variable) {
-            parent.hasRepeatingQuantifier = true;
-          }
+        }
+        if (q.info.variable) {
+          parent.hasVariableQuantifier = true;
         }
         if (q.info.unbounded) {
           if (parent.lastAtomWasUnbounded && (parent.lastUnboundedAtom === '.' || closed.unboundedWildcards > 0)) {
@@ -281,8 +288,8 @@ function assertSafePattern(pattern: string): void {
           continue;
         }
       }
-      if (closed.hasRepeatingQuantifier) {
-        parent.hasRepeatingQuantifier = true;
+      if (closed.hasVariableQuantifier) {
+        parent.hasVariableQuantifier = true;
       }
       if (closed.unboundedWildcards > 0 && closed.lastAtomWasUnbounded) {
         if (parent.lastAtomWasUnbounded && parent.lastUnboundedAtom === '.') {
@@ -307,8 +314,8 @@ function assertSafePattern(pattern: string): void {
     if (q) {
       i = q.end;
       if (pattern[i] === '?') i += 1;
-      if (q.info.repeats && q.info.variable) {
-        frame.hasRepeatingQuantifier = true;
+      if (q.info.variable) {
+        frame.hasVariableQuantifier = true;
       }
       if (q.info.unbounded) {
         if (frame.lastAtomWasUnbounded && (frame.lastUnboundedAtom === ch || (isWildcard && frame.lastUnboundedAtom !== null) || frame.lastUnboundedAtom === '.')) {
@@ -374,13 +381,33 @@ function isActionGeneratedMessage(message: TriggerMessageInput): boolean {
   );
 }
 
+function compileSafeStoredPattern(pattern: string): RegExp | null {
+  if (safeTriggerRegexCache.has(pattern)) {
+    return safeTriggerRegexCache.get(pattern) ?? null;
+  }
+  let compiled: RegExp | null = null;
+  try {
+    validatePattern(pattern);
+    compiled = new RegExp(pattern);
+  } catch {
+    compiled = null;
+  }
+  if (safeTriggerRegexCache.size >= TRIGGER_REGEX_CACHE_LIMIT) {
+    safeTriggerRegexCache.clear();
+  }
+  safeTriggerRegexCache.set(pattern, compiled);
+  return compiled;
+}
+
 function matchesTrigger(row: TriggerRow, message: TriggerMessageInput): boolean {
   const triggerChannel = normalizeChannelName(row.channel);
   if (triggerChannel && triggerChannel !== message.channel_name) return false;
   if (row.mention && (!message.mentions || message.mentions.length === 0)) return false;
   if (row.pattern) {
+    const regex = compileSafeStoredPattern(row.pattern);
+    if (!regex) return false;
     try {
-      if (!new RegExp(row.pattern).test(message.text)) return false;
+      if (!regex.test(message.text)) return false;
     } catch {
       return false;
     }
@@ -487,8 +514,7 @@ export async function fireMessageTriggers(args: {
   const rows = await args.db
     .select()
     .from(triggers)
-    .where(and(eq(triggers.workspaceId, args.workspaceId), eq(triggers.enabled, true)))
-    .limit(MAX_TRIGGERS_PER_WORKSPACE);
+    .where(and(eq(triggers.workspaceId, args.workspaceId), eq(triggers.enabled, true)));
 
   const now = Date.now();
   const cutoff = new Date(now - TRIGGER_RATE_LIMIT_MS);

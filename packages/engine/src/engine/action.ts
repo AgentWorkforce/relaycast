@@ -476,13 +476,22 @@ export async function registerAction(
           })
           .from(actions)
           .where(and(eq(actions.workspaceId, workspaceId), eq(actions.name, data.name)));
-        for (const existing of existingRows) {
-          if (existing.isGlobal || existing.handlerNodeId !== null || existing.handlerProvider !== null) {
-            throw codedError(
-              `Agent "${options.callerAgent.name}" cannot overwrite global or provider-owned action "${data.name}"`,
-              'forbidden',
-              403,
-            );
+        const ownsAgentAction = existingRows.some(
+          (existing) =>
+            existing.handlerNodeId === null
+            && existing.handlerProvider === null
+            && !existing.isGlobal
+            && existing.handlerAgentId === options.callerAgent!.id,
+        );
+        if (!ownsAgentAction) {
+          for (const existing of existingRows) {
+            if (existing.isGlobal || existing.handlerNodeId !== null || existing.handlerProvider !== null) {
+              throw codedError(
+                `Agent "${options.callerAgent.name}" cannot overwrite global or provider-owned action "${data.name}"`,
+                'forbidden',
+                403,
+              );
+            }
           }
         }
       }
@@ -660,18 +669,25 @@ export async function deleteAction(
         handlerAgentId: actions.handlerAgentId,
         handlerNodeId: actions.handlerNodeId,
         handlerProvider: actions.handlerProvider,
+        isGlobal: actions.isGlobal,
       })
       .from(actions)
       .where(and(eq(actions.workspaceId, workspaceId), eq(actions.name, name)));
     if (options.callerAgent) {
       if (rows.length === 0) return { deleted: false, stranded: [] };
-      const unauthorized = rows.some(
+      const ownAgentRow = rows.find(
         (row) =>
-          row.handlerProvider !== null
-          || row.handlerNodeId !== null
-          || row.handlerAgentId !== options.callerAgent!.id,
+          row.handlerNodeId === null
+          && row.handlerProvider === null
+          && !row.isGlobal
+          && row.handlerAgentId === options.callerAgent!.id,
       );
-      if (unauthorized) {
+      const unauthorizedNonProvider = rows.some(
+        (row) =>
+          row.handlerProvider === null
+          && (row.handlerNodeId !== null || row.isGlobal || row.handlerAgentId !== options.callerAgent!.id),
+      );
+      if (!ownAgentRow || unauthorizedNonProvider) {
         throw codedError(
           `Agent "${options.callerAgent.name}" cannot delete action "${name}"`,
           'forbidden',

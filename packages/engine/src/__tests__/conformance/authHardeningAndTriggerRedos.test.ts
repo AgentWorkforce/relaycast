@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { actions, nodes, pendingEvents, webhookDeliveries } from '../../db/tables.js';
+import { actions, nodes, pendingEvents, triggers, webhookDeliveries } from '../../db/tables.js';
+import { fireMessageTriggers } from '../../engine/trigger.js';
 import {
+  attachDirectNodeSocket,
   createWorkspace,
   makeNodeStack,
   registerAgent,
@@ -175,6 +177,43 @@ describe('engine auth boundary hardening and trigger ReDoS protection', () => {
       const wsDeleteProvider = await req('DELETE', '/v1/actions/deploy', ws.workspaceKey);
       expect(wsDeleteProvider.status).toBe(409);
       expect(await wsDeleteProvider.json()).toMatchObject({ ok: false, error: { code: 'action_provider_owned' } });
+
+      // Agent owning an action can still refresh and delete it even when a
+      // node provider also advertises a non-global fallback row with that name.
+      const regCoexist = await req('POST', '/v1/actions', agentA.token, {
+        name: 'coexist',
+        description: 'Agent A primary handler',
+        handler_agent: 'agent-a',
+      });
+      expect(regCoexist.status).toBe(201);
+      await db.insert(actions).values({
+        id: 'act_provider_coexist',
+        workspaceId: ws.workspaceId,
+        name: 'coexist',
+        description: 'Provider fallback',
+        handlerNodeId: 'node_provider_1',
+        handlerProvider: 'default',
+        isGlobal: false,
+      });
+
+      const refreshOwn = await req('POST', '/v1/actions', agentA.token, {
+        name: 'coexist',
+        description: 'Agent A refreshed handler',
+        handler_agent: 'agent-a',
+      });
+      expect(refreshOwn.status).toBe(200);
+
+      const hijackByB = await req('POST', '/v1/actions', agentB.token, {
+        name: 'coexist',
+        description: 'Agent B hijack',
+        handler_agent: 'agent-b',
+      });
+      expect(hijackByB.status).toBe(403);
+
+      const delOwnCoexist = await req('DELETE', '/v1/actions/coexist', agentA.token);
+      expect(delOwnCoexist.status).toBe(204);
+      // Provider fallback remains intact (workspace delete gets 409 provider-owned).
+      expect((await req('DELETE', '/v1/actions/coexist', ws.workspaceKey)).status).toBe(409);
     });
   });
 
@@ -282,6 +321,10 @@ describe('engine auth boundary hardening and trigger ReDoS protection', () => {
         '((a)+)+',
         '(a+){2,}',
         '(a+){3}',
+        '^(a?b?)+$',
+        '^(a?)+$',
+        '^(a{0,1}b{0,1})+$',
+        '^(\\w?\\d?)+$',
         '(a|aa)+',
         '(ab|a)+',
         '(a|a?)+',
@@ -313,6 +356,7 @@ describe('engine auth boundary hardening and trigger ReDoS protection', () => {
         'ship',
         'error:\\s+\\d+',
         '(foo|bar)+',
+        '^(prod|preview)+$',
         '^deploy\\s+(prod|staging)$',
         '.*foo.*bar',
       ];
@@ -349,6 +393,64 @@ describe('engine auth boundary hardening and trigger ReDoS protection', () => {
       });
       expect(overflow.status).toBe(429);
       expect(await overflow.json()).toMatchObject({ ok: false, error: { code: 'trigger_limit_exceeded' } });
+    });
+
+    it('skips vulnerable legacy stored triggers and still evaluates triggers beyond row 100', async () => {
+      const ws = await createWorkspace(stack.app, 'trigger-legacy-ws');
+      const sender = await registerAgent(stack.app, ws.workspaceKey, 'sender');
+      const handler = await registerAgent(stack.app, ws.workspaceKey, 'handler');
+      const db = stack.runtime.deps.db;
+
+      const regDeploy = await req('POST', '/v1/actions', handler.token, {
+        name: 'deploy',
+        description: 'Deploy handler',
+        handler_agent: 'handler',
+      });
+      expect(regDeploy.status).toBe(201);
+      await attachDirectNodeSocket(stack, ws.workspaceId, handler);
+
+      // Seed 100 non-matching triggers plus a vulnerable legacy trigger and a safe match beyond 100.
+      await db.insert(triggers).values([
+        ...Array.from({ length: 100 }, (_, i) => ({
+          id: `trg_legacy_${i}`,
+          workspaceId: ws.workspaceId,
+          pattern: `nomatch-${i}`,
+          actionName: 'deploy',
+          enabled: true,
+        })),
+        {
+          id: 'trg_legacy_redos',
+          workspaceId: ws.workspaceId,
+          pattern: '^(a?b?)+$',
+          actionName: 'deploy',
+          enabled: true,
+        },
+        {
+          id: 'trg_legacy_safe_101',
+          workspaceId: ws.workspaceId,
+          pattern: 'ship-it',
+          actionName: 'deploy',
+          enabled: true,
+        },
+      ]);
+
+      const started = Date.now();
+      const invoked = await fireMessageTriggers({
+        db,
+        nodeConnections: stack.runtime.realtime,
+        workspaceId: ws.workspaceId,
+        message: {
+          id: 'msg_1',
+          channel_id: 'ch_1',
+          channel_name: 'general',
+          agent_id: sender.agentId,
+          agent_name: 'sender',
+          text: `${'ab'.repeat(25)}! ship-it`,
+          created_at: new Date().toISOString(),
+        },
+      });
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(invoked).toEqual(['trg_legacy_safe_101']);
     });
   });
 });
