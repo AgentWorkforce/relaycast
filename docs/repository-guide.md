@@ -348,7 +348,8 @@ valid self-service recovery proofs. Workspace owners have an explicit
 actor, reason, session reference, and node id; it appends an audit record and
 notifies a connected incumbent. `POST /v1/agents/{name}/revoke-token` is the
 separate immediate compromise path and clears both current and grace-period
-token slots. Ordinary recovery and self-rollover retain the prior token for the
+token slots. Both also end the agent's direct node token and close that node's
+sockets. Ordinary recovery and self-rollover retain the prior token for the
 short rollover grace period.
 
 ## Error Handling

@@ -154,3 +154,112 @@ describe('RelaySessionProvider (Connect)', () => {
     expect(screen.getByText('room')).toBeTruthy();
   });
 });
+
+describe('RelaySessionProvider (workspace)', () => {
+  const WORKSPACE_KEY = 'rk_live_workspace_secret';
+  let fetchMock: ReturnType<typeof vi.fn>;
+  const logins = () => fetchMock.mock.calls.filter(([url]) => url === '/observer/api/auth/login');
+  const workspaceSession = {
+    authenticated: true,
+    apiKey: WORKSPACE_KEY,
+    agentToken: WORKSPACE_KEY,
+    wsToken: 'ot_live_stream',
+    baseUrl: 'https://cast.test',
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    router.replace.mockReset();
+    fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('strips ?key= immediately on mount before login completes while keeping the in-memory key', async () => {
+    let resolveLogin!: (response: Response) => void;
+    fetchMock
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveLogin = resolve; }))
+      .mockImplementationOnce(async () => json(200, workspaceSession));
+
+    search = new URLSearchParams(`key=${WORKSPACE_KEY}&view=activity`);
+    window.history.replaceState({}, '', `/observer/?${search}#top`);
+    render(<RelaySessionProvider mode="workspace"><p>dashboard</p></RelaySessionProvider>);
+
+    // Immediately after mount (before login promise resolves), ?key= is gone while other params/hash remain.
+    expect(window.location.search).toBe('?view=activity');
+    expect(window.location.hash).toBe('#top');
+    expect(logins()).toHaveLength(1);
+    expect(JSON.parse(String(logins()[0]![1]!.body))).toEqual({ apiKey: WORKSPACE_KEY });
+
+    resolveLogin(json(200, { success: true }));
+    await flush();
+    expect(screen.getByText('dashboard')).toBeTruthy();
+  });
+
+  it('strips ?key= even when login fails and redirects to /login', async () => {
+    fetchMock.mockResolvedValueOnce(json(401, { success: false, error: 'Invalid API key' }));
+
+    search = new URLSearchParams(`key=${WORKSPACE_KEY}`);
+    window.history.replaceState({}, '', `/observer/?${search}`);
+    render(<RelaySessionProvider mode="workspace"><p>dashboard</p></RelaySessionProvider>);
+
+    expect(window.location.search).toBe('');
+    await flush();
+    expect(router.replace).toHaveBeenCalledWith('/login');
+  });
+
+  it('does not abort an in-flight login when searchParams clears after replaceState', async () => {
+    let resolveLogin!: (response: Response) => void;
+    let loginSignal: AbortSignal | undefined;
+    fetchMock
+      .mockImplementationOnce((_url: string, init: RequestInit) => {
+        loginSignal = init.signal ?? undefined;
+        return new Promise<Response>((resolve) => { resolveLogin = resolve; });
+      })
+      .mockImplementationOnce(async () => json(200, workspaceSession));
+
+    search = new URLSearchParams(`key=${WORKSPACE_KEY}`);
+    window.history.replaceState({}, '', `/observer/?${search}`);
+    const { rerender } = render(<RelaySessionProvider mode="workspace"><p>dashboard</p></RelaySessionProvider>);
+    expect(window.location.search).toBe('');
+
+    // Simulate Next.js syncing useSearchParams() after history.replaceState.
+    search = new URLSearchParams();
+    rerender(<RelaySessionProvider mode="workspace"><p>dashboard</p></RelaySessionProvider>);
+    expect(loginSignal?.aborted).toBe(false);
+    expect(logins()).toHaveLength(1);
+
+    resolveLogin(json(200, { success: true }));
+    await flush();
+    expect(screen.getByText('dashboard')).toBeTruthy();
+  });
+
+  it('completes login under Strict Mode replay after ?key= is stripped', async () => {
+    fetchMock.mockImplementation(async (url: string) =>
+      url === '/observer/api/auth/login' ? json(200, { success: true }) : json(200, workspaceSession));
+
+    search = new URLSearchParams(`key=${WORKSPACE_KEY}`);
+    window.history.replaceState({}, '', `/observer/?${search}`);
+    render(<StrictMode><RelaySessionProvider mode="workspace"><p>dashboard</p></RelaySessionProvider></StrictMode>);
+    await flush();
+    expect(window.location.search).toBe('');
+    expect(screen.getByText('dashboard')).toBeTruthy();
+  });
+
+  it('strips an empty ?key= parameter immediately', async () => {
+    fetchMock.mockResolvedValueOnce(json(401, { authenticated: false }));
+
+    search = new URLSearchParams('key=&tab=channels');
+    window.history.replaceState({}, '', `/observer/?${search}`);
+    render(<RelaySessionProvider mode="workspace"><p>dashboard</p></RelaySessionProvider>);
+    expect(window.location.search).toBe('?tab=channels');
+    await flush();
+    expect(logins()).toHaveLength(0);
+    expect(router.replace).toHaveBeenCalledWith('/login');
+  });
+});

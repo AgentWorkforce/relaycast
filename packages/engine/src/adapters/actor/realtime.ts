@@ -35,7 +35,8 @@ import type { EngineDb } from '../../ports/database.js';
 import type { InvocationCompletionDeps } from '../../engine/invocationCompletion.js';
 import type { FleetRelaycastToBrokerMessage } from '@relaycast/types';
 import { InProcessRealtime, loadActiveObserverToken, type EngineSocket, type SocketHandle } from '../node/realtime.js';
-import { getNodeById } from '../../engine/node.js';
+import { getNodeById, IMPLICIT_DIRECT_NODE_ID_PREFIX } from '../../engine/node.js';
+import { identityEndedSince } from '../../engine/agentIdentity.js';
 import { hasObserverScope, type ObserverEventMessage } from '../../engine/observerToken.js';
 import { getWorkspaceExpiry } from '../../engine/workspace.js';
 import { isWorkspaceExpired } from '../../auth/workspaceExpiry.js';
@@ -401,7 +402,7 @@ export class ActorRealtime implements RealtimeBus, ConnectionRegistry, NodeConne
   /* --------------------------- socket lifecycle ------------------------- */
 
   /** Replayed rows whose device token died while the actor slept, torn down after the survivors are back. */
-  private readonly deadDeviceRows: ActorSocketRow[] = [];
+  private readonly deadRows: ActorSocketRow[] = [];
 
   /**
    * Reconcile the registry with the control plane, once at the start of
@@ -486,9 +487,9 @@ export class ActorRealtime implements RealtimeBus, ConnectionRegistry, NodeConne
       }
     }
 
-    // Survivors are all back: now tear down the sockets whose device died while
+    // Survivors are all back: now tear down the sockets whose device or identity ended while
     // the actor slept, as a close would (offline only if nothing else holds the node).
-    for (const row of this.deadDeviceRows.splice(0)) {
+    for (const row of this.deadRows.splice(0)) {
       if (!row.nodeId) continue;
       // One failed teardown must not drop the rest of the batch.
       try {
@@ -561,7 +562,15 @@ export class ActorRealtime implements RealtimeBus, ConnectionRegistry, NodeConne
       // Its teardown is deferred until every surviving socket is back (end of
       // rehydrate), so it never takes a node offline under a healthy socket.
       if (row.deviceTokenHash && !await deviceTokenLive(this.db, row.deviceTokenHash)) {
-        this.deadDeviceRows.push(row);
+        this.deadRows.push(row);
+        return false;
+      }
+      // Likewise a direct-node socket whose agent was taken over or revoked
+      // after it attached, when the close did not reach it.
+      if (row.nodeId.startsWith(IMPLICIT_DIRECT_NODE_ID_PREFIX) && await identityEndedSince(
+        this.db, workspaceId, row.nodeId.slice(IMPLICIT_DIRECT_NODE_ID_PREFIX.length), row.attachedAt,
+      )) {
+        this.deadRows.push(row);
         return false;
       }
       const handle = this.inner.attachNodeSocket(workspaceId, row.nodeId, this.engineSocket(row.socketId), {
@@ -642,6 +651,13 @@ export class ActorRealtime implements RealtimeBus, ConnectionRegistry, NodeConne
       // A grant issued before its device was revoked must not attach (grants live up to SOCKET_GRANT_MAX_AGE_MS).
       if (deviceTokenHash && !await deviceTokenLive(this.db, deviceTokenHash)) {
         return reject(socket, UNAUTHORIZED_CLOSE_CODE, 'device token revoked');
+      }
+      // Nor may a grant for an agent's own direct node issued before a takeover
+      // or revocation ended the token it was granted for.
+      if (node.id.startsWith(IMPLICIT_DIRECT_NODE_ID_PREFIX) && await identityEndedSince(
+        this.db, principal.workspace_id, node.id.slice(IMPLICIT_DIRECT_NODE_ID_PREFIX.length), principal.iat!,
+      )) {
+        return reject(socket, UNAUTHORIZED_CLOSE_CODE, 'agent identity changed');
       }
       socket.setTags(connectionTag(socket.id), 'kind:node', `node:${principal.node_id}`);
       const handle = this.inner.attachNodeSocket(principal.workspace_id, principal.node_id, this.engineSocket(socket.id), {

@@ -169,6 +169,12 @@ export interface HandleNodeControlMessageArgs {
    */
   connectionDeviceTokenHash?: string | null;
   /**
+   * The hash of the node token that opened this socket, when the host tracks
+   * it. An implicit direct node then recovers its agent only while it still
+   * holds that token (see `rotateAgentIdentity`'s `originNodeTokenHash`).
+   */
+  connectionNodeTokenHash?: string;
+  /**
    * Host admission for `agent.register` (see `createRegistrationAdmission`).
    * Absent when the host has no `admit` hook.
    */
@@ -558,6 +564,25 @@ function normalizeLegacyAdapter(adapter: string | null | undefined): string | un
   return adapter;
 }
 
+/** Refuse a direct-node mint whose agent credential was replaced after the caller authenticated. */
+async function assertAgentCredentialCurrent(db: Db, workspaceId: string, agentId: string, tokenHash: string): Promise<void> {
+  const [current] = await db.select({ id: agents.id }).from(agents).where(and(
+    eq(agents.workspaceId, workspaceId),
+    eq(agents.id, agentId),
+    ne(agents.status, RELEASED_AGENT_STATUS),
+    or(
+      eq(agents.tokenHash, tokenHash),
+      and(eq(agents.previousTokenHash, tokenHash), gt(agents.previousTokenExpiresAt, new Date())),
+    ),
+  ));
+  if (!current) {
+    throw codedError('The agent credential changed before the node token was minted', 'agent_identity_conflict', 409);
+  }
+}
+
+/** Attempts of a direct-node mint that keeps losing its row to a concurrent mint. */
+const DIRECT_MINT_ATTEMPTS = 3;
+
 export async function createNodeToken(
   db: Db,
   workspaceId: string,
@@ -578,6 +603,13 @@ export async function createNodeToken(
     expectedTokenHash?: string;
     directAgentId?: string;
     /**
+     * With `directAgentId`: the agent's token hash when the caller was
+     * authenticated. The mint applies only while the agent still holds it (or
+     * a rotation moved it to the grace slot), so a takeover or revocation that
+     * commits in between is not undone by a late mint.
+     */
+    directAgentTokenHash?: string;
+    /**
      * With `directAgentId`: the hash of the person's device token that asked
      * for this node token. The minted token is bound to it (nodes.device_token_hash)
      * and dies with it. Absent: an unbound node token, as before.
@@ -597,7 +629,8 @@ export async function createNodeToken(
     /** Host admission, consulted only when this enrolls a NEW device. */
     admitRegistration?: RegistrationAdmission;
   } = {},
-) {
+  attempt = 1,
+): Promise<ReturnType<typeof publicNode> & { token: string }> {
   const token = authorization.keyedRecovery?.replacementTokens[0] ?? await issueCredential(db, 'node', workspaceId);
   const tokenHash = await sha256Hex(token);
   const name = data.name.startsWith('#') ? data.name.slice(1) : data.name;
@@ -709,6 +742,11 @@ export async function createNodeToken(
     // binding for the recovery window; an agent's implicit direct node, minted
     // on its authority rather than a proof, never does.
     const keyedRotation = hasPresentedTokenProof && !authorizedDirectNode && recovery !== undefined;
+    // `existing` was read first, and the UPDATE below requires its token hash:
+    // an identity change before this check is seen here, and one after it
+    // overwrote that hash in its own atomic unit.
+    const fencedMint = authorizedDirectNode && authorization.directAgentTokenHash !== undefined;
+    if (fencedMint) await assertAgentCredentialCurrent(db, workspaceId, authorization.directAgentId!, authorization.directAgentTokenHash!);
     const [updated] = await db
       .update(nodes)
       .set({
@@ -751,6 +789,7 @@ export async function createNodeToken(
         ...(hasPresentedTokenProof && !authorizedDirectNode
           ? [eq(nodes.tokenHash, authorization.expectedTokenHash!)]
           : []),
+        ...(fencedMint ? [eq(nodes.tokenHash, existing.tokenHash)] : []),
       ))
       .returning();
     if (!updated) {
@@ -762,6 +801,11 @@ export async function createNodeToken(
       if (winner && replayedByWinner) {
         return { ...publicNode(winner), token: replayedByWinner };
       }
+      // A concurrent mint for the same agent won the row: mint over it, as
+      // before, but only after checking the agent credential again.
+      if (fencedMint && attempt < DIRECT_MINT_ATTEMPTS) {
+        return createNodeToken(db, workspaceId, data, authorization, attempt + 1);
+      }
       throw codedError(
         'Node token changed before enrollment completed; retry with the current node token',
         'node_token_proof_required',
@@ -769,6 +813,12 @@ export async function createNodeToken(
       );
     }
     return { ...publicNode(updated), token };
+  }
+
+  // The route ensures the direct node row first; it is gone only when the
+  // agent was deleted since, and minting would restore its node.
+  if (authorization.directAgentTokenHash !== undefined) {
+    throw codedError('The agent changed before the node token was minted', 'agent_identity_conflict', 409);
   }
 
   // A keyed first enrollment (no proof, no direct-agent authority) retains its
@@ -824,6 +874,16 @@ export async function createNodeToken(
     }
     throw err;
   }
+}
+
+/** Whether the node still accepts the token with this hash (its current one, or the one before a rotation). */
+export async function nodeHoldsTokenHash(db: Db, workspaceId: string, nodeId: string, tokenHash: string): Promise<boolean> {
+  const [row] = await db.select({ id: nodes.id }).from(nodes).where(and(
+    eq(nodes.workspaceId, workspaceId),
+    eq(nodes.id, nodeId),
+    or(eq(nodes.tokenHash, tokenHash), eq(nodes.previousTokenHash, tokenHash)),
+  ));
+  return Boolean(row);
 }
 
 /** The node a token names, unless it is bound to a device token that is no longer live. */
@@ -2958,6 +3018,7 @@ export async function recoverAgentViaNode(
   options: {
     deliveryCursorSupported?: boolean;
     connectionDeviceTokenHash?: string | null;
+    connectionNodeTokenHash?: string;
     onRevokedDeviceTokens?: (hashes: string[]) => void;
   } = {},
 ): Promise<AgentRegisterReplyData> {
@@ -3003,6 +3064,9 @@ export async function recoverAgentViaNode(
       throw codedError('A device token cannot manage agent credentials', 'device_token_forbidden', 403);
     }
 
+    // A broker keeps its sockets when its own token rotates; a direct node's
+    // token is the agent's credential, so a fenced one proves nothing.
+    const originNodeTokenHash = nodeId === directNodeIdForAgent(target.id) ? options.connectionNodeTokenHash : undefined;
     const activeNodeIds = await activeBindingNodeIdsForAgent(tx, workspaceId, target.id);
     const targetWasActive = activeNodeIds.includes(nodeId);
     if (!hasInteractiveTransaction && !hasBatchCapability(tx)) {
@@ -3034,6 +3098,7 @@ export async function recoverAgentViaNode(
           originActor: 'node-control/agent.recover',
         }, 'recover', {
           expectedTokenHash: target.tokenHash,
+          originNodeTokenHash,
           requireAtomic: true,
           abortBatchOnConflict: true,
           onRevokedDeviceTokens: options.onRevokedDeviceTokens,
@@ -3161,6 +3226,7 @@ export async function recoverAgentViaNode(
         originActor: 'node-control/agent.recover',
       }, 'recover', {
         expectedTokenHash: target.tokenHash,
+        originNodeTokenHash,
         requireAtomic: !hasInteractiveTransaction,
         alreadyAtomic: hasInteractiveTransaction,
         onRevokedDeviceTokens: options.onRevokedDeviceTokens,
@@ -4574,6 +4640,7 @@ export async function handleNodeControlMessage(args: HandleNodeControlMessageArg
           {
             deliveryCursorSupported: supportsProviderDeliveryReadiness(args.registry),
             connectionDeviceTokenHash: args.connectionDeviceTokenHash,
+            connectionNodeTokenHash: args.connectionNodeTokenHash,
             onRevokedDeviceTokens: (hashes) => { revokedDevices = hashes; },
           },
         );

@@ -4,6 +4,10 @@ import { z } from 'zod';
 export const RATIFY_A2A_METADATA_KEY = 'com.agentrelay.ratify';
 export const RATIFY_A2A_WIRE_VERSION = 1;
 export const MAX_PROOF_BUNDLE_BYTES = 128 * 1024;
+export const MAX_GRANT_BYTES = 128 * 1024;
+export const MAX_REVOKED_CERTS = 1000;
+export const MAX_REVOKED_CERT_ID_LENGTH = 256;
+export const MAX_BASE64_FIELD_LENGTH = 8192;
 
 /**
  * Standard base64, optionally padded. These fields are documented as
@@ -32,6 +36,7 @@ function isBase64(value: string): boolean {
 const base64Field = z
   .string()
   .min(1)
+  .max(MAX_BASE64_FIELD_LENGTH, { abort: true })
   .refine(isBase64, { message: 'expected base64 (padding optional)' });
 
 const RatifyHybridComponentSchema = z.object({
@@ -39,29 +44,34 @@ const RatifyHybridComponentSchema = z.object({
   ml_dsa_65: base64Field,
 }).strict();
 
-const RatifyProofBundleWireSchema = z.string().min(1).superRefine((bundle, ctx) => {
-  // Reject on string length before encoding. UTF-8 is at most 3 bytes per UTF-16
-  // code unit for anything expressible in a JS string, so `length` over the cap
-  // already guarantees the byte length is over it. Encoding first meant an
-  // attacker could force a full multi-megabyte encode — allocating a second
-  // buffer of the same size — before the payload was rejected for being too
-  // large. The cheap check has to come first, precisely because this schema runs
-  // on unauthenticated inbound federation traffic.
-  if (bundle.length > MAX_PROOF_BUNDLE_BYTES) {
-    ctx.addIssue({
-      code: 'custom',
-      message: `proof bundle exceeds ${MAX_PROOF_BUNDLE_BYTES} bytes`,
-    });
-    return;
-  }
-  const byteLength = new TextEncoder().encode(bundle).byteLength;
-  if (byteLength > MAX_PROOF_BUNDLE_BYTES) {
-    ctx.addIssue({
-      code: 'custom',
-      message: `proof bundle exceeds ${MAX_PROOF_BUNDLE_BYTES} bytes`,
-    });
-  }
-});
+function boundedUtf8String(maxBytes: number, label: string) {
+  return z.string().min(1).superRefine((value, ctx) => {
+    // Reject on string length before encoding. UTF-8 is at most 3 bytes per UTF-16
+    // code unit for anything expressible in a JS string, so `length` over the cap
+    // already guarantees the byte length is over it. Encoding first meant an
+    // attacker could force a full multi-megabyte encode — allocating a second
+    // buffer of the same size — before the payload was rejected for being too
+    // large. The cheap check has to come first, precisely because this schema runs
+    // on unauthenticated inbound federation traffic.
+    if (value.length > maxBytes) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `${label} exceeds ${maxBytes} bytes`,
+      });
+      return;
+    }
+    const byteLength = new TextEncoder().encode(value).byteLength;
+    if (byteLength > maxBytes) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `${label} exceeds ${maxBytes} bytes`,
+      });
+    }
+  });
+}
+
+const RatifyProofBundleWireSchema = boundedUtf8String(MAX_PROOF_BUNDLE_BYTES, 'proof bundle');
+const RatifyGrantWireSchema = boundedUtf8String(MAX_GRANT_BYTES, 'grant');
 
 export const RatifyProofBundleMetadataSchema = z.object({
   version: z.literal(RATIFY_A2A_WIRE_VERSION),
@@ -70,7 +80,7 @@ export const RatifyProofBundleMetadataSchema = z.object({
   /** Canonical Ratify ProofBundle wire JSON. */
   bundle: RatifyProofBundleWireSchema,
   /** Canonical Ratify DelegationCert wire JSON for a delegated task handoff. */
-  grant: z.string().min(1).optional(),
+  grant: RatifyGrantWireSchema.optional(),
   operation: z.record(z.string(), z.unknown()).optional(),
   task: z.object({
     title: z.string(),
@@ -84,7 +94,7 @@ export const RatifyRevocationListMetadataSchema = z.object({
   kind: z.literal('revocation_list'),
   issuer_id: z.string().min(1),
   updated_at: z.number().int().nonnegative(),
-  revoked_certs: z.array(z.string().min(1)),
+  revoked_certs: z.array(z.string().min(1).max(MAX_REVOKED_CERT_ID_LENGTH)).max(MAX_REVOKED_CERTS),
   /** Base64-encoded hybrid public key; receivers must bind it to issuer_id. */
   issuer_pub_key: RatifyHybridComponentSchema,
   /** Base64-encoded issuer signature over the Ratify RevocationList fields. */
@@ -214,12 +224,27 @@ export const JsonRpcErrorSchema = z.object({
 
 export const JsonRpcResponseSchema = z.object({
   jsonrpc: z.literal('2.0'),
-  id: z.union([z.string(), z.number()]).optional(),
+  id: z.union([z.string(), z.number(), z.null()]).optional(),
   result: z.object({
     task: A2aTaskSchema.optional(),
     message: A2aMessageSchema.optional(),
   }).passthrough().optional(),
   error: JsonRpcErrorSchema.optional(),
+}).superRefine((value, ctx) => {
+  const hasResult = value.result !== undefined;
+  const hasError = value.error !== undefined;
+  if (hasResult === hasError) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'JSON-RPC 2.0 response must contain exactly one of result or error',
+    });
+  } else if (value.id === null && hasResult) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['id'],
+      message: 'JSON-RPC 2.0 result response cannot have id: null',
+    });
+  }
 });
 
 export const A2aResponseSchema = z.object({
