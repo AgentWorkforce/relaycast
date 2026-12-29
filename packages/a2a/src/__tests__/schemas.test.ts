@@ -411,11 +411,14 @@ describe('Ratify A2A metadata', () => {
       ...revocation,
       signature: {
         ...revocation.signature,
-        ml_dsa_65: 'A'.repeat(MAX_BASE64_FIELD_LENGTH + 4),
+        ml_dsa_65: '!'.repeat(MAX_BASE64_FIELD_LENGTH + 4),
       },
     });
     expect(base64OverLength.success).toBe(false);
     expect(hasIssueAtPath(base64OverLength, 'signature', 'ml_dsa_65')).toBe(true);
+    if (!base64OverLength.success) {
+      expect(base64OverLength.error.issues).toHaveLength(1);
+    }
   });
 
   it('rejects an unknown version and incomplete hybrid signature components', () => {

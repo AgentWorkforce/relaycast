@@ -36,7 +36,7 @@ function isBase64(value: string): boolean {
 const base64Field = z
   .string()
   .min(1)
-  .max(MAX_BASE64_FIELD_LENGTH)
+  .max(MAX_BASE64_FIELD_LENGTH, { abort: true })
   .refine(isBase64, { message: 'expected base64 (padding optional)' });
 
 const RatifyHybridComponentSchema = z.object({
