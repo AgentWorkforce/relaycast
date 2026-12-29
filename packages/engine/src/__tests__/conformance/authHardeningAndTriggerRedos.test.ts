@@ -326,6 +326,8 @@ describe('engine auth boundary hardening and trigger ReDoS protection', () => {
         '^(a{0,1}b{0,1})+$',
         '^(\\w?\\d?)+$',
         '(a|aa)+',
+        '^((a|aa))+$',
+        '^(?:(?:a|aa))+$',
         '(ab|a)+',
         '(a|a?)+',
         '(\\w|\\d)+',
@@ -393,6 +395,38 @@ describe('engine auth boundary hardening and trigger ReDoS protection', () => {
       });
       expect(overflow.status).toBe(429);
       expect(await overflow.json()).toMatchObject({ ok: false, error: { code: 'trigger_limit_exceeded' } });
+    });
+
+    it('enforces the trigger cap atomically under concurrent creates', async () => {
+      const ws = await createWorkspace(stack.app, 'trigger-cap-race-ws');
+      const db = stack.runtime.deps.db;
+      await db.insert(triggers).values(
+        Array.from({ length: 99 }, (_, i) => ({
+          id: `trg_seed_${i}`,
+          workspaceId: ws.workspaceId,
+          pattern: `seed-${i}`,
+          actionName: 'deploy',
+          enabled: true,
+        })),
+      );
+
+      const responses = await Promise.all(
+        Array.from({ length: 5 }, (_, i) =>
+          req('POST', '/v1/triggers', ws.workspaceKey, {
+            pattern: `race-${i}`,
+            action_name: 'deploy',
+          }),
+        ),
+      );
+      const statuses = responses.map((r) => r.status).sort();
+      expect(statuses).toEqual([201, 429, 429, 429, 429]);
+      for (const res of responses) {
+        if (res.status === 429) {
+          expect(await res.json()).toMatchObject({ ok: false, error: { code: 'trigger_limit_exceeded' } });
+        }
+      }
+      const list = await req('GET', '/v1/triggers', ws.workspaceKey);
+      expect(((await list.json()) as { data: unknown[] }).data).toHaveLength(100);
     });
 
     it('skips vulnerable legacy stored triggers and still evaluates triggers beyond row 100', async () => {

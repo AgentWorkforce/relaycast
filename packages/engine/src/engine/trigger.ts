@@ -1,7 +1,9 @@
-import { and, eq, isNull, lt, or } from 'drizzle-orm';
+import { and, eq, isNull, lt, or, sql } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { triggers } from '../db/tables.js';
+import * as sqlx from '../db/sqlx.js';
 import { codedError } from '../lib/httpError.js';
+import { requireTransactionCapability, runAtomic } from '../ports/database.js';
 import type { NodeConnectionRegistry } from '../ports/realtime.js';
 import { generateId } from './snowflake.js';
 import { invokeAction } from './action.js';
@@ -134,6 +136,8 @@ interface GroupFrame {
   branches: string[];
   /** True when the group contains any variable quantifier (`?`, `*`, `+`, `{m,}`, `{m,n}` with m !== n). */
   hasVariableQuantifier: boolean;
+  /** True when this group or an enclosed group contains an overlapping alternation. */
+  hasOverlappingAlternation: boolean;
   lastAtomWasUnbounded: boolean;
   lastUnboundedAtom: string | null;
   unboundedWildcards: number;
@@ -144,6 +148,7 @@ function createFrame(branchStart: number): GroupFrame {
     branchStart,
     branches: [],
     hasVariableQuantifier: false,
+    hasOverlappingAlternation: false,
     lastAtomWasUnbounded: false,
     lastUnboundedAtom: null,
     unboundedWildcards: 0,
@@ -256,6 +261,9 @@ function assertSafePattern(pattern: string): void {
       }
       const closed = stack.pop()!;
       closed.branches.push(pattern.slice(closed.branchStart, i));
+      const closedHasOverlappingAlternation =
+        closed.hasOverlappingAlternation
+        || (closed.branches.length > 1 && hasOverlappingAlternation(closed.branches));
       const parent = stack[stack.length - 1]!;
       i += 1;
       const q = readQuantifier(pattern, i);
@@ -266,7 +274,7 @@ function assertSafePattern(pattern: string): void {
           if (closed.hasVariableQuantifier) {
             throw codedError('pattern contains unsafe nested quantifiers', 'invalid_pattern', 400);
           }
-          if (closed.branches.length > 1 && hasOverlappingAlternation(closed.branches)) {
+          if (closedHasOverlappingAlternation) {
             throw codedError('pattern contains unsafe repeated alternation', 'invalid_pattern', 400);
           }
         }
@@ -290,6 +298,9 @@ function assertSafePattern(pattern: string): void {
       }
       if (closed.hasVariableQuantifier) {
         parent.hasVariableQuantifier = true;
+      }
+      if (closedHasOverlappingAlternation) {
+        parent.hasOverlappingAlternation = true;
       }
       if (closed.unboundedWildcards > 0 && closed.lastAtomWasUnbounded) {
         if (parent.lastAtomWasUnbounded && parent.lastUnboundedAtom === '.') {
@@ -431,30 +442,66 @@ export async function createTrigger(
   },
 ) {
   validatePattern(data.pattern);
-  const existing = await db
-    .select({ id: triggers.id })
-    .from(triggers)
-    .where(eq(triggers.workspaceId, workspaceId))
-    .limit(MAX_TRIGGERS_PER_WORKSPACE);
-  if (existing.length >= MAX_TRIGGERS_PER_WORKSPACE) {
+  const id = `trg_${generateId()}`;
+  const channel = normalizeChannelName(data.channel ?? null);
+  const pattern = data.pattern ?? null;
+  const mention = data.mention ?? null;
+  const enabled = data.enabled ?? true;
+  if (!sqlx.isNoopLock(db)) {
+    requireTransactionCapability(db);
+  }
+  const created = await runAtomic(db, async (tx) => {
+    // On PostgreSQL, serialize concurrent creates per workspace so the count
+    // check and insert cannot overshoot the cap under READ COMMITTED.
+    if (!sqlx.isNoopLock(tx)) {
+      await sqlx.run(tx, sql`SELECT pg_advisory_xact_lock(hashtextextended(${'trg:' + workspaceId}, 0))`);
+      const existing = await tx
+        .select({ id: triggers.id })
+        .from(triggers)
+        .where(eq(triggers.workspaceId, workspaceId))
+        .limit(MAX_TRIGGERS_PER_WORKSPACE);
+      if (existing.length >= MAX_TRIGGERS_PER_WORKSPACE) {
+        return null;
+      }
+      const [row] = await tx
+        .insert(triggers)
+        .values({
+          id,
+          workspaceId,
+          channel,
+          pattern,
+          mention,
+          actionName: data.action_name,
+          enabled,
+        })
+        .returning();
+      return row ?? null;
+    }
+    // On SQLite / D1 (including handles without interactive transactions), a
+    // single conditional INSERT ... SELECT enforces the cap atomically.
+    const channelSql = channel === null ? sql`NULL` : channel;
+    const patternSql = pattern === null ? sql`NULL` : pattern;
+    const mentionSql = mention === null ? sql`NULL` : sqlx.bool(tx, mention);
+    const enabledSql = sqlx.bool(tx, enabled);
+    await sqlx.run(
+      tx,
+      sql`INSERT INTO triggers (id, workspace_id, channel, pattern, mention, action_name, enabled)
+          SELECT ${id}, ${workspaceId}, ${channelSql}, ${patternSql}, ${mentionSql}, ${data.action_name}, ${enabledSql}
+          WHERE (SELECT COUNT(*) FROM triggers WHERE workspace_id = ${workspaceId}) < ${MAX_TRIGGERS_PER_WORKSPACE}`,
+    );
+    const [row] = await tx
+      .select()
+      .from(triggers)
+      .where(and(eq(triggers.workspaceId, workspaceId), eq(triggers.id, id)));
+    return row ?? null;
+  });
+  if (!created) {
     throw codedError(
       `Workspace trigger limit (${MAX_TRIGGERS_PER_WORKSPACE}) reached`,
       'trigger_limit_exceeded',
       429,
     );
   }
-  const [created] = await db
-    .insert(triggers)
-    .values({
-      id: `trg_${generateId()}`,
-      workspaceId,
-      channel: normalizeChannelName(data.channel ?? null),
-      pattern: data.pattern ?? null,
-      mention: data.mention ?? null,
-      actionName: data.action_name,
-      enabled: data.enabled ?? true,
-    })
-    .returning();
   return publicTrigger(created);
 }
 
