@@ -16,7 +16,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased]
+## [Unreleased - Patch]
+
+### Fixed
+
+- Agent detail reads (`GET /v1/agent`, `GET /v1/agents/:name`) read the agent, its channel memberships and its oldest 50 active pending deliveries in one indexed statement instead of three. Response fields, authorization and node-liveness status checks are unchanged.
 
 ## [15.2.1] - 2026-12-29
 
