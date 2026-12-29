@@ -717,12 +717,24 @@ function authorityRecipientSql(db: EngineDb, leases: readonly AuthorityRecipient
 }
 export async function prepareAuthorityFanout(db: EngineDb, workspaceId: string, audience: AuthorityFanoutAudience): Promise<AuthorityRecipientLease[]> {
   if (!nodeLivenessAuthority(db)) return [];
-  const audienceSql = audience.conversationId
-    ? sql`EXISTS (SELECT 1 FROM ${dmParticipants} WHERE ${dmParticipants.conversationId} = ${audience.conversationId} AND ${dmParticipants.agentId} = ${agents.id})`
-    : sql`EXISTS (SELECT 1 FROM ${channelMembers} WHERE ${channelMembers.channelId} = ${audience.channelId} AND ${channelMembers.agentId} = ${agents.id})`;
+  // CROSS JOIN keeps SQLite on the membership key first, even without
+  // statistics. Each audience has at most one membership per agent.
+  const { members, scope } = audience.conversationId !== undefined
+    ? { members: dmParticipants, scope: eq(dmParticipants.conversationId, audience.conversationId) }
+    : { members: channelMembers, scope: eq(channelMembers.channelId, audience.channelId) };
   const rows = await db.select({ agentId: agents.id, nodeId: nodes.id, providerName: agents.providerName, role: nodes.role })
-    .from(agents).innerJoin(nodes, and(eq(nodes.workspaceId, workspaceId), eq(nodes.id, agents.locationNodeId)))
-    .where(and(eq(agents.workspaceId, workspaceId), ne(agents.status, 'released'), eq(agents.locationType, 'via_node'), audienceSql));
+    .from(members)
+    .crossJoin(agents)
+    .crossJoin(nodes)
+    .where(and(
+      scope,
+      eq(agents.id, members.agentId),
+      eq(agents.workspaceId, workspaceId),
+      ne(agents.status, 'released'),
+      eq(agents.locationType, 'via_node'),
+      eq(nodes.id, agents.locationNodeId),
+      eq(nodes.workspaceId, workspaceId),
+    ));
   const snapshots = new Map<string, Awaited<ReturnType<typeof inspectNodeLiveness>>>();
   await filterAsync([...new Set(rows.map(r => r.nodeId))], async id => { snapshots.set(id, await inspectNodeLiveness(db, workspaceId, id)); return true; });
   const leases: AuthorityRecipientLease[] = [];
