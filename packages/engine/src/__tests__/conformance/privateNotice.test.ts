@@ -2,6 +2,7 @@ import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { noticeSendersFromEnv } from '../../config/noticeEnv.js';
 import { agents, messageLogs, pendingEvents, workspaceEvents } from '../../db/tables.js';
+import { countRegistrations } from '../../engine/registrationAdmission.js';
 import { createEngine } from '../../engine.js';
 import { PRIVATE_NOTICE_AGENT_NAME } from '../../engine/messageMetadata.js';
 import { createWorkspace, makeNodeStack, registerAgent, type TestStack } from './harness.js';
@@ -71,19 +72,66 @@ describe('private workspace notices', () => {
     expect((await register.json()).error.code).toBe('invalid_agent_name');
   });
 
-  it('never adopts a pre-reservation agent with matching system metadata', async () => {
-    const historical = await registerAgent(app, workspaceKey, 'historical');
-    const db = stack.runtime.deps.db;
-    await db.update(agents).set({
-      name: PRIVATE_NOTICE_AGENT_NAME, canonicalName: PRIVATE_NOTICE_AGENT_NAME,
-      type: 'system', metadata: { system: true, purpose: 'private_notice' },
-    }).where(eq(agents.id, historical.agentId));
-    const [before] = await db.select().from(agents).where(eq(agents.id, historical.agentId));
-    const result = await send();
-    expect(result.status).toBe(503);
-    expect((await result.json()).error.code).toBe('private_notice_unavailable');
-    expect(await db.select().from(agents).where(eq(agents.id, historical.agentId))).toEqual([before]);
+  const as = (token: string) => ({ authorization: 'Bearer ' + token, 'content-type': 'application/json' });
+  const authenticate = (token: string) => app.request('/v1/agent', { headers: as(token) });
+  const revoke = (name: string, id: string) => app.request('/v1/agents/' + name + '/revoke-token', {
+    method: 'POST', headers: as(workspaceKey),
+    body: JSON.stringify({ expected_agent_id: id, actor: 'operator', reason: 'credential cleanup' }),
   });
+
+  it('protects the engine sender from revocation while ordinary revocations still work', async () => {
+    const db = stack.runtime.deps.db;
+    const receipt = await (await send()).json();
+    const path = '/v1/agents/' + PRIVATE_NOTICE_AGENT_NAME;
+    const [sender] = await db.select().from(agents).where(eq(agents.name, PRIVATE_NOTICE_AGENT_NAME));
+    for (const response of [
+      await revoke(sender.name, sender.id),
+      await app.request(path, { method: 'DELETE', headers: as(workspaceKey) }),
+      await app.request(path, { method: 'PATCH', headers: as(workspaceKey), body: JSON.stringify({ persona: 'test' }) }),
+      await app.request('/v1/agents/release', {
+        method: 'POST', headers: as(workspaceKey), body: JSON.stringify({ name: sender.name, delete_agent: true }),
+      }),
+    ]) {
+      expect(response.status, response.url).toBe(400);
+      expect((await response.json()).error.code).toBe('invalid_agent_name');
+    }
+    expect(await countRegistrations(db, workspaceId, 'register_agent')).toBe(1);
+    expect((await revoke('inbox', target.agentId)).status).toBe(200);
+    expect((await authenticate(target.token)).status).toBe(401);
+    const replay = await send();
+    expect(replay.headers.get('Idempotency-Replayed')).toBe('true');
+    expect(await replay.json()).toEqual(receipt);
+    expect((await send(input, secret, 'doc:43')).status).toBe(201);
+  });
+
+  it.each([PRIVATE_NOTICE_AGENT_NAME, PRIVATE_NOTICE_AGENT_NAME.toUpperCase()])(
+    'preserves access to pre-reservation %s even with matching system metadata', async (name) => {
+      const historical = await registerAgent(app, workspaceKey, 'historical');
+      const db = stack.runtime.deps.db;
+      await db.update(agents).set({
+        name, canonicalName: PRIVATE_NOTICE_AGENT_NAME,
+        type: 'system', metadata: { system: true, purpose: 'private_notice' },
+      }).where(eq(agents.id, historical.agentId));
+      const [before] = await db.select().from(agents).where(eq(agents.id, historical.agentId));
+      const result = await send();
+      expect(result.status).toBe(503);
+      expect((await result.json()).error.code).toBe('private_notice_unavailable');
+      expect(await db.select().from(agents).where(eq(agents.id, historical.agentId))).toEqual([before]);
+      expect(await countRegistrations(db, workspaceId, 'register_agent')).toBe(2);
+      expect((await authenticate(historical.token)).status).toBe(200);
+      expect((await send(input, historical.token)).status).toBe(401);
+      const path = '/v1/agents/' + name;
+      const rotated = await app.request(path + '/rotate-token', { method: 'POST', headers: as(historical.token) });
+      expect(rotated.status).toBe(200);
+      const token = (await rotated.json()).data.token;
+      expect((await authenticate(token)).status).toBe(200);
+      expect((await app.request(path, { method: 'DELETE', headers: as(workspaceKey) })).status).toBe(204);
+      expect((await authenticate(token)).status).toBe(401);
+      expect((await send()).status).toBe(201);
+      const [sender] = await db.select().from(agents).where(eq(agents.name, PRIVATE_NOTICE_AGENT_NAME));
+      expect(sender.id).not.toBe(historical.agentId);
+    },
+  );
 
   it('replays the same private receipt across rename, retries and key rotation only within a producer', async () => {
     const db = stack.runtime.deps.db;

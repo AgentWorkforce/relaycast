@@ -432,8 +432,9 @@ impl WsClient {
 
 fn reconnect_delay_ms(attempt: u32, max_delay_ms: u64) -> u64 {
     let exp = attempt.saturating_sub(1);
-    let delay = 1_000u64.saturating_mul(2u64.saturating_pow(exp));
-    delay.min(max_delay_ms.max(1_000))
+    let base = 1_000u64.saturating_mul(2u64.saturating_pow(exp));
+    let capped = base.min(max_delay_ms.max(1_000));
+    crate::client::jitter_delay_ms(capped)
 }
 
 fn node_heartbeat(registration: &NodeRegistration) -> serde_json::Value {
@@ -665,6 +666,149 @@ fn normalize_node_deliver(value: &Value) -> Option<Value> {
                 "text": data_obj.get("text").cloned().unwrap_or(serde_json::Value::String(String::new())),
             }
         }));
+    }
+
+    if event_type == "message.updated" {
+        let mut event = data_obj.clone();
+        event.insert(
+            "type".to_string(),
+            serde_json::Value::String(event_type.to_string()),
+        );
+        if !event.contains_key("channel") || event["channel"].is_null() {
+            let channel = data_obj
+                .get("channel_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            event.insert(
+                "channel".to_string(),
+                serde_json::Value::String(channel.to_string()),
+            );
+        }
+
+        let mut message = data_obj
+            .get("message")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        if !message.contains_key("id") || message["id"].is_null() {
+            let id = data_obj
+                .get("id")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            message.insert("id".to_string(), id);
+        }
+        if !message.contains_key("agent_id") {
+            if let Some(agent_id) = data_obj.get("agent_id") {
+                message.insert("agent_id".to_string(), agent_id.clone());
+            }
+        }
+        if !message.contains_key("agent_name") || message["agent_name"].is_null() {
+            let agent_name = data_obj
+                .get("agent_name")
+                .or_else(|| data_obj.get("from_name"))
+                .cloned()
+                .unwrap_or_else(|| serde_json::Value::String("unknown".to_string()));
+            message.insert("agent_name".to_string(), agent_name);
+        }
+        if !message.contains_key("text") || message["text"].is_null() {
+            let text = data_obj
+                .get("text")
+                .cloned()
+                .unwrap_or_else(|| serde_json::Value::String(String::new()));
+            message.insert("text".to_string(), text);
+        }
+        for extra_key in [
+            "blocks",
+            "metadata",
+            "reply_to_message_id",
+            "has_owner_approval",
+            "agent_address",
+            "agent_device",
+            "created_at",
+        ] {
+            if !message.contains_key(extra_key) {
+                if let Some(value) = data_obj.get(extra_key) {
+                    message.insert(extra_key.to_string(), value.clone());
+                }
+            }
+        }
+
+        event.insert("message".to_string(), serde_json::Value::Object(message));
+        return Some(serde_json::Value::Object(event));
+    }
+
+    if event_type == "dm.received" || event_type == "group_dm.received" {
+        let mut event = data_obj.clone();
+        event.insert(
+            "type".to_string(),
+            serde_json::Value::String(event_type.to_string()),
+        );
+        if !event.contains_key("conversation_id") || event["conversation_id"].is_null() {
+            event.insert(
+                "conversation_id".to_string(),
+                serde_json::Value::String(String::new()),
+            );
+        }
+
+        let mut message = data_obj
+            .get("message")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        if !message.contains_key("id") || message["id"].is_null() {
+            let id = data_obj
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| serde_json::Value::String(String::new()));
+            message.insert("id".to_string(), id);
+        }
+        if !message.contains_key("agent_id") || message["agent_id"].is_null() {
+            let agent_id = data_obj
+                .get("from_agent_id")
+                .or_else(|| data_obj.get("agent_id"))
+                .cloned()
+                .unwrap_or_else(|| serde_json::Value::String(String::new()));
+            message.insert("agent_id".to_string(), agent_id);
+        }
+        if !message.contains_key("agent_name") || message["agent_name"].is_null() {
+            let agent_name = data_obj
+                .get("agent_name")
+                .or_else(|| data_obj.get("from_name"))
+                .cloned()
+                .unwrap_or_else(|| serde_json::Value::String("unknown".to_string()));
+            message.insert("agent_name".to_string(), agent_name);
+        }
+        if !message.contains_key("text") || message["text"].is_null() {
+            let text = data_obj
+                .get("text")
+                .cloned()
+                .unwrap_or_else(|| serde_json::Value::String(String::new()));
+            message.insert("text".to_string(), text);
+        }
+        for extra_key in [
+            "attachments",
+            "injection_mode",
+            "blocks",
+            "metadata",
+            "reply_to_message_id",
+            "has_owner_approval",
+            "agent_address",
+            "agent_device",
+            "created_at",
+            "to",
+        ] {
+            if !message.contains_key(extra_key) {
+                if let Some(value) = data_obj.get(extra_key) {
+                    message.insert(extra_key.to_string(), value.clone());
+                }
+            }
+        }
+        if !message.contains_key("attachments") {
+            message.insert("attachments".to_string(), serde_json::json!([]));
+        }
+
+        event.insert("message".to_string(), serde_json::Value::Object(message));
+        return Some(serde_json::Value::Object(event));
     }
 
     let mut event = data_obj.clone();
@@ -910,6 +1054,180 @@ mod tests {
             .unwrap()
             .unwrap();
         err
+    }
+
+    #[test]
+    fn normalizes_flat_dm_group_dm_and_message_updated_deliver_frames() {
+        let dm = normalize_node_message(&json!({
+            "type": "deliver",
+            "agent": "bob",
+            "delivery_id": "del_dm",
+            "seq": 1,
+            "payload": {
+                "type": "dm.received",
+                "data": {
+                    "conversation_id": "dm_123",
+                    "id": "msg_1",
+                    "from_agent_id": "agt_alice",
+                    "from_name": "alice",
+                    "text": "hello dm"
+                }
+            }
+        }))
+        .expect("dm.received deliver should normalize");
+        let dm_event: WsEvent = serde_json::from_value(dm).expect("dm.received should deserialize");
+        match dm_event {
+            WsEvent::DmReceived(e) => {
+                assert_eq!(e.conversation_id, "dm_123");
+                assert_eq!(e.message.id, "msg_1");
+                assert_eq!(e.message.agent_id, "agt_alice");
+                assert_eq!(e.message.agent_name, "alice");
+                assert_eq!(e.message.text, "hello dm");
+            }
+            other => panic!("expected DmReceived, got {other:?}"),
+        }
+
+        let group_dm = normalize_node_message(&json!({
+            "type": "deliver",
+            "agent": "bob",
+            "delivery_id": "del_gdm",
+            "seq": 2,
+            "payload": {
+                "type": "group_dm.received",
+                "data": {
+                    "conversation_id": "gdm_456",
+                    "id": "msg_2",
+                    "agent_id": "agt_carol",
+                    "from_name": "carol",
+                    "text": "hello group"
+                }
+            }
+        }))
+        .expect("group_dm.received deliver should normalize");
+        let group_event: WsEvent =
+            serde_json::from_value(group_dm).expect("group_dm.received should deserialize");
+        match group_event {
+            WsEvent::GroupDmReceived(e) => {
+                assert_eq!(e.conversation_id, "gdm_456");
+                assert_eq!(e.message.id, "msg_2");
+                assert_eq!(e.message.agent_id, "agt_carol");
+                assert_eq!(e.message.agent_name, "carol");
+                assert_eq!(e.message.text, "hello group");
+            }
+            other => panic!("expected GroupDmReceived, got {other:?}"),
+        }
+
+        let updated = normalize_node_message(&json!({
+            "type": "deliver",
+            "agent": "bob",
+            "delivery_id": "del_upd",
+            "seq": 3,
+            "payload": {
+                "type": "message.updated",
+                "data": {
+                    "channel_name": "general",
+                    "id": "msg_3",
+                    "agent_id": "agt_dave",
+                    "from_name": "dave",
+                    "text": "edited text"
+                }
+            }
+        }))
+        .expect("message.updated deliver should normalize");
+        let updated_event: WsEvent =
+            serde_json::from_value(updated).expect("message.updated should deserialize");
+        match updated_event {
+            WsEvent::MessageUpdated(e) => {
+                assert_eq!(e.channel, "general");
+                assert_eq!(e.message.id, "msg_3");
+                assert_eq!(e.message.agent_id.as_deref(), Some("agt_dave"));
+                assert_eq!(e.message.agent_name, "dave");
+                assert_eq!(e.message.text, "edited text");
+            }
+            other => panic!("expected MessageUpdated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn normalizes_deliver_frames_while_preserving_existing_fields() {
+        let dm = normalize_node_message(&json!({
+            "type": "deliver",
+            "agent": "bob",
+            "delivery_id": "del_dm_extra",
+            "seq": 4,
+            "payload": {
+                "type": "dm.received",
+                "data": {
+                    "conversation_id": "dm_999",
+                    "to": "bob",
+                    "created_at": "2026-12-29T18:00:00.000Z",
+                    "metadata": { "priority": "high" },
+                    "reply_to_message_id": "msg_parent",
+                    "has_owner_approval": true,
+                    "id": "msg_99",
+                    "from_agent_id": "agt_alice",
+                    "from_name": "alice",
+                    "text": "hello with fields"
+                }
+            }
+        }))
+        .expect("dm.received with extra fields should normalize");
+
+        assert_eq!(dm["to"], "bob");
+        assert_eq!(dm["created_at"], "2026-12-29T18:00:00.000Z");
+        assert_eq!(dm["metadata"], json!({ "priority": "high" }));
+        assert_eq!(dm["reply_to_message_id"], "msg_parent");
+        assert_eq!(dm["has_owner_approval"], true);
+        assert_eq!(dm["message"]["created_at"], "2026-12-29T18:00:00.000Z");
+        assert_eq!(dm["message"]["metadata"], json!({ "priority": "high" }));
+        assert_eq!(dm["message"]["reply_to_message_id"], "msg_parent");
+        assert_eq!(dm["message"]["has_owner_approval"], true);
+        assert_eq!(dm["message"]["to"], "bob");
+
+        let nested_dm = normalize_node_message(&json!({
+            "type": "deliver",
+            "agent": "bob",
+            "delivery_id": "del_dm_nested",
+            "seq": 5,
+            "payload": {
+                "type": "group_dm.received",
+                "data": {
+                    "conversation_id": "gdm_999",
+                    "to": "team",
+                    "created_at": "2026-12-29T18:05:00.000Z",
+                    "message": {
+                        "id": "msg_nested",
+                        "agent_id": "agt_carol",
+                        "agent_name": "carol",
+                        "text": "nested text",
+                        "metadata": { "trace_id": "t-1" },
+                        "reply_to_message_id": "msg_root",
+                        "has_owner_approval": true
+                    }
+                }
+            }
+        }))
+        .expect("nested group_dm.received should normalize");
+
+        assert_eq!(nested_dm["to"], "team");
+        assert_eq!(nested_dm["created_at"], "2026-12-29T18:05:00.000Z");
+        assert_eq!(nested_dm["message"]["metadata"], json!({ "trace_id": "t-1" }));
+        assert_eq!(nested_dm["message"]["reply_to_message_id"], "msg_root");
+        assert_eq!(nested_dm["message"]["has_owner_approval"], true);
+        let parsed: WsEvent = serde_json::from_value(nested_dm).unwrap();
+        assert!(matches!(parsed, WsEvent::GroupDmReceived(_)));
+    }
+
+    #[test]
+    fn reconnect_delay_is_jittered_and_bounded() {
+        let samples: Vec<u64> = (0..32)
+            .map(|_| super::reconnect_delay_ms(1, 1_000))
+            .collect();
+        assert!(samples.iter().all(|&d| (500..=1_000).contains(&d)));
+        let max_samples: Vec<u64> = (0..16)
+            .map(|_| super::reconnect_delay_ms(10, 5_000))
+            .collect();
+        assert!(max_samples.iter().all(|&d| (2_500..=5_000).contains(&d)));
     }
 
     #[test]

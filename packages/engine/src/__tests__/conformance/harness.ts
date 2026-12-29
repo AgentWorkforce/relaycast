@@ -81,6 +81,7 @@ export function makeNodeStack(options?: {
   senderIncarnations?: EngineConfig['senderIncarnations'];
   environment?: string;
   httpPushProxy?: EngineConfig['httpPushProxy'];
+  outboundExternalFetch?: EngineConfig['outboundExternalFetch'];
   workspaceBootstrapSecret?: string;
   workspaceBootstrapProofRequired?: boolean;
   allowWorkspaceKeyRotation?: boolean;
@@ -119,6 +120,7 @@ export function makeNodeStack(options?: {
         mailbox: options?.mailbox,
         workspaceDelivery: options?.workspaceDelivery,
         httpPushProxy: options?.httpPushProxy,
+        outboundExternalFetch: options?.outboundExternalFetch,
         workspaceBootstrapSecret: options?.workspaceBootstrapSecret ?? 'test-bootstrap-secret',
         workspaceBootstrapProofRequired: options?.workspaceBootstrapProofRequired,
         allowWorkspaceKeyRotation: options?.allowWorkspaceKeyRotation,

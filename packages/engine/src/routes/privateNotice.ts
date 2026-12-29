@@ -9,7 +9,7 @@ import { activeAgentNameConflictFilter, buildDeadLetterReleasedAgentDeliveriesWr
 import { invalidateChannelCache } from '../engine/cache.js';
 import { buildDmReceivedEventData } from '../engine/deliveryWire.js';
 import { resolveMailboxConfig } from '../engine/mailboxConfig.js';
-import { APPROVAL_NOTICE_AGENT_NAME, APPROVAL_NOTICE_ORIGIN, PRIVATE_NOTICE_AGENT_NAME, PRIVATE_NOTICE_ORIGIN } from '../engine/messageMetadata.js';
+import { APPROVAL_NOTICE_AGENT_NAME, APPROVAL_NOTICE_ORIGIN, PRIVATE_NOTICE_AGENT_NAME, PRIVATE_NOTICE_ORIGIN, PRIVATE_SENDER_MARKER } from '../engine/messageMetadata.js';
 import { directNodeIdForAgent } from '../engine/node.js';
 import { invalidateDirectPresence } from '../engine/nodeLiveness.js';
 import { runAtomicWrites } from '../ports/database.js';
@@ -31,9 +31,6 @@ export const LEGACY_APPROVAL_SENDER = {
 const PRIVATE_SENDER = {
   name: PRIVATE_NOTICE_AGENT_NAME, purpose: PRIVATE_NOTICE_ORIGIN, persona: 'Private workspace notices',
 } as const;
-// Human-created agents can have type system and arbitrary public metadata.
-// A normal token digest is hexadecimal and cannot contain this prefix.
-const PRIVATE_SENDER_MARKER = 'unissued:private-notice:';
 
 type NoticeIdentity = typeof LEGACY_APPROVAL_SENDER | typeof PRIVATE_SENDER;
 

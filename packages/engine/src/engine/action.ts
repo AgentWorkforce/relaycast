@@ -1,3 +1,4 @@
+import { isEngineOwnedSender } from './messageMetadata.js';
 import { assertMayMessage } from './messagingPolicy.js';
 import { invalidateDirectPresence, nodeLive, nodeReady, providerLive } from './nodeLiveness.js';
 import { and, asc, eq, gt, inArray, isNotNull, isNull, like, lt, lte, or, sql, type AnyColumn } from 'drizzle-orm';
@@ -1615,6 +1616,10 @@ async function dispatchRelease(args: {
       await failExactClaim(expectedAgentId ? RELEASE_IDENTITY_MISMATCH_CODE : 'agent_not_found');
       throw error;
     }
+  }
+  if (named && isEngineOwnedSender(named)) {
+    await failExactClaim('invalid_agent_name');
+    throw codedError(`Agent name "${name}" is reserved`, 'invalid_agent_name', 400);
   }
   const agent = named
     && (!expectedAgentId || named.id === expectedAgentId)

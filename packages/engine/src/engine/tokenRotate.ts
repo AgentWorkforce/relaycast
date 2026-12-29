@@ -4,7 +4,7 @@ import { agents, workspaces } from '../db/tables.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
 import { issueCredential } from '../auth/credentials.js';
-import { isEngineOwnedSenderName } from './messageMetadata.js';
+import { isEngineOwnedSender } from './messageMetadata.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -21,14 +21,14 @@ export const AGENT_TOKEN_GRACE_MS = 60_000;
 
 export async function rotateAgentToken(db: Db, workspaceId: string, agentName: string) {
   const [existing] = await db
-    .select({ id: agents.id })
+    .select({ id: agents.id, name: agents.name, tokenHash: agents.tokenHash })
     .from(agents)
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.name, agentName)));
 
   if (!existing) {
     throw codedError(`Agent "${agentName}" not found`, 'agent_not_found', 404);
   }
-  if (isEngineOwnedSenderName(agentName)) {
+  if (isEngineOwnedSender(existing)) {
     throw codedError(`Agent name "${agentName}" is reserved`, 'invalid_agent_name', 400);
   }
 

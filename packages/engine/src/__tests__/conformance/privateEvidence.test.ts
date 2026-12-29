@@ -67,6 +67,22 @@ describe('private evidence', () => {
     });
   }
 
+  it('omits the evidence indicator on ordinary message detail and thread parents', async () => {
+    const { alice, bob } = await seed();
+    const sent = await send(alice.token, '/v1/dm', { private_evidence: undefined });
+    expect(sent.status).toBe(201);
+    const { data: { id } } = await sent.json() as { data: { id: string } };
+    for (const suffix of ['', '/replies']) {
+      const res = await stack.app.request('/v1/messages/' + id + suffix, { headers: { authorization: 'Bearer ' + bob.token } });
+      expect(res.status).toBe(200);
+      const { data } = await res.json() as { data: Record<string, unknown> };
+      const message = suffix ? data.parent : data;
+      expect(message).toMatchObject({ id });
+      expect(message).not.toHaveProperty('has_private_evidence');
+      expect(message).not.toHaveProperty('private_evidence');
+    }
+  });
+
   it.each([dm, channel])('exposes only a flag outside pending proof for %s', async (path) => {
     const { ws, alice, bob, carol } = await seed();
     const stream = new FakeSocket();
@@ -93,7 +109,14 @@ describe('private evidence', () => {
     const frame = frames.find((f) => f.msg_id === id)!;
     const items = await deliveries(bob.token);
     const history = await stack.app.request(`/v1/messages/${id}`, { headers: { authorization: `Bearer ${bob.token}` } });
-    for (const result of [response, items, await history.json(), frame, stream.received]) {
+    const thread = await stack.app.request('/v1/messages/' + id + '/replies', {
+      headers: { authorization: 'Bearer ' + bob.token },
+    });
+    expect(thread.status).toBe(200);
+    const { data: { parent } } = await thread.json() as { data: { parent: Record<string, unknown> } };
+    expect(parent).toMatchObject({ id, has_private_evidence: true });
+    expect(parent).not.toHaveProperty('private_evidence');
+    for (const result of [response, items, await history.json(), parent, frame, stream.received]) {
       const json = JSON.stringify(result);
       expect(json).toContain('"has_private_evidence":true');
       expect(json).not.toContain(evidence.excerpt);

@@ -15,6 +15,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Added [scoped notices](../../docs/private-notices.md), conditional owner binding and private evidence with excerpt redaction. Apply SQLite migration 0101 or PostgreSQL migrations 0030 and 0031 before upgrading. Existing approval routes remain supported. Agent cards default to the server URL.
 
+### Security
+
+- `isSafeExternalUrl` now defaults to `strict: true` (callers opting out for local/test URLs must pass `{ strict: false }`) and strips trailing FQDN dots (such as `https://localhost./`) before loopback, `.local`/`.internal`, and IP checks.
+- Hardened A2A certification (`POST /v1/certify`, `POST /v1/certify/monitor`, `runCertification`) to require a workspace key, enforce SSRF checks on `agent_url` and normalized agent-card URLs (outside `environment: 'test'`), disable redirect following (`redirect: 'manual'`), add an 8s timeout to agent-card fetches, and avoid echoing raw non-JSON/internal response bodies on failure.
+- Hardened A2A `fetchAgentCard`, `healthCheckAgent`, and `pingExternalAgent` (`runA2aHealthChecks`) to enforce strict SSRF checks on both target and normalized agent-card URLs, set `redirect: 'manual'`, reject 3xx responses, and bound `healthCheckAgent` with a 5s timeout.
+- On self-hosted `GET /_relayfiles`, always send `x-content-type-options: nosniff`, and send `content-security-policy: sandbox` and `content-disposition: attachment` for active content types (`text/html`, `text/xml`, `application/xml`, `application/pdf`, `*+xml`, `*javascript*`, `*ecmascript*`).
+
 ## [15.2.1] - 2026-12-29
 
 ### Fixed

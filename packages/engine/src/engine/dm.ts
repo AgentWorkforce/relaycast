@@ -58,7 +58,7 @@ import {
 import type { AgentDeviceStamp } from '../ports/auth.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
-import { APPROVAL_NOTICE_AGENT_NAME, APPROVAL_NOTICE_ORIGIN, PRIVATE_NOTICE_AGENT_NAME, PRIVATE_NOTICE_ORIGIN, canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
+import { APPROVAL_NOTICE_AGENT_NAME, APPROVAL_NOTICE_ORIGIN, PRIVATE_NOTICE_AGENT_NAME, PRIVATE_NOTICE_ORIGIN, PRIVATE_SENDER_MARKER, canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
 import type { PrivateEvidence } from '@relaycast/types';
 import { messageHasPrivateEvidence, privateEvidenceFlag } from './privateEvidence.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
@@ -811,7 +811,10 @@ export async function sendDm(
     });
 
   const [fromAgent] = await db
-    .select({ name: agents.name, type: agents.type, node: addressNodeSelection() })
+    .select({
+      name: agents.name, type: agents.type, node: addressNodeSelection(),
+      ...(options.systemNotice === 'private' ? { privateSender: sqlx.startsWith(db, agents.tokenHash, PRIVATE_SENDER_MARKER) } : {}),
+    })
     .from(agents)
     .leftJoin(nodes, eq(nodes.id, agents.locationNodeId))
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, fromAgentId)));
@@ -822,7 +825,8 @@ export async function sendDm(
   const senderStamp = senderStampMetadata(fromAgent, options.senderDevice);
   const privateNotice = options.systemNotice !== undefined
     && fromAgent.name === (options.systemNotice === 'private' ? PRIVATE_NOTICE_AGENT_NAME : APPROVAL_NOTICE_AGENT_NAME)
-    && fromAgent.type === 'system';
+    && fromAgent.type === 'system'
+    && (options.systemNotice !== 'private' || Boolean(fromAgent.privateSender));
   // A notice is private to its recipient. If the sender row changed after the
   // route resolved it, fail closed: an ordinary DM would publish the decision
   // to the workspace stream and the message log. Nothing has been written yet.

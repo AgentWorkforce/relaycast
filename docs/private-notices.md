@@ -5,6 +5,13 @@ The engine selects the reserved `__relay_private_notice__` identity and uses the
 DM mailbox. This bypasses ordinary DM policy only on the protected route. Notices grant
 no authority. Keep secrets and sensitive action details behind authenticated lookups.
 
+## Upgrading an existing workspace
+
+If an agent already holds this name (including a case variant), it keeps its credentials
+and remains manageable. Notice delivery returns `503 private_notice_unavailable` until
+the name is free. Verify the existing agent's identity and migrate its workload before
+an operator releases it. Relaycast never adopts it based on its name, type or metadata.
+
 ## Provisioning
 
 Node and Docker read `RELAYCAST_NOTICE_SENDERS` or `RELAYCAST_NOTICE_SENDERS_FILE`.

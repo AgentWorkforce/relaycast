@@ -1,3 +1,4 @@
+import { messageHasPrivateEvidence, privateEvidenceFlag } from './privateEvidence.js';
 import { messageProjection } from '../ports/messageProjection.js';
 import { buildThreadReplyEventData } from './deliveryWire.js';
 import { buildReplyWebhookWrite } from './threadReplyEvents.js';
@@ -488,6 +489,7 @@ export async function getThread(
       metadata: messages.metadata,
       hasAttachments: messages.hasAttachments,
       createdAt: messages.createdAt,
+      hasPrivateEvidence: messageHasPrivateEvidence(),
       conversationId: dmConversations.id,
     })
     .from(messages)
@@ -564,6 +566,7 @@ export async function getThread(
       blocks: (parent.blocks as unknown[] | null) || null,
       metadata: publicMessageMetadata(parent.metadata),
       has_attachments: parent.hasAttachments,
+      ...privateEvidenceFlag(parent.hasPrivateEvidence),
       thread_id: parent.threadId,
       reply_to_message_id: parent.replyToMessageId,
       created_at: parent.createdAt.toISOString(),

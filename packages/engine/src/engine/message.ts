@@ -58,11 +58,13 @@ export async function postMessage(
 ) {
   const startedAtMs = Date.now();
   // Messaging policy: a channel backing a DM or group DM is that conversation.
-  // Ordinary channels are out of scope; mode off returns before any query.
-  const { gate: messagingGate, recipientIds, conversationId: messagingConversationId } = await assertMayPostToChannel(db, workspaceId, channelId, agentId, {
+  const projection = messageProjection(db);
+  const { gate: messagingGate, recipientIds, conversation } = await assertMayPostToChannel(db, workspaceId, channelId, agentId, {
     surface: 'channel.dm_post',
+    resolveConversation: Boolean(projection),
     notFound: options.messagingNotFound ?? (() => codedError('Channel not found', 'channel_not_found', 404)),
   });
+  const messagingConversationId = conversation?.id ?? null;
   const messageId = generateId();
 
   const mentionedHandles = new Set(parseMessageMentions(data.text));
@@ -169,12 +171,14 @@ export async function postMessage(
 
     writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds, messagingConversationId));
 
-    writes.push(...(messageProjection(db)?.buildWrites(writeDb, {
+    writes.push(...(projection?.buildWrites(writeDb, {
       workspaceId, messageId, channelId, senderAgentId: agentId,
-      kind: 'channel', mentionHandles: Array.from(mentionedHandles),
+      kind: !conversation ? 'channel' : conversation.dmType === '1:1' ? 'direct' : 'group',
+      ...(conversation && { conversationId: conversation.id }),
+      mentionHandles: conversation ? [] : Array.from(mentionedHandles),
     }) ?? []));
     return writes;
-  }, { requireAtomic: Boolean(messageProjection(db)) || Boolean(data.private_evidence) || Boolean(options.workspaceDeliveryPolicy) || data.reply_required !== undefined });
+  }, { requireAtomic: Boolean(projection) || Boolean(data.private_evidence) || Boolean(options.workspaceDeliveryPolicy) || data.reply_required !== undefined });
   noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds, messagingConversationId);
   const [message] = results[0] as (typeof messages.$inferSelect)[];
   const deliveryOutcomes: DeliveryOutcomeRecords = await fetchChannelDeliveryOutcomes(db, {

@@ -1,7 +1,7 @@
 import { createServer, type Server, type Socket } from 'node:net';
 import type { LookupFunction } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createLookupPinnedHttpsFetch } from '../pinned-https-fetch.js';
+import { createLookupPinnedFetch, createLookupPinnedHttpsFetch } from '../pinned-https-fetch.js';
 
 const servers: Server[] = [];
 afterEach(async () => {
@@ -79,5 +79,28 @@ describe('createLookupPinnedHttpsFetch', () => {
       } as RequestInit),
     ).rejects.toThrow();
     expect(lookups).toBe(0);
+  });
+});
+
+describe('createLookupPinnedFetch (allowHttp: true)', () => {
+  it('routes public http URLs through the pinned lookup and fails closed when it rejects', async () => {
+    const looked: string[] = [];
+    const deny: LookupFunction = (hostname, _options, callback) => {
+      looked.push(hostname);
+      callback(Object.assign(new Error(`denied ${hostname}`), { code: 'ENOTFOUND' }), '', 0);
+    };
+    const pinnedFetch = createLookupPinnedFetch(deny, { allowHttp: true });
+
+    await expect(pinnedFetch('http://plain.example.test/a2a', { method: 'POST', body: '{}' }))
+      .rejects.toThrow('denied plain.example.test');
+    expect(looked).toEqual(['plain.example.test']);
+  });
+
+  it('rejects non-http(s) schemes before lookup', async () => {
+    const neverCalled: LookupFunction = () => {
+      throw new Error('lookup must not run');
+    };
+    const pinnedFetch = createLookupPinnedFetch(neverCalled, { allowHttp: true });
+    await expect(pinnedFetch('ftp://plain.example.test/')).rejects.toThrow(/only supports http\(s\)/);
   });
 });

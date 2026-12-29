@@ -72,6 +72,22 @@ describe('host-owned message projection', () => {
     expect(JSON.stringify(facts)).not.toMatch(/omitted|private|token|credential/);
   });
 
+  it('projects backing-channel posts as direct and group DMs with policy off', async () => {
+    const text = 'hello @bob';
+    const direct = await create('/v1/dm', { to: 'bob', text });
+    const group = await create('/v1/dm/group', { participants: ['bob'] });
+    const pairName = 'dm-' + direct.conversation_id!.replace(/^dm_/, '');
+    const pair = await create('/v1/channels/' + pairName + '/messages', { text });
+    const many = await create('/v1/channels/group-dm-' + group.id + '/messages', { text });
+    const regular = await create('/v1/channels/general/messages', { text });
+    const facts = await recorded();
+    const record = (id: string) => facts.find(row => row.messageId === id);
+    expect(record(pair.id)).toMatchObject({ conversationId: direct.conversation_id, kind: 'direct', mentionHandles: [] });
+    expect(record(many.id)).toMatchObject({ conversationId: group.id, kind: 'group', mentionHandles: [] });
+    expect(record(regular.id)).toMatchObject({ kind: 'channel', mentionHandles: ['bob'] });
+    expect(record(regular.id)).not.toHaveProperty('conversationId');
+  });
+
   it('distinguishes inbound webhooks and never projects either private notice format', async () => {
     const hook = await create('/v1/webhooks', { channel: 'general' }, workspaceKey);
     await create('/v1/hooks/' + hook.webhook_id, { text: 'look @bob', payload: { ref: 'omit' } }, hook.token);

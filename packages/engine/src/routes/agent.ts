@@ -54,7 +54,7 @@ import {
 } from '../lib/httpResponse.js';
 import { positiveIntQueryParam } from '../lib/httpQuery.js';
 import { agents } from '../db/tables.js';
-import { isEngineOwnedSenderName } from '../engine/messageMetadata.js';
+import { isAlwaysReservedSenderName, isEngineOwnedSender } from '../engine/messageMetadata.js';
 import type { EngineDb } from '../ports/database.js';
 
 
@@ -581,11 +581,12 @@ agentRoutes.post(
       const db = c.get('db');
       const workspace = c.get('workspace');
       const name = c.req.param('name');
-      if (isEngineOwnedSenderName(name)) {
+      if (isAlwaysReservedSenderName(name)) {
         return jsonError(c, 'invalid_agent_name', `Agent name "${name}" is reserved`, 400);
       }
       const target = await identityTargetByName(db, workspace.id, name);
       if (!target) return agentNotFound(c, name);
+      if (isEngineOwnedSender(target)) return reservedSenderName(c, name);
       if (target.id !== parsed.data.expected_agent_id) {
         return jsonError(
           c,
@@ -717,6 +718,7 @@ agentRoutes.post(
       const name = c.req.param('name');
       const target = await identityTargetByName(db, workspace.id, name);
       if (!target) return agentNotFound(c, name);
+      if (isEngineOwnedSender(target)) return reservedSenderName(c, name);
       if (target.id !== parsed.data.expected_agent_id) {
         return jsonError(
           c,
@@ -878,12 +880,12 @@ agentRoutes.patch(
       const db = c.get('db');
       const workspace = c.get('workspace');
       const name = c.req.param('name');
-      if (isEngineOwnedSenderName(name)) return reservedSenderName(c, name);
+      if (isAlwaysReservedSenderName(name)) return reservedSenderName(c, name);
       const parsed = await parseJsonBody(c, updateAgentSchema, 'invalid agent update body');
       if (!parsed.ok) {
         return parsed.response;
       }
-      const existing = await agentEngine.getAgentByName(db, workspace.id, name);
+      const existing = await agentEngine.getAgentByName(db, workspace.id, name, { forMutation: true });
       if (!existing) {
         return agentNotFound(c, name);
       }
@@ -963,7 +965,7 @@ agentRoutes.patch(
       const db = c.get('db');
       const workspace = c.get('workspace');
       const name = c.req.param('name');
-      if (isEngineOwnedSenderName(name)) return reservedSenderName(c, name);
+      if (isAlwaysReservedSenderName(name)) return reservedSenderName(c, name);
       const parsed = await parseJsonBody(
         c,
         legacyIdentityClaimSchema,
@@ -980,7 +982,7 @@ agentRoutes.patch(
         parsed.data.identity_key_hash,
       );
       if (!updated) {
-        const existing = await agentEngine.getAgentByName(db, workspace.id, name);
+        const existing = await agentEngine.getAgentByName(db, workspace.id, name, { forMutation: true });
         if (!existing) {
           return agentNotFound(c, name);
         }
@@ -1037,7 +1039,7 @@ agentRoutes.delete(
       const db = c.get('db');
       const workspace = c.get('workspace');
       const name = c.req.param('name');
-      if (isEngineOwnedSenderName(name)) return reservedSenderName(c, name);
+      if (isAlwaysReservedSenderName(name)) return reservedSenderName(c, name);
       const deleted = await agentEngine.deleteAgent(db, workspace.id, name, {
         // Its direct node row is gone with its device tokens; close the exact
         // tombstoned agent's direct-node sockets as soon as deletion commits.
@@ -1304,7 +1306,7 @@ agentRoutes.post(
         return parsed.response;
       }
       const { name, reason, delete_agent, expected_token_hash } = parsed.data;
-      if (isEngineOwnedSenderName(name)) return reservedSenderName(c, name);
+      if (isAlwaysReservedSenderName(name)) return reservedSenderName(c, name);
 
       const input = {
         name,
@@ -1369,7 +1371,7 @@ agentRoutes.post(
       const callerNode = c.get('node');
       const parsed = await parseJsonBody(c, exactReleaseAgentSchema, 'name and expected_agent_id are required');
       if (!parsed.ok) return parsed.response;
-      if (isEngineOwnedSenderName(parsed.data.name)) return reservedSenderName(c, parsed.data.name);
+      if (isAlwaysReservedSenderName(parsed.data.name)) return reservedSenderName(c, parsed.data.name);
 
       const { key: idempotencyKey, error: idempotencyError } = parseIdempotencyKey(c.req.header('Idempotency-Key'));
       if (idempotencyError) return jsonError(c, 'invalid_idempotency_key', idempotencyError, 400);

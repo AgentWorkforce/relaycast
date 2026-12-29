@@ -21,7 +21,7 @@ import * as workspaceEngine from '../engine/workspace.js';
 import * as activityEngine from '../engine/activity.js';
 import * as dmAllEngine from '../engine/dmAll.js';
 import * as tokenRotateEngine from '../engine/tokenRotate.js';
-import { isEngineOwnedSenderName } from '../engine/messageMetadata.js';
+import { isAlwaysReservedSenderName } from '../engine/messageMetadata.js';
 import {
   filterObserverSearchResults,
   getObserverTokenFromContext,
@@ -689,7 +689,7 @@ workspaceRoutes.post('/agents/:name/rotate-token', requireAgentToken, rateLimit,
         403,
       );
     }
-    if (isEngineOwnedSenderName(c.req.param('name'))) {
+    if (isAlwaysReservedSenderName(c.req.param('name'))) {
       return jsonError(c, 'invalid_agent_name', `Agent name "${c.req.param('name')}" is reserved`, 400);
     }
     const result = await tokenRotateEngine.rotateAgentToken(

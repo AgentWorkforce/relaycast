@@ -1,6 +1,6 @@
 import { nodeLivenessAuthority, inspectNodeLiveness, inspectNodesLiveness, invalidateDirectPresence } from './nodeLiveness.js';
 import type { NodeLivenessSnapshot } from '../ports/nodeLiveness.js';
-import { eq, and, desc, exists, gt, lt, ne, or, sql, inArray, isNull, type SQL } from 'drizzle-orm';
+import { eq, and, desc, exists, gt, lt, ne, not, or, sql, inArray, isNull, type SQL } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { agents, agentIdentityAudit, agentNodeBindings, agentRecoveryCredentials, channels, channelMembers, dmParticipants, deliveries, nodes } from '../db/tables.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
@@ -18,7 +18,7 @@ import {
   canonicalizeAgentName,
   validateAgentName,
 } from '@relaycast/types';
-import { APPROVAL_NOTICE_AGENT_NAME, PRIVATE_NOTICE_AGENT_NAME, WEBHOOK_AGENT_NAME } from './messageMetadata.js';
+import { APPROVAL_NOTICE_AGENT_NAME, PRIVATE_NOTICE_AGENT_NAME, PRIVATE_SENDER_MARKER, WEBHOOK_AGENT_NAME } from './messageMetadata.js';
 import { issueCredential } from '../auth/credentials.js';
 import * as sqlx from '../db/sqlx.js';
 
@@ -184,9 +184,6 @@ export function assertUnreservedAgentName(name: string): void {
       400,
     );
   }
-  if (canonical === PRIVATE_NOTICE_AGENT_NAME) {
-    throw codedError(`Agent name "${name}" is reserved for private notices`, 'invalid_agent_name', 400);
-  }
   if (canonical === APPROVAL_NOTICE_AGENT_NAME) {
     throw codedError(`Agent name "${name}" is reserved for approval notices`, 'invalid_agent_name', 400);
   }
@@ -214,6 +211,9 @@ export function assertRegistrableAgentName(name: string): string {
     throw codedError(validation.reason, 'invalid_agent_name', 400);
   }
   assertUnreservedAgentName(name);
+  if (validation.canonical === PRIVATE_NOTICE_AGENT_NAME) {
+    throw codedError(`Agent name "${name}" is reserved for private notices`, 'invalid_agent_name', 400);
+  }
   return validation.canonical;
 }
 
@@ -657,7 +657,14 @@ export async function listAgents(
       && Date.parse(a.last_seen) < now - AGENT_ROSTER_RECENCY_MS));
 }
 
-export async function getAgentByName(db: Db, workspaceId: string, name: string) {
+// Historical approval identities have a separate internal reclamation path.
+function assertMutableIdentity(agent: { name: string; tokenHash: string }) {
+  if (agent.tokenHash.startsWith(PRIVATE_SENDER_MARKER)) {
+    throw codedError(`Agent name "${agent.name}" is reserved`, 'invalid_agent_name', 400);
+  }
+}
+
+export async function getAgentByName(db: Db, workspaceId: string, name: string, options?: { forMutation: boolean }) {
   const [row] = await db
     .select({ agent: agents, node: addressNodeSelection() })
     .from(agents)
@@ -666,6 +673,7 @@ export async function getAgentByName(db: Db, workspaceId: string, name: string) 
 
   if (!row) return null;
   const { agent, node } = row;
+  if (options?.forMutation) assertMutableIdentity(agent);
 
   // Get channels and pending deliveries in parallel
   const [memberships, pendingDeliveryRows] = await Promise.all([
@@ -910,6 +918,7 @@ export async function claimLegacyAgentIdentity(
     .where(and(
       eq(agents.workspaceId, workspaceId),
       eq(agents.name, name),
+      not(sqlx.startsWith(db, agents.tokenHash, PRIVATE_SENDER_MARKER)),
       eq(agents.status, 'offline'),
       sql`${sqlx.jsonType(db, sql`COALESCE(${agents.metadata}, '{}')`, { bind: AGENT_IDENTITY_METADATA_JSON_PATH })} IS NULL`,
     ))
@@ -947,6 +956,7 @@ export async function deleteAgent(
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.name, name)));
 
   if (!agent) return false;
+  assertMutableIdentity(agent);
 
   // Tombstone rather than DELETE, matching both release paths
   // (`dispatchRelease` -> `completeLocally`, and `completeReleaseNodeInvocation`).
