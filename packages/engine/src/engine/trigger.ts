@@ -140,13 +140,35 @@ function atomsOverlap(atomA: string, atomB: string): boolean {
 const TRIGGER_REGEX_CACHE_LIMIT = 512;
 const safeTriggerRegexCache = new Map<string, RegExp | null>();
 
+function isPureLiteralBranch(branch: string): boolean {
+  return branch.length > 0 && !/[\\[.()^$?*+{}]/.test(branch);
+}
+
+function escapeCharClassLiteral(ch: string): string {
+  return /[\\\]^-]/.test(ch) ? `\\${ch}` : ch;
+}
+
+function groupBoundaryAtoms(branches: string[]): { leadingAtom: string; trailingAtom: string } {
+  if (branches.length === 0 || branches.some((branch) => !isPureLiteralBranch(branch))) {
+    return { leadingAtom: '.', trailingAtom: '.' };
+  }
+  const leading = [...new Set(branches.map((branch) => branch[0]!))];
+  const trailing = [...new Set(branches.map((branch) => branch[branch.length - 1]!))];
+  const leadingAtom = leading.length === 1
+    ? escapeRegexLiteral(leading[0]!)
+    : `[${leading.map(escapeCharClassLiteral).join('')}]`;
+  const trailingAtom = trailing.length === 1
+    ? escapeRegexLiteral(trailing[0]!)
+    : `[${trailing.map(escapeCharClassLiteral).join('')}]`;
+  return { leadingAtom, trailingAtom };
+}
+
 function hasOverlappingAlternation(branches: string[]): boolean {
   if (branches.length < 2) return false;
   for (const branch of branches) {
-    if (branch.length === 0) return true;
-    // Conservatively treat any branch containing regex metacharacters as
-    // potentially overlapping under repetition.
-    if (/[\\[.()^$?*+{}]/.test(branch)) {
+    // Conservatively treat any empty branch or branch containing regex
+    // metacharacters as potentially overlapping under repetition.
+    if (!isPureLiteralBranch(branch)) {
       return true;
     }
   }
@@ -313,17 +335,20 @@ function assertSafePattern(pattern: string): void {
           parent.hasVariableQuantifier = true;
         }
         if (q.info.unbounded) {
+          const { leadingAtom, trailingAtom } = closed.unboundedWildcards > 0
+            ? { leadingAtom: '.', trailingAtom: '.' }
+            : groupBoundaryAtoms(closed.branches);
           if (
             parent.lastAtomWasUnbounded
             && (
-              (parent.lastUnboundedAtom !== null && atomsOverlap(parent.lastUnboundedAtom, '.'))
+              (parent.lastUnboundedAtom !== null && atomsOverlap(parent.lastUnboundedAtom, leadingAtom))
               || closed.unboundedWildcards > 0
             )
           ) {
             throw codedError('pattern contains unsafe overlapping repetition', 'invalid_pattern', 400);
           }
           parent.lastAtomWasUnbounded = true;
-          parent.lastUnboundedAtom = closed.unboundedWildcards > 0 ? '.' : null;
+          parent.lastUnboundedAtom = trailingAtom;
           if (closed.unboundedWildcards > 0) {
             parent.unboundedWildcards += 1;
             if (parent.unboundedWildcards >= 3) {
