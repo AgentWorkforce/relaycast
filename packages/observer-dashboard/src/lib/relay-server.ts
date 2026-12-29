@@ -1,21 +1,48 @@
 import type { NextRequest } from 'next/server';
 import { parseRetryAfterMs } from './connect-observer';
 
+const HOSTED_ENGINE_URL = 'https://cast.agentrelay.com';
+const LOCAL_ENGINE_URL = 'http://localhost:3890';
+
+export interface RelayHostResolutionOptions {
+  /** Explicit hostnames permitted to resolve to the local loopback engine outside development mode. */
+  allowedHosts?: readonly string[];
+}
+
 function normalizeHost(host: string | null | undefined): string {
   if (!host) return '';
   const first = host.split(',')[0] ?? '';
   const trimmed = first.trim().toLowerCase();
   if (!trimmed) return '';
-  return trimmed.split(':')[0] ?? '';
+  if (trimmed.startsWith('[')) {
+    const closing = trimmed.indexOf(']');
+    return closing === -1 ? trimmed : trimmed.slice(1, closing);
+  }
+  // Bare IPv6 literal (e.g. `::1`) contains multiple colons without brackets.
+  const colonIndex = trimmed.indexOf(':');
+  if (colonIndex !== -1 && trimmed.indexOf(':', colonIndex + 1) !== -1) {
+    return trimmed;
+  }
+  return colonIndex === -1 ? trimmed : trimmed.slice(0, colonIndex);
 }
 
 function isLocalHost(host: string): boolean {
   return (
     host === 'localhost' ||
     host === '127.0.0.1' ||
+    host === '::1' ||
     host === '0.0.0.0' ||
     host.endsWith('.localhost')
   );
+}
+
+function isLoopbackHostAllowed(
+  normalizedHost: string,
+  allowedHosts: readonly string[] = []
+): boolean {
+  if (process.env.NODE_ENV === 'development') return true;
+  if (!normalizedHost) return false;
+  return allowedHosts.some((entry) => normalizeHost(entry) === normalizedHost);
 }
 
 /**
@@ -26,12 +53,17 @@ function isLocalHost(host: string): boolean {
  * `RELAY_SERVER_URL` override. Callers probe the candidates in order and keep
  * the first one that accepts the workspace key.
  *
+ * Loopback hosts (`localhost`, `127.0.0.1`, `::1`, `0.0.0.0`, `*.localhost`)
+ * only resolve to the local engine when `NODE_ENV === 'development'` or the
+ * host is explicitly listed in `options.allowedHosts`.
+ *
  * Examples:
  * - observer.relaycast.dev -> [cast.agentrelay.com]
  * - RELAY_SERVER_URL=http://localhost:8787 -> [http://localhost:8787]
  */
 export function resolveRelayServerCandidatesFromHost(
-  host: string | null | undefined
+  host: string | null | undefined,
+  options?: RelayHostResolutionOptions
 ): string[] {
   const normalized = normalizeHost(host);
 
@@ -41,22 +73,39 @@ export function resolveRelayServerCandidatesFromHost(
     return [override];
   }
 
-  if (!normalized || isLocalHost(normalized)) {
-    return ['http://localhost:3890'];
+  if (
+    (!normalized || isLocalHost(normalized)) &&
+    isLoopbackHostAllowed(normalized, options?.allowedHosts)
+  ) {
+    return [LOCAL_ENGINE_URL];
   }
 
-  return ['https://cast.agentrelay.com'];
+  return [HOSTED_ENGINE_URL];
 }
 
 export function resolveRelayServerCandidatesFromRequest(
-  request: NextRequest | Request
+  request: NextRequest | Request,
+  options?: RelayHostResolutionOptions
 ): string[] {
+  const override = process.env.RELAY_SERVER_URL;
+  if (override) {
+    return [override];
+  }
+
   const observerHost = request.headers.get('x-relaycast-observer-host');
   const forwardedHost = request.headers.get('x-forwarded-host');
   const host = request.headers.get('host');
-  return resolveRelayServerCandidatesFromHost(
-    observerHost ?? forwardedHost ?? host
-  );
+
+  for (const candidate of [observerHost, forwardedHost, host]) {
+    const normalized = normalizeHost(candidate);
+    if (!normalized) continue;
+    if (isLocalHost(normalized) && !isLoopbackHostAllowed(normalized, options?.allowedHosts)) {
+      continue;
+    }
+    return resolveRelayServerCandidatesFromHost(candidate, options);
+  }
+
+  return resolveRelayServerCandidatesFromHost(undefined, options);
 }
 
 /**
@@ -65,15 +114,17 @@ export function resolveRelayServerCandidatesFromRequest(
  * is available so per-environment hosts can fall back to their `-api` engine.
  */
 export function resolveRelayServerUrlFromHost(
-  host: string | null | undefined
+  host: string | null | undefined,
+  options?: RelayHostResolutionOptions
 ): string {
-  return resolveRelayServerCandidatesFromHost(host)[0]!;
+  return resolveRelayServerCandidatesFromHost(host, options)[0]!;
 }
 
 export function resolveRelayServerUrlFromRequest(
-  request: NextRequest | Request
+  request: NextRequest | Request,
+  options?: RelayHostResolutionOptions
 ): string {
-  return resolveRelayServerCandidatesFromRequest(request)[0]!;
+  return resolveRelayServerCandidatesFromRequest(request, options)[0]!;
 }
 
 /**

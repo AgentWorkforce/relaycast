@@ -4,6 +4,7 @@ import {
   observerBindingMatches,
   pickRememberedEngine,
   resolveRelayServerCandidatesFromHost,
+  resolveRelayServerCandidatesFromRequest,
   selectEngineForKey,
 } from './relay-server';
 
@@ -33,6 +34,7 @@ describe('relay server resolution', () => {
     } else {
       process.env.RELAY_SERVER_URL = originalRelayServerUrl;
     }
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -61,6 +63,75 @@ describe('relay server resolution', () => {
     expect(resolveRelayServerCandidatesFromHost('observer.relaycast.dev')).toEqual([
       'https://self-hosted.example.com/',
     ]);
+  });
+
+  it('refuses loopback fallback outside development mode for untrusted host headers', () => {
+    vi.stubEnv('NODE_ENV', 'production');
+
+    for (const host of [
+      undefined,
+      '',
+      'localhost',
+      'localhost:3100',
+      'sub.localhost:3000',
+      '127.0.0.1',
+      '127.0.0.1:3890',
+      '::1',
+      '[::1]:3100',
+      '0.0.0.0:3000',
+    ]) {
+      expect(resolveRelayServerCandidatesFromHost(host)).toEqual([
+        'https://cast.agentrelay.com',
+      ]);
+    }
+
+    for (const headerName of ['x-relaycast-observer-host', 'x-forwarded-host', 'host']) {
+      for (const value of ['localhost:3100', '127.0.0.1:3890', '::1', '[::1]:3100']) {
+        const req = new Request('https://observer.relaycast.dev/observer/api/auth/login', {
+          headers: {
+            host: 'observer.relaycast.dev',
+            [headerName]: value,
+          },
+        });
+        expect(resolveRelayServerCandidatesFromRequest(req)).toEqual([
+          'https://cast.agentrelay.com',
+        ]);
+      }
+    }
+  });
+
+  it('allows loopback resolution in development mode including IPv6', () => {
+    vi.stubEnv('NODE_ENV', 'development');
+
+    for (const host of [undefined, 'localhost:3100', '127.0.0.1:3890', '::1', '[::1]:3100']) {
+      expect(resolveRelayServerCandidatesFromHost(host)).toEqual([
+        'http://localhost:3890',
+      ]);
+    }
+  });
+
+  it('allows loopback resolution outside development only for explicitly allowed hosts', () => {
+    vi.stubEnv('NODE_ENV', 'production');
+
+    expect(
+      resolveRelayServerCandidatesFromHost('[::1]:3100', { allowedHosts: ['::1'] })
+    ).toEqual(['http://localhost:3890']);
+    expect(
+      resolveRelayServerCandidatesFromHost('127.0.0.1:3890', { allowedHosts: ['::1'] })
+    ).toEqual(['https://cast.agentrelay.com']);
+
+    const req = new Request('http://localhost:3100/observer/api/auth/session', {
+      headers: {
+        'x-forwarded-host': '127.0.0.1:3890',
+        host: 'localhost:3100',
+      },
+    });
+    expect(
+      resolveRelayServerCandidatesFromRequest(req, { allowedHosts: ['localhost'] })
+    ).toEqual(['http://localhost:3890']);
+    expect(
+      resolveRelayServerCandidatesFromRequest(req, { allowedHosts: ['::1'] })
+    ).toEqual(['https://cast.agentrelay.com']);
   });
 
   it('only accepts remembered engines from the current host candidates', () => {
