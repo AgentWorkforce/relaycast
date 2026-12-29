@@ -149,7 +149,13 @@ function hasUnprobedNonAscii(atom: string): boolean {
     }
     return false;
   }
-  return atom.startsWith('\\') && UNPROBED_NON_ASCII_ESCAPE_RE.test(atom);
+  if (atom.startsWith('\\')) {
+    if (/^\\x[0-9A-Fa-f]{2}$/.test(atom) || /^\\u[0-9A-Fa-f]{4}$/.test(atom)) {
+      return Number.parseInt(atom.slice(2), 16) > 0x7f;
+    }
+    return UNPROBED_NON_ASCII_ESCAPE_RE.test(atom);
+  }
+  return false;
 }
 
 function atomsOverlap(atomA: string, atomB: string): boolean {
@@ -169,13 +175,17 @@ function atomsOverlap(atomA: string, atomB: string): boolean {
       return true;
     }
   }
-  // Probe every explicit literal character (including non-ASCII) appearing in either atom.
+  // Probe every explicit literal character (including decoded \xHH/\uHHHH and non-ASCII) in either atom.
   const explicitChars = new Set<string>();
-  for (const ch of atomA) {
-    if (ch.charCodeAt(0) > 0x7f) explicitChars.add(ch);
-  }
-  for (const ch of atomB) {
-    if (ch.charCodeAt(0) > 0x7f) explicitChars.add(ch);
+  for (const atom of [atomA, atomB]) {
+    if (/^\\x[0-9A-Fa-f]{2}$/.test(atom) || /^\\u[0-9A-Fa-f]{4}$/.test(atom)) {
+      const code = Number.parseInt(atom.slice(2), 16);
+      if (code > 0x7f) explicitChars.add(String.fromCharCode(code));
+      continue;
+    }
+    for (const ch of atom) {
+      if (ch.charCodeAt(0) > 0x7f) explicitChars.add(ch);
+    }
   }
   for (const ch of explicitChars) {
     if (reA.test(ch) && reB.test(ch)) {
@@ -275,16 +285,13 @@ function assertSafePattern(pattern: string): void {
       if ((next >= '1' && next <= '9') || next === 'k') {
         throw codedError('pattern must not contain backreferences', 'invalid_pattern', 400);
       }
+      // Without the `u` flag, only \xHH and \uHHHH are hex character escapes;
+      // \u{...} matches literal `u{...}` and must not skip past nested groups.
       let atomEnd = i + 2;
       if (next === 'x' && /^[0-9A-Fa-f]{2}/.test(pattern.slice(i + 2))) {
         atomEnd = i + 4;
-      } else if (next === 'u') {
-        if (pattern[i + 2] === '{') {
-          const close = pattern.indexOf('}', i + 3);
-          if (close !== -1) atomEnd = close + 1;
-        } else if (/^[0-9A-Fa-f]{4}/.test(pattern.slice(i + 2))) {
-          atomEnd = i + 6;
-        }
+      } else if (next === 'u' && /^[0-9A-Fa-f]{4}/.test(pattern.slice(i + 2))) {
+        atomEnd = i + 6;
       }
       const atom = pattern.slice(i, atomEnd);
       i = atomEnd;

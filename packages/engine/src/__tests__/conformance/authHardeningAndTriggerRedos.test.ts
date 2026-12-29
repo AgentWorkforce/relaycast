@@ -350,6 +350,7 @@ describe('engine auth boundary hardening and trigger ReDoS protection', () => {
         '^[α-ω]+α+$',
         '^\\s+[\\240]+$',
         '^\\s+\\u00a0+$',
+        '^\\u{(a+)+}$',
         'a+a+',
         'a.*b.*c.*',
         '(a)\\1',
@@ -370,6 +371,8 @@ describe('engine auth boundary hardening and trigger ReDoS protection', () => {
       const safePatterns = [
         'ship',
         'error:\\s+\\d+',
+        '^\\s+\\x61+$',
+        '^\\s+\\u0061+$',
         '^[a-z]+[0-9]+$',
         '^[0-9]+(foo|bar)+$',
         '^(foo|bar)+[0-9]+$',
