@@ -22,6 +22,13 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - Taking over an agent or revoking its token now also ends the former holder's direct-node token and closes its open node sockets. Before, a node token minted with the shared agent token kept speaking and receiving as the agent, and after a revocation could recover a new agent token. No migration is needed.
 
+### Fixed
+
+- `@relaycast/mcp`: HTTP transport sessions are now isolated per `createHttpHandler` instance, return HTTP 404 JSON-RPC errors (`-32001`) immediately for unknown `mcp-session-id` headers, close the owning `McpServer` (and its WebSocket bridge) once when a transport closes without double-close recursion, and evict idle/excess sessions via configurable `sessionTtlMs` and `maxSessions`.
+- `@relaycast/mcp`: telemetry caches `~/.relay/telemetry*.json` state by file stat signature (including `ENOENT`) to eliminate per-`capture()` synchronous `readFileSync` storms while still refreshing immediately on changes and after writes.
+- `@relaycast/mcp`: `workspace.join` registers in the target workspace before mutating session state or tearing down the prior WebSocket bridge, `workspace.rotate_key` preserves WebSocket continuity and updates cached workspace routing keys, `integration.webhook.list` (`channel`) and `integration.subscription.list` (`event`) apply their declared filters, and `MCP_VERSION` is read from `packages/mcp/package.json`.
+- `relaycast` (CLI): enables `localFiles: true` in CLI MCP sessions so local file upload/download tools work, and fixes flag parsing so empty strings (`--text ""`), negative numbers, and `-`-prefixed values are accepted without breaking missing-value checks.
+
 ## [15.2.1] - 2026-12-29
 
 ### Fixed

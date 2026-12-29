@@ -290,4 +290,17 @@ describe('file tools', () => {
 
     expect(errorText(result)).toContain('expected 8');
   });
+
+  it('refuses to overwrite an existing local file when downloading an attachment', async () => {
+    const target = path.join(dir, 'shot.png');
+    const original = Buffer.from('keep-me');
+    await writeFile(target, original);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(PNG_BYTES, { status: 200 })));
+    const client = await connect(true, agentClient);
+
+    const result = await client.callTool({ name: 'message.file.download', arguments: { file_id: 'f1', path: dir } });
+
+    expect(errorText(result)).toContain('already exists');
+    expect(await readFile(target)).toEqual(original);
+  });
 });

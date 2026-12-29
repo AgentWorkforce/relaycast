@@ -415,7 +415,16 @@ export function registerFeatureTools(
         target = path.resolve(outInfo?.isDirectory() ? path.join(out, name) : out);
       }
       await mkdir(path.dirname(target), { recursive: true });
-      await writeFile(target, bytes);
+      try {
+        await writeFile(target, bytes, { flag: 'wx' });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+          throw new Error(
+            `Cannot download file ${file_id}: ${target} already exists; refusing to overwrite it. Choose a different path.`,
+          );
+        }
+        throw err;
+      }
       const result = {
         id: file.id,
         filename: file.filename,

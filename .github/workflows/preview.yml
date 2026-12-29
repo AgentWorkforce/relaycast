@@ -2,12 +2,10 @@ name: Preview Deploy
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, closed]
+    types: [closed]
 
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
 
 concurrency:
   group: preview-${{ github.event.pull_request.number }}
@@ -27,12 +25,13 @@ jobs:
           node-version: 22
       - name: Delete preview workers
         shell: bash
+        env:
+          PR_NUM: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          PR_NUM="${{ github.event.pull_request.number }}"
           for worker in "relaycast-pr-${PR_NUM}" "relaycast-observer-pr-${PR_NUM}"; do
             echo "Deleting ${worker}"
-            if ! npx wrangler delete --name "${worker}" --force; then
+            if ! npx --yes wrangler@4.177.0 delete --name "${worker}" --force; then
               echo "Unable to delete ${worker} (already removed or not found)."
             fi
           done
