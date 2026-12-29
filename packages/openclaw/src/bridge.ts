@@ -65,34 +65,36 @@ export class OpenClawBridge {
    * open a WebSocket for real-time events.
    */
   async connect(): Promise<Agent> {
-    if (this.ws) {
-      this.ws.disconnect();
-      this.ws = null;
-    }
-
     const result = await this.relay.agents.register({
       name: this.options.claw.name,
       type: 'agent',
       persona: this.options.claw.persona,
     });
 
-    this.agentToken = result.token;
-    this.agent = this.relay.as(result.token);
+    const nextAgent = this.relay.as(result.token);
 
     if (this.options.channels) {
       for (const ch of this.options.channels) {
         const name = ch.startsWith('#') ? ch.slice(1) : ch;
         try {
-          await this.agent.channels.join(name);
+          await nextAgent.channels.join(name);
         } catch (error) {
           if (!isNotFoundError(error)) {
             throw error;
           }
           // Channel does not exist yet — create and join
-          await this.agent.channels.create({ name });
+          await nextAgent.channels.create({ name });
         }
       }
     }
+
+    if (this.ws) {
+      this.ws.disconnect();
+      this.ws = null;
+    }
+
+    this.agentToken = result.token;
+    this.agent = nextAgent;
 
     if (this.options.realtime) {
       this.ws = new WsClient({

@@ -1,5 +1,6 @@
-import { mkdir, writeFile, readFile, chmod } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, writeFile, readFile, chmod, rename, unlink } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { dirname, join } from 'node:path';
 import { detectOpenClaw } from './config.js';
 
 export interface SetupOptions {
@@ -79,9 +80,17 @@ function assertNoControlChars(value: string, fieldName: string): void {
 }
 
 async function writeSecretFile(filePath: string, content: string): Promise<void> {
-  await writeFile(filePath, content, { encoding: 'utf-8', mode: SECRET_FILE_MODE });
-  if (process.platform !== 'win32') {
-    await chmod(filePath, SECRET_FILE_MODE);
+  const dir = dirname(filePath);
+  const tmpPath = join(dir, `.tmp-${process.pid}-${randomBytes(8).toString('hex')}`);
+  try {
+    await writeFile(tmpPath, content, { encoding: 'utf-8', mode: SECRET_FILE_MODE, flag: 'wx' });
+    if (process.platform !== 'win32') {
+      await chmod(tmpPath, SECRET_FILE_MODE);
+    }
+    await rename(tmpPath, filePath);
+  } catch (error) {
+    await unlink(tmpPath).catch(() => {});
+    throw error;
   }
 }
 

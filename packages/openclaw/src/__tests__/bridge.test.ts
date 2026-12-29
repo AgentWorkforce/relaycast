@@ -96,6 +96,37 @@ describe('OpenClawBridge', () => {
     expect(mockWsInstances[1].connect).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps existing ws connected when repeat connect() fails during register or join', async () => {
+    const bridge = new OpenClawBridge({
+      apiKey: 'rk_test_key',
+      claw: { name: 'test-claw' },
+      channels: ['general'],
+      realtime: true,
+    });
+
+    await bridge.connect();
+    expect(mockWsInstances).toHaveLength(1);
+    const firstWs = mockWsInstances[0];
+    const firstAgent = bridge.getAgent();
+    const firstToken = bridge.getToken();
+
+    // Repeat connect fails during register
+    mockRegister.mockRejectedValueOnce(new Error('register failed'));
+    await expect(bridge.connect()).rejects.toThrow('register failed');
+    expect(firstWs.disconnect).not.toHaveBeenCalled();
+    expect(bridge.getWs()).toBe(firstWs);
+    expect(bridge.getAgent()).toBe(firstAgent);
+    expect(bridge.getToken()).toBe(firstToken);
+
+    // Repeat connect fails during channel join (non-404)
+    mockJoin.mockRejectedValueOnce(Object.assign(new Error('server error'), { status: 500 }));
+    await expect(bridge.connect()).rejects.toThrow('server error');
+    expect(firstWs.disconnect).not.toHaveBeenCalled();
+    expect(bridge.getWs()).toBe(firstWs);
+    expect(bridge.getAgent()).toBe(firstAgent);
+    expect(bridge.getToken()).toBe(firstToken);
+  });
+
   it('joins specified channels on connect', async () => {
     const bridge = new OpenClawBridge({
       apiKey: 'rk_test_key',

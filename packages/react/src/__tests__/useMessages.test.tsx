@@ -238,4 +238,106 @@ describe('useMessages', () => {
     expect(ws.unsubscribe).toHaveBeenCalledTimes(1);
     expect(ws.unsubscribe).toHaveBeenCalledWith(['general']);
   });
+
+  it('replaces stale cached messages with fresh first page while preserving in-flight arrivals', async () => {
+    const initial = deferred<MessageWithMeta[]>();
+    const messagesMock = vi.fn().mockReturnValueOnce(initial.promise);
+    const { wrapper, store } = createWrapper(messagesMock);
+
+    // Pre-populate store with stale/expired cached messages before mount
+    store.updateChannelMessages('general', () => ({
+      messages: [
+        makeMessage('stale-1', '2025-01-01T00:00:01.000Z', 'stale-1'),
+        makeMessage('stale-2', '2025-01-01T00:00:02.000Z', 'stale-2'),
+      ],
+      loading: false,
+      error: null,
+    }));
+
+    const { result } = renderHook(() => useMessages('general'), { wrapper });
+
+    // Deliver a brand-new realtime message while the fresh fetch is in flight
+    act(() => {
+      handleServerEvent(store, {
+        type: 'message.created',
+        channel: 'general',
+        createdAt: '2026-01-01T00:00:03.000Z',
+        message: { id: 'live-3', agentName: 'Bob', text: 'live-3', attachments: [] },
+      });
+    });
+
+    await act(async () => {
+      initial.resolve([
+        makeMessage('m1', '2026-01-01T00:00:01.000Z', 'fresh-1'),
+        makeMessage('m2', '2026-01-01T00:00:02.000Z', 'fresh-2'),
+      ]);
+      await initial.promise;
+    });
+
+    await waitFor(() => {
+      expect(result.current.loading).toBe(false);
+    });
+
+    expect(result.current.messages.map((m) => m.id)).toEqual(['m1', 'm2', 'live-3']);
+  });
+
+  it('subscribes active refcounted channels when ws opens and re-subscribes on reconnect', async () => {
+    const store = createStore();
+    const handlers = new Map<string, Set<(...args: unknown[]) => void>>();
+    const ws = {
+      connected: false,
+      subscribe: vi.fn(),
+      unsubscribe: vi.fn(),
+      on: vi.fn((event: string, handler: (...args: unknown[]) => void) => {
+        if (!handlers.has(event)) handlers.set(event, new Set());
+        handlers.get(event)!.add(handler);
+        return () => {
+          handlers.get(event)?.delete(handler);
+        };
+      }),
+    };
+    const emit = (event: string) => {
+      if (event === 'open') ws.connected = true;
+      if (event === 'close') ws.connected = false;
+      handlers.get(event)?.forEach((h) => h());
+    };
+
+    const client = {
+      relay: {},
+      agent: { messages: vi.fn().mockResolvedValue([]) },
+      ws,
+    };
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <ClientContext.Provider value={client as any}>
+        <StoreContext.Provider value={store}>{children}</StoreContext.Provider>
+      </ClientContext.Provider>
+    );
+
+    const first = renderHook(() => useMessages('general'), { wrapper });
+    const second = renderHook(() => useMessages('#general'), { wrapper });
+
+    // Disconnected on mount: no dropped subscribe frame
+    expect(ws.subscribe).not.toHaveBeenCalled();
+
+    // Open: subscribes once for active channel
+    act(() => emit('open'));
+    expect(ws.subscribe).toHaveBeenCalledTimes(1);
+    expect(ws.subscribe).toHaveBeenCalledWith(['general']);
+
+    // Unmount first sibling: still subscribed
+    first.unmount();
+    expect(ws.unsubscribe).not.toHaveBeenCalled();
+
+    // Reconnect: re-subscribes remaining active channel
+    act(() => emit('close'));
+    act(() => emit('open'));
+    expect(ws.subscribe).toHaveBeenCalledTimes(2);
+    expect(ws.subscribe).toHaveBeenLastCalledWith(['general']);
+
+    // Unmount last sibling: unsubscribes and removes open listener
+    second.unmount();
+    expect(ws.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(ws.unsubscribe).toHaveBeenCalledWith(['general']);
+    expect(handlers.get('open')?.size ?? 0).toBe(0);
+  });
 });

@@ -7,36 +7,59 @@ import { normalizeChannelName, sortMessagesChronologically } from '../adapters/m
 const EMPTY: ChannelMessages = { messages: [], loading: true, error: null };
 const getServerSnapshot = (): ChannelMessages => EMPTY;
 
-const channelSubCounts = new WeakMap<object, Map<string, number>>();
+interface SubscribableWs {
+  subscribe(channels: string[]): void;
+  unsubscribe(channels: string[]): void;
+  on?(event: string, handler: (...args: unknown[]) => void): () => void;
+  connected?: boolean;
+}
 
-function acquireChannelSubscription(
-  ws: { subscribe(channels: string[]): void },
-  channel: string,
-): void {
-  let counts = channelSubCounts.get(ws);
-  if (!counts) {
-    counts = new Map();
-    channelSubCounts.set(ws, counts);
+interface ChannelSubState {
+  counts: Map<string, number>;
+  offOpen: (() => void) | null;
+}
+
+const channelSubStates = new WeakMap<object, ChannelSubState>();
+
+function acquireChannelSubscription(ws: SubscribableWs, channel: string): void {
+  let state = channelSubStates.get(ws);
+  if (!state) {
+    state = { counts: new Map(), offOpen: null };
+    channelSubStates.set(ws, state);
+    if (typeof ws.on === 'function') {
+      const currentState = state;
+      currentState.offOpen = ws.on('open', () => {
+        const activeChannels = [...currentState.counts.keys()];
+        if (activeChannels.length > 0) {
+          ws.subscribe(activeChannels);
+        }
+      });
+    }
   }
-  const next = (counts.get(channel) ?? 0) + 1;
-  counts.set(channel, next);
-  if (next === 1) {
+
+  const next = (state.counts.get(channel) ?? 0) + 1;
+  state.counts.set(channel, next);
+  if (next === 1 && (ws.connected !== false || !state.offOpen)) {
     ws.subscribe([channel]);
   }
 }
 
-function releaseChannelSubscription(
-  ws: { unsubscribe(channels: string[]): void },
-  channel: string,
-): void {
-  const counts = channelSubCounts.get(ws);
-  if (!counts) return;
-  const current = counts.get(channel) ?? 0;
+function releaseChannelSubscription(ws: SubscribableWs, channel: string): void {
+  const state = channelSubStates.get(ws);
+  if (!state) return;
+  const current = state.counts.get(channel) ?? 0;
   if (current <= 1) {
-    counts.delete(channel);
-    ws.unsubscribe([channel]);
+    state.counts.delete(channel);
+    if (ws.connected !== false || !state.offOpen) {
+      ws.unsubscribe([channel]);
+    }
+    if (state.counts.size === 0 && state.offOpen) {
+      state.offOpen();
+      state.offOpen = null;
+      channelSubStates.delete(ws);
+    }
   } else {
-    counts.set(channel, current - 1);
+    state.counts.set(channel, current - 1);
   }
 }
 
@@ -62,17 +85,26 @@ export function useMessages(channel: string): UseMessagesReturn {
 
   useEffect(() => {
     const seq = ++requestSeq.current;
+    // Snapshot IDs cached before this request starts so stale/expired history
+    // is replaced by the fresh first page while in-flight realtime messages
+    // arriving after the request starts are preserved.
+    const preFetchIds = new Set(
+      (store.getState().channelMessages[normalizedChannel]?.messages ?? []).map((m) => m.id),
+    );
     store.updateChannelMessages(normalizedChannel, (prev) => ({ ...prev, loading: true }));
 
     ctx.agent.messages(normalizedChannel, { limit: 50 })
       .then((messages) => {
         if (seq !== requestSeq.current) return;
         const sortedMessages = sortMessagesChronologically(messages);
-        store.updateChannelMessages(normalizedChannel, (prev) => ({
-          messages: mergeMessages(sortedMessages, prev.messages),
-          loading: false,
-          error: null,
-        }));
+        store.updateChannelMessages(normalizedChannel, (prev) => {
+          const inFlightMessages = prev.messages.filter((m) => !preFetchIds.has(m.id));
+          return {
+            messages: mergeMessages(sortedMessages, inFlightMessages),
+            loading: false,
+            error: null,
+          };
+        });
       })
       .catch((error: unknown) => {
         if (seq !== requestSeq.current) return;

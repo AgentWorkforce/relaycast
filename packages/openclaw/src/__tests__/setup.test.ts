@@ -5,6 +5,8 @@ const mocks = vi.hoisted(() => ({
   writeFile: vi.fn(),
   readFile: vi.fn(),
   chmod: vi.fn(),
+  rename: vi.fn(),
+  unlink: vi.fn(),
   existsSync: vi.fn(),
 }));
 
@@ -13,6 +15,8 @@ vi.mock('node:fs/promises', () => ({
   writeFile: mocks.writeFile,
   readFile: mocks.readFile,
   chmod: mocks.chmod,
+  rename: mocks.rename,
+  unlink: mocks.unlink,
 }));
 
 vi.mock('node:fs', () => ({
@@ -31,9 +35,24 @@ describe('setupSkill', () => {
     mocks.mkdir.mockResolvedValue(undefined);
     mocks.writeFile.mockResolvedValue(undefined);
     mocks.chmod.mockResolvedValue(undefined);
+    mocks.rename.mockResolvedValue(undefined);
+    mocks.unlink.mockResolvedValue(undefined);
   });
 
-  it('creates skill directory and writes files with 0600 mode on .env', async () => {
+  function findAtomicWrite(targetSuffix: string) {
+    const renameCall = mocks.rename.mock.calls.find(
+      (c: unknown[]) => (c[1] as string).endsWith(targetSuffix),
+    );
+    if (!renameCall) return undefined;
+    const tmpPath = renameCall[0] as string;
+    const targetPath = renameCall[1] as string;
+    const writeCall = mocks.writeFile.mock.calls.find(
+      (c: unknown[]) => c[0] === tmpPath,
+    );
+    return { tmpPath, targetPath, writeCall, renameCall };
+  }
+
+  it('creates skill directory and writes .env atomically with 0600 mode', async () => {
     // OpenClaw installed but no config file
     mocks.existsSync.mockImplementation((path: string) => {
       if (path === '/home/testuser/.openclaw') return true;
@@ -62,23 +81,20 @@ describe('setupSkill', () => {
     expect(skillMdCall[1]).toContain('Relaycast');
     expect(skillMdCall[1]).toContain('@relaycast/mcp');
 
-    // Should write .env with correct values and 0600 mode
-    const envCall = mocks.writeFile.mock.calls.find(
-      (c: unknown[]) => (c[0] as string).endsWith('.env'),
-    );
-    expect(envCall).toBeDefined();
-    expect(envCall[1]).toContain('rk_test_abc');
-    expect(envCall[1]).toContain('home-claw');
-    expect(envCall[2]).toEqual({ encoding: 'utf-8', mode: 0o600 });
+    // Should write .env atomically via temp file in same dir with 0600 mode and wx flag
+    const envWrite = findAtomicWrite('/.env');
+    expect(envWrite).toBeDefined();
+    expect(envWrite!.tmpPath).toMatch(/^\/home\/testuser\/\.openclaw\/workspace\/relaycast\/\.tmp-/);
+    expect(envWrite!.targetPath).toBe('/home/testuser/.openclaw/workspace/relaycast/.env');
+    expect(envWrite!.writeCall?.[1]).toContain('rk_test_abc');
+    expect(envWrite!.writeCall?.[1]).toContain('home-claw');
+    expect(envWrite!.writeCall?.[2]).toEqual({ encoding: 'utf-8', mode: 0o600, flag: 'wx' });
     if (process.platform !== 'win32') {
-      expect(mocks.chmod).toHaveBeenCalledWith(
-        '/home/testuser/.openclaw/workspace/relaycast/.env',
-        0o600,
-      );
+      expect(mocks.chmod).toHaveBeenCalledWith(envWrite!.tmpPath, 0o600);
     }
   });
 
-  it('adds MCP config to openclaw.json with 0600 mode when present', async () => {
+  it('adds MCP config to openclaw.json atomically with 0600 mode when present', async () => {
     const existingConfig = { agent: { model: 'anthropic/claude-opus-4-6' } };
 
     mocks.existsSync.mockReturnValue(true);
@@ -89,21 +105,30 @@ describe('setupSkill', () => {
       clawName: 'dev-claw',
     });
 
-    // Should have written updated config with 0600 mode
-    const configCall = mocks.writeFile.mock.calls.find(
-      (c: unknown[]) => (c[0] as string).endsWith('openclaw.json'),
-    );
-    expect(configCall).toBeDefined();
-    const written = JSON.parse(configCall[1]);
+    // Should have written updated config atomically via temp file with 0600 mode
+    const configWrite = findAtomicWrite('/openclaw.json');
+    expect(configWrite).toBeDefined();
+    expect(configWrite!.tmpPath).toMatch(/^\/home\/testuser\/\.openclaw\/\.tmp-/);
+    const written = JSON.parse(configWrite!.writeCall?.[1] as string);
     expect(written.mcpServers.relaycast).toBeDefined();
     expect(written.mcpServers.relaycast.env.RELAY_API_KEY).toBe('rk_test_xyz');
-    expect(configCall[2]).toEqual({ encoding: 'utf-8', mode: 0o600 });
+    expect(configWrite!.writeCall?.[2]).toEqual({ encoding: 'utf-8', mode: 0o600, flag: 'wx' });
     if (process.platform !== 'win32') {
-      expect(mocks.chmod).toHaveBeenCalledWith(
-        '/home/testuser/.openclaw/openclaw.json',
-        0o600,
-      );
+      expect(mocks.chmod).toHaveBeenCalledWith(configWrite!.tmpPath, 0o600);
     }
+  });
+
+  it('cleans up temp file if atomic rename fails', async () => {
+    mocks.existsSync.mockImplementation((path: string) => {
+      if (path === '/home/testuser/.openclaw') return true;
+      return false;
+    });
+    mocks.rename.mockRejectedValueOnce(new Error('EXDEV'));
+
+    await expect(setupSkill({ apiKey: 'rk_test_abc' })).rejects.toThrow('EXDEV');
+
+    const tmpPath = mocks.rename.mock.calls[0][0] as string;
+    expect(mocks.unlink).toHaveBeenCalledWith(tmpPath);
   });
 
   it('defaults claw name to my-claw', async () => {
@@ -114,10 +139,8 @@ describe('setupSkill', () => {
 
     await setupSkill({ apiKey: 'rk_test_abc' });
 
-    const envCall = mocks.writeFile.mock.calls.find(
-      (c: unknown[]) => (c[0] as string).endsWith('.env'),
-    );
-    expect(envCall[1]).toContain('my-claw');
+    const envWrite = findAtomicWrite('/.env');
+    expect(envWrite?.writeCall?.[1]).toContain('my-claw');
   });
 
   it('preserves $& and $$ literally in .env template substitution', async () => {
@@ -132,12 +155,10 @@ describe('setupSkill', () => {
 
     await setupSkill({ apiKey, clawName, baseUrl });
 
-    const envCall = mocks.writeFile.mock.calls.find(
-      (c: unknown[]) => (c[0] as string).endsWith('.env'),
-    );
-    expect(envCall[1]).toContain(`RELAY_API_KEY=${apiKey}\n`);
-    expect(envCall[1]).toContain(`RELAY_CLAW_NAME=${clawName}\n`);
-    expect(envCall[1]).toContain(`RELAY_BASE_URL=${baseUrl}\n`);
+    const envWrite = findAtomicWrite('/.env');
+    expect(envWrite?.writeCall?.[1]).toContain(`RELAY_API_KEY=${apiKey}\n`);
+    expect(envWrite?.writeCall?.[1]).toContain(`RELAY_CLAW_NAME=${clawName}\n`);
+    expect(envWrite?.writeCall?.[1]).toContain(`RELAY_BASE_URL=${baseUrl}\n`);
   });
 
   it('rejects newlines and control characters in setup options', async () => {
@@ -194,6 +215,12 @@ describe('setupSkill', () => {
       const configStat = await realFsPromises.stat(configPath);
       expect(envStat.mode & 0o777).toBe(0o600);
       expect(configStat.mode & 0o777).toBe(0o600);
+
+      // Ensure no leftover temp files remain
+      const envDirEntries = await realFsPromises.readdir(realPath.dirname(envPath));
+      const configDirEntries = await realFsPromises.readdir(openclawDir);
+      expect(envDirEntries.some((name) => name.startsWith('.tmp-'))).toBe(false);
+      expect(configDirEntries.some((name) => name.startsWith('.tmp-'))).toBe(false);
     } finally {
       vi.doUnmock('node:fs/promises');
       vi.doUnmock('node:fs');
