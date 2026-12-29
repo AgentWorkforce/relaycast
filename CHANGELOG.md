@@ -16,7 +16,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased]
+## [Unreleased - Minor]
 
 ## [15.2.1] - 2026-12-29
 
@@ -56,6 +56,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 ### Fixed
 
 - On Cloudflare D1, a thread reply retried with the same `Idempotency-Key` returns the original reply instead of posting a duplicate, even after a failure following the commit or a KV loss. The workspace event and any matching webhook remain available for recovery.
+
+### Fixed
+
+- Self-host container releases now verify the exact release commit even after `main` advances. Unreleased builds require a suffix and cannot move `:latest`, which is now opt-in.
 
 ## [15.0.0] - 2026-12-21
 
