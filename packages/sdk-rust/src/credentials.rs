@@ -852,7 +852,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/v1/agents/lead/rotate"))
+            .and(path("/v1/agents/lead/rotate-token"))
             .respond_with(ok(json!({ "token": "at_should_not_rotate" })))
             .expect(0)
             .mount(&server)
