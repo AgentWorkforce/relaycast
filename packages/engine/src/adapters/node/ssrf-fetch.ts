@@ -2,7 +2,7 @@ import { lookup } from 'node:dns';
 import type { LookupFunction } from 'node:net';
 import { Agent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from 'undici';
 import { isGlobalIpAddress, isSafeExternalUrl } from '../../lib/ssrf.js';
-import { createLookupPinnedHttpsFetch } from './pinned-https-fetch.js';
+import { createLookupPinnedFetch, createLookupPinnedHttpsFetch } from './pinned-https-fetch.js';
 
 /**
  * The connection's DNS lookup, not a preflight lookup: the transport opens the
@@ -44,6 +44,12 @@ const pinnedTransport = (
   typeof process.versions.bun === 'string' ? createLookupPinnedHttpsFetch(pinnedGlobalLookup) : undiciFetch
 ) as typeof undiciFetch;
 
+const pinnedExternalTransport = (
+  typeof process.versions.bun === 'string'
+    ? createLookupPinnedFetch(pinnedGlobalLookup, { allowHttp: true })
+    : undiciFetch
+) as typeof undiciFetch;
+
 /** HTTPS-only fetch whose connector validates and pins DNS answers at connect time. */
 export function createNodeSafeWebhookFetch(
   fetchImpl: typeof undiciFetch = pinnedTransport,
@@ -75,7 +81,7 @@ export const nodeSafeWebhookFetch = createNodeSafeWebhookFetch();
  * validates and pins DNS answers at connect time to prevent DNS rebinding.
  */
 export function createNodeSafeExternalFetch(
-  fetchImpl: typeof undiciFetch = pinnedTransport,
+  fetchImpl: typeof undiciFetch = pinnedExternalTransport,
   options: { requireHttps?: boolean } = {},
 ): typeof globalThis.fetch {
   const requireHttps = options.requireHttps ?? false;
