@@ -45,6 +45,13 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - On Cloudflare D1, a thread reply retried with the same `Idempotency-Key` returns the original reply instead of posting a duplicate, even after a failure following the commit or a KV loss. The workspace event and any matching webhook remain available for recovery.
 
+### Fixed
+
+- The inbox now lists unread channels by name and unread DMs newest first, with consistent ordering for reactions posted in the same second.
+- DM participant lists now follow the same order on SQLite and PostgreSQL.
+- DM previews now show the latest message even when message IDs grow longer.
+- The agent roster now lists agents in creation order on both databases.
+
 ## [15.0.0] - 2026-12-21
 
 ### Breaking Changes
