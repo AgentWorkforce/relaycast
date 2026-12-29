@@ -7,7 +7,11 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Patch]
+
+### Fixed
+
+- `getAgentByName` reads the agent row (with its node), its channel memberships and its oldest 50 unexpired `queued`/`delivered` deliveries in one statement instead of three. The statement is a `UNION ALL` of three tagged branches, each with its own index seek (`agents_workspace_name_unique`, `idx_channel_members_agent`, `idx_deliveries_agent_active_created`). Deliveries are ordered by `(created_at, id)` and capped before the rows are returned. Rows are decoded with the schema column codecs, so JSON and date fields keep their types on SQLite and PostgreSQL. `GET /v1/agent` now uses two statements (token lookup plus detail) instead of four. Node-liveness status is still checked on every read, and the response shape is unchanged.
 
 ## [15.2.1] - 2026-12-29
 
