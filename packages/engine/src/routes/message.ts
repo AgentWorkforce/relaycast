@@ -28,7 +28,7 @@ import {
   observerAllowsMessage,
 } from '../engine/observerToken.js';
 import { runInBackground } from './background.js';
-import { canonicalJson } from '../engine/messageMetadata.js';
+import { canonicalJson, isEngineOwnedSender } from '../engine/messageMetadata.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { parsePrivateEvidence } from '../engine/privateEvidence.js';
 import { INVALID_OWNER_APPROVAL, parseOwnerApproval } from '../engine/ownerApproval.js';
@@ -152,13 +152,16 @@ for (const path of ['/channels/:name/messages', '/channels/:name/messages/with-e
         }
         const [fromAgent] = await db
           .select({
-            id: agents.id, name: agents.name, type: agents.type, metadata: agents.metadata,
-            locationNodeId: agents.locationNodeId,
+            id: agents.id, name: agents.name, type: agents.type,
+            locationNodeId: agents.locationNodeId, tokenHash: agents.tokenHash,
           })
           .from(agents)
           .where(and(eq(agents.workspaceId, workspace.id), eq(agents.name, from)));
         if (!fromAgent) {
           return jsonNotFound(c, 'agent_not_found', `Agent "${from}" not found in this workspace`);
+        }
+        if (isEngineOwnedSender(fromAgent)) {
+          return jsonError(c, 'from_not_allowed', 'A node cannot post as an engine-owned sender', 403);
         }
         // A direct node is one agent's own delivery host: an implicit direct
         // node posts only as the agent whose id it names, and an explicit
@@ -180,8 +183,8 @@ for (const path of ['/channels/:name/messages', '/channels/:name/messages/with-e
           return jsonError(c, 'owner_approval_not_allowed',
             'A node token may attach owner_approval only for an agent hosted on that node', 403);
         }
-        const { locationNodeId: _locationNodeId, ...fromIdentity } = fromAgent;
-        sender = fromIdentity;
+        const { id, name, type } = fromAgent;
+        sender = { id, name, type };
       } else {
         return jsonError(c, 'agent_token_required', 'Agent or node token required to post messages', 403);
       }

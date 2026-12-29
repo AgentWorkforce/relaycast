@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { noticeSendersFromEnv } from '../../config/noticeEnv.js';
-import { agents, messageLogs, pendingEvents, workspaceEvents } from '../../db/tables.js';
+import { agents, messageLogs, messages, pendingEvents, workspaceEvents } from '../../db/tables.js';
 import { countRegistrations } from '../../engine/registrationAdmission.js';
 import { createEngine } from '../../engine.js';
 import { PRIVATE_NOTICE_AGENT_NAME } from '../../engine/messageMetadata.js';
@@ -77,6 +77,34 @@ describe('private workspace notices', () => {
   const revoke = (name: string, id: string) => app.request('/v1/agents/' + name + '/revoke-token', {
     method: 'POST', headers: as(workspaceKey),
     body: JSON.stringify({ expected_agent_id: id, actor: 'operator', reason: 'credential cleanup' }),
+  });
+
+  it('allows broker attribution to a historical account but never to the engine sender replacing it', async () => {
+    const db = stack.runtime.deps.db;
+    const historical = await registerAgent(app, workspaceKey, 'legacy');
+    await db.update(agents).set({
+      name: PRIVATE_NOTICE_AGENT_NAME, canonicalName: PRIVATE_NOTICE_AGENT_NAME,
+    }).where(eq(agents.id, historical.agentId));
+    const broker = await app.request('/v1/nodes', {
+      method: 'POST', headers: as(workspaceKey),
+      body: JSON.stringify({ node_id: 'broker', name: 'broker', capabilities: [], max_agents: 4 }),
+    });
+    expect(broker.status).toBe(201);
+    const token = (await broker.json()).data.token;
+    const post = (text: string, from = PRIVATE_NOTICE_AGENT_NAME) => app.request('/v1/channels/general/messages', {
+      method: 'POST', headers: as(token), body: JSON.stringify({ from, text }),
+    });
+    expect((await post('historical account')).status).toBe(201);
+    expect((await app.request('/v1/agents/' + PRIVATE_NOTICE_AGENT_NAME, {
+      method: 'DELETE', headers: as(workspaceKey),
+    })).status).toBe(204);
+    expect((await send()).status).toBe(201);
+    const refused = await post('forged notice');
+    expect(refused.status).toBe(403);
+    expect((await refused.json()).error.code).toBe('from_not_allowed');
+    expect(await db.select().from(messages).where(eq(messages.body, 'forged notice'))).toEqual([]);
+    expect((await post('ordinary account', 'inbox')).status).toBe(201);
+    expect((await send(input, secret, 'doc:43')).status).toBe(201);
   });
 
   it('protects the engine sender from revocation while ordinary revocations still work', async () => {
