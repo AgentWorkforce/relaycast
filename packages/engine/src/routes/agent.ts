@@ -307,6 +307,7 @@ agentRoutes.post(
         version: 'implicit',
       }, {
         directAgentId: authAgent.id,
+        directAgentTokenHash: authAgent.tokenHash,
         // Minted with a device token: bound to it, so it dies with the device.
         ...(deviceTokenHash ? { deviceTokenHash } : {}),
       });
@@ -436,6 +437,7 @@ agentRoutes.post(
       let actor = '';
       let nodeId: string | null = parsed.data.node_id ?? null;
       let expectedTokenHash: string | null = null;
+      let originNodeTokenHash: string | undefined;
 
       if (parsed.data.recovery_proof) {
         const credential = await agentIdentityEngine.getRecoveryCredentialByProof(
@@ -491,6 +493,7 @@ agentRoutes.post(
           actor = `node:${auth.node.name}`;
           nodeId = auth.node.id;
           expectedTokenHash = target.tokenHash;
+          originNodeTokenHash = auth.node.tokenHash;
         }
       }
 
@@ -523,6 +526,7 @@ agentRoutes.post(
         originActor: c.get('originActor'),
       }, 'recover', {
         expectedTokenHash,
+        originNodeTokenHash,
         recoveryProofHash: authority === 'work_unit_proof' && parsed.data.recovery_proof
           ? await sha256Hex(parsed.data.recovery_proof)
           : undefined,
@@ -593,6 +597,8 @@ agentRoutes.post(
       }
 
       let takenDevices: string[] = [];
+      let failedReleases: agentIdentityEngine.FailedReleases = [];
+      let failLateReleases = async (): Promise<agentIdentityEngine.FailedReleases> => [];
       const result = await agentIdentityEngine.takeOverAgentIdentity(db, {
         workspaceId: workspace.id,
         agentId: target.id,
@@ -605,17 +611,24 @@ agentRoutes.post(
         originActor: c.get('originActor'),
       }, {
         onRevokedDeviceTokens: (hashes) => { takenDevices = hashes; },
+        onFailedReleases: (rows, failLate) => { failedReleases = rows; failLateReleases = failLate; },
       });
       await disconnectIfBindingDead(c, workspace.id, target.id, takenDevices);
-      await fanoutToAgents(c, [target.id], 'agent.identity_taken_over', {
-        agent_id: target.id,
-        agent_name: target.name,
-        actor: parsed.data.actor,
-        reason: parsed.data.reason,
-        session_ref: parsed.data.session_ref,
-        node_id: parsed.data.node_id,
-        audit_id: result.audit_id,
-      });
+      try {
+        // The last frame the former holder's direct node socket gets.
+        await fanoutToAgents(c, [target.id], 'agent.identity_taken_over', {
+          agent_id: target.id,
+          agent_name: target.name,
+          actor: parsed.data.actor,
+          reason: parsed.data.reason,
+          session_ref: parsed.data.session_ref,
+          node_id: parsed.data.node_id,
+          audit_id: result.audit_id,
+        });
+      } finally {
+        await disconnectDirectNode(c, workspace.id, target.id);
+      }
+      await reportFailedReleases(c, workspace.id, failedReleases, failLateReleases);
       emitServerEvent(c, workspace.id, 'agent.identity.taken.over', {
         agent_id: target.id,
         agent_name: target.name,
@@ -653,6 +666,30 @@ async function disconnectIfBindingDead(
     nodeEngine.directNodeIdForAgent(agentId),
     killed,
   );
+}
+
+/** Close every socket of an agent's direct node: its token was fenced or its row deleted. */
+async function disconnectDirectNode(c: Context<AppEnv>, workspaceId: string, agentId: string): Promise<void> {
+  await agentDeviceEngine.disconnectFencedNode(
+    c.get('engine').nodeConnections, workspaceId, nodeEngine.directNodeIdForAgent(agentId));
+}
+
+/**
+ * After an identity change closed the direct node's sockets: fail a release
+ * sent to them in between, then notify every failed release's caller. The
+ * identity change has committed, so a failure here must not hide its result.
+ */
+async function reportFailedReleases(
+  c: Context<AppEnv>,
+  workspaceId: string,
+  failed: agentIdentityEngine.FailedReleases,
+  failLate: () => Promise<agentIdentityEngine.FailedReleases>,
+): Promise<void> {
+  const late = await failLate().catch((err) => {
+    console.warn('[agent.identity] late release settlement failed', { workspaceId, error: String(err) });
+    return [];
+  });
+  await actionEngine.emitFailedInvocationEffects(c.get('engine'), workspaceId, [...failed, ...late]);
 }
 
 // POST /v1/agents/:name/device-tokens - mint (or re-mint) one device's token
@@ -722,7 +759,8 @@ agentRoutes.post(
           409,
         );
       }
-      let revokedDevices: string[] = [];
+      let failedReleases: agentIdentityEngine.FailedReleases = [];
+      let failLateReleases = async (): Promise<agentIdentityEngine.FailedReleases> => [];
       const result = await agentIdentityEngine.revokeAgentIdentityTokens(db, {
         workspaceId: workspace.id,
         agentId: target.id,
@@ -734,9 +772,11 @@ agentRoutes.post(
         nodeId: parsed.data.node_id,
         originActor: c.get('originActor'),
       }, {
-        onRevokedDeviceTokens: (hashes) => { revokedDevices = hashes; },
+        onRevokedDeviceTokens: agentDeviceEngine.forgetDeviceLiveness,
+        onFailedReleases: (rows, failLate) => { failedReleases = rows; failLateReleases = failLate; },
       });
-      await disconnectIfBindingDead(c, workspace.id, target.id, revokedDevices);
+      await disconnectDirectNode(c, workspace.id, target.id);
+      await reportFailedReleases(c, workspace.id, failedReleases, failLateReleases);
       emitServerEvent(c, workspace.id, 'agent.token.revoked', {
         agent_id: target.id,
         agent_name: target.name,
@@ -1038,9 +1078,7 @@ agentRoutes.delete(
       const deleted = await agentEngine.deleteAgent(db, workspace.id, name, {
         // Its direct node row is gone with its device tokens; close the exact
         // tombstoned agent's direct-node sockets as soon as deletion commits.
-        onDeleted: (agentId) => c.get('engine').nodeConnections
-          .disconnectNode(workspace.id, nodeEngine.directNodeIdForAgent(agentId))
-          .catch((err) => console.warn('[agent.delete] direct node disconnect failed', { error: String(err) })),
+        onDeleted: (agentId) => disconnectDirectNode(c, workspace.id, agentId),
       });
       if (!deleted) {
         return agentNotFound(c, name);

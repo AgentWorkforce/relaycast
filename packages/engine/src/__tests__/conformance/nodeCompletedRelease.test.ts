@@ -247,12 +247,15 @@ describe('node-completed release preserves attributed history', () => {
       .from(agents)
       .where(eq(agents.id, target.agentId));
 
-    await handle.handleMessage(JSON.stringify({
+    const result = JSON.stringify({
       v: 1,
       type: 'action.result',
       invocation_id: data.invocation_id,
       output: { released: true },
-    }));
+    });
+    // Takeover closed the former holder's socket and settled the release.
+    expect(sock.closed).toBe(true);
+    await handle.handleMessage(result);
 
     const [invocation] = await stack.runtime.deps.db
       .select({ status: actionInvocations.status, error: actionInvocations.error })
@@ -265,14 +268,15 @@ describe('node-completed release preserves attributed history', () => {
       .where(eq(agents.id, target.agentId));
     expect(replacement).toMatchObject({
       name: target.name,
-      status: 'active',
+      // Its host was just disconnected; the next holder's socket brings it back.
+      status: 'offline',
       tokenHash: afterTakeover.tokenHash,
     });
     const [node] = await stack.runtime.deps.db
       .select({ activeAgents: nodes.activeAgents })
       .from(nodes)
       .where(eq(nodes.id, nodeId));
-    expect(node.activeAgents).toBe(1);
+    expect(node.activeAgents).toBe(0);
     const [binding] = await stack.runtime.deps.db
       .select({ status: agentNodeBindings.status })
       .from(agentNodeBindings)

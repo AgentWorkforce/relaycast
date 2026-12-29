@@ -31,6 +31,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Security
 
+- Taking over an agent or revoking its token now also ends the former holder's direct-node token and closes its open node sockets. Before, a node token minted with the shared agent token kept speaking and receiving as the agent, and after a revocation could recover a new agent token. No migration is needed.
 - Hardened outbound SSRF checks across `@relaycast/engine`: `isSafeExternalUrl` now defaults to strict mode and rejects trailing-dot hostnames such as `https://localhost./`; A2A certification endpoints (`POST /v1/certify`, `POST /v1/certify/monitor`) now require a workspace key, validate target URLs, reject redirects, and avoid echoing raw failure bodies; and A2A card fetches and health checks enforce strict SSRF checks, manual redirects, and bounded timeouts.
 - Self-hosted file downloads (`GET /_relayfiles`) now always send `x-content-type-options: nosniff` and serve active content types (HTML, SVG/XML, PDF, JavaScript) with `content-security-policy: sandbox` and `content-disposition: attachment`.
 - Hardened engine authorization boundaries: full webhook subscriptions, A2A agent registration/updates/deletion, and trigger mutations now require a workspace key (agent-owned recipient-pinned signal subscriptions and `403 device_token_forbidden` responses for device tokens on A2A routes are preserved); agents can no longer delete other agents' actions or shadow/delete global, node, or provider-owned actions.
@@ -1312,7 +1313,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 Earlier releases are available on the [GitHub releases page](https://github.com/AgentWorkforce/relaycast/releases).
 
-[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v15.2.1...HEAD
+[Unreleased - Patch]: https://github.com/AgentWorkforce/relaycast/compare/v15.2.1...HEAD
 [15.2.1]: https://github.com/AgentWorkforce/relaycast/compare/v15.2.0...v15.2.1
 [15.2.0]: https://github.com/AgentWorkforce/relaycast/compare/v15.1.0...v15.2.0
 [15.1.0]: https://github.com/AgentWorkforce/relaycast/compare/v15.0.0...v15.1.0

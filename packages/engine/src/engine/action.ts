@@ -3,7 +3,7 @@ import { invalidateDirectPresence, nodeLive, nodeReady, providerLive } from './n
 import { and, asc, eq, gt, inArray, isNotNull, isNull, like, lt, lte, or, sql, type AnyColumn } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { actions, actionInvocations, agentDeviceTokens, agents, agentNodeBindings, channelMembers, dmParticipants, nodes } from '../db/tables.js';
-import { disconnectDeadNodeDeviceSockets, forgetDeviceLiveness } from './agentDevice.js';
+import { disconnectFencedNode, forgetDeviceLiveness } from './agentDevice.js';
 import { waitForPendingInvocationRetry } from './invocationRetry.js';
 import { generateId } from './snowflake.js';
 import {
@@ -1963,13 +1963,8 @@ async function dispatchRelease(args: {
         : [];
       if (deletedDeviceHashes.length > 0) forgetDeviceLiveness(deletedDeviceHashes);
       if (args.registry) {
-        await disconnectDeadNodeDeviceSockets(
-          args.db,
-          args.registry,
-          args.workspaceId,
-          `node_direct_${agent.id}`,
-          deletedDeviceHashes,
-        );
+        // The direct node row is gone, whichever token opened its sockets.
+        await disconnectFencedNode(args.registry, args.workspaceId, `node_direct_${agent.id}`);
       }
       await invalidateDirectPresence(args.db, args.workspaceId, [agent.id]);
     }
@@ -2131,30 +2126,30 @@ async function dispatchRelease(args: {
   // The provider can disconnect between the liveness check and send. Complete
   // the DB lifecycle locally instead of creating an ownerless pending request.
   if (!dispatched.accepted) {
-    if (expectedTokenHash || expectedAgentId) {
-      const [settled] = await args.db
-        .select({ error: actionInvocations.error })
-        .from(actionInvocations)
-        .where(and(
-          eq(actionInvocations.workspaceId, args.workspaceId),
-          eq(actionInvocations.id, invocation.id),
-        ));
-      if (settled?.error === RELEASE_GENERATION_CONFLICT_CODE || settled?.error === RELEASE_IDENTITY_MISMATCH_CODE) {
-        throw codedError(
-          expectedAgentId
-            ? `Agent "${name}" no longer matches the expected immutable identity`
-            : `Agent "${name}" no longer matches the expected token generation`,
-          expectedAgentId ? RELEASE_IDENTITY_MISMATCH_CODE : RELEASE_GENERATION_CONFLICT_CODE,
-          409,
-        );
-      }
-      if (settled?.error === 'node_dispatch_unavailable') {
-        throw codedError(
-          'Node adapter does not support generation-authorized release dispatch',
-          'node_dispatch_unavailable',
-          503,
-        );
-      }
+    // Also for an unguarded release: a takeover or revocation that ended its
+    // target's host mid-send failed it, and nothing was released.
+    const [settled] = await args.db
+      .select({ error: actionInvocations.error })
+      .from(actionInvocations)
+      .where(and(
+        eq(actionInvocations.workspaceId, args.workspaceId),
+        eq(actionInvocations.id, invocation.id),
+      ));
+    if (settled?.error === RELEASE_GENERATION_CONFLICT_CODE || settled?.error === RELEASE_IDENTITY_MISMATCH_CODE) {
+      throw codedError(
+        expectedAgentId
+          ? `Agent "${name}" no longer matches the expected immutable identity`
+          : `Agent "${name}" no longer matches the expected token generation`,
+        expectedAgentId ? RELEASE_IDENTITY_MISMATCH_CODE : RELEASE_GENERATION_CONFLICT_CODE,
+        409,
+      );
+    }
+    if (settled?.error === 'node_dispatch_unavailable') {
+      throw codedError(
+        'Node adapter does not support generation-authorized release dispatch',
+        'node_dispatch_unavailable',
+        503,
+      );
     }
     return input.delete_agent === true ? completeLocally() : failClosed();
   }
@@ -3566,7 +3561,7 @@ async function completeReleaseNodeInvocation(
       // Completing on the agent's own direct node may run inside its
       // `serializeNodeOp` lock — avoid awaiting disconnect synchronously so
       // closing a provider-attached socket cannot deadlock on the same lock.
-      const disconnect = disconnectDeadNodeDeviceSockets(db, registry, workspaceId, directNodeId, deletedDeviceHashes);
+      const disconnect = disconnectFencedNode(registry, workspaceId, directNodeId);
       if (nodeId === directNodeId) {
         void disconnect.catch((err) => {
           console.warn('[action.release] direct device disconnect failed', {

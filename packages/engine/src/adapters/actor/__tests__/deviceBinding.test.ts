@@ -102,6 +102,38 @@ describe('actor runtime device binding', () => {
     expect(socket.rejected).toEqual({ code: UNAUTHORIZED_CLOSE_CODE, reason: 'device token revoked' });
   });
 
+  for (const path of ['takeover', 'revoke-token']) {
+    it(`refuses an unbound grant issued before a ${path}`, async () => {
+      const actor = new FakeWorkspaceActor(WORKSPACE_ID);
+      const ada = await person(actor);
+      const node = await grantFor(actor, ada.shared);
+      expect((await call(actor, 'POST', `/v1/agents/ada/${path}`, {
+        expected_agent_id: ada.agentId, actor: 'operator', reason: 'lost holder', session_ref: 's1', node_id: 'n1',
+      }, ada.key)).status).toBe(200);
+      const socket = await actor.connect(node.principal, { asIs: true });
+      expect(socket.rejected).toEqual({ code: UNAUTHORIZED_CLOSE_CODE, reason: 'agent identity changed' });
+    });
+
+    it(`does not replay an unbound socket whose close was lost at a ${path}`, async () => {
+      const actor = new FakeWorkspaceActor(WORKSPACE_ID);
+      const ada = await person(actor);
+      const node = await grantFor(actor, ada.shared);
+      const socket = await actor.connect(node.principal);
+      await actor.message(socket, register(node));
+      const lost = vi.spyOn(socket, 'close').mockImplementation(() => {});
+      expect((await call(actor, 'POST', `/v1/agents/ada/${path}`, {
+        expected_agent_id: ada.agentId, actor: 'operator', reason: 'lost holder', session_ref: 's1', node_id: 'n1',
+      }, ada.key)).status).toBe(200);
+      lost.mockRestore();
+      expect(socket.closed).toBeNull();
+      const woken = actor.restart();
+      expect((await call(woken, 'GET', '/v1/agents', undefined, ada.key)).status).toBe(200);
+      expect(socket.closed?.code).toBe(UNAUTHORIZED_CLOSE_CODE);
+      expect(woken.sql.raw.prepare('SELECT COUNT(*) AS n FROM _actor_sockets WHERE socket_id = ?').get(socket.id)).toEqual({ n: 0 });
+      expect(woken.sql.raw.prepare('SELECT status FROM nodes WHERE id = ?').get(node.node_id)).toEqual({ status: 'offline' });
+    });
+  }
+
   it('does not replay a bound socket whose device is gone after the actor slept, and takes the node offline', async () => {
     const actor = new FakeWorkspaceActor(WORKSPACE_ID);
     const ada = await person(actor);
