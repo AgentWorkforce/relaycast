@@ -78,16 +78,22 @@ function fenceDirectNodeCredential(
 /**
  * Fail the built-in releases of the former holder still open on its direct
  * node. Only its socket could answer them, that socket is about to close, and
- * no sweep retries a dispatched release.
+ * no sweep retries a dispatched release. A release names its node in
+ * `handler_node_id` before the frame is sent and in `dispatched_node_id` after;
+ * failing it in between also makes that later write miss.
  */
-function failFormerHolderReleases(writeDb: Db, target: AgentIdentityTarget, newTokenHash: string): AtomicWrite {
+function failFormerHolderReleases(writeDb: Db, target: AgentIdentityTarget, newTokenHash: string) {
+  const directNodeId = directNodeIdForAgent(target.agentId);
   return writeDb.update(actionInvocations).set({
     status: 'failed',
     error: 'agent_release_generation_conflict',
     completedAt: new Date(),
   }).where(and(
     eq(actionInvocations.workspaceId, target.workspaceId),
-    eq(actionInvocations.dispatchedNodeId, directNodeIdForAgent(target.agentId)),
+    or(
+      eq(actionInvocations.dispatchedNodeId, directNodeId),
+      and(isNull(actionInvocations.dispatchedNodeId), eq(actionInvocations.handlerNodeId, directNodeId)),
+    ),
     eq(actionInvocations.actionName, 'release'),
     eq(actionInvocations.invocationOrigin, 'builtin'),
     sql`${actionInvocations.status} IN ('pending', 'dispatched', 'invoked')`,
@@ -98,6 +104,11 @@ function failFormerHolderReleases(writeDb: Db, target: AgentIdentityTarget, newT
 }
 
 export type FailedReleases = Array<typeof actionInvocations.$inferSelect>;
+/**
+ * Receives the releases the identity change failed. Call `failLate` once the
+ * direct node's sockets are closed, for one sent to them in between.
+ */
+type OnFailedReleases = (rows: FailedReleases, failLate: () => Promise<FailedReleases>) => void;
 
 /**
  * Whether a takeover or revocation ended the agent's credentials at or after
@@ -350,7 +361,7 @@ export async function rotateAgentIdentity(
     originNodeTokenHash?: string;
     onRevokedDeviceTokens?: (hashes: string[]) => void;
     /** With `takeover`: the former holder's releases it failed. */
-    onFailedReleases?: (rows: FailedReleases) => void;
+    onFailedReleases?: OnFailedReleases;
     /** Additional writes that must commit with the identity change (D1 batch). */
     atomicWrites?: (writeDb: Db, newTokenHash: string) => AtomicWrite[];
     /** Make a stale recovery abort the whole batch before additional writes. */
@@ -539,7 +550,8 @@ export async function rotateAgentIdentity(
   const deletedDevices = (results[identityIndex + 2] as Array<{ tokenHash: string }> | undefined)?.map((row) => row.tokenHash) ?? [];
   options.onRevokedDeviceTokens?.(deletedDevices);
   // Takeover passes no `atomicWrites`, so its releases are the last write.
-  if (action === 'takeover') options.onFailedReleases?.(results[results.length - 1] as FailedReleases);
+  if (action === 'takeover') options.onFailedReleases?.(
+    results[results.length - 1] as FailedReleases, async () => failFormerHolderReleases(db, target, tokenHash));
   return { agent_id: target.agentId, name: target.agentName, token, audit_id: auditId };
 }
 
@@ -547,7 +559,7 @@ export async function takeOverAgentIdentity(
   db: Db,
   target: AgentIdentityTarget,
   audit: Omit<AgentIdentityAuditContext, 'authority'>,
-  options: { onRevokedDeviceTokens?: (hashes: string[]) => void; onFailedReleases?: (rows: FailedReleases) => void } = {},
+  options: { onRevokedDeviceTokens?: (hashes: string[]) => void; onFailedReleases?: OnFailedReleases } = {},
 ): Promise<{ agent_id: string; name: string; token: string; audit_id: string }> {
   return rotateAgentIdentity(db, target, {
     ...audit,
@@ -559,7 +571,7 @@ export async function revokeAgentIdentityTokens(
   db: Db,
   target: AgentIdentityTarget,
   audit: Omit<AgentIdentityAuditContext, 'authority'>,
-  options: { onRevokedDeviceTokens?: (hashes: string[]) => void; onFailedReleases?: (rows: FailedReleases) => void } = {},
+  options: { onRevokedDeviceTokens?: (hashes: string[]) => void; onFailedReleases?: OnFailedReleases } = {},
 ): Promise<{ agent_id: string; name: string; audit_id: string }> {
   const replacementHash = await sha256Hex(`revoked:${target.agentId}:${randomHex(16)}`);
   const directNodeFenceHash = await fencedNodeTokenHash();
@@ -605,6 +617,7 @@ export async function revokeAgentIdentityTokens(
   }
   const deletedDevices = (results[2] as Array<{ tokenHash: string }> | undefined)?.map((row) => row.tokenHash) ?? [];
   options.onRevokedDeviceTokens?.(deletedDevices);
-  options.onFailedReleases?.(results[results.length - 1] as FailedReleases);
+  options.onFailedReleases?.(
+    results[results.length - 1] as FailedReleases, async () => failFormerHolderReleases(db, target, replacementHash));
   return { agent_id: target.agentId, name: target.agentName, audit_id: auditId };
 }

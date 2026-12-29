@@ -288,6 +288,55 @@ describe('direct node credential fencing', () => {
       });
     }
 
+    for (const guarded of [true, false]) {
+      it(`${path} settles a ${guarded ? 'guarded' : 'legacy'} release sent but not yet recorded as dispatched`, async () => {
+        const ctx = await seed();
+        const { sock } = await openSocket(await mintNodeToken(ctx.ada.token));
+        const realtime = stack.runtime.realtime;
+        const method = guarded ? 'sendAuthorizedActionToProvider' : 'sendToProvider';
+        const send = (realtime[method] as (...args: any[]) => Promise<boolean>).bind(realtime);
+        let ended = 0;
+        (realtime as any)[method] = async (...args: any[]) => {
+          const sent = await send(...args);
+          if (args[3]?.type === 'action.invoke' && !ended) {
+            expect(sent).toBe(true);
+            ended = (await end(ctx)).status;
+          }
+          return sent;
+        };
+        const released = await post('/v1/agents/release', ctx.ws.workspaceKey, {
+          name: 'ada', delete_agent: true, ...(guarded ? { expected_token_hash: await sha256Hex(ctx.ada.token) } : {}),
+        });
+        expect(ended).toBe(200);
+        expect(sock.ofType('action.invoke')).toHaveLength(1);
+        expect(released.status).toBe(409);
+        const rows = await stack.runtime.deps.db
+          .select({ status: actionInvocations.status, error: actionInvocations.error })
+          .from(actionInvocations).where(eq(actionInvocations.actionName, 'release'));
+        expect(rows).toEqual([{ status: 'failed', error: 'agent_release_generation_conflict' }]);
+        const [agent] = await stack.runtime.deps.db.select({ name: agents.name }).from(agents).where(eq(agents.id, ctx.ada.id));
+        expect(agent.name).toBe('ada');
+      });
+    }
+
+    it(`${path} settles a legacy release sent to the former holder just before its socket closes`, async () => {
+      const ctx = await seed();
+      await openSocket(await mintNodeToken(ctx.ada.token));
+      const realtime = stack.runtime.realtime;
+      const disconnectNode = realtime.disconnectNode.bind(realtime);
+      let status: string | undefined;
+      realtime.disconnectNode = async (...args) => {
+        status ??= (await data(await post('/v1/agents/release', ctx.ws.workspaceKey, { name: 'ada', delete_agent: true }))).status;
+        return disconnectNode(...args);
+      };
+      expect((await end(ctx)).status).toBe(200);
+      expect(status).toBe('dispatched');
+      const rows = await stack.runtime.deps.db
+        .select({ status: actionInvocations.status, error: actionInvocations.error })
+        .from(actionInvocations).where(eq(actionInvocations.actionName, 'release'));
+      expect(rows).toEqual([{ status: 'failed', error: 'agent_release_generation_conflict' }]);
+    });
+
     it(`${path} closes a socket that authenticated before it and attached after`, async () => {
       const ctx = await seed();
       const node = await mintNodeToken(ctx.ada.token);

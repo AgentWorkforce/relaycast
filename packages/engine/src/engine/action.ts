@@ -4340,7 +4340,7 @@ async function dispatchNodeInvocation(args: {
     );
     return { accepted: false, pending: false, sent: true, settled };
   }
-  if (!accepted && (guardedReleaseHash || guardedReleaseAgentId)) {
+  if (!accepted && args.invocationOrigin === 'builtin' && isReleaseInvocation(args.action)) {
     const [settled] = await args.db
       .select()
       .from(actionInvocations)
@@ -4348,7 +4348,11 @@ async function dispatchNodeInvocation(args: {
         eq(actionInvocations.workspaceId, args.workspaceId),
         eq(actionInvocations.id, args.invocationId),
       ));
-    if (settled && !OPEN_INVOCATION_STATUSES.some((status) => status === settled.status)) {
+    // An unguarded release fails with this code when a takeover or revocation
+    // ended its target's host; local completion must not report it released.
+    if (settled && (guardedReleaseHash || guardedReleaseAgentId
+      ? !OPEN_INVOCATION_STATUSES.some((status) => status === settled.status)
+      : settled.status === 'failed' && settled.error === RELEASE_GENERATION_CONFLICT_CODE)) {
       return { accepted: false, pending: false, sent: true, settled };
     }
   }

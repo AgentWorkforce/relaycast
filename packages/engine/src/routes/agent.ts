@@ -598,6 +598,7 @@ agentRoutes.post(
 
       let takenDevices: string[] = [];
       let failedReleases: agentIdentityEngine.FailedReleases = [];
+      let failLateReleases = async (): Promise<agentIdentityEngine.FailedReleases> => [];
       const result = await agentIdentityEngine.takeOverAgentIdentity(db, {
         workspaceId: workspace.id,
         agentId: target.id,
@@ -610,7 +611,7 @@ agentRoutes.post(
         originActor: c.get('originActor'),
       }, {
         onRevokedDeviceTokens: (hashes) => { takenDevices = hashes; },
-        onFailedReleases: (rows) => { failedReleases = rows; },
+        onFailedReleases: (rows, failLate) => { failedReleases = rows; failLateReleases = failLate; },
       });
       await disconnectIfBindingDead(c, workspace.id, target.id, takenDevices);
       try {
@@ -627,7 +628,7 @@ agentRoutes.post(
       } finally {
         await disconnectDirectNode(c, workspace.id, target.id);
       }
-      await actionEngine.emitFailedInvocationEffects(c.get('engine'), workspace.id, failedReleases);
+      await reportFailedReleases(c, workspace.id, failedReleases, failLateReleases);
       emitServerEvent(c, workspace.id, 'agent.identity.taken.over', {
         agent_id: target.id,
         agent_name: target.name,
@@ -671,6 +672,24 @@ async function disconnectIfBindingDead(
 async function disconnectDirectNode(c: Context<AppEnv>, workspaceId: string, agentId: string): Promise<void> {
   await agentDeviceEngine.disconnectFencedNode(
     c.get('engine').nodeConnections, workspaceId, nodeEngine.directNodeIdForAgent(agentId));
+}
+
+/**
+ * After an identity change closed the direct node's sockets: fail a release
+ * sent to them in between, then notify every failed release's caller. The
+ * identity change has committed, so a failure here must not hide its result.
+ */
+async function reportFailedReleases(
+  c: Context<AppEnv>,
+  workspaceId: string,
+  failed: agentIdentityEngine.FailedReleases,
+  failLate: () => Promise<agentIdentityEngine.FailedReleases>,
+): Promise<void> {
+  const late = await failLate().catch((err) => {
+    console.warn('[agent.identity] late release settlement failed', { workspaceId, error: String(err) });
+    return [];
+  });
+  await actionEngine.emitFailedInvocationEffects(c.get('engine'), workspaceId, [...failed, ...late]);
 }
 
 // POST /v1/agents/:name/device-tokens - mint (or re-mint) one device's token
@@ -741,6 +760,7 @@ agentRoutes.post(
         );
       }
       let failedReleases: agentIdentityEngine.FailedReleases = [];
+      let failLateReleases = async (): Promise<agentIdentityEngine.FailedReleases> => [];
       const result = await agentIdentityEngine.revokeAgentIdentityTokens(db, {
         workspaceId: workspace.id,
         agentId: target.id,
@@ -753,10 +773,10 @@ agentRoutes.post(
         originActor: c.get('originActor'),
       }, {
         onRevokedDeviceTokens: agentDeviceEngine.forgetDeviceLiveness,
-        onFailedReleases: (rows) => { failedReleases = rows; },
+        onFailedReleases: (rows, failLate) => { failedReleases = rows; failLateReleases = failLate; },
       });
       await disconnectDirectNode(c, workspace.id, target.id);
-      await actionEngine.emitFailedInvocationEffects(c.get('engine'), workspace.id, failedReleases);
+      await reportFailedReleases(c, workspace.id, failedReleases, failLateReleases);
       emitServerEvent(c, workspace.id, 'agent.token.revoked', {
         agent_id: target.id,
         agent_name: target.name,
