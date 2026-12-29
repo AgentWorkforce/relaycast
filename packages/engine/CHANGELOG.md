@@ -13,9 +13,31 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Hosts can [project message facts](../../docs/host-message-projection.md) in the admission transaction. Private system notices are excluded.
 
-- Added [scoped notices](../../docs/private-notices.md), conditional owner binding and private evidence with excerpt redaction. Apply SQLite migration 0100 or PostgreSQL migrations 0029 and 0030 before upgrading. Existing approval routes remain supported. Agent cards default to the server URL.
+- Added [scoped notices](../../docs/private-notices.md), conditional owner binding and private evidence with excerpt redaction. Apply SQLite migration 0101 or PostgreSQL migrations 0030 and 0031 before upgrading. Existing approval routes remain supported. Agent cards default to the server URL.
+
+## [15.2.1] - 2026-12-29
+
+### Fixed
+
+- `POST /v1/agents/:name/takeover` immediately clears both former shared-agent token slots and the former recovery proof, and moves origin-node recovery authority to an unissuable fence node so rollback cannot restore the former node's access, while retaining the agent ID and audit. In-flight proof enrollment and recovery recheck their authority at the atomic write. Proven `/recover` rotations keep their existing short token overlap.
+- Under a node liveness authority, `listAgents` for `active`/`online` (and other non-offline statuses) no longer reads every offline row in the workspace to find restore candidates. The SELECT is now two disjoint branches joined with `UNION ALL`. Stored-status rows seek `idx_agents_roster` on `(workspace_id, status)`. The offline branch looks rows up by their saved `status_before_liveness_loss` through the new partial index `idx_agents_liveness_restore` on `(workspace_id, status, status_before_liveness_loss)`, so only offline rows whose saved status matches are considered. This narrows the lookup; it does not bound how many rows are scanned. Rows not hosted via a node, and rows whose node checkpoint is older than `NODE_ONLINE_CANDIDATE_RECENCY_MS`, are still skipped. Membership and probes are unchanged; rows come back stored-status first, and their order was never specified. New index migration: SQLite 0100, PostgreSQL 0029 (additive; `min_compatible_generation: 29`), actor bundle. Until a database applies it, the offline branch falls back to `idx_agents_roster`.
+
+## [15.2.0] - 2026-12-29
+
+### Added
 
 - Mobile push alerts on the Node server ([docs/mobile-push.md](../../docs/mobile-push.md)): `PUT|DELETE /v1/mobile/push-device` registers a person's device with its `apns_topic`, and `POST /v1/notifications/owner-inbox` accepts an alert hint under a separate `oia_live_` credential and pushes it through APNs under each device's topic. Needs `RELAYCAST_APNS_PRIVATE_KEY_BASE64`, `RELAYCAST_APNS_KEY_ID` and `RELAYCAST_APNS_TEAM_ID` (or the `apns` option of `createServer`); without them devices can register and the alert endpoint answers `503`. The routes are mounted only when the host sets the `mobilePush` port. New tables `mobile_push_devices` and `owner_inbox_alert_{scopes,credentials,deliveries}` and `owner_inbox_alerts` (SQLite 0098–0099, PostgreSQL 0026–0028, actor bundle). Push registration is tied to the agent credential used to register and stops when that credential expires or is revoked.
+
+### Fixed
+
+- SQLite and D1 now look up a thread reply's `thread.reply` webhook recipients through `deliveries_message_agent_unique`. Before, without `ANALYZE`, they could search a workspace-leading deliveries index and filter the workspace's whole delivery history. This affects the D1 `pending_events` `INSERT … SELECT` and the sender-incarnation reply path. The `workspace_id` guard still applies (as a filter on SQLite), and the PostgreSQL SQL is unchanged.
+- `getMessageDeliveries` keeps its workspace term out of SQLite index selection (new `messageDeliveriesQuery`, using `sqlx.unindexed`), so the read starts from `deliveries_message_agent_unique (message_id)`. Without table statistics SQLite could start from a `(workspace_id, ...)` index and walk the workspace's retained deliveries for each call. PostgreSQL emits the term unchanged.
+- The node-binding lookup behind batched agent-scoped context events (`sendNodeContextEventsToAgents`, used by the delivery-expiry `delivery.failed` fan-out) is now served by key lookups when a chunk spans workspaces. The per-workspace OR alone could be planned as a scan of `agents`; a chunk that mixes workspaces now also binds a top-level `agent_id IN (...)`. To stay under D1's 100-bound-parameter limit, a chunk holds 32 targets (was 40). Results and send order are unchanged.
+- `prepareAuthorityFanout` looks up a channel's or conversation's node-hosted members through an uncorrelated membership `IN` list (new `authorityFanoutAudienceQuery`), so SQLite starts from the audience and reads each member by `(workspace_id, id)`. The earlier correlated `EXISTS` walked every unreleased agent of the workspace on each send, once per channel post, DM, thread reply and inbound webhook message.
+
+### Security
+
+- Raised the minimum `ws` to `^8.23.0` (memory exhaustion through automatic pong responses, GHSA-37g9-w4hg-h9qr) and `hono` to `^4.13.26` (unchecked `Host` header in the AWS Lambda adapters, GHSA-fchq-xxfc-3c5m).
 
 ## [15.1.0] - 2026-12-27
 

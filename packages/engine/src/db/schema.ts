@@ -217,6 +217,12 @@ export const agents = sqliteTable(
     index('idx_agents_location_node_liveness_revision')
       .on(table.workspaceId, table.locationNodeId, table.nodeLivenessRevision)
       .where(sql`${table.locationType} = 'via_node' AND ${table.locationNodeId} IS NOT NULL AND ${table.status} NOT IN ('offline', 'released')`),
+    // Offline hosted rows that may get a saved status back (listAgents under
+    // node authority). `status` leads after the workspace so SQLite picks this
+    // over idx_agents_roster without stats.
+    index('idx_agents_liveness_restore')
+      .on(table.workspaceId, table.status, table.statusBeforeLivenessLoss)
+      .where(sql`${table.status} = 'offline' AND ${table.locationType} = 'via_node' AND ${table.locationNodeId} IS NOT NULL`),
     index('idx_agents_origin_node_fk').on(table.originNodeId)
       .where(sql`${table.originNodeId} IS NOT NULL`),
     index('idx_agents_token').on(table.tokenHash),

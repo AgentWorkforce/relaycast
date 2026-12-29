@@ -721,11 +721,12 @@ components:
           type: string
           nullable: true
           description: >-
-            The node whose authenticated connection registered this agent, set
-            once by the server; an agent registered over HTTP gets its own
-            direct node. Unlike `metadata.fleet`, it cannot be patched, so use
-            it to decide which node spawned an agent. Present on agent detail
-            responses.
+            The server-owned node authorized for origin-node recovery. Initially
+            this is the node whose authenticated connection registered the agent;
+            an HTTP registration gets its own direct node. An admin takeover
+            replaces it with a reserved, non-enrollable fence node so an older
+            server cannot restore the former node's authority after rollback.
+            Agents cannot patch this field. Present on agent detail responses.
         created_at:
           type: string
           format: date-time
@@ -4148,7 +4149,9 @@ paths:
       description: >-
         Enroll or rotate the authenticated agent's server-owned work-unit
         recovery verifier. The raw proof is never sent to or stored by this
-        operation.
+        operation. Enrollment checks the authenticated agent's live token again
+        in the same atomic write, so a concurrent admin takeover cannot leave
+        a former holder's proof enrolled.
       tags: [Agents]
       security:
         - agentToken: []
@@ -4178,6 +4181,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
+        '409':
+          description: The agent credential changed before enrollment completed (`agent_identity_conflict`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /agents/retention:
     post:
@@ -4584,7 +4593,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
-          description: Identity changed before recovery completed
+          description: Identity or recovery authority changed before recovery completed
 
   /agents/{name}/desktop-owner-recovery:
     post:
@@ -4667,6 +4676,8 @@ paths:
         Workspace-owner escape hatch for lost recovery proof. Requires the
         exact immutable id and complete operator audit context. The incumbent
         receives an agent.identity_taken_over context event when connected.
+        Former shared-agent tokens, recovery proof, and origin-node recovery
+        authority are fenced immediately. The agent id and history remain.
         Takeover clears owner projections and disqualifies this registration
         from historical owner recovery. Prior audit records remain intact.
       tags: [Agents]

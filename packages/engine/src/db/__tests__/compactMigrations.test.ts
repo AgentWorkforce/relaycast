@@ -83,7 +83,7 @@ function snapshot(handle: SqliteDbHandle) {
       // the new columns.
       // 0081 adds the receiver-acceptance and reply confirmation columns,
       // nullable and never backfilled; 0087 adds the nullable, immutable
-      // owner approval. 0100 adds nullable private evidence.
+      // owner approval. 0101 adds nullable private evidence.
       if (name === 'messages') {
         const {
           reply_to_message_id: _replyToMessageId,
@@ -251,7 +251,7 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
         table = { ...table, sql: table.sql.replace(', last_read_id TEXT', '') };
       }
       // 0081 appends nullable confirmation columns and 0087 the owner
-      // approval and 0100 the private evidence. Remove only that additive DDL.
+      // approval and 0101 the private evidence. Remove only that additive DDL.
       if (table.name === 'messages') {
         table = {
           ...table,

@@ -1,1 +1,1 @@
-export const SDK_VERSION = "15.1.0" as const;
+export const SDK_VERSION = "15.2.1" as const;

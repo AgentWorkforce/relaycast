@@ -1,5 +1,5 @@
 {
-  "id": "2862a96c-4f46-4455-a16a-365dcfe80a5e",
+  "id": "7db4e74c-4d54-4505-acc1-0b1bf123a298",
   "prevId": "5e204154-b4ed-4839-a555-84437b50f0fe",
   "version": "7",
   "dialect": "postgresql",
@@ -2656,6 +2656,34 @@
           ],
           "isUnique": false,
           "where": "\"agents\".\"location_type\" = 'via_node' AND \"agents\".\"location_node_id\" IS NOT NULL AND \"agents\".\"status\" NOT IN ('offline', 'released')",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "idx_agents_liveness_restore": {
+          "name": "idx_agents_liveness_restore",
+          "columns": [
+            {
+              "expression": "workspace_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "status",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "status_before_liveness_loss",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"agents\".\"status\" = 'offline' AND \"agents\".\"location_type\" = 'via_node' AND \"agents\".\"location_node_id\" IS NOT NULL",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -6814,12 +6842,6 @@
         },
         "owner_approval": {
           "name": "owner_approval",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "private_evidence": {
-          "name": "private_evidence",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false

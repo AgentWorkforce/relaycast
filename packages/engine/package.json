@@ -1,6 +1,6 @@
 {
   "name": "@relaycast/engine",
-  "version": "15.1.0",
+  "version": "15.2.1",
   "license": "BUSL-1.1",
   "type": "module",
   "engines": {
@@ -86,14 +86,14 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.3",
-    "@relaycast/a2a": "15.1.0",
-    "@relaycast/types": "15.1.0",
+    "@relaycast/a2a": "15.2.1",
+    "@relaycast/types": "15.2.1",
     "better-sqlite3": "^13.2.0",
     "drizzle-orm": "^0.45.1",
-    "hono": "^4.13.16",
+    "hono": "^4.13.26",
     "pg": "^8.23.1",
     "undici": "7.30.1",
-    "ws": "^8.18.0",
+    "ws": "^8.23.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -105,7 +105,7 @@
     "@types/pg": "^8.23.1",
     "@types/ws": "^8.5.13",
     "drizzle-kit": "^0.31.9",
-    "miniflare": "5.20261023.0-beta",
+    "miniflare": "5.20261217.1",
     "vitest": "^4.1.12"
   },
   "publishConfig": {

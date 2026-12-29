@@ -107,7 +107,7 @@ describe('conditional owner binding', () => {
   });
 
   it.each(['unbound', 'v1', 'internal'])('revokes %s ownership at takeover, even across a stale PATCH', async mode => {
-    const { request, repair, legacyRepair, takeover, workspaceId, id, metadata } = await fixture('relay-desktop');
+    const { request, repair, legacyRepair, takeover, workspaceId, id, metadata, token } = await fixture('relay-desktop');
     const db = stack.runtime.deps.db;
     if (mode === 'v1') expect((await legacyRepair()).status).toBe(200);
     if (mode === 'internal') expect((await request(repair)).status).toBe(200);
@@ -116,6 +116,8 @@ describe('conditional owner binding', () => {
     const response = await takeover();
     expect(response.status).toBe(200);
     const { data: { audit_id: auditId } } = await response.json() as { data: { audit_id: string } };
+    const priorHolder = await stack.app.request('/v1/agent', { headers: { authorization: `Bearer ${token}` } });
+    expect(priorHolder.status).toBe(401);
     const revoked = { ...metadata, owner_binding_revoked_by: auditId };
     expect((await row()).metadata).toEqual(revoked);
     await updateAgentById(db, workspaceId, id, {

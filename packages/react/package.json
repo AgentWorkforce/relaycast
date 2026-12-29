@@ -1,6 +1,6 @@
 {
   "name": "@relaycast/react",
-  "version": "15.1.0",
+  "version": "15.2.1",
   "description": "Headless React hooks for Relaycast real-time agent messaging",
   "keywords": [
     "relaycast",
@@ -33,7 +33,7 @@
     "lint": "eslint src/"
   },
   "dependencies": {
-    "@relaycast/sdk": "15.1.0",
+    "@relaycast/sdk": "15.2.1",
     "prism-react-renderer": "^2.4.1",
     "react-markdown": "^10.1.0",
     "remark-breaks": "^4.0.0",
@@ -45,7 +45,7 @@
   "devDependencies": {
     "@testing-library/react": "^16.0.0",
     "@types/react": "^19.3.0",
-    "jsdom": "^25.0.0",
+    "jsdom": "^31.3.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "^5.7.0",

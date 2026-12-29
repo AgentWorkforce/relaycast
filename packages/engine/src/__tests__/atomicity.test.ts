@@ -398,7 +398,7 @@ describe('atomic write paths', () => {
         actor: 'agent:alice',
         reason: 'D1 atomicity test',
         originActor: 'conformance/atomicity',
-      });
+      }, 'recover', { expectedTokenHash: before.tokenHash });
 
       expect(recovered.audit_id).toMatch(/^aid_/);
       expect(batches).toHaveLength(1);
@@ -420,8 +420,36 @@ describe('atomic write paths', () => {
       expect(retired.fence).toBe(8);
     });
 
+    it('revokes an admin-taken-over recovery proof in the same D1 batch', async () => {
+      const { ws, alice, db } = await seed();
+      const batches = attachFakeBatch(db);
+
+      await rotateAgentIdentity(db, {
+        workspaceId: ws.workspaceId,
+        agentId: alice.agentId,
+        agentName: 'alice',
+      }, {
+        authority: 'workspace_admin',
+        actor: 'operator-test',
+        reason: 'unproven legacy registration',
+        originActor: 'conformance/atomicity',
+      }, 'takeover');
+
+      expect(batches).toHaveLength(1);
+      expect(batches[0]).toHaveLength(6);
+      expect(batches[0].some((statement) => statement.startsWith('insert into "nodes"'))).toBe(true);
+      expect(batches[0].some((statement) => statement.startsWith('delete from "agent_recovery_credentials"'))).toBe(true);
+      const [after] = await db.select({
+        previousTokenHash: agents.previousTokenHash,
+        previousTokenExpiresAt: agents.previousTokenExpiresAt,
+      }).from(agents).where(eq(agents.id, alice.agentId));
+      expect(after).toEqual({ previousTokenHash: null, previousTokenExpiresAt: null });
+    });
+
     it('does not append an audit record when the target changes before a D1 batch', async () => {
       const { ws, alice, db } = await seed();
+      const [before] = await db.select({ tokenHash: agents.tokenHash })
+        .from(agents).where(eq(agents.id, alice.agentId));
       attachFakeBatch(db, async () => {
         await db
           .update(agents)
@@ -438,7 +466,7 @@ describe('atomic write paths', () => {
         actor: 'agent:alice',
         reason: 'stale target test',
         originActor: 'conformance/atomicity',
-      })).rejects.toMatchObject({ code: 'agent_identity_conflict' });
+      }, 'recover', { expectedTokenHash: before.tokenHash })).rejects.toMatchObject({ code: 'agent_identity_conflict' });
 
       expect(await db.select().from(agentIdentityAudit)).toHaveLength(0);
     });

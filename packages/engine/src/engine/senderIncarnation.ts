@@ -7,12 +7,13 @@ import type { EngineDb } from '../ports/database.js';
 import { DEADLOCK_RETRIES, hasBatchCapability, hasTransactionCapability, isDeadlockError, linkRootHandle, runAtomic, type AtomicWrite } from '../ports/database.js';
 import type { SenderIncarnationConfig, SenderEnrollmentResolution } from '../ports/senderIncarnation.js';
 import { senderEnrollmentResolutionSchema } from '../ports/senderIncarnation.js';
-import { a2aAgents, agents, directDmIdempotency, deliveries, dmConversations, dmParticipants, messages, pendingEvents, senderChallenges, senderEnrollmentOperations, senderIncarnations } from '../db/tables.js';
+import { a2aAgents, agents, directDmIdempotency, dmConversations, dmParticipants, messages, pendingEvents, senderChallenges, senderEnrollmentOperations, senderIncarnations } from '../db/tables.js';
 import { codedError } from '../lib/httpError.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { generateId } from './snowflake.js';
 import { buildThreadReplyEventData, sentDmDeliveryReceipt } from './deliveryWire.js';
 import { buildWorkspaceEventWrite } from './workspaceEvents.js';
+import { selectReplyRecipients } from './threadReplyEvents.js';
 import { seqLockedWrite, withSeqLock } from './seqLock.js';
 import { transformForClient } from './wsTransform.js';
 import { canonicalJson } from './messageMetadata.js';
@@ -306,7 +307,7 @@ export async function protectedSenderSend<T extends Record<string, unknown>>(inp
       }
       if (input.path !== '/v1/dm' && input.path !== '/v1/dm/guarded' && input.path !== '/v1/dm/with-evidence') {
         const eventData = buildThreadReplyEventData(result, { channelName: typeof result.channel_name === 'string' ? result.channel_name : '', fromName: typeof result.agent_name === 'string' ? result.agent_name : 'unknown' });
-        const recipients = await tx.select({ agent_id: deliveries.agentId, agent_name: agents.name, delivery_id: deliveries.id, seq: deliveries.seq }).from(deliveries).innerJoin(agents, eq(agents.id, deliveries.agentId)).where(and(eq(deliveries.workspaceId, input.workspaceId), eq(deliveries.messageId, message.id)));
+        const recipients = await selectReplyRecipients(tx, input.workspaceId, message.id);
         const webhookData = { ...eventData, recipients };
         const payload = transformForClient({ type: 'thread.reply', workspace_id: input.workspaceId, channel_id: message.channelId, data: eventData, timestamp: message.createdAt.toISOString() });
         await tx.insert(pendingEvents).values({ id: message.id, workspaceId: input.workspaceId, eventType: 'thread.reply', payload: webhookData, maxAttempts: 32 });
