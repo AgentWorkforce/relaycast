@@ -292,6 +292,9 @@ export async function rotateAgentIdentity(
   // origin node. This reserved direct-node id can never be enrolled through
   // the public node API; its credential is random and never issued.
   const takeoverFenceNodeId = action === 'takeover' ? `node_direct_takeover_${target.agentId}` : null;
+  // Node names are caller-chosen. Keep the fixed, reserved ID for repeat
+  // takeovers, but make its unique name impossible to preclaim in advance.
+  const takeoverFenceNodeName = takeoverFenceNodeId ? `takeover-fence-${randomHex(16)}` : null;
   const takeoverFenceTokenHash = takeoverFenceNodeId
     ? await sha256Hex(`takeover-fence:${randomHex(32)}`) : null;
 
@@ -315,10 +318,10 @@ export async function rotateAgentIdentity(
         : undefined,
     ) : undefined;
     return [
-    ...(takeoverFenceNodeId && takeoverFenceTokenHash ? [writeDb.insert(nodes).values({
+    ...(takeoverFenceNodeId && takeoverFenceNodeName && takeoverFenceTokenHash ? [writeDb.insert(nodes).values({
       id: takeoverFenceNodeId,
       workspaceId: target.workspaceId,
-      name: `takeover-fence-${target.agentId}`,
+      name: takeoverFenceNodeName,
       tokenHash: takeoverFenceTokenHash,
       kind: 'ws',
       role: 'direct',

@@ -755,6 +755,18 @@ describe('explicit agent identity recovery', () => {
     const { agentId, nodeToken, socket, send } = await registerViaNode(
       workspace, 'origin-node', 'origin-node', 'contested',
     );
+    // Another workspace node can claim the old predictable fence name. It
+    // must not block revocation of the former holder's credentials.
+    const preclaimed = await post('/v1/nodes', workspace.workspaceKey, {
+      node_id: 'preclaimer-node',
+      name: `takeover-fence-${agentId}`,
+      role: 'broker',
+      capabilities: [],
+      max_agents: 2,
+      tags: [],
+      version: 'v1',
+    });
+    expect(preclaimed.status).toBe(201);
     const taken = await post('/v1/agents/contested/takeover', workspace.workspaceKey, {
       expected_agent_id: agentId,
       actor: 'operator-test',
