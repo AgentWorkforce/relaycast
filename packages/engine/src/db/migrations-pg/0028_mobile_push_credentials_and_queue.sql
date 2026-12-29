@@ -1,0 +1,3 @@
+ALTER TABLE "mobile_push_devices" ADD COLUMN "credential_hash" text;--> statement-breakpoint
+CREATE INDEX "idx_owner_inbox_deliveries_due" ON "owner_inbox_alert_deliveries" USING btree ("lease_until","alert_id") WHERE "owner_inbox_alert_deliveries"."status" = 'pending';--> statement-breakpoint
+CREATE INDEX "idx_owner_inbox_alerts_unplanned" ON "owner_inbox_alerts" USING btree ("created_at","id") WHERE "owner_inbox_alerts"."planned_at" IS NULL;

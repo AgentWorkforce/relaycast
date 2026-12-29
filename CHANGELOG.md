@@ -22,6 +22,23 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - An explicit workspace-admin agent takeover now rejects the former agent tokens, enrolled recovery proof and origin-node recovery authority immediately, including in-flight proof enrollment or recovery. Origin-node authority moves to an unissuable fence node so an older server cannot restore it after rollback. The agent ID and message history remain in place.
 
+## [15.2.0] - 2026-12-29
+
+### Added
+
+- Self-hosted servers can push "Needs your input" alerts to a person's iPhone or iPad when an agent is waiting for them. Set the three `RELAYCAST_APNS_*` values to turn it on; see [docs/mobile-push.md](docs/mobile-push.md). Direct and channel messages are not pushed.
+
+### Fixed
+
+- On SQLite and D1, thread replies in workspaces with a lot of stored delivery history no longer slow down as that history grows. This applies when a reply queues its `thread.reply` webhook.
+- Checking who has received a message (`GET /v1/messages/:id/deliveries`) no longer reads every retained delivery in the workspace on SQLite. It now reads only that message's deliveries.
+- Notifying senders of expired deliveries no longer slows down as the number of agents on the server grows. One lookup behind the batched notice could read every agent on the server when the notices spanned several workspaces.
+- Sending a message in a workspace with many node-hosted agents no longer reads every agent in the workspace to find the recipients' nodes. The lookup now reads only the members of the channel or conversation.
+
+### Security
+
+- `@relaycast/engine` requires patched `ws` (`^8.23.0`) and `hono` (`^4.13.26`) releases, and the self-host image installs them.
+
 ## [15.1.0] - 2026-12-27
 
 ### Added
@@ -1274,7 +1291,8 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 Earlier releases are available on the [GitHub releases page](https://github.com/AgentWorkforce/relaycast/releases).
 
-[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v15.1.0...HEAD
+[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v15.2.0...HEAD
+[15.2.0]: https://github.com/AgentWorkforce/relaycast/compare/v15.1.0...v15.2.0
 [15.1.0]: https://github.com/AgentWorkforce/relaycast/compare/v15.0.0...v15.1.0
 [15.0.0]: https://github.com/AgentWorkforce/relaycast/compare/v14.1.0...v15.0.0
 [14.1.0]: https://github.com/AgentWorkforce/relaycast/compare/v14.0.0...v14.1.0

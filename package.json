@@ -35,6 +35,12 @@
     },
     "@esbuild-kit/core-utils": {
       "esbuild": "0.25.12"
+    },
+    "durable-actors": {
+      "tar": "^8.2.0"
+    },
+    "@node-minify/terser": {
+      "terser": "^5.51.3"
     }
   }
 }

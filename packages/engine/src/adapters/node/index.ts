@@ -28,6 +28,8 @@ import { sweepPendingA2aEgress } from '../../engine/a2aEgress.js';
 import { reapExpiredWorkspaces } from '../../engine/workspace.js';
 import { createNodeOutboundWebhookFetch } from './ssrf-fetch.js';
 import { InProcessDeliveryWaiters } from '../../ports/deliveryWaiters.js';
+import { ApnsClient, type ApnsConfig } from './apns.js';
+import { OwnerInboxDispatcher, type OwnerInboxDispatcherOptions } from './ownerInboxDispatcher.js';
 
 export {
   InProcessRealtime,
@@ -48,6 +50,8 @@ export type { EngineSocket, SocketHandle } from './realtime.js';
 export type { SqliteDbHandle } from './database.js';
 export type { InProcessPresenceOptions } from './presence.js';
 export type { DurableEventQueueOptions, InProcessEventQueueOptions } from './event-queue.js';
+export type { ApnsConfig } from './apns.js';
+export type { OwnerInboxDispatcherOptions } from './ownerInboxDispatcher.js';
 
 /** Opt-in self-host analytics producer (see `CollectorTelemetrySink`). */
 export interface NodeTelemetryCollectorOptions {
@@ -117,6 +121,10 @@ export interface NodeRuntimeOptions {
   presence?: InProcessPresenceOptions;
   /** Durable webhook outbox tuning (poll interval, backoff, cleanup cadence). */
   eventQueue?: DurableEventQueueOptions;
+  /** APNs signing key. Unset: devices can register, but the owner-inbox receiver answers 503. */
+  apns?: ApnsConfig;
+  /** Owner-inbox alert delivery tuning. */
+  ownerInbox?: OwnerInboxDispatcherOptions;
 }
 
 /**
@@ -130,11 +138,13 @@ export interface NodeRuntime {
   presence: InProcessPresence;
   /** Durable webhook outbox; already started — exposed for graceful shutdown and tests. */
   webhookQueue: DurableEventQueue;
+  /** Owner-inbox alert delivery and receipt cleanup. */
+  ownerInbox?: OwnerInboxDispatcher;
   /** `fetch`-style handler for the `${FILE_ROUTE_PREFIX}` upload/download routes. */
   fileHandler: (request: Request) => Promise<Response>;
   handle: SqliteDbHandle;
-  /** Release timers + the database connection. Starts the telemetry drain (see `closeTelemetry`). */
-  close(): void;
+  /** Stop intake, allow in-flight pushes to settle within the shutdown budget, then close. */
+  close(): Promise<void>;
   /** Drain the built-in collector sink, bounded by its shutdown timeout; resolves at once without one. Idempotent. */
   closeTelemetry(): Promise<void>;
 }
@@ -224,6 +234,7 @@ function assembleRuntime(
   { telemetry, closeTelemetry }: ReturnType<typeof createRuntimeTelemetry>,
   closeDb: () => void,
 ): NodeRuntimeWithDb {
+  const apns = options.apns ? new ApnsClient(options.apns) : undefined;
   const testEnvironment = options.config?.environment === 'test';
   const testFetch: typeof globalThis.fetch = (input, init) => globalThis.fetch(input, init);
   const outboundWebhookFetch = options.config?.outboundWebhookFetch
@@ -297,6 +308,14 @@ function assembleRuntime(
   };
 
   const deliveryWaiters = new InProcessDeliveryWaiters();
+  const ownerInbox = new OwnerInboxDispatcher(
+    db,
+    apns?.send,
+    (level, message, fields) => console[level](`[node.owner_inbox] ${message}`, fields),
+    (err, ctx) => telemetry.captureException(err, ctx),
+    options.ownerInbox,
+  );
+
   const deps: EngineDeps = {
     db,
     realtime,
@@ -310,12 +329,16 @@ function assembleRuntime(
     webhookQueue,
     auth,
     admission: options.admission,
+    mobilePush: { wakeOwnerInbox: apns && (() => { void ownerInbox.poll(); }) },
     telemetry,
     config,
   };
 
   realtime.setNodeCompletionDeps(deps);
   realtime.setAdmission(options.admission);
+
+  // Resume alerts a previous process accepted but did not deliver.
+  ownerInbox.start();
 
   const runDeliveryMaintenance = createDeliveryMaintenanceRunner(deps);
 
@@ -332,22 +355,40 @@ function assembleRuntime(
     }
   }, 15_000);
   (sweepTimer as { unref?: () => void }).unref?.();
+  let closing: Promise<void> | undefined;
+  const finishClose = () => {
+    apns?.close();
+    closeDb();
+    return closeTelemetry();
+  };
 
   return {
     deps,
     realtime,
     presence,
     webhookQueue,
+    ownerInbox,
     fileHandler: createFileRouteHandler(fileStorage),
     close() {
+      if (closing) return closing;
       clearInterval(sweepTimer);
       // Parked long-polls answer now instead of holding their connections open.
       deliveryWaiters.close();
       presence.stop();
       webhookQueue.stop();
       kv.dispose();
-      closeDb();
-      void closeTelemetry();
+      const pending = ownerInbox.stop();
+      apns?.stopAccepting();
+      if (!pending) return closing = finishClose();
+      const drained = new Promise<void>((resolve) => {
+        // Leave time to persist the outcome of canceled requests. SQLite
+        // settles locally once the only outstanding network IO is canceled.
+        const cancel = setTimeout(() => apns?.cancelInFlight(), 4_000);
+        const timeout = db.engineDialect === 'pg' ? setTimeout(resolve, 5_000) : undefined;
+        const done = () => { clearTimeout(cancel); clearTimeout(timeout); resolve(); };
+        void pending.then(done, done);
+      });
+      return closing = drained.then(finishClose);
     },
     closeTelemetry,
   };

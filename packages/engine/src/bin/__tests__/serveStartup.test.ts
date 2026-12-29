@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { testApnsPem } from '../../__tests__/fixtures/fakeApns.js';
 
 const SERVE = fileURLToPath(new URL('../serve.ts', import.meta.url));
 const ENGINE_DIR = fileURLToPath(new URL('../../../', import.meta.url));
@@ -131,6 +132,30 @@ describe('relaycast-engine serve startup (spawned process)', { timeout: 90_000 }
     await Promise.all(children.splice(0).map((child) => stop(child).catch(() => {})));
     rmSync(dir, { recursive: true, force: true });
     rmSync(secretDir, { recursive: true, force: true });
+  });
+
+  it('validates mounted APNs key files without opening a database', async () => {
+    const dbPath = join(dir, 'verify-apns.db');
+    const keyFile = join(secretDir, 'apns.b64');
+    writeFileSync(keyFile, Buffer.from(testApnsPem).toString('base64'));
+    const env = cleanEnv({
+      RELAYCAST_DB_PATH: dbPath,
+      RELAYCAST_APNS_PRIVATE_KEY_BASE64_FILE: keyFile,
+      RELAYCAST_APNS_KEY_ID: 'TESTKEY001',
+      RELAYCAST_APNS_TEAM_ID: 'TESTTEAM01',
+    });
+    const valid = startServe(['verify-apns'], env);
+    children.push(valid);
+    expect((await within(valid.exited, 20_000, 'verify-apns')).code).toBe(0);
+    expect(valid.stdout()).toBe('ok\n');
+    expect(existsSync(dbPath)).toBe(false);
+
+    const invalid = startServe(['verify-apns'], { ...env, RELAYCAST_APNS_PRIVATE_KEY_BASE64: 'bad-fixture-key' });
+    children.push(invalid);
+    expect((await within(invalid.exited, 20_000, 'verify-apns bad key')).code).toBe(64);
+    expect(invalid.stderr()).toContain('RELAYCAST_APNS_PRIVATE_KEY_BASE64');
+    expect(invalid.stderr()).not.toContain('bad-fixture-key');
+    expect(existsSync(dbPath)).toBe(false);
   });
 
   async function expectRefused(env: NodeJS.ProcessEnv, variable: string) {
