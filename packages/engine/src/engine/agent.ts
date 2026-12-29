@@ -536,7 +536,7 @@ export async function listAgents(
   const conditions = [eq(agents.workspaceId, workspaceId), sql`${agents.status} <> 'released'`];
   if (byName) {
     if (options.names!.length === 0) return [];
-    conditions.push(inArray(agents.name, options.names!));
+    conditions.push(sqlx.inJsonArray(db, agents.name, options.names!));
   }
   // Compare numeric seconds directly: Drizzle's Date encoder truncates to
   // whole seconds, which would keep a boundary row active for up to 999ms

@@ -18,6 +18,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ## [Unreleased]
 
+### Fixed
+
+- Looking up 100 agents by name with `GET /v1/agents?names=` no longer fails with a 500 on a server backed by Cloudflare D1.
+
 ## [15.2.2] - 2026-12-29
 
 ### Fixed

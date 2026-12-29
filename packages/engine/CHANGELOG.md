@@ -9,6 +9,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- `GET /v1/agents?names=` binds its names as one JSON array, so the documented maximum of 100 distinct names no longer goes over D1's 100-parameter limit and answers `500` ([#822](https://github.com/AgentWorkforce/relaycast/issues/822)).
+
 ## [15.2.2] - 2026-12-29
 
 ### Fixed
