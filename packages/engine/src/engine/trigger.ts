@@ -83,8 +83,6 @@ function readQuantifier(pattern: string, start: number): { info: QuantifierInfo;
 function skipCharClass(pattern: string, start: number): { end: number; isWildcard: boolean } {
   let i = start + 1;
   if (pattern[i] === '^') i += 1;
-  // First char `]` inside a character class is literal in JS RegExp.
-  if (pattern[i] === ']') i += 1;
   while (i < pattern.length) {
     if (pattern[i] === '\\') {
       i += 2;
@@ -104,6 +102,39 @@ function skipCharClass(pattern: string, start: number): { end: number; isWildcar
     i += 1;
   }
   return { end: pattern.length, isWildcard: false };
+}
+
+const OVERLAP_PROBE_CHARS: string[] = [
+  ...Array.from({ length: 128 }, (_, code) => String.fromCharCode(code)),
+  '\u00A0',
+  '\u00E9',
+  '\u2028',
+  '\u2603',
+  '\u4E2D',
+];
+
+function escapeRegexLiteral(ch: string): string {
+  return /[\\^$.*+?()[\]{}|]/.test(ch) ? `\\${ch}` : ch;
+}
+
+function atomsOverlap(atomA: string, atomB: string): boolean {
+  if (atomA === '[]' || atomB === '[]') return false;
+  if (atomA === '.' || atomB === '.' || atomA === '[^]' || atomB === '[^]') return true;
+  if (atomA === atomB) return true;
+  let reA: RegExp;
+  let reB: RegExp;
+  try {
+    reA = new RegExp(`^(?:${atomA})$`);
+    reB = new RegExp(`^(?:${atomB})$`);
+  } catch {
+    return true;
+  }
+  for (const ch of OVERLAP_PROBE_CHARS) {
+    if (reA.test(ch) && reB.test(ch)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const TRIGGER_REGEX_CACHE_LIMIT = 512;
@@ -181,7 +212,7 @@ function assertSafePattern(pattern: string): void {
           frame.hasVariableQuantifier = true;
         }
         if (q.info.unbounded) {
-          if (frame.lastAtomWasUnbounded && (frame.lastUnboundedAtom === atom || frame.lastUnboundedAtom === '.')) {
+          if (frame.lastAtomWasUnbounded && frame.lastUnboundedAtom !== null && atomsOverlap(frame.lastUnboundedAtom, atom)) {
             throw codedError('pattern contains unsafe overlapping repetition', 'invalid_pattern', 400);
           }
           frame.lastAtomWasUnbounded = true;
@@ -206,11 +237,11 @@ function assertSafePattern(pattern: string): void {
           frame.hasVariableQuantifier = true;
         }
         if (q.info.unbounded) {
-          if (frame.lastAtomWasUnbounded && (frame.lastUnboundedAtom === atom || cls.isWildcard || frame.lastUnboundedAtom === '.')) {
+          if (frame.lastAtomWasUnbounded && frame.lastUnboundedAtom !== null && atomsOverlap(frame.lastUnboundedAtom, atom)) {
             throw codedError('pattern contains unsafe overlapping repetition', 'invalid_pattern', 400);
           }
           frame.lastAtomWasUnbounded = true;
-          frame.lastUnboundedAtom = cls.isWildcard ? '.' : atom;
+          frame.lastUnboundedAtom = atom;
           if (cls.isWildcard) {
             frame.unboundedWildcards += 1;
             if (frame.unboundedWildcards >= 3) {
@@ -282,7 +313,13 @@ function assertSafePattern(pattern: string): void {
           parent.hasVariableQuantifier = true;
         }
         if (q.info.unbounded) {
-          if (parent.lastAtomWasUnbounded && (parent.lastUnboundedAtom === '.' || closed.unboundedWildcards > 0)) {
+          if (
+            parent.lastAtomWasUnbounded
+            && (
+              (parent.lastUnboundedAtom !== null && atomsOverlap(parent.lastUnboundedAtom, '.'))
+              || closed.unboundedWildcards > 0
+            )
+          ) {
             throw codedError('pattern contains unsafe overlapping repetition', 'invalid_pattern', 400);
           }
           parent.lastAtomWasUnbounded = true;
@@ -303,7 +340,7 @@ function assertSafePattern(pattern: string): void {
         parent.hasOverlappingAlternation = true;
       }
       if (closed.unboundedWildcards > 0 && closed.lastAtomWasUnbounded) {
-        if (parent.lastAtomWasUnbounded && parent.lastUnboundedAtom === '.') {
+        if (parent.lastAtomWasUnbounded && parent.lastUnboundedAtom !== null && atomsOverlap(parent.lastUnboundedAtom, '.')) {
           throw codedError('pattern contains unsafe overlapping repetition', 'invalid_pattern', 400);
         }
         parent.lastAtomWasUnbounded = true;
@@ -320,6 +357,7 @@ function assertSafePattern(pattern: string): void {
     }
 
     const isWildcard = ch === '.';
+    const atom = isWildcard ? '.' : escapeRegexLiteral(ch);
     i += 1;
     const q = readQuantifier(pattern, i);
     if (q) {
@@ -329,11 +367,11 @@ function assertSafePattern(pattern: string): void {
         frame.hasVariableQuantifier = true;
       }
       if (q.info.unbounded) {
-        if (frame.lastAtomWasUnbounded && (frame.lastUnboundedAtom === ch || (isWildcard && frame.lastUnboundedAtom !== null) || frame.lastUnboundedAtom === '.')) {
+        if (frame.lastAtomWasUnbounded && frame.lastUnboundedAtom !== null && atomsOverlap(frame.lastUnboundedAtom, atom)) {
           throw codedError('pattern contains unsafe overlapping repetition', 'invalid_pattern', 400);
         }
         frame.lastAtomWasUnbounded = true;
-        frame.lastUnboundedAtom = ch;
+        frame.lastUnboundedAtom = atom;
         if (isWildcard) {
           frame.unboundedWildcards += 1;
           if (frame.unboundedWildcards >= 3) {
