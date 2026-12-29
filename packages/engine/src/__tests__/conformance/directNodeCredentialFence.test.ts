@@ -428,7 +428,14 @@ describe('direct node credential fencing', () => {
         if (key !== 'select') return Reflect.get(target, key);
         return (...args: any[]) => {
           if (++reads === 4) {
-            (target.update(nodes).set({ tokenHash: 'f'.repeat(64) }).where(eq(nodes.id, node.node_id)) as any).run();
+            return {
+              from: (table: any) => ({
+                where: async (condition: any) => {
+                  await target.update(nodes).set({ tokenHash: 'f'.repeat(64) }).where(eq(nodes.id, node.node_id));
+                  return select(...args).from(table).where(condition);
+                },
+              }),
+            };
           }
           return select(...args);
         };
