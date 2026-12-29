@@ -94,10 +94,28 @@ export function createNodeSafeExternalFetch(
     if (!isSafeExternalUrl(rawUrl, { strict: true, requireHttps })) {
       throw new Error('Unsafe outbound external URL');
     }
-    const requestInput = input instanceof Request
-      ? input as unknown as Parameters<typeof undiciFetch>[0]
-      : rawUrl;
-    return fetchImpl(requestInput, {
+    if (input instanceof Request) {
+      const mergedHeaders = new Headers(input.headers);
+      if (init?.headers) {
+        new Headers(init.headers).forEach((value, key) => mergedHeaders.set(key, value));
+      }
+      const body = init?.body !== undefined ? init.body : input.body;
+      const requestInit: UndiciRequestInit = {
+        method: init?.method ?? input.method,
+        headers: [...mergedHeaders.entries()],
+        signal: (init?.signal ?? input.signal) as UndiciRequestInit['signal'],
+        ...(body !== null && body !== undefined
+          ? {
+              body: body as UndiciRequestInit['body'],
+              ...(body instanceof ReadableStream ? { duplex: 'half' as const } : {}),
+            }
+          : {}),
+        redirect: 'manual',
+        dispatcher,
+      };
+      return fetchImpl(rawUrl, requestInit) as unknown as Response;
+    }
+    return fetchImpl(rawUrl, {
       ...(init as UndiciRequestInit),
       redirect: 'manual',
       dispatcher,

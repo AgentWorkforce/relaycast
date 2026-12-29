@@ -156,6 +156,8 @@ async function rpcCall(agentUrl: string, method: string, params: Record<string, 
     });
 
     if (isRedirectResponse(res)) {
+      void res.body?.cancel().catch(() => {});
+      controller.abort('redirect_rejected');
       return {
         ok: false,
         status: 0,
@@ -229,6 +231,7 @@ async function fetchAgentCard(agentUrl: string, options: CertifyOptions = {}) {
       signal: AbortSignal.timeout(8_000),
     });
     if (isRedirectResponse(response)) {
+      void response.body?.cancel().catch(() => {});
       return {
         passed: false,
         duration_ms: Date.now() - started,

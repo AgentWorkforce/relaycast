@@ -183,6 +183,7 @@ export async function fetchAgentCard(
   });
 
   if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+    void response.body?.cancel().catch(() => {});
     throw codedError('A2A agent card redirects are not allowed', 'a2a_redirect_forbidden', 502);
   }
 
@@ -769,6 +770,7 @@ export async function healthCheckAgent(
       signal: AbortSignal.timeout(5_000),
     });
     if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      void response.body?.cancel().catch(() => {});
       return false;
     }
     return response.ok;

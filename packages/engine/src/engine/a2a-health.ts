@@ -45,6 +45,7 @@ async function pingExternalAgent(
       signal: AbortSignal.timeout(5_000),
     });
     if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      void response.body?.cancel().catch(() => {});
       return false;
     }
     return response.ok;

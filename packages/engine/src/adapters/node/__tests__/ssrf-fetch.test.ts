@@ -66,4 +66,37 @@ describe('createNodeSafeExternalFetch', () => {
     }
     expect(transport).toHaveBeenCalledTimes(2);
   });
+
+  it('extracts URL string and merges init when given a Request object', async () => {
+    const transport = vi.fn(async () => new Response('ok', { status: 200 }));
+    const safeFetch = createNodeSafeExternalFetch(transport as unknown as typeof undiciFetch);
+    const controller = new AbortController();
+    const request = new Request('https://8.8.8.8/a2a', {
+      method: 'POST',
+      headers: { 'x-from-request': '1', 'x-override': 'old' },
+      body: '{"hello":"world"}',
+      signal: controller.signal,
+    });
+
+    await safeFetch(request, { headers: { 'x-override': 'new', 'x-from-init': '2' } });
+
+    expect(transport).toHaveBeenCalledTimes(1);
+    const [urlArg, initArg] = transport.mock.calls[0] as unknown as [string, Record<string, unknown>];
+    expect(urlArg).toBe('https://8.8.8.8/a2a');
+    expect(typeof urlArg).toBe('string');
+    expect(initArg.method).toBe('POST');
+    expect(initArg.redirect).toBe('manual');
+    expect(initArg.dispatcher).toBeDefined();
+    const forwardedSignal = initArg.signal as AbortSignal;
+    expect(forwardedSignal).toBe(request.signal);
+    expect(forwardedSignal.aborted).toBe(false);
+    controller.abort();
+    expect(forwardedSignal.aborted).toBe(true);
+    expect(initArg.body).toBe(request.body);
+    expect(initArg.duplex).toBe('half');
+    const headers = new Headers(initArg.headers as HeadersInit);
+    expect(headers.get('x-from-request')).toBe('1');
+    expect(headers.get('x-from-init')).toBe('2');
+    expect(headers.get('x-override')).toBe('new');
+  });
 });

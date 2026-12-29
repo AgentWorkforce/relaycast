@@ -33,13 +33,18 @@ describe('certification SSRF and redirect hardening', () => {
 
   it('uses manual redirects and timeout signal, and rejects 3xx responses without following them', async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const cancelSpies: Array<ReturnType<typeof vi.spyOn>> = [];
     const fetchSpy = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       calls.push({ url, init });
-      return new Response('<html>secret internal redirect body</html>', {
+      const response = new Response('<html>secret internal redirect body</html>', {
         status: 302,
         headers: { location: 'http://169.254.169.254/latest/meta-data/' },
       });
+      if (response.body) {
+        cancelSpies.push(vi.spyOn(response.body, 'cancel'));
+      }
+      return response;
     });
     vi.stubGlobal('fetch', fetchSpy);
 
@@ -50,6 +55,10 @@ describe('certification SSRF and redirect hardening', () => {
     for (const call of calls) {
       expect(call.init?.redirect).toBe('manual');
       expect(call.init?.signal).toBeInstanceOf(AbortSignal);
+    }
+    expect(cancelSpies.length).toBe(calls.length);
+    for (const spy of cancelSpies) {
+      expect(spy).toHaveBeenCalledTimes(1);
     }
 
     const cardTest = result.tests.find((t) => t.id === 'agent_card');
