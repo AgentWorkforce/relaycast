@@ -18,6 +18,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ## [Unreleased]
 
+### Fixed
+
+- Channel messages and thread replies with 38 or more different `@mentions` no longer fail with a 500 on a server backed by Cloudflare D1.
+
 ## [15.2.2] - 2026-12-29
 
 ### Fixed

@@ -147,4 +147,48 @@ describe('D1 bound-parameter cap on bulk writes', () => {
     const [bob] = await db.select({ ackSeq: agents.deliveryAckSeq }).from(agents).where(eq(agents.id, bobId));
     expect(bob?.ackSeq).toBe(BULK_COUNT);
   });
+
+  it.each(['channel', 'thread'])('delivers a %s message with more mentions than the cap', async (kind) => {
+    const ws = await createWorkspace(stack.app, 'bulk-mentions');
+    const sender = await registerAgent(stack.app, ws.workspaceKey, 'sender');
+    const muted = await registerAgent(stack.app, ws.workspaceKey, 'muted');
+    const mutedUnnamed = await registerAgent(stack.app, ws.workspaceKey, 'muted-unnamed');
+    const listener = await registerAgent(stack.app, ws.workspaceKey, 'listener');
+    const post = (path: string, token: string, body: unknown = {}) => stack.app.request(path, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    expect((await post('/v1/channels', sender.token, { name: 'busy' })).status).toBe(201);
+    for (const agent of [muted, mutedUnnamed, listener]) {
+      expect((await post('/v1/channels/busy/join', agent.token)).status).toBeLessThan(300);
+    }
+    for (const agent of [muted, mutedUnnamed]) {
+      expect((await post('/v1/channels/busy/mute', agent.token)).status).toBeLessThan(300);
+    }
+    let path = '/v1/channels/busy/messages';
+    if (kind === 'thread') {
+      const root = await (await post(path, sender.token, { text: 'root' })).json() as { data: { id: string } };
+      path = `/v1/messages/${root.data.id}/replies`;
+    }
+
+    const text = [...Array.from({ length: BULK_COUNT }, (_, i) => `@handle-${i}`), '@muted'].join(' ');
+    const guard = enforceD1ParameterLimit(stack);
+    let messageId: string;
+    try {
+      const response = await post(path, sender.token, { text });
+      expect(response.status).toBe(201);
+      messageId = (await response.json() as { data: { id: string } }).data.id;
+    } finally {
+      guard.restore();
+    }
+
+    const rows = await stack.runtime.deps.db.select({ agentId: deliveries.agentId, reason: deliveries.reason })
+      .from(deliveries).where(eq(deliveries.messageId, messageId));
+    const reasons = Object.fromEntries(rows.map(row => [row.agentId, row.reason]));
+    expect(reasons[muted.agentId]).toBe('mention');
+    expect(reasons[listener.agentId]).toBeDefined();
+    expect(reasons[listener.agentId]).not.toBe('mention');
+    expect(reasons).not.toHaveProperty(mutedUnnamed.agentId);
+  });
 });

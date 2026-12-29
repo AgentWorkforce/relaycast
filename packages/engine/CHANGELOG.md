@@ -9,6 +9,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Channel posts and thread replies bind their mention handles as one JSON array. Each handle was bound twice in the delivery insert, so 38 or more distinct `@handle` tokens went over D1's 100-parameter limit and the send answered `500` with nothing stored.
+
 ## [15.2.2] - 2026-12-29
 
 ### Fixed
