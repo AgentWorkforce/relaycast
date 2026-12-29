@@ -30,6 +30,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - `@relaycast/a2a`: `JsonRpcResponseSchema` accepts `id: null` on error responses (rejecting `id: null` on result responses) and enforces JSON-RPC 2.0 mutual exclusion between `result` and `error`; Ratify metadata now bounds `grant` (128 KiB UTF-8), `revoked_certs` (1,000 entries, 256 chars each), and base64 key/signature fields (8,192 chars).
 - `@relaycast/sdk`: maps `mailbox_full` API error codes to `'backpressure'` and cancels response body streams before retrying HTTP requests.
 - `openapi.yaml`: adds root `servers` overrides on `/health`, `/health/ready`, and `/health/live` so they advertise `/health*` instead of `/v1/health*`.
+- Agent detail reads (`GET /v1/agent`, `GET /v1/agents/:name`) read the agent, its channel memberships and its oldest 50 active pending deliveries in one indexed statement instead of three. Response fields, authorization and node-liveness status checks are unchanged.
 
 ### Security
 

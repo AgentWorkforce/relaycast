@@ -11,6 +11,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [15.2.2] - 2026-12-29
 
+### Fixed
+
+- `getAgentByName` reads the agent row (with its node), its channel memberships and its oldest 50 unexpired `queued`/`delivered` deliveries in one statement instead of three. The statement is a `UNION ALL` of three tagged branches, each with its own index seek (`agents_workspace_name_unique`, `idx_channel_members_agent`, `idx_deliveries_agent_active_created`). Deliveries are ordered by `(created_at, id)` and capped before the rows are returned. Rows are decoded with the schema column codecs, so JSON and date fields keep their types on SQLite and PostgreSQL. `GET /v1/agent` now uses two statements (token lookup plus detail) instead of four. Node-liveness status is still checked on every read, and the response shape is unchanged.
+
 ### Security
 
 - `POST /v1/agents/:name/takeover` and `POST /v1/agents/:name/revoke-token` now end the former holder's direct-node token (`POST /v1/agent/node-token`). Before, an `nt_live_` token minted with the shared agent token kept posting as the agent, and its open socket kept receiving deliveries. After `revoke-token` it could also recover a new agent token through `/recover`. Both operations now overwrite the direct node's token hash and clear its rotation slots in the same atomic batch, then close the node's sockets through `disconnectNode`, with retries. The former holder still gets `agent.identity_taken_over` before its socket closes. The node row stays, so the new holder mints a fresh node token as usual, and an older server refuses the old one after a rollback.

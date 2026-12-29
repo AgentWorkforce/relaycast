@@ -1,6 +1,6 @@
 import { nodeLivenessAuthority, inspectNodeLiveness, inspectNodesLiveness, invalidateDirectPresence } from './nodeLiveness.js';
 import type { NodeLivenessSnapshot } from '../ports/nodeLiveness.js';
-import { eq, and, exists, gt, lt, ne, or, sql, inArray, isNull, type SQL } from 'drizzle-orm';
+import { eq, and, exists, gt, lt, ne, or, sql, inArray, isNull, type Column, type SQL } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { agents, agentNodeBindings, agentRecoveryCredentials, channels, channelMembers, dmParticipants, deliveries, nodes } from '../db/tables.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
@@ -645,51 +645,151 @@ export async function listAgents(
       && Date.parse(a.last_seen) < now - AGENT_ROSTER_RECENCY_MS));
 }
 
+/** Pending deliveries listed on the agent detail, oldest first. */
+export const AGENT_DETAIL_PENDING_DELIVERY_LIMIT = 50;
+
+/**
+ * Columns of the agent detail read. Each kind of row fills its own columns and
+ * leaves the rest NULL. `at` is the row's own timestamp (agent created_at,
+ * joined_at, or delivery created_at) and `status` the agent's or delivery's.
+ * `ord` is a delivery's place in the pending list: UNION ALL does not promise
+ * the order rows come back in.
+ */
+type AgentDetailRow = {
+  kind: 'agent' | 'channel' | 'delivery';
+  id: string;
+  name: string | null;
+  at: unknown;
+  status: string | null;
+  ord: number | string | null;
+  handle: string | null;
+  type: string | null;
+  status_before_liveness_loss: string | null;
+  location_type: string | null;
+  location_node_id: string | null;
+  provider_name: string | null;
+  persona: string | null;
+  capabilities: unknown;
+  metadata: unknown;
+  last_seen: unknown;
+  origin_node_id: string | null;
+  node_name: string | null;
+  node_role: string | null;
+  node_machine_id: string | null;
+  role: string | null;
+  message_id: string | null;
+  mode: string | null;
+  reason: string | null;
+};
+
+/**
+ * The agent, its channel memberships and its oldest pending deliveries in one
+ * statement: three UNION ALL branches of tagged rows. Every branch finds the
+ * agent through agents_workspace_name_unique, so a missing agent returns no
+ * rows. A row carries one agent, membership or delivery (the lists are never
+ * joined to each other), and only the agent row carries the JSON columns, so
+ * no row is larger than the agent row however many channels the agent is in.
+ *
+ * The delivery branch keeps the GET /v1/deliveries projection: an expired row
+ * is no longer pending even if maintenance has not transitioned its durable
+ * status yet. Its active predicate stays literal so the inner select seeks
+ * idx_deliveries_agent_active_created in index order and stops at the limit,
+ * before the rows are numbered and joined to the other branches.
+ */
+export function agentDetailQuery(db: sqlx.DialectSource, workspaceId: string, name: string): SQL {
+  // A NULL typed as its column's PostgreSQL type: PostgreSQL resolves UNION
+  // column types pairwise, so an untyped NULL in two branches would become
+  // text. SQLite reads CAST(NULL AS ...) as NULL for any type name.
+  const none = (type: 'text' | 'bigint' | 'jsonb') => sql.raw(`CAST(NULL AS ${type})`);
+  const agentId = sql`(SELECT ${agents.id} FROM ${agents} WHERE ${agents.workspaceId} = ${workspaceId} AND ${agents.name} = ${name})`;
+  const agentOnly: Array<[Column, string, 'text' | 'bigint' | 'jsonb']> = [
+    [agents.handle, 'handle', 'text'], [agents.type, 'type', 'text'],
+    [agents.statusBeforeLivenessLoss, 'status_before_liveness_loss', 'text'],
+    [agents.locationType, 'location_type', 'text'], [agents.locationNodeId, 'location_node_id', 'text'],
+    [agents.providerName, 'provider_name', 'text'], [agents.persona, 'persona', 'text'],
+    [agents.capabilities, 'capabilities', 'jsonb'], [agents.metadata, 'metadata', 'jsonb'],
+    [agents.lastSeen, 'last_seen', 'bigint'], [agents.originNodeId, 'origin_node_id', 'text'],
+    [nodes.name, 'node_name', 'text'], [nodes.role, 'node_role', 'text'], [nodes.machineId, 'node_machine_id', 'text'],
+  ];
+  const agentNulls = sql.join(agentOnly.map(([, , type]) => none(type)), sql`, `);
+  return sql`
+    SELECT 'agent' AS kind, ${agents.id} AS id, ${agents.name} AS name, ${agents.createdAt} AS at,
+      ${agents.status} AS status, ${none('bigint')} AS ord,
+      ${sql.join(agentOnly.map(([column, as]) => sql`${column} AS ${sql.identifier(as)}`), sql`, `)},
+      ${none('text')} AS role, ${none('text')} AS message_id, ${none('text')} AS mode, ${none('text')} AS reason
+    FROM ${agents} LEFT JOIN ${nodes} ON ${nodes.id} = ${agents.locationNodeId}
+    WHERE ${agents.workspaceId} = ${workspaceId} AND ${agents.name} = ${name}
+    UNION ALL
+    SELECT 'channel', ${channelMembers.channelId}, ${channels.name}, ${channelMembers.joinedAt},
+      ${none('text')}, ${none('bigint')}, ${agentNulls},
+      ${channelMembers.role}, ${none('text')}, ${none('text')}, ${none('text')}
+    FROM ${channelMembers} INNER JOIN ${channels} ON ${channels.id} = ${channelMembers.channelId}
+    WHERE ${channelMembers.agentId} = ${agentId}
+    UNION ALL
+    SELECT 'delivery', pending.id, ${none('text')}, pending.created_at,
+      pending.status, row_number() OVER (ORDER BY pending.created_at, pending.id), ${agentNulls},
+      ${none('text')}, pending.message_id, pending.mode, pending.reason
+    FROM (
+      SELECT ${deliveries.id} AS id, ${deliveries.messageId} AS message_id, ${deliveries.mode} AS mode,
+        ${deliveries.reason} AS reason, ${deliveries.status} AS status, ${deliveries.createdAt} AS created_at
+      FROM ${deliveries}
+      WHERE ${deliveries.workspaceId} = ${workspaceId} AND ${deliveries.agentId} = ${agentId}
+        AND ${deliveries.status} IN ('queued', 'delivered')
+        AND (${deliveries.expiresAt} IS NULL OR ${deliveries.expiresAt} > ${sqlx.now(db)})
+      ORDER BY ${deliveries.createdAt}, ${deliveries.id}
+      LIMIT ${sql.raw(String(AGENT_DETAIL_PENDING_DELIVERY_LIMIT))}
+    ) pending`;
+}
+
 export async function getAgentByName(db: Db, workspaceId: string, name: string) {
-  const [row] = await db
-    .select({ agent: agents, node: addressNodeSelection() })
-    .from(agents)
-    .leftJoin(nodes, eq(nodes.id, agents.locationNodeId))
-    .where(and(eq(agents.workspaceId, workspaceId), eq(agents.name, name)));
-
+  const rows = await sqlx.all<AgentDetailRow>(db, agentDetailQuery(db, workspaceId, name));
+  const row = rows.find(r => r.kind === 'agent');
   if (!row) return null;
-  const { agent, node } = row;
 
-  // Get channels and pending deliveries in parallel
-  const [memberships, pendingDeliveryRows] = await Promise.all([
-    db
-      .select({
-        channelId: channelMembers.channelId,
-        channelName: channels.name,
-        role: channelMembers.role,
-        joinedAt: channelMembers.joinedAt,
-      })
-      .from(channelMembers)
-      .innerJoin(channels, eq(channelMembers.channelId, channels.id))
-      .where(eq(channelMembers.agentId, agent.id)),
-    db
-      .select({
-        id: deliveries.id,
-        messageId: deliveries.messageId,
-        mode: deliveries.mode,
-        reason: deliveries.reason,
-        status: deliveries.status,
-        createdAt: deliveries.createdAt,
-      })
-      .from(deliveries)
-      // Keep this detail projection aligned with GET /v1/deliveries: an
-      // expired row is no longer pending even if scheduled maintenance has not
-      // transitioned its durable status yet. Keep the active predicate literal
-      // so SQLite can use idx_deliveries_agent_active_created.
-      .where(and(
-        eq(deliveries.workspaceId, workspaceId),
-        eq(deliveries.agentId, agent.id),
-        sql`${deliveries.status} IN ('queued', 'delivered')`,
-        sql`(${deliveries.expiresAt} IS NULL OR ${deliveries.expiresAt} > ${sqlx.now(db)})`,
-      ))
-      .orderBy(deliveries.createdAt, deliveries.id)
-      .limit(50),
-  ]);
+  // Raw rows: decode each value with its source column's driver mapping
+  // (epoch seconds to Date, JSON text or jsonb to objects), as a builder
+  // select would.
+  const decode = <T>(column: { mapFromDriverValue(value: unknown): unknown }, value: unknown): T =>
+    (value === null || value === undefined ? null : column.mapFromDriverValue(value)) as T;
+  const agent = {
+    id: row.id,
+    workspaceId,
+    name: row.name!,
+    handle: row.handle,
+    type: row.type!,
+    status: row.status!,
+    statusBeforeLivenessLoss: row.status_before_liveness_loss,
+    locationType: row.location_type!,
+    locationNodeId: row.location_node_id,
+    providerName: row.provider_name!,
+    persona: row.persona,
+    capabilities: decode<Record<string, unknown> | null>(agents.capabilities, row.capabilities),
+    metadata: decode<Record<string, unknown> | null>(agents.metadata, row.metadata),
+    createdAt: decode<Date>(agents.createdAt, row.at),
+    lastSeen: decode<Date>(agents.lastSeen, row.last_seen),
+    originNodeId: row.origin_node_id,
+  };
+  // nodes.name and role are NOT NULL: a NULL name is a missing node, which a builder
+  // select's left join reads as a null object.
+  const node = row.node_name === null
+    ? null
+    : { name: row.node_name, role: row.node_role!, machineId: row.node_machine_id };
+  const memberships = rows.filter(r => r.kind === 'channel').map(r => ({
+    channelId: r.id,
+    channelName: r.name!,
+    role: r.role!,
+    joinedAt: decode<Date>(channelMembers.joinedAt, r.at),
+  }));
+  const pendingDeliveryRows = rows.filter(r => r.kind === 'delivery')
+    .sort((a, b) => Number(a.ord) - Number(b.ord))
+    .map(r => ({
+      id: r.id,
+      messageId: r.message_id!,
+      mode: r.mode!,
+      reason: r.reason,
+      status: r.status!,
+      createdAt: decode<Date>(deliveries.createdAt, r.at),
+    }));
 
   return {
     id: agent.id,
