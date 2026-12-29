@@ -21,7 +21,7 @@ interface ChannelSubState {
 
 const channelSubStates = new WeakMap<object, ChannelSubState>();
 
-function acquireChannelSubscription(ws: SubscribableWs, channel: string): void {
+function acquireChannelSubscription(ws: SubscribableWs, channel: string): boolean {
   let state = channelSubStates.get(ws);
   if (!state) {
     state = { counts: new Map(), offOpen: null };
@@ -37,11 +37,13 @@ function acquireChannelSubscription(ws: SubscribableWs, channel: string): void {
     }
   }
 
-  const next = (state.counts.get(channel) ?? 0) + 1;
+  const prev = state.counts.get(channel) ?? 0;
+  const next = prev + 1;
   state.counts.set(channel, next);
   if (next === 1 && (ws.connected !== false || !state.offOpen)) {
     ws.subscribe([channel]);
   }
+  return prev === 0;
 }
 
 function releaseChannelSubscription(ws: SubscribableWs, channel: string): void {
@@ -85,12 +87,23 @@ export function useMessages(channel: string): UseMessagesReturn {
 
   useEffect(() => {
     const seq = ++requestSeq.current;
+    const wasFirstReader = acquireChannelSubscription(ctx.ws, normalizedChannel);
+    const existing = store.getState().channelMessages[normalizedChannel];
+
+    // If a sibling hook is already active for this channel and history is
+    // already loaded (including fetchMore pages), keep the existing timeline
+    // rather than replacing it with a fresh first page.
+    if (!wasFirstReader && existing && !existing.loading && existing.messages.length > 0) {
+      return () => {
+        requestSeq.current += 1;
+        releaseChannelSubscription(ctx.ws, normalizedChannel);
+      };
+    }
+
     // Snapshot IDs cached before this request starts so stale/expired history
     // is replaced by the fresh first page while in-flight realtime messages
     // arriving after the request starts are preserved.
-    const preFetchIds = new Set(
-      (store.getState().channelMessages[normalizedChannel]?.messages ?? []).map((m) => m.id),
-    );
+    const preFetchIds = new Set((existing?.messages ?? []).map((m) => m.id));
     store.updateChannelMessages(normalizedChannel, (prev) => ({ ...prev, loading: true }));
 
     ctx.agent.messages(normalizedChannel, { limit: 50 })
@@ -98,6 +111,13 @@ export function useMessages(channel: string): UseMessagesReturn {
         if (seq !== requestSeq.current) return;
         const sortedMessages = sortMessagesChronologically(messages);
         store.updateChannelMessages(normalizedChannel, (prev) => {
+          if (!wasFirstReader) {
+            return {
+              messages: mergeMessages(sortedMessages, prev.messages),
+              loading: false,
+              error: null,
+            };
+          }
           const inFlightMessages = prev.messages.filter((m) => !preFetchIds.has(m.id));
           return {
             messages: mergeMessages(sortedMessages, inFlightMessages),
@@ -115,7 +135,6 @@ export function useMessages(channel: string): UseMessagesReturn {
         }));
       });
 
-    acquireChannelSubscription(ctx.ws, normalizedChannel);
     return () => {
       requestSeq.current += 1;
       releaseChannelSubscription(ctx.ws, normalizedChannel);

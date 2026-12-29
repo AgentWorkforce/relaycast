@@ -71,19 +71,20 @@ export class OpenClawBridge {
       persona: this.options.claw.persona,
     });
 
-    const nextAgent = this.relay.as(result.token);
+    this.agentToken = result.token;
+    this.agent = this.relay.as(result.token);
 
     if (this.options.channels) {
       for (const ch of this.options.channels) {
         const name = ch.startsWith('#') ? ch.slice(1) : ch;
         try {
-          await nextAgent.channels.join(name);
+          await this.agent.channels.join(name);
         } catch (error) {
           if (!isNotFoundError(error)) {
             throw error;
           }
           // Channel does not exist yet — create and join
-          await nextAgent.channels.create({ name });
+          await this.agent.channels.create({ name });
         }
       }
     }
@@ -92,9 +93,6 @@ export class OpenClawBridge {
       this.ws.disconnect();
       this.ws = null;
     }
-
-    this.agentToken = result.token;
-    this.agent = nextAgent;
 
     if (this.options.realtime) {
       this.ws = new WsClient({

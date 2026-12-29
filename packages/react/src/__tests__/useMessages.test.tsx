@@ -340,4 +340,35 @@ describe('useMessages', () => {
     expect(ws.unsubscribe).toHaveBeenCalledWith(['general']);
     expect(handlers.get('open')?.size ?? 0).toBe(0);
   });
+
+  it('preserves loaded history and fetchMore pages when a sibling hook mounts', async () => {
+    const messagesMock = vi
+      .fn()
+      .mockResolvedValueOnce([
+        makeMessage('m2', '2026-01-01T00:00:02.000Z'),
+        makeMessage('m3', '2026-01-01T00:00:03.000Z'),
+      ])
+      .mockResolvedValueOnce([
+        makeMessage('m0', '2026-01-01T00:00:00.000Z'),
+        makeMessage('m1', '2026-01-01T00:00:01.000Z'),
+      ]);
+    const { wrapper } = createWrapper(messagesMock);
+
+    const first = renderHook(() => useMessages('general'), { wrapper });
+    await waitFor(() => {
+      expect(first.result.current.loading).toBe(false);
+    });
+
+    await act(async () => {
+      await first.result.current.fetchMore();
+    });
+    expect(first.result.current.messages.map((m) => m.id)).toEqual(['m0', 'm1', 'm2', 'm3']);
+
+    // Mounting a second sibling hook for the same channel must not reset history
+    const second = renderHook(() => useMessages('#general'), { wrapper });
+    expect(messagesMock).toHaveBeenCalledTimes(2);
+    expect(first.result.current.messages.map((m) => m.id)).toEqual(['m0', 'm1', 'm2', 'm3']);
+    expect(second.result.current.messages.map((m) => m.id)).toEqual(['m0', 'm1', 'm2', 'm3']);
+    expect(second.result.current.loading).toBe(false);
+  });
 });

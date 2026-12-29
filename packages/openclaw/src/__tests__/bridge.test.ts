@@ -118,13 +118,21 @@ describe('OpenClawBridge', () => {
     expect(bridge.getAgent()).toBe(firstAgent);
     expect(bridge.getToken()).toBe(firstToken);
 
-    // Repeat connect fails during channel join (non-404)
+    // Repeat connect fails during channel join (non-404) after register succeeds:
+    // keep the newly registered token/agent (so callers can retry without 409)
+    // and keep the existing working ws connected.
+    mockRegister.mockResolvedValueOnce({
+      id: '1',
+      name: 'test-claw',
+      token: 'at_live_new',
+      status: 'online',
+      created_at: new Date().toISOString(),
+    });
     mockJoin.mockRejectedValueOnce(Object.assign(new Error('server error'), { status: 500 }));
     await expect(bridge.connect()).rejects.toThrow('server error');
     expect(firstWs.disconnect).not.toHaveBeenCalled();
     expect(bridge.getWs()).toBe(firstWs);
-    expect(bridge.getAgent()).toBe(firstAgent);
-    expect(bridge.getToken()).toBe(firstToken);
+    expect(bridge.getToken()).toBe('at_live_new');
   });
 
   it('joins specified channels on connect', async () => {
