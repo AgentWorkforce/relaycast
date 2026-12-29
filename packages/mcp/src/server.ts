@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
   CallToolRequestSchema,
@@ -31,7 +32,20 @@ import type { McpWorkspaceConfig } from './workspaces.js';
 import { findWorkspaceContext } from './workspaces.js';
 import type { RegisteredAgent } from './types.js';
 
-export const MCP_VERSION = '0.1.2';
+function readPackageVersion(): string {
+  try {
+    const require = createRequire(import.meta.url);
+    const pkg = require('../package.json') as { version?: unknown };
+    if (typeof pkg.version === 'string' && pkg.version.trim()) {
+      return pkg.version;
+    }
+  } catch {
+    // Bundled runtimes (e.g. Smithery) may not preserve ../package.json.
+  }
+  return 'unknown';
+}
+
+export const MCP_VERSION = readPackageVersion();
 
 export interface McpServerOptions {
   apiKey?: string;
@@ -201,7 +215,13 @@ export function createRelayMcpServer(options: McpServerOptions): McpServer {
     transport: options.telemetryTransport ?? 'unknown',
   });
 
+  const workspaceConfigs = options.workspaces?.map((ws) => ({ ...ws }));
   const getSession = () => session;
+  const createRelayForKey = (apiKey: string) =>
+    createInternalRelayCast({
+      apiKey,
+      baseUrl: options.baseUrl,
+    }, mcpOrigin);
   const getRelay = (
     wsRouting?: { workspace_id?: string; workspace_alias?: string },
     asAgent?: string,
@@ -212,17 +232,11 @@ export function createRelayMcpServer(options: McpServerOptions): McpServer {
       );
     }
     if (!wsRouting && !asAgent) {
-      return createInternalRelayCast({
-        apiKey: session.workspaceKey,
-        baseUrl: options.baseUrl,
-      }, mcpOrigin);
+      return createRelayForKey(session.workspaceKey);
     }
 
     const identity = resolveAgentIdentity(wsRouting, asAgent);
-    return createInternalRelayCast({
-      apiKey: identity.workspaceKey,
-      baseUrl: options.baseUrl,
-    }, mcpOrigin);
+    return createRelayForKey(identity.workspaceKey);
   };
   const syncActiveWorkspaceContext = () => {
     if (!session.workspaceKey || !session.agentToken || !session.agentName) {
@@ -327,6 +341,20 @@ export function createRelayMcpServer(options: McpServerOptions): McpServer {
     syncActiveWorkspaceContext();
   };
 
+  const rotateSessionWorkspaceKey = (oldKey: string, newKey: string) => {
+    if (session.workspaceKey === oldKey) {
+      session.workspaceKey = newKey;
+    }
+    if (workspaceConfigs) {
+      for (const ws of workspaceConfigs) {
+        if (ws.api_key === oldKey) {
+          ws.api_key = newKey;
+        }
+      }
+    }
+    syncActiveWorkspaceContext();
+  };
+
   const resolveRegisteredToken = (
     agents: Map<string, RegisteredAgent>,
     agentName?: string,
@@ -340,7 +368,7 @@ export function createRelayMcpServer(options: McpServerOptions): McpServer {
     asAgent?: string,
   ) => {
     const routedContext = routing && (routing.workspace_id || routing.workspace_alias)
-      ? findWorkspaceContext(session, routing, options.workspaces)
+      ? findWorkspaceContext(session, routing, workspaceConfigs)
       : undefined;
     const targetWorkspaceKey = routedContext?.workspaceKey ?? session.workspaceKey;
     if (!targetWorkspaceKey) return;
@@ -390,7 +418,7 @@ export function createRelayMcpServer(options: McpServerOptions): McpServer {
     asAgent?: string,
   ): ResolvedAgentIdentity => {
     if (wsRouting && (wsRouting.workspace_id || wsRouting.workspace_alias)) {
-      const ctx = findWorkspaceContext(session, wsRouting, options.workspaces);
+      const ctx = findWorkspaceContext(session, wsRouting, workspaceConfigs);
       if (!ctx) {
         throw new Error(
           `Workspace not found: ${wsRouting.workspace_id ?? wsRouting.workspace_alias}. ` +
@@ -470,6 +498,8 @@ export function createRelayMcpServer(options: McpServerOptions): McpServer {
     options.strictAgentName,
     options.agentName,
     options.agentType,
+    createRelayForKey,
+    rotateSessionWorkspaceKey,
   );
   registerChannelTools(mcpServer, getAgentClient);
   registerMessagingTools(mcpServer, getAgentClient);
@@ -557,8 +587,8 @@ export function createRelayMcpServer(options: McpServerOptions): McpServer {
 
   // Populate workspace contexts from options so routing works without
   // external code reaching into server internals.
-  if (options.workspaces?.length) {
-    for (const ws of options.workspaces) {
+  if (workspaceConfigs?.length) {
+    for (const ws of workspaceConfigs) {
       if (ws.agent_token && ws.agent_name) {
         const existing = session.workspaces.get(ws.api_key);
         const agents = new Map(existing?.agents ?? []);

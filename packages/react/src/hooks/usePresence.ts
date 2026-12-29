@@ -1,6 +1,9 @@
 import { useCallback, useContext, useEffect, useRef, useSyncExternalStore } from 'react';
 import { ClientContext, StoreContext } from '../context.js';
+import { DEFAULT_AGENTS } from '../store.js';
 import type { UsePresenceReturn } from '../types.js';
+
+const getServerSnapshot = () => DEFAULT_AGENTS;
 
 export function usePresence(): UsePresenceReturn {
   const ctx = useContext(ClientContext);
@@ -71,6 +74,7 @@ export function usePresence(): UsePresenceReturn {
   const state = useSyncExternalStore(
     store.subscribe,
     () => store.getState().agents,
+    getServerSnapshot,
   );
 
   return {

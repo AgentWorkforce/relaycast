@@ -1,6 +1,9 @@
 import { useContext, useEffect, useSyncExternalStore } from 'react';
 import { ClientContext, StoreContext } from '../context.js';
+import { DEFAULT_CHANNELS } from '../store.js';
 import type { UseChannelsOptions, UseChannelsReturn } from '../types.js';
+
+const getServerSnapshot = () => DEFAULT_CHANNELS;
 
 export function useChannels(options?: UseChannelsOptions): UseChannelsReturn {
   const ctx = useContext(ClientContext);
@@ -29,6 +32,7 @@ export function useChannels(options?: UseChannelsOptions): UseChannelsReturn {
   const state = useSyncExternalStore(
     store.subscribe,
     () => store.getState().channels,
+    getServerSnapshot,
   );
 
   return {

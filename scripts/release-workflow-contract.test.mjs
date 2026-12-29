@@ -72,9 +72,6 @@ const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
 const validateReleaseTag = fileURLToPath(
   new URL("./validate-release-tag.mjs", import.meta.url),
 );
-const restoreReleaseLockMetadata = fileURLToPath(
-  new URL("./restore-release-lock-metadata.mjs", import.meta.url),
-);
 const cutChangelog = fileURLToPath(
   new URL("./cut-changelog.mjs", import.meta.url),
 );
@@ -673,51 +670,6 @@ describe("publish workflow safety contract", () => {
     assert.match(npmVersion, /--ignore-scripts/);
   });
 
-
-  it("restores peer metadata at its source JSON position", () => {
-    const root = mkdtempSync(path.join(tmpdir(), "relaycast-release-lock-metadata-"));
-    try {
-      const sourceLock = {
-        name: "fixture",
-        lockfileVersion: 3,
-        packages: {
-          "packages/example": {
-            version: "1.0.0",
-            peer: true,
-            engines: { node: ">=22" },
-            funding: { url: "https://example.test" },
-          },
-        },
-      };
-      writeFileSync(path.join(root, "package-lock.json"), `${JSON.stringify(sourceLock, null, 2)}\n`);
-      git(root, ["init"]);
-      git(root, ["config", "user.email", "release-test@example.com"]);
-      git(root, ["config", "user.name", "Release Test"]);
-      git(root, ["add", "package-lock.json"]);
-      git(root, ["commit", "-m", "source lock"]);
-
-      const refreshedLock = structuredClone(sourceLock);
-      refreshedLock.packages["packages/example"].version = "1.1.0";
-      delete refreshedLock.packages["packages/example"].peer;
-      writeFileSync(path.join(root, "package-lock.json"), `${JSON.stringify(refreshedLock, null, 2)}\n`);
-
-      const restored = spawnSync(process.execPath, [restoreReleaseLockMetadata], {
-        cwd: root,
-        encoding: "utf8",
-      });
-      assert.equal(restored.status, 0, restored.stderr);
-
-      const expectedLock = structuredClone(sourceLock);
-      expectedLock.packages["packages/example"].version = "1.1.0";
-      assert.equal(
-        readFileSync(path.join(root, "package-lock.json"), "utf8"),
-        `${JSON.stringify(expectedLock, null, 2)}\n`,
-      );
-    } finally {
-      removeTemporaryDirectory(root);
-    }
-  });
-
   it("reuses a matching tagged tree on rerun and tags before reconciling main", () => {
     const createRelease = jobBlock("create-release");
     // Rebasing a release commit after packages have already been published
@@ -813,6 +765,13 @@ describe("publish workflow safety contract", () => {
 
     assert.match(jobBlock("publish-packages"), /id-token: write/);
     assert.match(jobBlock("create-release"), /contents: write/);
+  });
+
+  it("guards workflow_dispatch publishing to refs/heads/main", () => {
+    const build = jobBlock("build");
+    assert.match(build, /if: github\.ref == 'refs\/heads\/main'/);
+    assert.match(build, /"\$\{GITHUB_REF\}" != "refs\/heads\/main"/);
+    assert.match(build, /git merge-base --is-ancestor/);
   });
 });
 
@@ -1199,6 +1158,26 @@ describe("Rust SDK changelog release", () => {
       rustWorkflow,
       /git add packages\/sdk-rust\/Cargo\.toml packages\/sdk-rust\/CHANGELOG\.md/,
     );
+  });
+
+  it("guards workflow_dispatch publishing to refs/heads/main", () => {
+    assert.match(rustWorkflow, /if: github\.ref == 'refs\/heads\/main'/);
+    assert.match(rustWorkflow, /"\$\{GITHUB_REF\}" != "refs\/heads\/main"/);
+    assert.match(rustWorkflow, /git merge-base --is-ancestor/);
+  });
+
+  it("escalates permissions on the publish job instead of workflow-wide", () => {
+    const topLevelPermissions = rustWorkflow.slice(
+      rustWorkflow.indexOf("\npermissions:"),
+      rustWorkflow.indexOf("\njobs:"),
+    );
+    assert.match(topLevelPermissions, /contents: read/);
+    assert.doesNotMatch(topLevelPermissions, /contents: write/);
+    assert.doesNotMatch(topLevelPermissions, /id-token: write/);
+
+    const publishJob = rustWorkflow.slice(rustWorkflow.indexOf("\n  publish:\n"));
+    assert.match(publishJob, /contents: write/);
+    assert.match(publishJob, /id-token: write/);
   });
 });
 

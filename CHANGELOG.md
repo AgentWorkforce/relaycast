@@ -20,6 +20,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Fixed
 
+- `@relaycast/mcp`: HTTP transport sessions are now isolated per `createHttpHandler` instance, return HTTP 404 JSON-RPC errors (`-32001`) immediately for unknown `mcp-session-id` headers, close the owning `McpServer` (and its WebSocket bridge) once when a transport closes without double-close recursion, and evict idle/excess sessions via configurable `sessionTtlMs` and `maxSessions`.
+- `@relaycast/mcp`: telemetry caches `~/.relay/telemetry*.json` state by file stat signature (including `ENOENT`) to eliminate per-`capture()` synchronous `readFileSync` storms while still refreshing immediately on changes and after writes.
+- `@relaycast/mcp`: `workspace.join` registers in the target workspace before mutating session state or tearing down the prior WebSocket bridge, `workspace.rotate_key` preserves WebSocket continuity and updates cached workspace routing keys, `integration.webhook.list` (`channel`) and `integration.subscription.list` (`event`) apply their declared filters, and `MCP_VERSION` is read from `packages/mcp/package.json`.
+- `relaycast` (CLI): enables `localFiles: true` in CLI MCP sessions so local file upload/download tools work, and fixes flag parsing so empty strings (`--text ""`), negative numbers, and `-`-prefixed values are accepted without breaking missing-value checks.
 - Agent detail reads (`GET /v1/agent`, `GET /v1/agents/:name`) read the agent, its channel memberships and its oldest 50 active pending deliveries in one indexed statement instead of three. Response fields, authorization and node-liveness status checks are unchanged.
 
 ## [15.2.1] - 2026-12-29

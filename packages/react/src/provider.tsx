@@ -27,7 +27,7 @@ export function RelayProvider({ apiKey, agentToken, wsToken, baseUrl, channels, 
     return { relay, agent, ws };
   }, [apiKey, agentToken, wsToken, baseUrl, debug]);
 
-  const store = useMemo(() => createStore(), []);
+  const store = useMemo(() => createStore(), [apiKey, agentToken, wsToken, baseUrl]);
 
   useEffect(() => {
     subscribedChannelsRef.current = subscribedChannels;
