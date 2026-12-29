@@ -1264,6 +1264,48 @@ export function repliedByReplyLinkWrite(rows: readonly { id: string; repliedAt: 
 export const MESSAGE_DELIVERIES_MAX = 500;
 
 /**
+ * One message's delivery rows, each joined to its recipient and that
+ * recipient's read receipt. `message_id` must be the only indexable term on
+ * `deliveries`: the workspace term is a tenancy check on rows already found.
+ * Left indexable, SQLite (which has no table statistics here) may start from a
+ * `(workspace_id, ...)` index and walk every retained delivery of the
+ * workspace to find the few rows of one message. PostgreSQL has no such pin
+ * and gets the term unchanged ({@link sqlx.unindexed}).
+ */
+export function messageDeliveriesQuery(db: Db, workspaceId: string, messageId: string) {
+  return db
+    .select({
+      id: deliveries.id,
+      agentId: deliveries.agentId,
+      agentName: agents.name,
+      status: deliveries.status,
+      settlement: deliveries.settlement,
+      explicitConsume: deliveries.explicitConsume,
+      createdAt: deliveries.createdAt,
+      deliveredAt: deliveries.deliveredAt,
+      acceptedAt: deliveries.acceptedAt,
+      ackedAt: deliveries.ackedAt,
+      repliedAt: deliveries.repliedAt,
+      replyMessageId: deliveries.replyMessageId,
+      deadLetteredAt: deliveries.deadLetteredAt,
+      error: deliveries.error,
+      readAt: readReceipts.readAt,
+    })
+    .from(deliveries)
+    .innerJoin(agents, eq(deliveries.agentId, agents.id))
+    .leftJoin(readReceipts, and(
+      eq(readReceipts.messageId, deliveries.messageId),
+      eq(readReceipts.agentId, deliveries.agentId),
+    ))
+    .where(and(
+      sql`${sqlx.unindexed(db, deliveries.workspaceId)} = ${workspaceId}`,
+      eq(deliveries.messageId, messageId),
+    ))
+    .orderBy(asc(deliveries.createdAt), asc(deliveries.id))
+    .limit(MESSAGE_DELIVERIES_MAX);
+}
+
+/**
  * The sender-side view of a message's deliveries: every recipient's row joined
  * to that recipient's read receipt. One read, no IN list, capped at
  * {@link MESSAGE_DELIVERIES_MAX} rows in creation order. Returns `null` when
@@ -1302,33 +1344,7 @@ export async function getMessageDeliveries(
     .where(and(eq(messages.id, messageId), eq(messages.workspaceId, workspaceId)));
   if (!message) return null;
 
-  const rows = await db
-    .select({
-      id: deliveries.id,
-      agentId: deliveries.agentId,
-      agentName: agents.name,
-      status: deliveries.status,
-      settlement: deliveries.settlement,
-      explicitConsume: deliveries.explicitConsume,
-      createdAt: deliveries.createdAt,
-      deliveredAt: deliveries.deliveredAt,
-      acceptedAt: deliveries.acceptedAt,
-      ackedAt: deliveries.ackedAt,
-      repliedAt: deliveries.repliedAt,
-      replyMessageId: deliveries.replyMessageId,
-      deadLetteredAt: deliveries.deadLetteredAt,
-      error: deliveries.error,
-      readAt: readReceipts.readAt,
-    })
-    .from(deliveries)
-    .innerJoin(agents, eq(deliveries.agentId, agents.id))
-    .leftJoin(readReceipts, and(
-      eq(readReceipts.messageId, deliveries.messageId),
-      eq(readReceipts.agentId, deliveries.agentId),
-    ))
-    .where(and(eq(deliveries.workspaceId, workspaceId), eq(deliveries.messageId, messageId)))
-    .orderBy(asc(deliveries.createdAt), asc(deliveries.id))
-    .limit(MESSAGE_DELIVERIES_MAX);
+  const rows = await messageDeliveriesQuery(db, workspaceId, messageId);
 
   return {
     message_id: message.id,
