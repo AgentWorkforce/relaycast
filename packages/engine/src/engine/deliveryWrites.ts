@@ -701,7 +701,7 @@ export interface AuthorityRecipientLease {
   evidence: 'live' | 'unknown';
 }
 const UNKNOWN_AUDIENCE_VALIDITY_MS = 5_000;
-type AuthorityFanoutAudience =
+export type AuthorityFanoutAudience =
   | { channelId: string; conversationId?: never }
   | { conversationId: string; channelId?: never };
 function authorityRecipientSql(db: EngineDb, leases: readonly AuthorityRecipientLease[]): SQL {
@@ -715,14 +715,23 @@ function authorityRecipientSql(db: EngineDb, leases: readonly AuthorityRecipient
       AND ${sqlx.jsonGet(db, lease, '$.providerName')} = ${agents.providerName}
       AND ${sqlx.now(db)} * 1000 + 999 < ${sqlx.jsonGetNum(db, lease, '$.expiresAt')})`;
 }
-export async function prepareAuthorityFanout(db: EngineDb, workspaceId: string, audience: AuthorityFanoutAudience): Promise<AuthorityRecipientLease[]> {
-  if (!nodeLivenessAuthority(db)) return [];
+/**
+ * The node-hosted members of one channel or conversation. The membership is an
+ * uncorrelated `IN` list, so the lookup starts from the audience and reads each
+ * member by `(workspace_id, id)`: its cost follows the audience size. As a
+ * correlated `EXISTS` it walked every agent of the workspace on each send.
+ */
+export function authorityFanoutAudienceQuery(db: EngineDb, workspaceId: string, audience: AuthorityFanoutAudience) {
   const audienceSql = audience.conversationId
-    ? sql`EXISTS (SELECT 1 FROM ${dmParticipants} WHERE ${dmParticipants.conversationId} = ${audience.conversationId} AND ${dmParticipants.agentId} = ${agents.id})`
-    : sql`EXISTS (SELECT 1 FROM ${channelMembers} WHERE ${channelMembers.channelId} = ${audience.channelId} AND ${channelMembers.agentId} = ${agents.id})`;
-  const rows = await db.select({ agentId: agents.id, nodeId: nodes.id, providerName: agents.providerName, role: nodes.role })
+    ? sql`${agents.id} IN (SELECT ${dmParticipants.agentId} FROM ${dmParticipants} WHERE ${dmParticipants.conversationId} = ${audience.conversationId})`
+    : sql`${agents.id} IN (SELECT ${channelMembers.agentId} FROM ${channelMembers} WHERE ${channelMembers.channelId} = ${audience.channelId})`;
+  return db.select({ agentId: agents.id, nodeId: nodes.id, providerName: agents.providerName, role: nodes.role })
     .from(agents).innerJoin(nodes, and(eq(nodes.workspaceId, workspaceId), eq(nodes.id, agents.locationNodeId)))
     .where(and(eq(agents.workspaceId, workspaceId), ne(agents.status, 'released'), eq(agents.locationType, 'via_node'), audienceSql));
+}
+export async function prepareAuthorityFanout(db: EngineDb, workspaceId: string, audience: AuthorityFanoutAudience): Promise<AuthorityRecipientLease[]> {
+  if (!nodeLivenessAuthority(db)) return [];
+  const rows = await authorityFanoutAudienceQuery(db, workspaceId, audience);
   const snapshots = new Map<string, Awaited<ReturnType<typeof inspectNodeLiveness>>>();
   await filterAsync([...new Set(rows.map(r => r.nodeId))], async id => { snapshots.set(id, await inspectNodeLiveness(db, workspaceId, id)); return true; });
   const leases: AuthorityRecipientLease[] = [];
