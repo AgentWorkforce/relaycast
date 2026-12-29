@@ -104,17 +104,39 @@ function skipCharClass(pattern: string, start: number): { end: number; isWildcar
   return { end: pattern.length, isWildcard: false };
 }
 
-const OVERLAP_PROBE_CHARS: string[] = [
-  ...Array.from({ length: 128 }, (_, code) => String.fromCharCode(code)),
-  '\u00A0',
-  '\u00E9',
-  '\u2028',
-  '\u2603',
-  '\u4E2D',
-];
+const ASCII_PROBE_CHARS: string[] = Array.from({ length: 128 }, (_, code) => String.fromCharCode(code));
 
 function escapeRegexLiteral(ch: string): string {
   return /[\\^$.*+?()[\]{}|]/.test(ch) ? `\\${ch}` : ch;
+}
+
+/**
+ * True when an atom can match non-ASCII code points that are NOT exhaustively
+ * enumerated by ASCII probing plus the atom's own literal characters.
+ */
+function hasUnprobedNonAscii(atom: string): boolean {
+  if (atom === '.' || atom === '\\D' || atom === '\\W' || atom === '\\S' || atom === '\\s') {
+    return true;
+  }
+  if (atom.startsWith('[')) {
+    const body = atom.slice(1, -1);
+    if (body.startsWith('^')) return true;
+    if (/\\(?:D|W|S|s|p|P|u|x)/.test(body)) return true;
+    for (let i = 0; i < body.length; i += 1) {
+      if (body[i] === '\\') {
+        i += 1;
+        continue;
+      }
+      if (body[i + 1] === '-' && i + 2 < body.length) {
+        const lo = body.charCodeAt(i);
+        const hi = body.charCodeAt(i + 2);
+        if (lo > 0x7f || hi > 0x7f) return true;
+        i += 2;
+      }
+    }
+    return false;
+  }
+  return atom.startsWith('\\') && /^\\(?:p|P|u|x)/.test(atom);
 }
 
 function atomsOverlap(atomA: string, atomB: string): boolean {
@@ -129,10 +151,27 @@ function atomsOverlap(atomA: string, atomB: string): boolean {
   } catch {
     return true;
   }
-  for (const ch of OVERLAP_PROBE_CHARS) {
+  for (const ch of ASCII_PROBE_CHARS) {
     if (reA.test(ch) && reB.test(ch)) {
       return true;
     }
+  }
+  // Probe every explicit literal character (including non-ASCII) appearing in either atom.
+  const explicitChars = new Set<string>();
+  for (const ch of atomA) {
+    if (ch.charCodeAt(0) > 0x7f) explicitChars.add(ch);
+  }
+  for (const ch of atomB) {
+    if (ch.charCodeAt(0) > 0x7f) explicitChars.add(ch);
+  }
+  for (const ch of explicitChars) {
+    if (reA.test(ch) && reB.test(ch)) {
+      return true;
+    }
+  }
+  // Conservatively reject when both sides can match unprobed non-ASCII ranges/classes.
+  if (hasUnprobedNonAscii(atomA) && hasUnprobedNonAscii(atomB)) {
+    return true;
   }
   return false;
 }
