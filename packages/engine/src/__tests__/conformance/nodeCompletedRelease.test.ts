@@ -253,18 +253,9 @@ describe('node-completed release preserves attributed history', () => {
       invocation_id: data.invocation_id,
       output: { released: true },
     });
-    // Takeover closed the former holder's socket: its late result is dropped.
+    // Takeover closed the former holder's socket and settled the release.
     expect(sock.closed).toBe(true);
     await handle.handleMessage(result);
-    const [pending] = await stack.runtime.deps.db
-      .select({ status: actionInvocations.status })
-      .from(actionInvocations)
-      .where(eq(actionInvocations.id, data.invocation_id));
-    expect(pending.status).toBe('dispatched');
-
-    // The same completion from the new holder's socket meets the generation guard.
-    const next = await attachDirectNodeSocket(stack, ws.workspaceId, target);
-    await next.handle.handleMessage(result);
 
     const [invocation] = await stack.runtime.deps.db
       .select({ status: actionInvocations.status, error: actionInvocations.error })
@@ -277,14 +268,15 @@ describe('node-completed release preserves attributed history', () => {
       .where(eq(agents.id, target.agentId));
     expect(replacement).toMatchObject({
       name: target.name,
-      status: 'active',
+      // Its host was just disconnected; the next holder's socket brings it back.
+      status: 'offline',
       tokenHash: afterTakeover.tokenHash,
     });
     const [node] = await stack.runtime.deps.db
       .select({ activeAgents: nodes.activeAgents })
       .from(nodes)
       .where(eq(nodes.id, nodeId));
-    expect(node.activeAgents).toBe(1);
+    expect(node.activeAgents).toBe(0);
     const [binding] = await stack.runtime.deps.db
       .select({ status: agentNodeBindings.status })
       .from(agentNodeBindings)

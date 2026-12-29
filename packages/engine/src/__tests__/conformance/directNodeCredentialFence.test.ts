@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
-import { agents, nodes } from '../../db/tables.js';
+import { actionInvocations, agents, nodes } from '../../db/tables.js';
 import { sha256Hex } from '../../lib/crypto.js';
 import { attachAuthenticatedNodeSocket, authenticateNodeWs } from '../../engine/wsAuth.js';
 import {
@@ -265,6 +265,47 @@ describe('direct node credential fencing', () => {
         expect(await state()).toEqual({ node: 'offline', agent: 'offline' });
       });
     }
+  }
+
+  for (const [path, end] of [['takeover', takeover], ['revoke-token', revoke]] as const) {
+    for (const guarded of [true, false]) {
+      it(`${path} settles a ${guarded ? 'guarded' : 'legacy'} release the former holder never answered`, async () => {
+        const ctx = await seed();
+        await openSocket(await mintNodeToken(ctx.ada.token));
+        const released = await post('/v1/agents/release', ctx.ws.workspaceKey, {
+          name: 'ada', delete_agent: true, ...(guarded ? { expected_token_hash: await sha256Hex(ctx.ada.token) } : {}),
+        });
+        const { invocation_id, status } = await data(released);
+        expect(status).toBe('dispatched');
+        expect((await end(ctx)).status).toBe(200);
+        const [row] = await stack.runtime.deps.db
+          .select({ status: actionInvocations.status, error: actionInvocations.error, completedAt: actionInvocations.completedAt })
+          .from(actionInvocations).where(eq(actionInvocations.id, invocation_id));
+        expect(row).toMatchObject({ status: 'failed', error: 'agent_release_generation_conflict' });
+        expect(row.completedAt).not.toBeNull();
+        const [agent] = await stack.runtime.deps.db.select({ name: agents.name }).from(agents).where(eq(agents.id, ctx.ada.id));
+        expect(agent.name).toBe('ada');
+      });
+    }
+
+    it(`${path} closes a socket that authenticated before it and attached after`, async () => {
+      const ctx = await seed();
+      const node = await mintNodeToken(ctx.ada.token);
+      const auth = await wsAuth(node.token);
+      if (!auth.ok) throw new Error('node token did not authenticate');
+      expect((await end(ctx)).status).toBe(200);
+      const sock = new FakeSocket();
+      const handle = attachAuthenticatedNodeSocket(stack.runtime.realtime, auth, sock);
+      await handle.handleMessage(JSON.stringify({
+        v: 1, id: 'reg', type: 'node.register', node_id: node.node_id, name: `direct-${ctx.ada.id}`,
+        capabilities: [], max_agents: 1, tags: [], version: 't', resume_cursor: null,
+      }));
+      await stack.settle();
+      expect(sock.closed).toBe(true);
+      await post('/v1/channels/ops/messages', ctx.bob.token, { text: 'after the fence' });
+      await stack.settle();
+      expect(JSON.stringify(sock.received)).not.toContain('after the fence');
+    });
   }
 
   it('takeover lets the new holder mint a node token, connect and speak, and tells the former holder once', async () => {

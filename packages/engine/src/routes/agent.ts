@@ -597,6 +597,7 @@ agentRoutes.post(
       }
 
       let takenDevices: string[] = [];
+      let failedReleases: agentIdentityEngine.FailedReleases = [];
       const result = await agentIdentityEngine.takeOverAgentIdentity(db, {
         workspaceId: workspace.id,
         agentId: target.id,
@@ -609,6 +610,7 @@ agentRoutes.post(
         originActor: c.get('originActor'),
       }, {
         onRevokedDeviceTokens: (hashes) => { takenDevices = hashes; },
+        onFailedReleases: (rows) => { failedReleases = rows; },
       });
       await disconnectIfBindingDead(c, workspace.id, target.id, takenDevices);
       try {
@@ -625,6 +627,7 @@ agentRoutes.post(
       } finally {
         await disconnectDirectNode(c, workspace.id, target.id);
       }
+      await actionEngine.emitFailedInvocationEffects(c.get('engine'), workspace.id, failedReleases);
       emitServerEvent(c, workspace.id, 'agent.identity.taken.over', {
         agent_id: target.id,
         agent_name: target.name,
@@ -737,6 +740,7 @@ agentRoutes.post(
           409,
         );
       }
+      let failedReleases: agentIdentityEngine.FailedReleases = [];
       const result = await agentIdentityEngine.revokeAgentIdentityTokens(db, {
         workspaceId: workspace.id,
         agentId: target.id,
@@ -749,8 +753,10 @@ agentRoutes.post(
         originActor: c.get('originActor'),
       }, {
         onRevokedDeviceTokens: agentDeviceEngine.forgetDeviceLiveness,
+        onFailedReleases: (rows) => { failedReleases = rows; },
       });
       await disconnectDirectNode(c, workspace.id, target.id);
+      await actionEngine.emitFailedInvocationEffects(c.get('engine'), workspace.id, failedReleases);
       emitServerEvent(c, workspace.id, 'agent.token.revoked', {
         agent_id: target.id,
         agent_name: target.name,

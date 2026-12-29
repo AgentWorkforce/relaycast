@@ -102,6 +102,19 @@ describe('actor runtime device binding', () => {
     expect(socket.rejected).toEqual({ code: UNAUTHORIZED_CLOSE_CODE, reason: 'device token revoked' });
   });
 
+  for (const path of ['takeover', 'revoke-token']) {
+    it(`refuses an unbound grant issued before a ${path}`, async () => {
+      const actor = new FakeWorkspaceActor(WORKSPACE_ID);
+      const ada = await person(actor);
+      const node = await grantFor(actor, ada.shared);
+      expect((await call(actor, 'POST', `/v1/agents/ada/${path}`, {
+        expected_agent_id: ada.agentId, actor: 'operator', reason: 'lost holder', session_ref: 's1', node_id: 'n1',
+      }, ada.key)).status).toBe(200);
+      const socket = await actor.connect(node.principal);
+      expect(socket.rejected).toEqual({ code: UNAUTHORIZED_CLOSE_CODE, reason: 'agent identity changed' });
+    });
+  }
+
   it('does not replay a bound socket whose device is gone after the actor slept, and takes the node offline', async () => {
     const actor = new FakeWorkspaceActor(WORKSPACE_ID);
     const ada = await person(actor);

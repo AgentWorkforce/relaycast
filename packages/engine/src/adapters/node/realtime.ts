@@ -23,7 +23,7 @@ import {
   agents,
   observerTokens,
 } from '../../db/tables.js';
-import { handleNodeControlMessage, handleProviderDisconnect, IMPLICIT_DIRECT_NODE_ID_PREFIX, markNodeOffline } from '../../engine/node.js';
+import { handleNodeControlMessage, handleProviderDisconnect, IMPLICIT_DIRECT_NODE_ID_PREFIX, markNodeOffline, nodeHoldsTokenHash } from '../../engine/node.js';
 import { deviceTokenLive } from '../../engine/agentDevice.js';
 import { agentLivenessRefresh, RELEASED_AGENT_STATUS } from '../../engine/agent.js';
 import { serializeNodeOp } from '../../engine/nodeLock.js';
@@ -1062,20 +1062,24 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     // Re-check a device-bound socket's opening token AFTER it is registered in
     // `nodeConnections`: any revocation that ran before registration is caught
     // here, and any revocation after finds this socket in the sweep. Gate both
-    // the early drain and incoming frames on this check.
-    const deviceVerified: Promise<boolean> | null = conn.deviceTokenHash && options.earlyDrain !== false
+    // the early drain and incoming frames on this check. An agent's own direct
+    // node is checked the same way for the node token itself, which a takeover
+    // or revocation of the agent ends.
+    const directTokenHash = nodeId.startsWith(IMPLICIT_DIRECT_NODE_ID_PREFIX) ? conn.nodeTokenHash : undefined;
+    const tokenVerified: Promise<boolean> | null = (conn.deviceTokenHash || directTokenHash) && options.earlyDrain !== false
       ? (async () => {
         try {
-          if (await deviceTokenLive(this.db, conn.deviceTokenHash!)) return true;
+          if ((!conn.deviceTokenHash || await deviceTokenLive(this.db, conn.deviceTokenHash))
+            && (!directTokenHash || await nodeHoldsTokenHash(this.db, workspaceId, nodeId, directTokenHash))) return true;
         } catch (err) {
-          console.warn('[node.realtime] post-attach device check failed; closing socket', {
+          console.warn('[node.realtime] post-attach token check failed; closing socket', {
             workspaceId, nodeId, error: String(err),
           });
-          try { socket.close(1011, 'device check failed'); } catch { /* already closed */ }
+          try { socket.close(1011, 'token check failed'); } catch { /* already closed */ }
           await this.onNodeConnectionClose(connectionId);
           return false;
         }
-        try { socket.close(1008, 'device token revoked'); } catch { /* already closed */ }
+        try { socket.close(1008, conn.deviceTokenHash ? 'device token revoked' : 'node token revoked'); } catch { /* already closed */ }
         await this.onNodeConnectionClose(connectionId);
         return false;
       })()
@@ -1083,7 +1087,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     const handle: SocketHandle = {
       connectionId,
       handleMessage: async (raw) => {
-        if (deviceVerified && !(await deviceVerified)) return;
+        if (tokenVerified && !(await tokenVerified)) return;
         // The peer can keep sending until its side of the close completes.
         if (conn.disconnected) return;
         conn.lastSeen = Date.now();
@@ -1128,8 +1132,8 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     // the authoritative drain fires after node.register and after heartbeat
     // liveness/capacity transitions once the node is dispatchable. See drainNode.
     if (options.earlyDrain !== false) {
-      this.background(deviceVerified
-        ? deviceVerified.then((live) => (live ? this.drainNode(workspaceId, nodeId) : undefined))
+      this.background(tokenVerified
+        ? tokenVerified.then((live) => (live ? this.drainNode(workspaceId, nodeId) : undefined))
         : this.drainNode(workspaceId, nodeId));
     }
     return handle;

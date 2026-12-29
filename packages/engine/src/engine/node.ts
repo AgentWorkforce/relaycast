@@ -876,6 +876,16 @@ export async function createNodeToken(
   }
 }
 
+/** Whether the node still accepts the token with this hash (its current one, or the one before a rotation). */
+export async function nodeHoldsTokenHash(db: Db, workspaceId: string, nodeId: string, tokenHash: string): Promise<boolean> {
+  const [row] = await db.select({ id: nodes.id }).from(nodes).where(and(
+    eq(nodes.workspaceId, workspaceId),
+    eq(nodes.id, nodeId),
+    or(eq(nodes.tokenHash, tokenHash), eq(nodes.previousTokenHash, tokenHash)),
+  ));
+  return Boolean(row);
+}
+
 /** The node a token names, unless it is bound to a device token that is no longer live. */
 export async function getNodeByTokenHash(db: Db, tokenHash: string) {
   const [row] = await db.select({ node: nodes }).from(nodes)
