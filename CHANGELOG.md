@@ -26,6 +26,11 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - `relaycast` (CLI): enables `localFiles: true` in CLI MCP sessions so local file upload/download tools work, and fixes flag parsing so empty strings (`--text ""`), negative numbers, and `-`-prefixed values are accepted without breaking missing-value checks.
 - Agent detail reads (`GET /v1/agent`, `GET /v1/agents/:name`) read the agent, its channel memberships and its oldest 50 active pending deliveries in one indexed statement instead of three. Response fields, authorization and node-liveness status checks are unchanged.
 
+### Security
+
+- Hardened outbound SSRF checks across `@relaycast/engine`: `isSafeExternalUrl` now defaults to strict mode and rejects trailing-dot hostnames such as `https://localhost./`; A2A certification endpoints (`POST /v1/certify`, `POST /v1/certify/monitor`) now require a workspace key, validate target URLs, reject redirects, and avoid echoing raw failure bodies; and A2A card fetches and health checks enforce strict SSRF checks, manual redirects, and bounded timeouts.
+- Self-hosted file downloads (`GET /_relayfiles`) now always send `x-content-type-options: nosniff` and serve active content types (HTML, SVG/XML, PDF, JavaScript) with `content-security-policy: sandbox` and `content-disposition: attachment`.
+
 ## [15.2.1] - 2026-12-29
 
 ### Fixed

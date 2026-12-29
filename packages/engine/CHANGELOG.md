@@ -13,6 +13,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - `getAgentByName` reads the agent row (with its node), its channel memberships and its oldest 50 unexpired `queued`/`delivered` deliveries in one statement instead of three. The statement is a `UNION ALL` of three tagged branches, each with its own index seek (`agents_workspace_name_unique`, `idx_channel_members_agent`, `idx_deliveries_agent_active_created`). Deliveries are ordered by `(created_at, id)` and capped before the rows are returned. Rows are decoded with the schema column codecs, so JSON and date fields keep their types on SQLite and PostgreSQL. `GET /v1/agent` now uses two statements (token lookup plus detail) instead of four. Node-liveness status is still checked on every read, and the response shape is unchanged.
 
+### Security
+
+- `isSafeExternalUrl` now defaults to `strict: true` (callers opting out for local/test URLs must pass `{ strict: false }`) and strips trailing FQDN dots (such as `https://localhost./`) before loopback, `.local`/`.internal`, and IP checks.
+- Hardened A2A certification (`POST /v1/certify`, `POST /v1/certify/monitor`, `runCertification`) to require a workspace key, enforce SSRF checks on `agent_url` and normalized agent-card URLs (outside `environment: 'test'`), disable redirect following (`redirect: 'manual'`), add an 8s timeout to agent-card fetches, and avoid echoing raw non-JSON/internal response bodies on failure.
+- Hardened A2A `fetchAgentCard`, `healthCheckAgent`, and `pingExternalAgent` (`runA2aHealthChecks`) to enforce strict SSRF checks on both target and normalized agent-card URLs, set `redirect: 'manual'`, reject 3xx responses, and bound `healthCheckAgent` with a 5s timeout.
+- On self-hosted `GET /_relayfiles`, always send `x-content-type-options: nosniff`, and send `content-security-policy: sandbox` and `content-disposition: attachment` for active content types (`text/html`, `text/xml`, `application/xml`, `application/pdf`, `*+xml`, `*javascript*`, `*ecmascript*`).
+
 ## [15.2.1] - 2026-12-29
 
 ### Fixed

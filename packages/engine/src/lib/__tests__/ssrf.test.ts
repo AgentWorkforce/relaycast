@@ -4,14 +4,47 @@ import { isGlobalIpAddress, isSafeExternalUrl, resolveSafeExternalUrl } from "..
 /**
  * `isSafeExternalUrl` is the single SSRF guard applied before every outbound
  * fetch in the engine. Two modes:
- *   - non-strict (default): only the scheme is enforced (permissive self-host).
- *   - strict: additionally rejects loopback / link-local / private hosts.
+ *   - strict (default): enforces scheme and rejects loopback / link-local / private hosts.
+ *   - non-strict (`{ strict: false }`): only the scheme is enforced (permissive self-host/test).
  *
  * `resolveSafeExternalUrl` validates every DNS answer; the Node connector runs
  * the same address classifier inside its connect-time lookup callback.
  */
 
-describe("isSafeExternalUrl — non-strict (default)", () => {
+describe("isSafeExternalUrl — default strictness", () => {
+  it("rejects loopback, private, link-local, metadata, and FQDN-dot variants by default", () => {
+    const blocked: string[] = [
+      "http://localhost",
+      "https://localhost./",
+      "http://localhost./",
+      "http://localhost../",
+      "http://app.localhost./",
+      "http://foo.local./",
+      "http://svc.internal./",
+      "http://127.0.0.1",
+      "http://127.0.0.1./",
+      "http://10.0.0.1",
+      "http://192.168.1.1",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://[::1]",
+      "http://internal.service.internal",
+      "http://localhost:3000",
+    ];
+    for (const url of blocked) {
+      expect(isSafeExternalUrl(url), url).toBe(false);
+      expect(isSafeExternalUrl(url, { strict: undefined }), url).toBe(false);
+    }
+  });
+
+  it("accepts public http/https URLs by default", () => {
+    expect(isSafeExternalUrl("http://example.com")).toBe(true);
+    expect(isSafeExternalUrl("https://example.com/path?q=1#frag")).toBe(true);
+    expect(isSafeExternalUrl("HTTP://example.com")).toBe(true);
+    expect(isSafeExternalUrl("HTTPS://Example.COM")).toBe(true);
+  });
+});
+
+describe("isSafeExternalUrl — explicit non-strict ({ strict: false })", () => {
   it("rejects non-http(s) schemes", () => {
     const cases: string[] = [
       "ftp://example.com/resource",
@@ -24,7 +57,7 @@ describe("isSafeExternalUrl — non-strict (default)", () => {
       "chrome://settings",
     ];
     for (const url of cases) {
-      expect(isSafeExternalUrl(url), url).toBe(false);
+      expect(isSafeExternalUrl(url, { strict: false }), url).toBe(false);
       // A rejected scheme stays rejected regardless of strictness.
       expect(isSafeExternalUrl(url, { strict: true }), url).toBe(false);
     }
@@ -42,11 +75,11 @@ describe("isSafeExternalUrl — non-strict (default)", () => {
       "ht!tp://example.com",
     ];
     for (const url of cases) {
-      expect(isSafeExternalUrl(url), url).toBe(false);
+      expect(isSafeExternalUrl(url, { strict: false }), url).toBe(false);
     }
   });
 
-  it("accepts http/https including private, loopback and metadata hosts (permissive default)", () => {
+  it("accepts http/https including private, loopback and metadata hosts when strict is false", () => {
     const cases: string[] = [
       "http://example.com",
       "https://example.com/path?q=1#frag",
@@ -55,18 +88,18 @@ describe("isSafeExternalUrl — non-strict (default)", () => {
       "http://127.0.0.1",
       "http://10.0.0.1",
       "http://192.168.1.1",
-      "http://169.254.169.254/latest/meta-data/", // cloud metadata — allowed by default
+      "http://169.254.169.254/latest/meta-data/",
       "http://[::1]",
       "http://internal.service.internal",
     ];
     for (const url of cases) {
-      expect(isSafeExternalUrl(url), url).toBe(true);
+      expect(isSafeExternalUrl(url, { strict: false }), url).toBe(true);
     }
   });
 
   it("normalizes uppercase http/https schemes to allowed", () => {
-    expect(isSafeExternalUrl("HTTP://example.com")).toBe(true);
-    expect(isSafeExternalUrl("HTTPS://Example.COM")).toBe(true);
+    expect(isSafeExternalUrl("HTTP://example.com", { strict: false })).toBe(true);
+    expect(isSafeExternalUrl("HTTPS://Example.COM", { strict: false })).toBe(true);
   });
 });
 
@@ -74,11 +107,15 @@ describe("isSafeExternalUrl — strict mode", () => {
   describe("named loopback / local suffix hosts (rejected)", () => {
     const blocked: string[] = [
       "http://localhost",
+      "https://localhost./",
       "https://localhost:8443",
       "http://app.localhost", // *.localhost
+      "http://app.localhost.", // *.localhost with trailing FQDN dot
       "http://foo.local", // *.local (mDNS)
+      "http://foo.local.",
       "http://printer.home.local",
       "http://svc.internal", // *.internal
+      "http://svc.internal.",
       "http://db.corp.internal",
       "http://0.0.0.0",
       "http://[::]", // unspecified address
@@ -250,6 +287,21 @@ describe("resolved and connect-time address policy", () => {
       "https://hooks.example.com/relay",
       async () => ["127.0.0.1"],
     )).resolves.toBeNull();
+    await expect(resolveSafeExternalUrl(
+      "https://localhost./",
+      async () => ["93.184.216.34"],
+    )).resolves.toBeNull();
+  });
+
+  it("handles trailing FQDN dot on literal public IPv4 without DNS lookup", async () => {
+    const resolver = async () => {
+      throw new Error("should not call DNS resolver for literal IP");
+    };
+    await expect(resolveSafeExternalUrl(
+      "https://93.184.216.34./",
+      resolver,
+      { strict: true, requireHttps: true },
+    )).resolves.toBeInstanceOf(URL);
   });
 
   it("accepts a hostname only when every DNS answer is global", async () => {
@@ -306,6 +358,8 @@ describe("isSafeExternalUrl — credentials and ports (documented behavior)", ()
       false,
     );
     // Non-strict allows any port on any host.
-    expect(isSafeExternalUrl("http://localhost:3000")).toBe(true);
+    expect(isSafeExternalUrl("http://localhost:3000", { strict: false })).toBe(true);
+    // Strict (default) rejects loopback regardless of port.
+    expect(isSafeExternalUrl("http://localhost:3000")).toBe(false);
   });
 });

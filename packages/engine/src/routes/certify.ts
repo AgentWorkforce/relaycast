@@ -1,12 +1,14 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppEnv } from '../env.js';
-import { requireAuth } from '../middleware/auth.js';
+import { requireAuth, requireWorkspaceKey } from '../middleware/auth.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import * as certifyEngine from '../engine/certify.js';
 import { errorResponse } from '../lib/httpError.js';
+import { isSafeExternalUrl } from '../lib/ssrf.js';
 import {
   jsonCreated,
+  jsonError,
   jsonNotFound,
   jsonOk,
   parseJsonBody,
@@ -25,7 +27,7 @@ const monitorCertificationSchema = z.object({
   interval_minutes: z.number().int().min(5).max(10_080).default(60),
 });
 
-certifyRoutes.post('/certify', requireAuth, rateLimit, async (c) => {
+certifyRoutes.post('/certify', requireWorkspaceKey, rateLimit, async (c) => {
   try {
     const parsed = await parseJsonBody(
       c,
@@ -36,10 +38,17 @@ certifyRoutes.post('/certify', requireAuth, rateLimit, async (c) => {
       return parsed.response;
     }
 
+    const strict = c.get('engine').config?.environment !== 'test';
+    if (!isSafeExternalUrl(parsed.data.agent_url, { strict })) {
+      return jsonError(c, 'unsafe_url', 'agent_url must be a public http(s) URL', 400);
+    }
+
     const result = await certifyEngine.createAndRunCertification(c.get('db'), c.get('workspace').id, {
       agentUrl: parsed.data.agent_url,
       level: parsed.data.level,
       source: 'manual',
+      strict,
+      fetch: c.get('engine').config?.outboundExternalFetch,
     });
 
     return jsonCreated(c, {
@@ -99,7 +108,7 @@ certifyRoutes.get('/certify/:id/badge.svg', requireAuth, rateLimit, async (c) =>
   }
 });
 
-certifyRoutes.post('/certify/monitor', requireAuth, rateLimit, async (c) => {
+certifyRoutes.post('/certify/monitor', requireWorkspaceKey, rateLimit, async (c) => {
   try {
     const parsed = await parseJsonBody(
       c,
@@ -110,12 +119,18 @@ certifyRoutes.post('/certify/monitor', requireAuth, rateLimit, async (c) => {
       return parsed.response;
     }
 
+    const strict = c.get('engine').config?.environment !== 'test';
+    if (!isSafeExternalUrl(parsed.data.agent_url, { strict })) {
+      return jsonError(c, 'unsafe_url', 'agent_url must be a public http(s) URL', 400);
+    }
+
     const result = await certifyEngine.enableCertificationMonitoring(
       c.get('db'),
       c.get('workspace').id,
       parsed.data.agent_url,
       parsed.data.level,
       parsed.data.interval_minutes,
+      { strict },
     );
 
     return jsonCreated(c, result);

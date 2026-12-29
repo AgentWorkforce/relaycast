@@ -8,6 +8,13 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+### Fixed
+
+- `CredentialStore::save` now writes credentials atomically via a unique temp file in the same directory created with `0600` permissions on Unix, calling `sync_all()` before renaming and cleaning up the temp file on error.
+- `bootstrap_session` now honors an explicitly supplied `config.api_key` and returns `401`/`403` errors instead of rotating a different cached key or silently creating a new workspace.
+- `WsClient` applies jittered exponential backoff on reconnects without resetting `reconnect_attempt` before registration/resubscribe succeeds, and `normalize_node_deliver` now normalizes `dm.received`, `group_dm.received`, and `message.updated` frames to match `WsEvent`.
+- `HttpClient` retries `429` responses and transient connect/timeout transport errors for retry-safe requests with jittered backoff, and trims trailing slashes from `base_url`.
+
 ## [13.0.0] - 2026-12-28
 
 ### Added

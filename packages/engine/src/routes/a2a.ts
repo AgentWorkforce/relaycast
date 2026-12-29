@@ -270,6 +270,7 @@ a2aRoutes.post('/v1/a2a/register', requireAuth, rateLimit, async (c) => {
       authCredential: parsed.data.auth_credential,
       targetAgent: parsed.data.target_agent,
       admitRegistration: registrationAdmission(c),
+      fetch: c.get('engine').config?.outboundExternalFetch,
     });
 
     return jsonCreated(c, {
@@ -637,10 +638,17 @@ a2aRoutes.post('/a2a/rpc', requireAuth, rateLimit, async (c) => {
       case 'message/stream':
       case 'task/get':
       case 'task/cancel': {
-        const upstream = await a2aEngine.sendToExternalAgent(target.external_url, request, {
-          scheme: target.auth_scheme,
-          credential: target.auth_credential,
-        });
+        const upstream = await a2aEngine.sendToExternalAgent(
+          target.external_url,
+          request,
+          {
+            scheme: target.auth_scheme,
+            credential: target.auth_credential,
+          },
+          undefined,
+          undefined,
+          c.get('engine').config?.outboundExternalFetch,
+        );
         await a2aEngine.incrementA2aMessagesSent(db, target.id);
         return jsonResponse(c, upstream.response ?? a2aEngine.jsonRpcSuccess(request.id, {}));
       }

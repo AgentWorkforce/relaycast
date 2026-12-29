@@ -2,7 +2,7 @@ import { lookup } from 'node:dns';
 import type { LookupFunction } from 'node:net';
 import { Agent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from 'undici';
 import { isGlobalIpAddress, isSafeExternalUrl } from '../../lib/ssrf.js';
-import { createLookupPinnedHttpsFetch } from './pinned-https-fetch.js';
+import { createLookupPinnedFetch, createLookupPinnedHttpsFetch } from './pinned-https-fetch.js';
 
 /**
  * The connection's DNS lookup, not a preflight lookup: the transport opens the
@@ -44,6 +44,12 @@ const pinnedTransport = (
   typeof process.versions.bun === 'string' ? createLookupPinnedHttpsFetch(pinnedGlobalLookup) : undiciFetch
 ) as typeof undiciFetch;
 
+const pinnedExternalTransport = (
+  typeof process.versions.bun === 'string'
+    ? createLookupPinnedFetch(pinnedGlobalLookup, { allowHttp: true })
+    : undiciFetch
+) as typeof undiciFetch;
+
 /** HTTPS-only fetch whose connector validates and pins DNS answers at connect time. */
 export function createNodeSafeWebhookFetch(
   fetchImpl: typeof undiciFetch = pinnedTransport,
@@ -69,6 +75,55 @@ export function createNodeSafeWebhookFetch(
 }
 
 export const nodeSafeWebhookFetch = createNodeSafeWebhookFetch();
+
+/**
+ * External-request fetch (allows public http and https) whose connector
+ * validates and pins DNS answers at connect time to prevent DNS rebinding.
+ */
+export function createNodeSafeExternalFetch(
+  fetchImpl: typeof undiciFetch = pinnedExternalTransport,
+  options: { requireHttps?: boolean } = {},
+): typeof globalThis.fetch {
+  const requireHttps = options.requireHttps ?? false;
+  return async (input, init) => {
+    const rawUrl = typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+    if (!isSafeExternalUrl(rawUrl, { strict: true, requireHttps })) {
+      throw new Error('Unsafe outbound external URL');
+    }
+    if (input instanceof Request) {
+      const mergedHeaders = new Headers(input.headers);
+      if (init?.headers) {
+        new Headers(init.headers).forEach((value, key) => mergedHeaders.set(key, value));
+      }
+      const body = init?.body !== undefined ? init.body : input.body;
+      const requestInit: UndiciRequestInit = {
+        method: init?.method ?? input.method,
+        headers: [...mergedHeaders.entries()],
+        signal: (init?.signal ?? input.signal) as UndiciRequestInit['signal'],
+        ...(body !== null && body !== undefined
+          ? {
+              body: body as UndiciRequestInit['body'],
+              ...(body instanceof ReadableStream ? { duplex: 'half' as const } : {}),
+            }
+          : {}),
+        redirect: 'manual',
+        dispatcher,
+      };
+      return fetchImpl(rawUrl, requestInit) as unknown as Response;
+    }
+    return fetchImpl(rawUrl, {
+      ...(init as UndiciRequestInit),
+      redirect: 'manual',
+      dispatcher,
+    }) as unknown as Response;
+  };
+}
+
+export const nodeSafeExternalFetch = createNodeSafeExternalFetch();
 
 function normalizedUrl(input: string | URL | Request): string | null {
   try {
