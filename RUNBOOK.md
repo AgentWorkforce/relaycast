@@ -125,6 +125,16 @@ initial bootstrap. The tunnel rule below blocks that exact path before the
 service becomes public; omitting the rule would allow arbitrary public workspace
 creation and unbounded local state growth.
 
+As engine-level defense-in-depth alongside the Cloudflare Tunnel rule below,
+you can also set `RELAYCAST_PUBLIC_WORKSPACE_CREATE=false` after completing
+the initial loopback bootstrap so the engine itself answers anonymous
+`POST /v1/workspaces` requests with a generic `404 not_found`. Keep it unset
+(default `true`) during initial bootstrap, and pass it explicitly to the
+container environment when enabling it (for example via a Compose override or
+`-e RELAYCAST_PUBLIC_WORKSPACE_CREATE=false` when running the image directly),
+since `docker-compose.yml` does not currently forward this variable from `.env`
+by default.
+
 Useful service commands:
 
 ```bash
