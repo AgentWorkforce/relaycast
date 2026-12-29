@@ -167,14 +167,19 @@ function sleep(ms: number): Promise<void> {
 }
 
 export async function fetchAgentCard(agentCardUrl: string): Promise<A2aAgentCard> {
-  if (!isSafeExternalUrl(agentCardUrl)) {
+  if (!isSafeExternalUrl(agentCardUrl, { strict: true })) {
     throw codedError(`Refusing to fetch agent card from non-public URL: ${agentCardUrl}`, 'a2a_agent_url_forbidden', 400);
   }
   const response = await globalThis.fetch(agentCardUrl, {
     method: 'GET',
+    redirect: 'manual',
     headers: { accept: 'application/json' },
     signal: AbortSignal.timeout(5_000),
   });
+
+  if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+    throw codedError('A2A agent card redirects are not allowed', 'a2a_redirect_forbidden', 502);
+  }
 
   if (!response.ok) {
     throw codedError(`Failed to fetch agent card from ${agentCardUrl}: ${response.status}`, 'a2a_agent_card_fetch_failed', 502);
@@ -611,7 +616,7 @@ export async function sendToExternalAgent(
   const request = parsedRequest.data;
   const targetUrl = normalizeBaseUrl(agentUrl);
 
-  if (!isSafeExternalUrl(targetUrl)) {
+  if (!isSafeExternalUrl(targetUrl, { strict: true })) {
     throw codedError(`Refusing to send to non-public A2A URL: ${targetUrl}`, 'a2a_agent_url_forbidden', 400);
   }
 
@@ -740,10 +745,19 @@ export function mapRelayTaskState(relayState: string | null | undefined): A2aTas
 
 export async function healthCheckAgent(agentUrl: string): Promise<boolean> {
   try {
-    const response = await globalThis.fetch(wellKnownAgentCardUrl(agentUrl), {
+    const cardUrl = wellKnownAgentCardUrl(agentUrl);
+    if (!isSafeExternalUrl(agentUrl, { strict: true }) || !isSafeExternalUrl(cardUrl, { strict: true })) {
+      return false;
+    }
+    const response = await globalThis.fetch(cardUrl, {
       method: 'GET',
+      redirect: 'manual',
       headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(5_000),
     });
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      return false;
+    }
     return response.ok;
   } catch {
     return false;

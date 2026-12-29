@@ -29,14 +29,21 @@ function buildAgentCardUrl(externalUrl: string): string {
 
 async function pingExternalAgent(externalUrl: string): Promise<boolean> {
   // SSRF guard: only ping public http(s) hosts (rejects loopback/private/etc.).
-  if (!isSafeExternalUrl(externalUrl)) return false;
   try {
-    const response = await globalThis.fetch(buildAgentCardUrl(externalUrl), {
+    const cardUrl = buildAgentCardUrl(externalUrl);
+    if (!isSafeExternalUrl(externalUrl, { strict: true }) || !isSafeExternalUrl(cardUrl, { strict: true })) {
+      return false;
+    }
+    const response = await globalThis.fetch(cardUrl, {
       method: 'GET',
+      redirect: 'manual',
       headers: { accept: 'application/json' },
       // Bound each ping so one slow/hung endpoint can't stall the whole sweep.
       signal: AbortSignal.timeout(5_000),
     });
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      return false;
+    }
     return response.ok;
   } catch {
     return false;

@@ -1,5 +1,5 @@
 export interface SafeUrlOptions {
-  /** Reject hosts that are not globally routable. Default false for self-host compatibility. */
+  /** Reject hosts that are not globally routable. Default true; pass false for self-host/test compatibility. */
   strict?: boolean;
   /** Require TLS in addition to the normal http(s) scheme check. */
   requireHttps?: boolean;
@@ -142,7 +142,7 @@ function parsedSafeUrl(rawUrl: string, options: SafeUrlOptions): URL | null {
   }
 
   if (!options.strict) return url;
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (
     host === 'localhost'
     || host.endsWith('.localhost')
@@ -159,7 +159,8 @@ function parsedSafeUrl(rawUrl: string, options: SafeUrlOptions): URL | null {
 
 /** Fast syntax/literal-IP check. Use `resolveSafeExternalUrl` before connecting. */
 export function isSafeExternalUrl(rawUrl: string, options: SafeUrlOptions = {}): boolean {
-  return parsedSafeUrl(rawUrl, options) !== null;
+  const effectiveOptions = { ...options, strict: options.strict ?? true };
+  return parsedSafeUrl(rawUrl, effectiveOptions) !== null;
 }
 
 /**
@@ -172,12 +173,12 @@ export async function resolveSafeExternalUrl(
   resolver: HostAddressResolver,
   options: SafeUrlOptions = {},
 ): Promise<URL | null> {
-  const effectiveOptions = { strict: true, ...options };
+  const effectiveOptions = { ...options, strict: options.strict ?? true };
   const url = parsedSafeUrl(rawUrl, effectiveOptions);
   if (!url) return null;
   if (!effectiveOptions.strict) return url;
 
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (parseIpv4(host) !== null || parseIpv6(host) !== null) return url;
   let resolved: Array<string | ResolvedAddress>;
   try {

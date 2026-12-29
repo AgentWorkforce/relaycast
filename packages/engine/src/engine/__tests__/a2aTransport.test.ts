@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { sendToExternalAgent } from '../a2a.js';
+import { fetchAgentCard, healthCheckAgent, sendToExternalAgent } from '../a2a.js';
 
 const payload = { jsonrpc: '2.0' as const, id: 'retry', method: 'message/send', params: { message: { message_id: 'retry', role: 'user' as const, parts: [{ kind: 'text' as const, text: 'hello' }] } } };
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
@@ -71,4 +71,35 @@ it.each(['TimeoutError', 'AbortError', 'TypeError'])('retries %s thrown while re
   const checked = expect(sendToExternalAgent('https://example.com', payload)).resolves.toMatchObject({ response: { id: 'retry' } });
   await vi.runAllTimersAsync(); await checked;
   expect(readBody).toHaveBeenCalledOnce(); expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('rejects private/loopback/FQDN-dot URLs in fetchAgentCard, healthCheckAgent, and sendToExternalAgent', async () => {
+  const fetch = vi.fn();
+  vi.stubGlobal('fetch', fetch);
+
+  for (const url of ['https://localhost./', 'http://127.0.0.1:9000', 'http://10.0.0.1']) {
+    await expect(fetchAgentCard(url)).rejects.toMatchObject({ code: 'a2a_agent_url_forbidden', status: 400 });
+    await expect(sendToExternalAgent(url, payload)).rejects.toMatchObject({ code: 'a2a_agent_url_forbidden', status: 400 });
+    await expect(healthCheckAgent(url)).resolves.toBe(false);
+  }
+
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('uses manual redirects and rejects 3xx responses in fetchAgentCard and healthCheckAgent', async () => {
+  const fetch = vi.fn(async () => new Response(null, {
+    status: 302,
+    headers: { location: 'http://169.254.169.254/latest/meta-data/' },
+  }));
+  vi.stubGlobal('fetch', fetch);
+
+  await expect(fetchAgentCard('https://peer.example/.well-known/agent-card.json'))
+    .rejects.toMatchObject({ code: 'a2a_redirect_forbidden', status: 502 });
+  await expect(healthCheckAgent('https://peer.example')).resolves.toBe(false);
+
+  expect(fetch).toHaveBeenCalledTimes(2);
+  for (const [, init] of fetch.mock.calls) {
+    expect(init.redirect).toBe('manual');
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+  }
 });

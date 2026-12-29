@@ -7,6 +7,11 @@ import type { FileStorage } from '../../ports/files.js';
 const URL_TTL_SECONDS = 3600;
 const ROUTE_PREFIX = '/_relayfiles';
 
+// Content types a browser may run script from when rendered inline: HTML,
+// any XML (an XHTML or SVG document can hide under any `+xml` type), script
+// types, and PDF (viewers run embedded JavaScript and active forms).
+const ACTIVE_CONTENT_TYPE = /^\s*(text\/html|text\/xml|application\/xml|application\/pdf|[a-z]+\/[a-z0-9.+-]*(\+xml|javascript|ecmascript))\b/i;
+
 const tokenPayloadSchema = z.object({
   key: z.string(),
   op: z.enum(['put', 'get']),
@@ -243,7 +248,17 @@ export function createFileRouteHandler(storage: SignedRouteFileStorage) {
         if (!file) {
           return Response.json({ ok: false, error: { code: 'not_found', message: 'File not found' } }, { status: 404 });
         }
-        return new Response(new Uint8Array(file.bytes), { status: 200, headers: { 'content-type': file.contentType } });
+        const headers: Record<string, string> = {
+          'content-type': file.contentType,
+          // Never let a browser sniff another type; sandbox and force download
+          // for any document type that can run active content.
+          'x-content-type-options': 'nosniff',
+        };
+        if (ACTIVE_CONTENT_TYPE.test(file.contentType)) {
+          headers['content-security-policy'] = 'sandbox';
+          headers['content-disposition'] = 'attachment';
+        }
+        return new Response(new Uint8Array(file.bytes), { status: 200, headers });
       }
     } catch (err) {
       const e = err as { status?: number; message?: string };
