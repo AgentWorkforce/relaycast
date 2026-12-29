@@ -20,6 +20,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Fixed
 
+- An explicit workspace-admin agent takeover now rejects the former agent tokens, enrolled recovery proof and origin-node recovery authority immediately, including in-flight proof enrollment or recovery. Origin-node authority moves to an unissuable fence node so an older server cannot restore it after rollback. The agent ID and message history remain in place.
 - `GET /v1/agents?status=active` (and `online`) on a hosted server now looks up offline agents by their saved pre-loss status when node liveness is authoritative, instead of reading every offline agent in the workspace. Results are unchanged.
 
 ## [15.2.0] - 2026-12-29

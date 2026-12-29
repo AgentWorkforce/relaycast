@@ -41,6 +41,7 @@ import { sendWebhookEvent } from './webhookOutbox.js';
 import { emitServerEvent } from '../lib/serverTelemetry.js';
 import { jsonIdempotentOk, parseIdempotencyKey } from '../middleware/idempotency.js';
 import { errorResponse } from '../lib/httpError.js';
+import { sha256Hex } from '../lib/crypto.js';
 import { D1WriteRetryExhaustedError } from '../lib/d1Retry.js';
 import {
   jsonCreated,
@@ -218,6 +219,7 @@ async function identityTargetByName(db: EngineDb, workspaceId: string, name: str
       workspaceId: agents.workspaceId,
       originNodeId: agents.originNodeId,
       sessionRef: agents.sessionRef,
+      tokenHash: agents.tokenHash,
     })
     .from(agents)
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.name, name)));
@@ -405,6 +407,7 @@ agentRoutes.post(
       await agentIdentityEngine.enrollRecoveryCredential(c.get('db'), {
         workspaceId: workspace.id,
         agentId: agent.id,
+        expectedTokenHash: agent.tokenHash,
       }, {
         verifierHash: parsed.data.recovery_proof_hash,
         workUnitId: parsed.data.work_unit_id,
@@ -432,6 +435,7 @@ agentRoutes.post(
       let authority: agentIdentityEngine.AgentIdentityAuthority | null = null;
       let actor = '';
       let nodeId: string | null = parsed.data.node_id ?? null;
+      let expectedTokenHash: string | null = null;
 
       if (parsed.data.recovery_proof) {
         const credential = await agentIdentityEngine.getRecoveryCredentialByProof(
@@ -452,6 +456,7 @@ agentRoutes.post(
           target = await identityTargetByName(db, credential.workspaceId, name);
           authority = 'work_unit_proof';
           actor = `work_unit:${credential.workUnitId ?? 'proof'}`;
+          expectedTokenHash = credential.tokenHash;
         }
       } else if (token) {
         // `sender` is the narrow existing requirement that admits node tokens
@@ -473,6 +478,7 @@ agentRoutes.post(
         if (auth.agent && target?.id === auth.agent.id) {
           authority = 'current_agent_token';
           actor = `agent:${auth.agent.name}`;
+          expectedTokenHash = auth.agent.tokenHash;
         } else if (auth.node?.deviceTokenHash) {
           // A device-bound node token never recovers the shared token either.
           return jsonError(c, 'device_token_forbidden', 'A device token cannot manage agent credentials', 403);
@@ -484,12 +490,14 @@ agentRoutes.post(
           authority = 'origin_node';
           actor = `node:${auth.node.name}`;
           nodeId = auth.node.id;
+          expectedTokenHash = target.tokenHash;
         }
       }
 
       if (
         !target
         || !authority
+        || !expectedTokenHash
         || target.id !== parsed.data.expected_agent_id
         || target.name !== name
       ) {
@@ -514,6 +522,10 @@ agentRoutes.post(
         nodeId,
         originActor: c.get('originActor'),
       }, 'recover', {
+        expectedTokenHash,
+        recoveryProofHash: authority === 'work_unit_proof' && parsed.data.recovery_proof
+          ? await sha256Hex(parsed.data.recovery_proof)
+          : undefined,
         onRevokedDeviceTokens: (hashes) => { droppedDevices = hashes; },
       });
       // Recovery drops the agent's device tokens, and with them any bound node token.
