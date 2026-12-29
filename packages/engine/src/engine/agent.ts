@@ -9,7 +9,7 @@ import { invalidateChannelCache } from './cache.js';
 import { queryInChunks } from '../lib/queryChunks.js';
 import { codedError } from '../lib/httpError.js';
 import type { RegistrationAdmission } from './registrationAdmission.js';
-import { directNodeIdForAgent, isOnlineCandidate } from './node.js';
+import { directNodeIdForAgent, isOnlineCandidate, NODE_ONLINE_CANDIDATE_RECENCY_MS } from './node.js';
 import { addressNodeSelection, formatAgentAddress } from './address.js';
 import { deleteAgentDeviceTokens, forgetDeviceLiveness } from './agentDevice.js';
 import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
@@ -550,13 +550,30 @@ export async function listAgents(
     ))`);
   } else if (requestedStatus && requestedStatus !== 'all' && !nodeLivenessAuthority(db)) {
     conditions.push(eq(agents.status, requestedStatus));
-  } else if (requestedStatus && requestedStatus !== 'all' && requestedStatus !== 'offline') {
-    // Under node authority a row's public status is its stored status, the
-    // status it held before a liveness loss, or offline. So a request for any
-    // status but offline can only match these rows; without this bound every
-    // per-status read scanned and probed the whole workspace.
+  }
+  // Under node authority a row's public status is its stored status, the status
+  // it held before a liveness loss, or offline. So a request for any status but
+  // offline can only match rows that store it, or offline rows that saved it
+  // and can still get it back. Read those as two disjoint branches, so neither
+  // walks every offline row in the workspace.
+  let branches: [SQL, SQL] | undefined;
+  if (nodeLivenessAuthority(db) && requestedStatus && requestedStatus !== 'all' && requestedStatus !== 'offline') {
     const stored = requestedStatus === 'active' ? ['active', 'online'] : [requestedStatus];
-    conditions.push(sql`(${agents.status} IN ${stored} OR (${agents.status} = 'offline' AND ${agents.statusBeforeLivenessLoss} IN ${stored}))`);
+    // A saved status only comes back through a live hosting node
+    // (effectiveAgentStatusWithAuthority). Rows not hosted via a node, and rows
+    // whose node checkpoint is too old to be reported online, resolve offline
+    // without a probe. The checkpoint test mirrors `settled` in
+    // effectiveAgentStatusesWithAuthority: a node with no row or no checkpoint
+    // is still a probe candidate. Keep the predicate of
+    // idx_agents_liveness_restore literal so SQLite and D1 can prove it.
+    const checkpointCutoff = sqlx.numericParam(db, (now - NODE_ONLINE_CANDIDATE_RECENCY_MS) / 1_000);
+    branches = [
+      // Seeks idx_agents_roster on (workspace_id, status).
+      sql`${agents.status} IN ${stored}`,
+      sql`${agents.status} = 'offline' AND ${agents.locationType} = 'via_node' AND ${agents.locationNodeId} IS NOT NULL
+        AND ${agents.statusBeforeLivenessLoss} IN ${stored}
+        AND (${nodes.lastHeartbeatAt} IS NULL OR ${nodes.lastHeartbeatAt} >= ${checkpointCutoff})`,
+    ];
   }
   if ((!requestedStatus || requestedStatus === 'all') && !options.includeStale && !byName) {
     const recent = sql`${agents.lastSeen} >= ${sqlx.numericParam(db, (now - AGENT_ROSTER_RECENCY_MS) / 1_000)}`;
@@ -569,7 +586,7 @@ export async function listAgents(
       : recent);
   }
 
-  const rows = await db
+  const select = (where: SQL | undefined) => db
     .select({
       agent: {
         id: agents.id,
@@ -599,7 +616,12 @@ export async function listAgents(
     .leftJoin(nodes, eq(nodes.id, agents.locationNodeId))
     // Released rows are tombstones retained only to keep history attributable;
     // they are not roster members, so `agent list` must not fill with them.
-    .where(and(...conditions));
+    .where(where);
+  // The branches are disjoint (a row stores the status or is offline), so
+  // UNION ALL returns each row once. Rows come back unordered, as before.
+  const rows = await (branches
+    ? select(and(...conditions, branches[0])).unionAll(select(and(...conditions, branches[1])))
+    : select(and(...conditions)));
 
   const checkpoints = new Map<string, NodeCheckpoint>();
   for (const { checkpoint } of rows) if (checkpoint?.id) checkpoints.set(checkpoint.id, checkpoint);
