@@ -27,16 +27,27 @@ function buildAgentCardUrl(externalUrl: string): string {
   return `${url.origin}/.well-known/agent-card.json`;
 }
 
-async function pingExternalAgent(externalUrl: string): Promise<boolean> {
+async function pingExternalAgent(
+  externalUrl: string,
+  fetchImpl: typeof globalThis.fetch = globalThis.fetch,
+): Promise<boolean> {
   // SSRF guard: only ping public http(s) hosts (rejects loopback/private/etc.).
-  if (!isSafeExternalUrl(externalUrl)) return false;
   try {
-    const response = await globalThis.fetch(buildAgentCardUrl(externalUrl), {
+    const cardUrl = buildAgentCardUrl(externalUrl);
+    if (!isSafeExternalUrl(externalUrl, { strict: true }) || !isSafeExternalUrl(cardUrl, { strict: true })) {
+      return false;
+    }
+    const response = await fetchImpl(cardUrl, {
       method: 'GET',
+      redirect: 'manual',
       headers: { accept: 'application/json' },
       // Bound each ping so one slow/hung endpoint can't stall the whole sweep.
       signal: AbortSignal.timeout(5_000),
     });
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      void response.body?.cancel().catch(() => {});
+      return false;
+    }
     return response.ok;
   } catch {
     return false;
@@ -66,7 +77,10 @@ async function updateA2aAgentHealth(
   `);
 }
 
-export async function runA2aHealthChecks(db: Db): Promise<A2aHealthSweepResult> {
+export async function runA2aHealthChecks(
+  db: Db,
+  options: { fetch?: typeof globalThis.fetch } = {},
+): Promise<A2aHealthSweepResult> {
   const agents = await listActiveA2aAgents(db);
   const result: A2aHealthSweepResult = {
     checked: agents.length,
@@ -76,7 +90,7 @@ export async function runA2aHealthChecks(db: Db): Promise<A2aHealthSweepResult> 
   };
 
   for (const agent of agents) {
-    const ok = await pingExternalAgent(agent.external_url);
+    const ok = await pingExternalAgent(agent.external_url, options.fetch);
 
     if (ok) {
       await updateA2aAgentHealth(db, agent.id, 'active', 0);
