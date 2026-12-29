@@ -16,7 +16,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased]
+## [Unreleased - Patch]
+
+### Fixed
+
+- `GET /v1/agents?status=active` (and `online`) on a hosted server now looks up offline agents by their saved pre-loss status when node liveness is authoritative, instead of reading every offline agent in the workspace. Results are unchanged.
 
 ## [15.2.0] - 2026-12-29
 

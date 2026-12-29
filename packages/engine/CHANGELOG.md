@@ -7,7 +7,11 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Patch]
+
+### Fixed
+
+- Under a node liveness authority, `listAgents` for `active`/`online` (and other non-offline statuses) no longer reads every offline row in the workspace to find restore candidates. The SELECT is now two disjoint branches joined with `UNION ALL`. Stored-status rows seek `idx_agents_roster` on `(workspace_id, status)`. The offline branch looks rows up by their saved `status_before_liveness_loss` through the new partial index `idx_agents_liveness_restore` on `(workspace_id, status, status_before_liveness_loss)`, so only offline rows whose saved status matches are considered. This narrows the lookup; it does not bound how many rows are scanned. Rows not hosted via a node, and rows whose node checkpoint is older than `NODE_ONLINE_CANDIDATE_RECENCY_MS`, are still skipped. Membership and probes are unchanged; rows come back stored-status first, and their order was never specified. New index migration: SQLite 0100, PostgreSQL 0029 (additive; `min_compatible_generation: 29`), actor bundle. Until a database applies it, the offline branch falls back to `idx_agents_roster`.
 
 ## [15.2.0] - 2026-12-29
 

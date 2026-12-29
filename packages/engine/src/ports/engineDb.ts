@@ -116,6 +116,8 @@ export interface EngineSelect<
   as<TAlias extends string>(
     alias: TAlias,
   ): Subquery<TAlias, EngineAliasedSelection<TSelectedFields, TAlias>> & EngineAliasedSelection<TSelectedFields, TAlias>;
+  /** `this UNION ALL rhs`; rows keep this select's shape. */
+  unionAll(rhs: this): PromiseLike<TResult> & SQLWrapper & { toSQL(): Query };
   toSQL(): Query;
 }
 
