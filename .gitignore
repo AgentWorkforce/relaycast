@@ -9,8 +9,9 @@ coverage/
 .DS_Store
 *.log
 
-# MCP configs (contain API keys)
+# MCP configs (contain API keys) and local settings
 .claude/mcp.json
+.claude/settings.local.json
 .codex/mcp.json
 .gemini/
 
