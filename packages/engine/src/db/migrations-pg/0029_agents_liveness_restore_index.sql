@@ -1,0 +1,2 @@
+-- min_compatible_generation: 29
+CREATE INDEX "idx_agents_liveness_restore" ON "agents" USING btree ("workspace_id","status","status_before_liveness_loss") WHERE "agents"."status" = 'offline' AND "agents"."location_type" = 'via_node' AND "agents"."location_node_id" IS NOT NULL;

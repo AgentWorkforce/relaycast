@@ -1,7 +1,8 @@
 import { is, SQL } from 'drizzle-orm';
 import { getTableConfig as getPgTableConfig, PgDialect, PgTable, type PgColumn } from 'drizzle-orm/pg-core';
-import { getTableConfig as getSqliteTableConfig, SQLiteTable } from 'drizzle-orm/sqlite-core';
+import { getTableConfig as getSqliteTableConfig, SQLiteSyncDialect, SQLiteTable } from 'drizzle-orm/sqlite-core';
 import { describe, expect, it } from 'vitest';
+import { RESTORE_INDEX, RESTORE_INDEX_COLUMNS, RESTORE_INDEX_WHERE } from '../../__tests__/conformance/livenessRestoreIndex.js';
 import { getSqliteDb, runMigrations } from '../../adapters/node/database.js';
 import * as pgSchema from '../schema.pg.js';
 import * as sqliteSchema from '../schema.js';
@@ -93,6 +94,29 @@ it('keeps failed and unknown predecessor states in the PostgreSQL ACK prefix', (
     .toEqual(['workspace_id', 'agent_id', 'seq']);
   expect(new PgDialect().sqlToQuery(index.where!).sql)
     .toBe(`"deliveries"."status" NOT IN ('acked', 'dead_lettered')`);
+});
+
+it('declares and migrates idx_agents_liveness_restore as the roster tests expect it', () => {
+  const normalise = (text: string) => text.replaceAll('"agents".', '').replaceAll('"', '');
+  for (const [config, dialect] of [
+    [getSqliteTableConfig(sqliteSchema.agents), new SQLiteSyncDialect()],
+    [getPgTableConfig(pgSchema.agents), new PgDialect()],
+  ] as const) {
+    const index = config.indexes.find(i => i.config.name === RESTORE_INDEX)!.config;
+    expect(index.columns.map(column => 'name' in column ? column.name : null)).toEqual(RESTORE_INDEX_COLUMNS);
+    expect(normalise(dialect.sqlToQuery(index.where!).sql)).toBe(RESTORE_INDEX_WHERE);
+  }
+  // SQLite 0100 creates the same index.
+  const handle = getSqliteDb(':memory:');
+  try {
+    runMigrations(handle);
+    const columns = handle.sqlite.pragma(`index_info(${RESTORE_INDEX})`) as Array<{ seqno: number; name: string }>;
+    expect(columns.sort((a, b) => a.seqno - b.seqno).map(column => column.name)).toEqual(RESTORE_INDEX_COLUMNS);
+    const { sql } = handle.sqlite.prepare(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?`).get(RESTORE_INDEX) as { sql: string };
+    expect(sql.replace(/\s+/g, ' ')).toMatch(new RegExp(` WHERE ${RESTORE_INDEX_WHERE}$`));
+  } finally {
+    handle.sqlite.close();
+  }
 });
 
 describe('schema.pg.ts parity with schema.ts', () => {
