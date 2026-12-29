@@ -696,7 +696,7 @@ type AgentDetailRow = {
  * idx_deliveries_agent_active_created in index order and stops at the limit,
  * before the rows are numbered and joined to the other branches.
  */
-export function agentDetailQuery(db: Db, workspaceId: string, name: string): SQL {
+export function agentDetailQuery(db: sqlx.DialectSource, workspaceId: string, name: string): SQL {
   // A NULL typed as its column's PostgreSQL type: PostgreSQL resolves UNION
   // column types pairwise, so an untyped NULL in two branches would become
   // text. SQLite reads CAST(NULL AS ...) as NULL for any type name.

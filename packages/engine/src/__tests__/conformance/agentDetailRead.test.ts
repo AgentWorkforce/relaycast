@@ -1,6 +1,5 @@
 import pg from 'pg';
 import { and, eq, sql } from 'drizzle-orm';
-import { PgDialect } from 'drizzle-orm/pg-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_DETAIL_PENDING_DELIVERY_LIMIT, agentDetailQuery, getAgentByName } from '../../engine/agent.js';
 import { addressNodeSelection, formatAgentAddress } from '../../engine/address.js';
@@ -175,9 +174,9 @@ describe('agent detail read', () => {
   }
 
   /** The single statement as executed on SQLite, for replay and EXPLAIN. */
-  function detailStatement() {
+  function detailStatement(source: sqlx.DialectSource = db, workspace = workspaceId) {
     const { sql: text, params } = (db as unknown as { dialect: { sqlToQuery(s: unknown): { sql: string; params: unknown[] } } })
-      .dialect.sqlToQuery(agentDetailQuery(db, workspaceId, 'subject'));
+      .dialect.sqlToQuery(agentDetailQuery(source, workspace, 'subject'));
     return { text, params };
   }
 
@@ -317,19 +316,28 @@ describe('agent detail read', () => {
   it.skipIf(!process.env.RELAYCAST_PG_EXPLAIN_URL)('PostgreSQL: real schema, typed decoding and index plans', async () => {
     const ws = 'ws_target';
     const subject = 'ag_subject';
-    const query = new PgDialect().sqlToQuery(agentDetailQuery({ engineDialect: 'pg' } as EngineDb, ws, 'subject'));
+    // The PostgreSQL statement, rendered by the SQLite handle's dialect: the
+    // text is PostgreSQL's but for the placeholders.
+    const { text, params } = detailStatement('pg', ws);
+    let n = 0;
+    const query = { sql: text.replace(/\?/g, () => `$${++n}`), params };
     const client = new pg.Client({ connectionString: process.env.RELAYCAST_PG_EXPLAIN_URL });
     await client.connect();
     try {
       await client.query('BEGIN');
       const tables = ['nodes', 'agents', 'channels', 'channel_members', 'deliveries'];
       for (const table of tables) await client.query(pgTempTableDdl(table));
-      // W + 1 workspaces, each with 100 agents, 600 channels and memberships
-      // and 1,000 deliveries; the subject also has 600 memberships and 400
-      // active deliveries. The temporary tables have no foreign keys, so
-      // workspaces and messages are not seeded.
+      // W + 1 workspaces, each with 20 nodes, 100 agents, 600 channels and
+      // memberships and 1,000 deliveries; the subject also has 600 memberships
+      // and 400 active deliveries. The temporary tables have no foreign keys,
+      // so workspaces and messages are not seeded.
       const W = 49;
       await client.query(`INSERT INTO nodes (id, workspace_id, name, token_hash, role, machine_id) VALUES ('nd_detail', '${ws}', 'detail-node', 'hash-nd', 'broker', 'machine-1')`);
+      // The subject's node is one of many: PostgreSQL reads a one-row table
+      // with a sequential scan whatever indexes it has.
+      await client.query(`INSERT INTO nodes (id, workspace_id, name, token_hash)
+        SELECT 'nd_' || w || '_' || k, CASE WHEN w = 0 THEN '${ws}' ELSE 'ws_' || w END, 'n' || k, 'hash_nd_' || w || '_' || k
+        FROM generate_series(0, ${W}) w, generate_series(0, 19) k`);
       await client.query(`INSERT INTO agents (id, workspace_id, name, token_hash, status, location_type, location_node_id, metadata, capabilities, created_at, last_seen)
         VALUES ('${subject}', '${ws}', 'subject', 'hash-subject', 'active', 'via_node', 'nd_detail',
           '{"team":"core","nested":{"n":1}}'::jsonb, '{"tools":["read"]}'::jsonb, ${NOW - 86_400}, ${NOW - 60})`);
@@ -395,6 +403,7 @@ describe('agent detail read', () => {
       expect(scans.filter(scan => scan.type === 'Seq Scan'), summary).toEqual([]);
       expect(scans.filter(scan => scan.type === 'Sort'), summary).toEqual([]);
       expect(scans.find(scan => scan.index === 'agents_workspace_name_unique'), summary).toBeDefined();
+      expect(scans.find(scan => scan.relation === 'nodes')?.index, summary).toBe('nodes_pkey');
       expect(scans.find(scan => scan.index === 'idx_channel_members_agent'), summary).toBeDefined();
       const pending = scans.find(scan => scan.index === 'idx_deliveries_agent_active_created');
       expect(pending?.cond, summary).toMatch(/workspace_id.*agent_id/);
