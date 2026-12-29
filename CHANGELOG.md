@@ -31,6 +31,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - Notifying senders of expired deliveries no longer slows down as the number of agents on the server grows. One lookup behind the batched notice could read every agent on the server when the notices spanned several workspaces.
 - Sending a message in a workspace with many node-hosted agents no longer reads every agent in the workspace to find the recipients' nodes. The lookup now reads only the members of the channel or conversation.
 
+### Fixed
+
+- The inbox (`unread_channels`, `unread_dms`, `recent_reactions`), DM conversation participants (including the workspace-wide DM list) and the agent list now come back in the same order on PostgreSQL and SQLite, so responses compare equal across backends and across a migration between them.
+
 ### Security
 
 - `@relaycast/engine` requires patched `ws` (`^8.23.0`) and `hono` (`^4.13.26`) releases, and the self-host image installs them.

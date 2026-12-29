@@ -12,6 +12,7 @@ import { D1_SAFE_IN_QUERY_CHUNK_SIZE, queryInChunks } from '../lib/queryChunks.j
 import { senderDeviceField } from './address.js';
 import { publicMessageMetadata } from './messageMetadata.js';
 import { newestSnowflakePage } from './snowflakePage.js';
+import * as sqlx from '../db/sqlx.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -132,7 +133,10 @@ async function enrichDmConversations(
     })
     .from(dmParticipants)
     .innerJoin(agents, eq(dmParticipants.agentId, agents.id))
-    .where(inArray(dmParticipants.conversationId, chunk)));
+    .where(inArray(dmParticipants.conversationId, chunk))
+    // Participants are listed by agent id (numeric snowflake order), the same
+    // on SQLite and PostgreSQL (#654).
+    .orderBy(sql`length(${dmParticipants.agentId})`, sqlx.binaryText(db, dmParticipants.agentId)));
 
   const messageCounts = await queryInChunks(channelIds, (chunk) => db
     .select({ channelId: messages.channelId, count: sql<number>`count(*)` })
