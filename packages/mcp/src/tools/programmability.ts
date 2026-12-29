@@ -156,7 +156,9 @@ export function registerProgrammabilityTools(
     const allSubs = await relay.subscriptions.list();
     const targetEvent = event?.trim();
     const subs = targetEvent
-      ? allSubs.filter((sub) => Array.isArray(sub.events) && sub.events.includes(targetEvent))
+      ? allSubs.filter(
+          (sub) => Array.isArray(sub.events) && (sub.events.includes(targetEvent) || sub.events.includes('*')),
+        )
       : allSubs;
     return {
       content: [{ type: 'text' as const, text: JSON.stringify(subs, null, 2) }],

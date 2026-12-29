@@ -502,7 +502,11 @@ function coerceToolValue(value: string | boolean, schema?: JsonSchema): unknown 
     return JSON.parse(value) as unknown;
   }
   if (schemaHasType(schema, 'number') || schemaHasType(schema, 'integer')) {
-    const parsed = Number(value);
+    const trimmed = value.trim();
+    if (!trimmed) {
+      throw new Error(`Expected number, received "${value}"`);
+    }
+    const parsed = Number(trimmed);
     if (Number.isNaN(parsed)) {
       throw new Error(`Expected number, received "${value}"`);
     }

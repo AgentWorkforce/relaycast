@@ -112,6 +112,15 @@ describe('relaycast', () => {
     expect(negInline.exitCode).toBe(1);
     expect(negInline.stdout + negInline.stderr).not.toContain('Missing value');
     expect(negInline.stdout + negInline.stderr).toMatch(/Too small|>=0|grace_seconds/i);
+
+    // Empty or whitespace numeric values must fail instead of coercing to 0.
+    const emptyNum = await run(['workspace.rotate_key', '--grace-seconds', '']);
+    expect(emptyNum.exitCode).toBe(1);
+    expect(emptyNum.stderr).toContain('Expected number');
+
+    const whitespaceNum = await run(['workspace.rotate_key', '--grace-seconds=   ']);
+    expect(whitespaceNum.exitCode).toBe(1);
+    expect(whitespaceNum.stderr).toContain('Expected number');
   });
 
   it('still rejects missing flag values at end of argv or before another flag', async () => {

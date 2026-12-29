@@ -317,6 +317,17 @@ export function registerRegistrationTools(
       const session = getSession();
       requireWorkspaceKey(session);
       const currentKey = session.workspaceKey!;
+      const capturedContext = session.workspaces.get(currentKey);
+      const capturedSnapshot = session.agentToken && session.agentName
+        ? {
+            agentToken: session.agentToken,
+            agentName: session.agentName,
+            agents: new Map(session.agents),
+            wsBridge: session.wsBridge,
+            subscriptions: session.subscriptions,
+            wsInitAttempted: session.wsInitAttempted,
+          }
+        : null;
 
       const rotated = await rotateWorkspaceKey(
         currentKey,
@@ -330,36 +341,49 @@ export function registerRegistrationTools(
         );
       }
 
-      // Protected persistence: carry the session's saved context (agent
-      // identity, tokens, and live WS bridge survive rotation) forward under
-      // the new key, then drop the copy indexed by the superseded one.
-      const priorContext = session.workspaces.get(currentKey);
-      if (session.agentToken && session.agentName) {
+      // Re-read session after the async rotation call. If the caller switched
+      // workspaces while rotating, only migrate the rotated workspace's own
+      // context instead of attaching the active workspace's identity to newKey.
+      const latestSession = getSession();
+      const isStillActive = latestSession.workspaceKey === currentKey;
+      const priorContext = latestSession.workspaces.get(currentKey) ?? capturedContext;
+
+      if (isStillActive && latestSession.agentToken && latestSession.agentName) {
         const mergedAgents = new Map(priorContext?.agents ?? []);
-        for (const [name, agent] of session.agents) {
+        for (const [name, agent] of latestSession.agents) {
           mergedAgents.set(name, agent);
         }
-        session.workspaces.set(newKey, {
+        latestSession.workspaces.set(newKey, {
           workspaceKey: newKey,
-          agentToken: session.agentToken,
-          agentName: session.agentName,
+          agentToken: latestSession.agentToken,
+          agentName: latestSession.agentName,
           agents: mergedAgents,
           workspaceName: priorContext?.workspaceName,
           workspaceLabel: priorContext?.workspaceLabel,
-          wsBridge: session.wsBridge ?? priorContext?.wsBridge ?? null,
-          subscriptions: session.subscriptions ?? priorContext?.subscriptions ?? null,
-          wsInitAttempted: session.wsInitAttempted || (priorContext?.wsInitAttempted ?? false),
+          wsBridge: latestSession.wsBridge ?? priorContext?.wsBridge ?? null,
+          subscriptions: latestSession.subscriptions ?? priorContext?.subscriptions ?? null,
+          wsInitAttempted: latestSession.wsInitAttempted || (priorContext?.wsInitAttempted ?? false),
         });
       } else if (priorContext) {
-        session.workspaces.set(newKey, {
+        latestSession.workspaces.set(newKey, {
           ...priorContext,
           workspaceKey: newKey,
         });
+      } else if (capturedSnapshot) {
+        latestSession.workspaces.set(newKey, {
+          workspaceKey: newKey,
+          agentToken: capturedSnapshot.agentToken,
+          agentName: capturedSnapshot.agentName,
+          agents: capturedSnapshot.agents,
+          wsBridge: null,
+          subscriptions: null,
+          wsInitAttempted: false,
+        });
       }
-      session.workspaces.delete(currentKey);
+      latestSession.workspaces.delete(currentKey);
       if (onWorkspaceKeyRotated) {
         onWorkspaceKeyRotated(currentKey, newKey);
-      } else {
+      } else if (isStillActive) {
         setSession({ workspaceKey: newKey });
       }
 

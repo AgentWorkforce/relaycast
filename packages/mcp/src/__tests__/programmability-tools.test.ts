@@ -210,11 +210,11 @@ describe('programmability tools', () => {
     expect(mockRelay.subscriptions.list).toHaveBeenCalled();
   });
 
-  it('list_subscriptions filters by event when provided', async () => {
+  it('list_subscriptions filters by event when provided and includes wildcard subscriptions', async () => {
     mockRelay.subscriptions.list.mockResolvedValue([
       { id: 'sub_1', events: ['message.created', 'thread.reply'] },
       { id: 'sub_2', events: ['dm.received'] },
-      { id: 'sub_3', events: ['message.created'] },
+      { id: 'sub_3', events: ['*'] },
     ]);
     const result = await client.callTool({
       name: 'integration.subscription.list',
@@ -223,7 +223,7 @@ describe('programmability tools', () => {
     expect(result.structuredContent).toEqual({
       subscriptions: [
         { id: 'sub_1', events: ['message.created', 'thread.reply'] },
-        { id: 'sub_3', events: ['message.created'] },
+        { id: 'sub_3', events: ['*'] },
       ],
     });
   });

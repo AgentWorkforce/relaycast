@@ -189,6 +189,7 @@ const DEFAULT_HTTP_MAX_SESSIONS = 1_000;
 interface HttpSessionEntry {
   transport: StreamableHTTPServerTransport;
   lastSeenAt: number;
+  activeRequests: number;
   close: () => Promise<void>;
 }
 
@@ -209,6 +210,8 @@ export function createHttpHandler(
   const pruneExpiredSessions = (currentTime: number): void => {
     if (!Number.isFinite(sessionTtlMs) || sessionTtlMs <= 0) return;
     for (const [id, entry] of sessions) {
+      // Never idle-evict a session while it has an open HTTP/SSE response.
+      if (entry.activeRequests > 0) continue;
       if (currentTime - entry.lastSeenAt >= sessionTtlMs) {
         sessions.delete(id);
         lifecycle?.onClosed?.(id);
@@ -220,13 +223,23 @@ export function createHttpHandler(
   const evictExcessSessions = (currentTime: number): void => {
     pruneExpiredSessions(currentTime);
     while (sessions.size >= maxSessions) {
-      const oldestId = sessions.keys().next().value;
-      if (oldestId === undefined) break;
-      const oldest = sessions.get(oldestId);
-      sessions.delete(oldestId);
-      if (oldest) {
-        lifecycle?.onClosed?.(oldestId);
-        void oldest.close();
+      // Prefer evicting the oldest idle session before falling back to an active stream.
+      let victimId: string | undefined;
+      for (const [id, entry] of sessions) {
+        if (entry.activeRequests === 0) {
+          victimId = id;
+          break;
+        }
+      }
+      if (victimId === undefined) {
+        victimId = sessions.keys().next().value;
+      }
+      if (victimId === undefined) break;
+      const victim = sessions.get(victimId);
+      sessions.delete(victimId);
+      if (victim) {
+        lifecycle?.onClosed?.(victimId);
+        void victim.close();
       }
     }
   };
@@ -273,11 +286,29 @@ export function createHttpHandler(
           );
           return;
         }
+        session.activeRequests += 1;
         session.lastSeenAt = now();
         // Refresh insertion order so Map iteration remains LRU -> MRU.
         sessions.delete(sessionId);
         sessions.set(sessionId, session);
-        await session.transport.handleRequest(req, res);
+        let released = false;
+        const release = () => {
+          if (released) return;
+          released = true;
+          session.activeRequests = Math.max(0, session.activeRequests - 1);
+          session.lastSeenAt = now();
+        };
+        res.once('close', release);
+        res.once('finish', release);
+        try {
+          await session.transport.handleRequest(req, res);
+        } catch (err) {
+          release();
+          throw err;
+        }
+        if (res.writableEnded || res.destroyed) {
+          release();
+        }
         return;
       }
 
@@ -314,6 +345,7 @@ export function createHttpHandler(
       const entry: HttpSessionEntry = {
         transport,
         lastSeenAt: now(),
+        activeRequests: 0,
         close: closeSession,
       };
 

@@ -400,4 +400,23 @@ describe('createMcpTelemetry', () => {
     expect(readSpy.mock.calls.length).toBe(readsAfterFirst + 2);
     expect(bodies()).toHaveLength(4);
   });
+
+  it('checks consent again before sending even when no write was attempted', async () => {
+    let consentReads = 0;
+    vi.mocked(fs.readFileSync).mockImplementation((file) => {
+      if (String(file) === consentPath) {
+        consentReads += 1;
+        // Opt out between the initial consent read and the final pre-send check.
+        if (consentReads >= 3) {
+          return JSON.stringify({ anonymousId: 'legacy-id', telemetryDisabled: true });
+        }
+      }
+      return read(file);
+    });
+    const telemetry = create();
+    telemetry.capture(event);
+    await telemetry.flush();
+    expect(capturedBodies).toHaveLength(0);
+    expect(files.get(revokedPath)).toContain('legacy-id');
+  });
 });

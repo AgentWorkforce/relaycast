@@ -375,4 +375,102 @@ describe('createHttpHandler', () => {
     expect(createdServers).toHaveLength(1);
     expect(createdServers[0]!.close).toHaveBeenCalledTimes(1);
   });
+
+  it('skips idle TTL eviction and prefers idle victims on LRU while an SSE stream is open', async () => {
+    let nowMs = 1_000;
+    const onClosed = vi.fn();
+    const handler = createHttpHandler({}, { onClosed }, {
+      maxSessions: 2,
+      sessionTtlMs: 5_000,
+      now: () => nowMs,
+    });
+    handlers.push(handler);
+
+    const init1 = await sendMockRequest(handler, 'POST', initPayload);
+    const id1 = init1.headers['mcp-session-id'];
+    const close1 = createdServers[0]!.close;
+
+    // Open a long-lived SSE GET stream on session 1 (response remains open).
+    const sseReq = Readable.from([]) as unknown as IncomingMessage;
+    sseReq.method = 'GET';
+    sseReq.url = '/mcp';
+    sseReq.httpVersion = '1.1';
+    sseReq.headers = {
+      host: '127.0.0.1',
+      accept: 'text/event-stream',
+      'mcp-session-id': id1,
+    };
+    sseReq.rawHeaders = Object.entries(sseReq.headers).flat() as string[];
+    const sseEmitter = new EventEmitter();
+    const sseHdrs: Record<string, string> = {};
+    let headersReady!: () => void;
+    const sseReady = new Promise<void>((resolve) => { headersReady = resolve; });
+    const sseRes = Object.assign(sseEmitter, {
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false,
+      statusCode: 200,
+      setHeader(name: string, value: string | number | readonly string[]) {
+        sseHdrs[name.toLowerCase()] = Array.isArray(value) ? value.join(', ') : String(value);
+        return sseRes;
+      },
+      getHeader(name: string) { return sseHdrs[name.toLowerCase()]; },
+      getHeaderNames() { return Object.keys(sseHdrs); },
+      hasHeader(name: string) { return name.toLowerCase() in sseHdrs; },
+      removeHeader(name: string) { delete sseHdrs[name.toLowerCase()]; },
+      writeHead(code: number, hdrs?: Record<string, string | number | readonly string[]>) {
+        sseRes.statusCode = code;
+        sseRes.headersSent = true;
+        if (hdrs) for (const [k, v] of Object.entries(hdrs)) sseRes.setHeader(k, v);
+        headersReady();
+        return sseRes;
+      },
+      flushHeaders() {
+        sseRes.headersSent = true;
+        headersReady();
+      },
+      write() { return true; },
+      end() {
+        sseRes.headersSent = true;
+        sseRes.writableEnded = true;
+        headersReady();
+        sseEmitter.emit('finish');
+        sseEmitter.emit('close');
+        return sseRes;
+      },
+    }) as unknown as ServerResponse;
+
+    const ssePromise = handler.handleRequest(sseReq, sseRes);
+    await sseReady;
+    expect(sseRes.statusCode).toBe(200);
+
+    // Session 2 is created later and has no active stream.
+    nowMs = 2_000;
+    const init2 = await sendMockRequest(handler, 'POST', initPayload);
+    const id2 = init2.headers['mcp-session-id'];
+    const close2 = createdServers[1]!.close;
+
+    // Advance past sessionTtlMs relative to session 1, but NOT past session 2.
+    nowMs = 6_500;
+    expect(handler.hasSession(id1)).toBe(true); // spared because SSE stream is open
+    expect(handler.hasSession(id2)).toBe(true);
+    expect(close1).not.toHaveBeenCalled();
+
+    // Creating session 3 hits maxSessions=2; session 2 (idle) is evicted instead of session 1 (active SSE).
+    const init3 = await sendMockRequest(handler, 'POST', initPayload);
+    const id3 = init3.headers['mcp-session-id'];
+    expect(handler.hasSession(id1)).toBe(true);
+    expect(handler.hasSession(id2)).toBe(false);
+    expect(handler.hasSession(id3)).toBe(true);
+    expect(close1).not.toHaveBeenCalled();
+    expect(close2).toHaveBeenCalledTimes(1);
+
+    // Closing the SSE stream allows idle TTL eviction to collect session 1 afterward.
+    sseEmitter.emit('close');
+    await ssePromise;
+    nowMs = 12_000;
+    expect(handler.hasSession(id1)).toBe(false);
+    expect(close1).toHaveBeenCalledTimes(1);
+    expect(onClosed).toHaveBeenCalledWith(id1);
+  });
 });

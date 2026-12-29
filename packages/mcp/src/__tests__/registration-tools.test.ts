@@ -874,4 +874,82 @@ describe('registration tools', () => {
     expect(migrated?.workspaceLabel).toBe('primary');
     expect(migrated?.agents.get('helper')).toEqual({ agentName: 'helper', agentToken: 'tok_helper' });
   });
+
+  it('rotate_key does not overwrite or misroute when active workspace changes during rotation', async () => {
+    const rotateSession = createInitialSession({
+      workspaceKey: 'rk_live_ws1',
+      agentToken: 'tok_ws1',
+      agentName: 'bot-ws1',
+    });
+    rotateSession.workspaces.set('rk_live_ws1', {
+      workspaceKey: 'rk_live_ws1',
+      agentToken: 'tok_ws1',
+      agentName: 'bot-ws1',
+      agents: new Map([['bot-ws1', { agentName: 'bot-ws1', agentToken: 'tok_ws1' }]]),
+      workspaceName: 'Workspace One',
+      wsBridge: null,
+      subscriptions: null,
+      wsInitAttempted: false,
+    });
+    const setSessionSpy = vi.fn((partial: Partial<SessionState>) => {
+      Object.assign(rotateSession, partial);
+    });
+    const onRotated = vi.fn((oldKey: string, newKey: string) => {
+      if (rotateSession.workspaceKey === oldKey) rotateSession.workspaceKey = newKey;
+    });
+    global.fetch = vi.fn(async () => {
+      // Simulate switching to workspace 2 while rotate-key request is in flight.
+      rotateSession.workspaceKey = 'rk_live_ws2';
+      rotateSession.agentToken = 'tok_ws2';
+      rotateSession.agentName = 'bot-ws2';
+      rotateSession.agents = new Map([['bot-ws2', { agentName: 'bot-ws2', agentToken: 'tok_ws2' }]]);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          data: {
+            workspace_id: 'ws_1',
+            api_key: 'rk_live_ws1_rotated',
+            previous_key_expires_at: '2026-10-15T00:00:30.000Z',
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as unknown as typeof global.fetch;
+
+    const localServer = new McpServer({ name: 'rotate-race-test', version: '0.1.0' });
+    registerRegistrationTools(
+      localServer,
+      () => mockRelay as any,
+      getAgentClient,
+      () => rotateSession,
+      setSessionSpy,
+      'https://api.test.dev',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      onRotated,
+    );
+    const localClient = new Client({ name: 'rotate-race-client', version: '0.1.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([localClient.connect(ct), localServer.connect(st)]);
+
+    const result = await localClient.callTool({
+      name: 'workspace.rotate_key',
+      arguments: { grace_seconds: 30 },
+    });
+
+    expect(result.isError).toBeFalsy();
+    // Active session must still point to workspace 2 with workspace 2's identity.
+    expect(rotateSession.workspaceKey).toBe('rk_live_ws2');
+    expect(rotateSession.agentToken).toBe('tok_ws2');
+    expect(rotateSession.agentName).toBe('bot-ws2');
+    expect(setSessionSpy).not.toHaveBeenCalled();
+    // Rotated workspace 1 record keeps workspace 1's identity, never workspace 2's.
+    expect(rotateSession.workspaces.has('rk_live_ws1')).toBe(false);
+    const migrated = rotateSession.workspaces.get('rk_live_ws1_rotated');
+    expect(migrated?.agentToken).toBe('tok_ws1');
+    expect(migrated?.agentName).toBe('bot-ws1');
+    expect(migrated?.workspaceName).toBe('Workspace One');
+  });
 });

@@ -416,38 +416,35 @@ export function createMcpTelemetry(version = 'unknown', options: McpTelemetryOpt
     }
     state = { ...current, anonymousId };
     hadConsent = consentEnabled;
-    if (attemptedWrite) {
-      // Recheck consent and revocation after a write: another process may opt out during rotation.
-      const latest = loadState(state.anonymousId, true);
-      if (!latest) return;
-      if (!telemetryConsentEnabled(latest)) {
-        if (hadConsent !== false) {
-          pendingRevocations = [...new Set([
-            previousAnonymousId, state.anonymousId, current.anonymousId, sharedIdentity?.anonymousId,
-            loadAnonymousId(current.anonymousId, true)?.anonymousId,
-          ].filter((id): id is string => Boolean(id)))];
-          localGeneration = randomUUID();
-          recoveryGeneration = localGeneration;
-          rotationPending = true;
-          sessionId = randomUUID();
-          // Persist the observed boundary before returning, including process exit.
-          if (persistRevokedIdentities(pendingRevocations)) {
-            pendingRevocations = undefined;
-          }
-          if (!pendingRevocations && persistAnonymousId(localGeneration)) {
-            localGeneration = undefined;
-            rotationPending = false;
-          }
+    // Always perform a final consent/revocation check before sending (cached by
+    // stat signature when no write occurred; forced refresh after a write).
+    const latest = loadState(state.anonymousId, attemptedWrite);
+    if (!latest) return;
+    if (!telemetryConsentEnabled(latest)) {
+      if (hadConsent !== false) {
+        pendingRevocations = [...new Set([
+          previousAnonymousId, state.anonymousId, current.anonymousId, sharedIdentity?.anonymousId,
+          loadAnonymousId(current.anonymousId, true)?.anonymousId,
+        ].filter((id): id is string => Boolean(id)))];
+        localGeneration = randomUUID();
+        recoveryGeneration = localGeneration;
+        rotationPending = true;
+        sessionId = randomUUID();
+        // Persist the observed boundary before returning, including process exit.
+        if (persistRevokedIdentities(pendingRevocations)) {
+          pendingRevocations = undefined;
         }
-        hadConsent = false;
-        return;
+        if (!pendingRevocations && persistAnonymousId(localGeneration)) {
+          localGeneration = undefined;
+          rotationPending = false;
+        }
       }
-      // Missing configuration is not an opt-out and must not rotate identity.
-      const latestRevoked = loadRevokedIdentities(true);
-      if (!latestRevoked || latestRevoked.has(state.anonymousId)) return;
-    } else if (revoked.has(state.anonymousId)) {
+      hadConsent = false;
       return;
     }
+    // Missing configuration is not an opt-out and must not rotate identity.
+    const latestRevoked = loadRevokedIdentities(attemptedWrite);
+    if (!latestRevoked || latestRevoked.has(state.anonymousId)) return;
     if (!consentEnabled || rotationPending || !posthogApiKey.trim()) return;
 
     const parsed = parseTelemetryIngestionEvent({
