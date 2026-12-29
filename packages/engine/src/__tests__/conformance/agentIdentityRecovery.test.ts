@@ -838,6 +838,48 @@ describe('explicit agent identity recovery', () => {
     expect((await authenticate(newToken)).status).toBe(200);
   });
 
+  it.skipIf(Boolean(conformancePgDb()))('inventory preserves a takeover fence installed after its agent read', async () => {
+    const workspace = await createWorkspace(stack.app, 'inventory-fence-race');
+    const { agentId, send } = await registerViaNode(
+      workspace, 'origin-inventory-race', 'origin-inventory-race', 'contested-inventory',
+    );
+    expect((await post('/v1/agents/contested-inventory/takeover', workspace.workspaceKey, {
+      expected_agent_id: agentId,
+      actor: 'operator-test',
+      reason: 'fence the old node',
+      session_ref: 'session-test',
+      node_id: 'origin-inventory-race',
+    })).status).toBe(200);
+    const db = stack.runtime.deps.db;
+    const fenceId = `node_direct_takeover_${agentId}`;
+    // Restore the pre-takeover value only in this fixture. The prepare hook
+    // simulates takeover committing after inventory's read but before UPDATE.
+    await db.update(agents).set({ originNodeId: 'origin-inventory-race' }).where(eq(agents.id, agentId));
+    const sqlite = stack.runtime.handle.sqlite;
+    const originalPrepare = sqlite.prepare.bind(sqlite);
+    let raced = false;
+    sqlite.prepare = ((source: string) => {
+      if (!raced && /^update "agents" set/i.test(source)
+        && source.includes('"origin_node_id"') && source.includes('"location_node_id"')) {
+        raced = true;
+        originalPrepare('UPDATE agents SET origin_node_id = ? WHERE id = ?').run(fenceId, agentId);
+      }
+      return originalPrepare(source);
+    }) as typeof sqlite.prepare;
+    try {
+      await send(JSON.stringify({
+        v: 1, id: 'raced-inventory', type: 'inventory.sync',
+        agents: [{ agent_id: agentId, name: 'contested-inventory', session_ref: 'session-test' }],
+      }));
+    } finally {
+      sqlite.prepare = originalPrepare as typeof sqlite.prepare;
+    }
+    expect(raced).toBe(true);
+    const [after] = await db.select({ originNodeId: agents.originNodeId })
+      .from(agents).where(eq(agents.id, agentId));
+    expect(after.originNodeId).toBe(fenceId);
+  });
+
   it.skipIf(Boolean(conformancePgDb()))('refuses proof enrollment if takeover rotates the token after authentication', async () => {
     const workspace = await createWorkspace(stack.app, 'late-proof-enrollment');
     const incumbent = await registerAgent(stack.app, workspace.workspaceKey, 'contested');

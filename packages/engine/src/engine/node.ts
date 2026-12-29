@@ -1756,7 +1756,10 @@ function agentNodeBindingWrites(
         locationNodeId: nodeId,
         sessionRef: opts.sessionRef ?? undefined,
         providerName: opts.providerName ?? undefined,
-        originNodeId: opts.originNodeId ?? undefined,
+        // An admin takeover can install a recovery fence after the caller's
+        // snapshot. Only fill a still-null origin; never overwrite a live one.
+        originNodeId: opts.originNodeId === undefined
+          ? undefined : sql`COALESCE(${agents.originNodeId}, ${opts.originNodeId})`,
         status: 'active',
         lastSeen: now,
       })
@@ -3575,7 +3578,9 @@ export async function reconcileInventory(
               lastSeen: new Date(),
               locationType: 'via_node',
               locationNodeId: nodeId,
-              originNodeId: existing.originNodeId ?? nodeId,
+              // Inventory was read before this UPDATE; takeover may have
+              // fenced origin recovery meanwhile. Preserve the live value.
+              originNodeId: sql`COALESCE(${agents.originNodeId}, ${nodeId})`,
               sessionRef: item.session_ref ?? existing.sessionRef,
             })
             .where(and(
