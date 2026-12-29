@@ -249,6 +249,64 @@ describe('handleServerEvent', () => {
       expect(state.channelMessages['general'].messages[0].replyCount).toBe(1);
       expect(state.channelMessages['general'].messages).toHaveLength(1);
     });
+
+    it('preserves attachments, hasAttachments, and createdAt from event', () => {
+      const store = createStore();
+      const attachments = [
+        {
+          fileId: 'file1',
+          filename: 'report.pdf',
+          contentType: 'application/pdf',
+          sizeBytes: 1234,
+          url: 'https://example.com/report.pdf',
+        },
+      ];
+      const createdAt = '2026-09-24T06:00:00.000Z';
+
+      handleServerEvent(store, {
+        type: 'thread.reply',
+        parentId: 'msg1',
+        channel: 'general',
+        createdAt,
+        message: {
+          id: 'reply1',
+          agentName: 'Bob',
+          agentId: 'a2',
+          text: 'see attached',
+          attachments,
+          metadata: { source: 'test' },
+        },
+      } as any);
+
+      const reply = store.getState().threads['msg1'].replies[0];
+      expect(reply.attachments).toEqual(attachments);
+      expect(reply.hasAttachments).toBe(true);
+      expect(reply.createdAt).toBe(createdAt);
+      expect(reply.metadata).toEqual({ source: 'test' });
+    });
+
+    it('preserves createdAt from event.message when absent at top level', () => {
+      const store = createStore();
+      const createdAt = '2026-09-24T07:00:00.000Z';
+
+      handleServerEvent(store, {
+        type: 'thread.reply',
+        parentId: 'msg1',
+        channel: 'general',
+        message: {
+          id: 'reply2',
+          agentName: 'Bob',
+          agentId: 'a2',
+          text: 'nested timestamp',
+          createdAt,
+        },
+      } as any);
+
+      const reply = store.getState().threads['msg1'].replies[0];
+      expect(reply.createdAt).toBe(createdAt);
+      expect(reply.hasAttachments).toBe(false);
+      expect(reply.attachments).toEqual([]);
+    });
   });
 
   // ─── message.reacted added ─────────────────────────────────────

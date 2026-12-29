@@ -29,14 +29,20 @@ concurrency:
   group: publish-rust-sdk
   cancel-in-progress: false
 
+# Least privilege: the workflow default is read-only. Only the publish job
+# escalates to write contents (commit/tag/release) and mint an OIDC token
+# for crates.io trusted publishing.
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
   publish:
     name: Build, Test & Publish sdk-rust
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
 
     steps:
       - name: Checkout
@@ -44,6 +50,18 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
+
+      - name: Verify the source commit is on main
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "Refusing to publish from ${GITHUB_REF}: dispatch this workflow from main" >&2
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$(git rev-parse "${GITHUB_SHA}^{commit}")" origin/main; then
+            echo "Refusing to publish ${GITHUB_SHA}: it is not on main" >&2
+            exit 1
+          fi
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable

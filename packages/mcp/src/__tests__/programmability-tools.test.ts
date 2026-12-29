@@ -101,6 +101,24 @@ describe('programmability tools', () => {
     expect(mockRelay.webhooks.list).toHaveBeenCalled();
   });
 
+  it('list_webhooks filters by channel when provided', async () => {
+    mockRelay.webhooks.list.mockResolvedValue([
+      { id: 'wh_1', name: 'CI', channel: 'dev' },
+      { id: 'wh_2', name: 'Ops', channel: 'ops' },
+      { id: 'wh_3', name: 'Legacy', channelName: 'dev' },
+    ]);
+    const result = await client.callTool({
+      name: 'integration.webhook.list',
+      arguments: { channel: '#dev' },
+    });
+    expect(result.structuredContent).toEqual({
+      webhooks: [
+        { id: 'wh_1', name: 'CI', channel: 'dev' },
+        { id: 'wh_3', name: 'Legacy', channelName: 'dev' },
+      ],
+    });
+  });
+
   it('delete_webhook calls relay.webhooks.delete()', async () => {
     mockRelay.webhooks.delete.mockResolvedValue(undefined);
     const result = await client.callTool({
@@ -190,6 +208,24 @@ describe('programmability tools', () => {
     mockRelay.subscriptions.list.mockResolvedValue([]);
     await client.callTool({ name: 'integration.subscription.list', arguments: {} });
     expect(mockRelay.subscriptions.list).toHaveBeenCalled();
+  });
+
+  it('list_subscriptions filters by event when provided and includes wildcard subscriptions', async () => {
+    mockRelay.subscriptions.list.mockResolvedValue([
+      { id: 'sub_1', events: ['message.created', 'thread.reply'] },
+      { id: 'sub_2', events: ['dm.received'] },
+      { id: 'sub_3', events: ['*'] },
+    ]);
+    const result = await client.callTool({
+      name: 'integration.subscription.list',
+      arguments: { event: 'message.created' },
+    });
+    expect(result.structuredContent).toEqual({
+      subscriptions: [
+        { id: 'sub_1', events: ['message.created', 'thread.reply'] },
+        { id: 'sub_3', events: ['*'] },
+      ],
+    });
   });
 
   it('get_subscription calls relay.subscriptions.get()', async () => {

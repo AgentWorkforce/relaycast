@@ -83,28 +83,114 @@ function isTelemetryState(value: unknown): value is TelemetryState {
   );
 }
 
-/** Consent is read-only here: identity rotation must never overwrite an opt-out. */
-function loadState(anonymousId: string): TelemetryState | undefined {
+type CachedFileEntry<T> = {
+  /** Stat signature (`dev:ino:size:mtimeMs:ctimeMs`) or `null` for ENOENT. */
+  signature: string | null;
+  value: T;
+};
+
+type CachedState =
+  | { kind: 'state'; state: TelemetryState }
+  | { kind: 'missing' }
+  | { kind: 'invalid' };
+
+type CachedIdentity =
+  | { kind: 'id'; anonymousId: string }
+  | { kind: 'missing' }
+  | { kind: 'invalid' };
+
+type CachedRevoked =
+  | { kind: 'set'; ids: Set<string> }
+  | { kind: 'invalid' };
+
+const fileCache = {
+  state: undefined as CachedFileEntry<CachedState> | undefined,
+  identity: undefined as CachedFileEntry<CachedIdentity> | undefined,
+  revoked: undefined as CachedFileEntry<CachedRevoked> | undefined,
+};
+
+/** Clear in-memory telemetry file caches (for tests). */
+export function resetTelemetryCache(): void {
+  fileCache.state = undefined;
+  fileCache.identity = undefined;
+  fileCache.revoked = undefined;
+}
+
+function readFileSignature(filePath: string): string | null | undefined {
   try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(TELEMETRY_PATH, 'utf8'));
-    return isTelemetryState(parsed) ? parsed : undefined;
+    const stat = fs.statSync(filePath);
+    if (!stat) return undefined;
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { anonymousId, missingConsentFile: true };
-    // Unknown consent is not permission to reuse an older in-memory opt-in.
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
     return undefined;
   }
 }
 
-function loadAnonymousId(fallback: string): { anonymousId: string; missing?: boolean } | undefined {
+/** Consent is read-only here: identity rotation must never overwrite an opt-out. */
+function loadState(anonymousId: string, forceRefresh = false): TelemetryState | undefined {
+  const signature = forceRefresh ? undefined : readFileSignature(TELEMETRY_PATH);
+  if (signature !== undefined && fileCache.state && fileCache.state.signature === signature) {
+    const cached = fileCache.state.value;
+    if (cached.kind === 'state') return { ...cached.state };
+    if (cached.kind === 'missing') return { anonymousId, missingConsentFile: true };
+    return undefined;
+  }
+
+  let value: CachedState;
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(TELEMETRY_PATH, 'utf8'));
+    value = isTelemetryState(parsed) ? { kind: 'state', state: parsed } : { kind: 'invalid' };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      value = { kind: 'missing' };
+    } else {
+      // Unknown consent is not permission to reuse an older in-memory opt-in.
+      value = { kind: 'invalid' };
+    }
+  }
+
+  if (signature !== undefined) {
+    fileCache.state = { signature, value };
+  } else {
+    fileCache.state = undefined;
+  }
+
+  if (value.kind === 'state') return { ...value.state };
+  if (value.kind === 'missing') return { anonymousId, missingConsentFile: true };
+  return undefined;
+}
+
+function loadAnonymousId(fallback: string, forceRefresh = false): { anonymousId: string; missing?: boolean } | undefined {
+  const signature = forceRefresh ? undefined : readFileSignature(IDENTITY_PATH);
+  if (signature !== undefined && fileCache.identity && fileCache.identity.signature === signature) {
+    const cached = fileCache.identity.value;
+    if (cached.kind === 'id') return { anonymousId: cached.anonymousId };
+    if (cached.kind === 'missing') return { anonymousId: fallback, missing: true };
+    return undefined;
+  }
+
+  let value: CachedIdentity;
   try {
     const parsed: unknown = JSON.parse(fs.readFileSync(IDENTITY_PATH, 'utf8'));
-    return isTelemetryState(parsed) ? { anonymousId: parsed.anonymousId } : undefined;
+    value = isTelemetryState(parsed) ? { kind: 'id', anonymousId: parsed.anonymousId } : { kind: 'invalid' };
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { anonymousId: fallback, missing: true } : undefined;
+    value = (err as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'missing' } : { kind: 'invalid' };
   }
+
+  if (signature !== undefined) {
+    fileCache.identity = { signature, value };
+  } else {
+    fileCache.identity = undefined;
+  }
+
+  if (value.kind === 'id') return { anonymousId: value.anonymousId };
+  if (value.kind === 'missing') return { anonymousId: fallback, missing: true };
+  return undefined;
 }
 
 function persistAnonymousId(anonymousId: string): boolean {
+  fileCache.identity = undefined;
   const temporaryPath = `${IDENTITY_PATH}.${process.pid}.${randomUUID()}.tmp`;
   try {
     fs.mkdirSync(path.dirname(IDENTITY_PATH), { recursive: true });
@@ -114,30 +200,47 @@ function persistAnonymousId(anonymousId: string): boolean {
   } catch {
     return false;
   } finally {
+    fileCache.identity = undefined;
     try { fs.unlinkSync(temporaryPath); } catch { /* already renamed or unavailable */ }
   }
 }
 
 /** Append-only invalidation avoids replaying or clearing another process's rotation. */
-function loadRevokedIdentities(): Set<string> | undefined {
+function loadRevokedIdentities(forceRefresh = false): Set<string> | undefined {
+  const signature = forceRefresh ? undefined : readFileSignature(REVOKED_IDENTITIES_PATH);
+  if (signature !== undefined && fileCache.revoked && fileCache.revoked.signature === signature) {
+    const cached = fileCache.revoked.value;
+    return cached.kind === 'set' ? new Set(cached.ids) : undefined;
+  }
+
+  let value: CachedRevoked;
   try {
     const journal = fs.readFileSync(REVOKED_IDENTITIES_PATH, 'utf8');
     if (!journal.trim() || !journal.endsWith('\n')) throw Error('Incomplete identity revocation');
     const lines = journal.trim().split('\n');
     const ids = lines.filter(Boolean).flatMap(line => {
-      const value: unknown = JSON.parse(line);
-      if (!Array.isArray(value) || value.length === 0 || !value.every(id => typeof id === 'string' && id.trim())) {
+      const parsed: unknown = JSON.parse(line);
+      if (!Array.isArray(parsed) || parsed.length === 0 || !parsed.every(id => typeof id === 'string' && id.trim())) {
         throw Error('Invalid identity revocation');
       }
-      return value as string[];
+      return parsed as string[];
     });
-    return new Set(ids);
+    value = { kind: 'set', ids: new Set(ids) };
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? new Set() : undefined;
+    value = (err as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'set', ids: new Set() } : { kind: 'invalid' };
   }
+
+  if (signature !== undefined) {
+    fileCache.revoked = { signature, value };
+  } else {
+    fileCache.revoked = undefined;
+  }
+
+  return value.kind === 'set' ? new Set(value.ids) : undefined;
 }
 
 function persistRevokedIdentities(ids: string[]): boolean {
+  fileCache.revoked = undefined;
   try {
     fs.mkdirSync(path.dirname(REVOKED_IDENTITIES_PATH), { recursive: true });
     // One append preserves concurrent boundaries; never truncate or remove this file.
@@ -145,6 +248,8 @@ function persistRevokedIdentities(ids: string[]): boolean {
     return true;
   } catch {
     return false;
+  } finally {
+    fileCache.revoked = undefined;
   }
 }
 
@@ -277,7 +382,9 @@ export function createMcpTelemetry(version = 'unknown', options: McpTelemetryOpt
       rotationPending = true;
       sessionId = randomUUID();
     }
+    let attemptedWrite = false;
     if (pendingRevocations) {
+      attemptedWrite = true;
       if (!persistRevokedIdentities(pendingRevocations)) return;
       pendingRevocations.forEach(id => revoked.add(id));
       pendingRevocations = undefined;
@@ -300,20 +407,24 @@ export function createMcpTelemetry(version = 'unknown', options: McpTelemetryOpt
     }
     if (anonymousId !== state.anonymousId) sessionId = randomUUID();
     if (!localGeneration && sharedIdentity?.missing && current.missingConsentFile) localGeneration = anonymousId;
-    if (localGeneration && persistAnonymousId(localGeneration)) {
-      localGeneration = undefined;
-      rotationPending = false;
+    if (localGeneration) {
+      attemptedWrite = true;
+      if (persistAnonymousId(localGeneration)) {
+        localGeneration = undefined;
+        rotationPending = false;
+      }
     }
     state = { ...current, anonymousId };
     hadConsent = consentEnabled;
-    // Recheck consent after a write: another process may opt out during rotation.
-    const latest = loadState(state.anonymousId);
+    // Always perform a final consent/revocation check before sending (cached by
+    // stat signature when no write occurred; forced refresh after a write).
+    const latest = loadState(state.anonymousId, attemptedWrite);
     if (!latest) return;
     if (!telemetryConsentEnabled(latest)) {
       if (hadConsent !== false) {
         pendingRevocations = [...new Set([
           previousAnonymousId, state.anonymousId, current.anonymousId, sharedIdentity?.anonymousId,
-          loadAnonymousId(current.anonymousId)?.anonymousId,
+          loadAnonymousId(current.anonymousId, true)?.anonymousId,
         ].filter((id): id is string => Boolean(id)))];
         localGeneration = randomUUID();
         recoveryGeneration = localGeneration;
@@ -332,7 +443,7 @@ export function createMcpTelemetry(version = 'unknown', options: McpTelemetryOpt
       return;
     }
     // Missing configuration is not an opt-out and must not rotate identity.
-    const latestRevoked = loadRevokedIdentities();
+    const latestRevoked = loadRevokedIdentities(attemptedWrite);
     if (!latestRevoked || latestRevoked.has(state.anonymousId)) return;
     if (!consentEnabled || rotationPending || !posthogHost || !posthogApiKey.trim()) return;
 

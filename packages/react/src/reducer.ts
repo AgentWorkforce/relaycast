@@ -14,6 +14,7 @@ import type {
   ReactionGroup,
 } from '@relaycast/sdk';
 import type { RelayStore } from './types.js';
+import { normalizeChannelName } from './adapters/messages.js';
 
 export function handleServerEvent(store: RelayStore, event: WsClientEvent): void {
   switch (event.type) {
@@ -63,12 +64,13 @@ export function handleServerEvent(store: RelayStore, event: WsClientEvent): void
 
 /** Append one validated realtime channel message without duplicating replays. */
 function handleMessageCreated(store: RelayStore, event: MessageCreatedEvent): void {
-  store.updateChannelMessages(event.channel, (prev) => {
+  const channel = normalizeChannelName(event.channel);
+  store.updateChannelMessages(channel, (prev) => {
     if (prev.messages.some((m) => m.id === event.message.id)) return prev;
     const msg: MessageWithMeta = {
       id: event.message.id,
       agentName: event.message.agentName,
-      channelId: event.channel,
+      channelId: channel,
       agentId: event.message.agentId ?? '',
       text: event.message.text,
       blocks: null,
@@ -88,7 +90,8 @@ function handleMessageCreated(store: RelayStore, event: MessageCreatedEvent): vo
 }
 
 function handleMessageUpdated(store: RelayStore, event: MessageUpdatedEvent): void {
-  store.updateChannelMessages(event.channel, (prev) => {
+  const channel = normalizeChannelName(event.channel);
+  store.updateChannelMessages(channel, (prev) => {
     const idx = prev.messages.findIndex((m) => m.id === event.message.id);
     if (idx === -1) return prev;
     const updated = [...prev.messages];
@@ -103,6 +106,12 @@ function handleThreadReply(store: RelayStore, event: ThreadReplyEvent): void {
   store.updateThread(event.parentId, (prev) => {
     if (prev.replies.some((r) => r.id === event.message.id)) return prev;
     inserted = true;
+    const attachments = event.message.attachments ?? [];
+    const hasAttachments = attachments.length > 0
+      || (event.message as { hasAttachments?: boolean }).hasAttachments === true;
+    const createdAt = (event as { createdAt?: string }).createdAt
+      ?? (event.message as { createdAt?: string }).createdAt
+      ?? new Date().toISOString();
     const reply: MessageWithMeta = {
       id: event.message.id,
       agentName: event.message.agentName,
@@ -110,10 +119,11 @@ function handleThreadReply(store: RelayStore, event: ThreadReplyEvent): void {
       agentId: event.message.agentId ?? '',
       text: event.message.text,
       blocks: null,
-      hasAttachments: false,
+      hasAttachments,
       threadId: event.parentId,
-      attachments: [],
-      createdAt: new Date().toISOString(),
+      attachments,
+      ...(event.message.metadata ? { metadata: event.message.metadata } : {}),
+      createdAt,
       replyCount: 0,
       reactions: [],
       readByCount: 0,
@@ -338,7 +348,8 @@ function handleChannelArchived(store: RelayStore, event: ChannelArchivedEvent): 
 }
 
 function handleMemberJoined(store: RelayStore, event: MemberJoinedEvent): void {
-  store.updateChannelDetail(event.channel, (prev) => {
+  const channel = normalizeChannelName(event.channel);
+  store.updateChannelDetail(channel, (prev) => {
     if (prev.members.some((m) => m.agentName === event.agentName)) return prev;
     const newMember = {
       agentId: '',
@@ -351,20 +362,21 @@ function handleMemberJoined(store: RelayStore, event: MemberJoinedEvent): void {
   // Increment memberCount on the channel list entry
   const state = store.getState();
   const updated = state.channels.data.map((c) =>
-    c.name === event.channel ? { ...c, memberCount: (c.memberCount ?? 0) + 1 } : c,
+    c.name === channel ? { ...c, memberCount: (c.memberCount ?? 0) + 1 } : c,
   );
   store.setState({ channels: { ...state.channels, data: updated } });
 }
 
 function handleMemberLeft(store: RelayStore, event: MemberLeftEvent): void {
-  store.updateChannelDetail(event.channel, (prev) => ({
+  const channel = normalizeChannelName(event.channel);
+  store.updateChannelDetail(channel, (prev) => ({
     ...prev,
     members: prev.members.filter((m) => m.agentName !== event.agentName),
   }));
   // Decrement memberCount on the channel list entry
   const state = store.getState();
   const updated = state.channels.data.map((c) =>
-    c.name === event.channel ? { ...c, memberCount: Math.max(0, (c.memberCount ?? 1) - 1) } : c,
+    c.name === channel ? { ...c, memberCount: Math.max(0, (c.memberCount ?? 1) - 1) } : c,
   );
   store.setState({ channels: { ...state.channels, data: updated } });
 }
