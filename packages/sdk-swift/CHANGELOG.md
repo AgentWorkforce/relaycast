@@ -4,7 +4,9 @@ All notable changes to `relaycast-swift` will be documented in this file.
 
 See the [root changelog](../../CHANGELOG.md) for cross-package release highlights.
 
-## [Unreleased - Patch]
+## [Unreleased]
+
+## [15.2.2] - 2026-12-29
 
 ### Fixed
 

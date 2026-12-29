@@ -1,6 +1,6 @@
 {
   "name": "@relaycast/sdk",
-  "version": "15.2.1",
+  "version": "15.2.2",
   "license": "Apache-2.0",
   "type": "module",
   "main": "dist/index.js",
@@ -29,7 +29,7 @@
     "test:types": "tsc -p tsconfig.workspace-types.json"
   },
   "dependencies": {
-    "@relaycast/types": "15.2.1",
+    "@relaycast/types": "15.2.2",
     "zod": "^4.6.7"
   },
   "devDependencies": {
