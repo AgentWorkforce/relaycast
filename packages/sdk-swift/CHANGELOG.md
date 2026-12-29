@@ -6,6 +6,12 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 
 ## [Unreleased]
 
+### Fixed
+
+- `WsClient` no longer resets `reconnectAttempt` or emits `.open` before the WebSocket handshake succeeds, guards scheduled reconnects against `Task.isCancelled` and `closed` so `disconnect()` cannot reopen the socket, and protects `options`/`reconnectAttempt` accesses under `lock`.
+- `HttpClient` rethrows `CancellationError` immediately without retrying, honors `Retry-After` on both `429` and `503` responses with a 60s upper cap, and creates `JSONEncoder`/`JSONDecoder` per operation instead of sharing non-`Sendable` instances.
+- Clarified in `Package.swift` and `README.md` that the root `Package.swift` is the sole SwiftPM manifest.
+
 ## [15.0.0] - 2026-12-21
 
 ### Added

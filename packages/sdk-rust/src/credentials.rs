@@ -114,29 +114,88 @@ impl CredentialStore {
         serde_json::from_slice(&data).ok()
     }
 
-    /// Save credentials to disk atomically.
-    /// Creates parent directories if needed. Sets 0600 permissions on Unix.
+    /// Save credentials to disk atomically with 0600 permissions from creation on Unix.
+    /// Creates parent directories if needed.
     pub fn save(&self, creds: &AgentCredentials) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                RelayError::InvalidResponse(format!("failed to create credential directory: {e}"))
-            })?;
-        }
+        let dir = match self.path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                fs::create_dir_all(parent).map_err(|e| {
+                    RelayError::InvalidResponse(format!(
+                        "failed to create credential directory: {e}"
+                    ))
+                })?;
+                parent
+            }
+            _ => Path::new("."),
+        };
 
         let data = serde_json::to_vec_pretty(creds)?;
-        fs::write(&self.path, &data).map_err(|e| {
-            RelayError::InvalidResponse(format!("failed to write credentials: {e}"))
-        })?;
+        let (mut file, tmp_path) = create_temp_credential_file(dir, &self.path)?;
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            let _ = fs::set_permissions(&self.path, perms);
+        let write_result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            file.write_all(&data)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(RelayError::InvalidResponse(format!(
+                "failed to write credentials: {e}"
+            )));
+        }
+
+        drop(file);
+
+        if let Err(e) = fs::rename(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(RelayError::InvalidResponse(format!(
+                "failed to replace credentials file: {e}"
+            )));
         }
 
         Ok(())
     }
+}
+
+fn create_temp_credential_file(dir: &Path, target: &Path) -> Result<(fs::File, PathBuf)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("credentials.json");
+    let pid = std::process::id();
+
+    for _ in 0..16 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+
+        match options.open(&tmp_path) {
+            Ok(file) => return Ok((file, tmp_path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(RelayError::InvalidResponse(format!(
+                    "failed to create temporary credential file: {e}"
+                )));
+            }
+        }
+    }
+
+    Err(RelayError::InvalidResponse(
+        "failed to allocate unique temporary credential file".to_string(),
+    ))
 }
 
 fn now_iso8601() -> String {
@@ -210,55 +269,63 @@ pub async fn bootstrap_session(
 ) -> Result<AgentSession> {
     let cached = store.load();
     let base_url = config.base_url.as_deref();
+    let has_explicit_api_key = config.api_key.is_some();
 
     // Strategy 1: rotate existing token if we have matching cached creds
     if let Some(ref creds) = cached {
-        if let Some(ref cached_name) = creds.agent_name {
-            let preferred = config.preferred_name.as_deref().unwrap_or(cached_name);
-            if cached_name == preferred {
-                let relay = build_relay(&creds.api_key, base_url)?;
-                // Self-rollover: rotate is authenticated as the agent itself
-                // (engine 8.2.0, #349), so it needs the cached agent token, not
-                // the workspace key. Without one there is nothing to roll over
-                // and we fall through to registration below.
-                let cached_agent_token = creds.agent_token.clone();
-                match match cached_agent_token {
-                    Some(agent_token) => relay.rotate_agent_token(cached_name, agent_token).await,
-                    None => Err(RelayError::Api {
-                        status: 401,
-                        message: "no cached agent token for self-rollover".to_string(),
-                        code: "agent_token_required".to_string(),
-                        request_id: None,
-                        attempts: 1,
-                        retry_after_ms: None,
-                        details: None,
-                    }),
-                } {
-                    Ok(result) => {
-                        let session = finish_session(
-                            store,
-                            creds.workspace_id.clone(),
-                            creds.agent_id.clone(),
-                            creds.api_key.clone(),
-                            Some(cached_name.clone()),
-                            result.token,
-                        )?;
-                        return Ok(session);
-                    }
-                    Err(e) if e.is_not_found() || e.is_auth_rejection() => {
-                        // Fall through to registration
-                    }
-                    Err(e) if e.is_rate_limited() => {
-                        // If we have a cached token, use it
-                        if let Some(ref token) = creds.agent_token {
-                            return Ok(AgentSession {
-                                credentials: creds.clone(),
-                                token: token.clone(),
-                            });
+        let key_matches = config
+            .api_key
+            .as_deref()
+            .is_none_or(|explicit| explicit == creds.api_key);
+        if key_matches {
+            if let Some(ref cached_name) = creds.agent_name {
+                let preferred = config.preferred_name.as_deref().unwrap_or(cached_name);
+                if cached_name == preferred {
+                    let api_key = config.api_key.as_deref().unwrap_or(&creds.api_key);
+                    let relay = build_relay(api_key, base_url)?;
+                    // Self-rollover: rotate is authenticated as the agent itself
+                    // (engine 8.2.0, #349), so it needs the cached agent token, not
+                    // the workspace key. Without one there is nothing to roll over
+                    // and we fall through to registration below.
+                    let cached_agent_token = creds.agent_token.clone();
+                    match match cached_agent_token {
+                        Some(agent_token) => relay.rotate_agent_token(cached_name, agent_token).await,
+                        None => Err(RelayError::Api {
+                            status: 401,
+                            message: "no cached agent token for self-rollover".to_string(),
+                            code: "agent_token_required".to_string(),
+                            request_id: None,
+                            attempts: 1,
+                            retry_after_ms: None,
+                            details: None,
+                        }),
+                    } {
+                        Ok(result) => {
+                            let session = finish_session(
+                                store,
+                                creds.workspace_id.clone(),
+                                creds.agent_id.clone(),
+                                api_key.to_string(),
+                                Some(cached_name.clone()),
+                                result.token,
+                            )?;
+                            return Ok(session);
                         }
-                        return Err(e);
+                        Err(e) if e.is_not_found() || e.is_auth_rejection() => {
+                            // Fall through to registration
+                        }
+                        Err(e) if e.is_rate_limited() => {
+                            // If we have a cached token, use it
+                            if let Some(ref token) = creds.agent_token {
+                                return Ok(AgentSession {
+                                    credentials: creds.clone(),
+                                    token: token.clone(),
+                                });
+                            }
+                            return Err(e);
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
                 }
             }
         }
@@ -266,7 +333,11 @@ pub async fn bootstrap_session(
 
     // Determine API key: config > cached > create workspace
     let (api_key, workspace_id) = if let Some(ref key) = config.api_key {
-        (key.clone(), cached.as_ref().map(|c| c.workspace_id.clone()))
+        let matching_ws = cached
+            .as_ref()
+            .filter(|c| c.api_key == *key)
+            .map(|c| c.workspace_id.clone());
+        (key.clone(), matching_ws)
     } else if let Some(ref creds) = cached {
         if is_workspace_key(&creds.api_key) {
             (creds.api_key.clone(), Some(creds.workspace_id.clone()))
@@ -389,7 +460,7 @@ pub async fn bootstrap_session(
                 409,
             )),
         },
-        Err(e) if e.is_auth_rejection() => {
+        Err(e) if e.is_auth_rejection() && !has_explicit_api_key => {
             // Cached key is stale — create fresh workspace
             let (fresh_key, fresh_ws_id) = create_fresh_workspace(base_url).await?;
             let fresh_relay = build_relay(&fresh_key, base_url)?;
@@ -639,6 +710,132 @@ mod tests {
             result,
             ("rk_live_cli".to_string(), Some("ws_cli".to_string()))
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_api_key_auth_rejection_returns_error_without_creating_workspace() {
+        for status in [401u16, 403u16] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/agents"))
+                .respond_with(api_error(status, "unauthorized", "bad api key"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/workspaces"))
+                .respond_with(ok(json!({
+                    "workspace_id": "ws_should_not_exist",
+                    "api_key": "rk_live_unexpected",
+                    "created_at": "2026-01-01T00:00:00.000Z"
+                })))
+                .expect(0)
+                .mount(&server)
+                .await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let store = CredentialStore::new(dir.path().join("creds.json"));
+            let err = bootstrap_session(
+                &store,
+                BootstrapConfig {
+                    preferred_name: Some("worker".to_string()),
+                    api_key: Some("rk_live_explicit_bad".to_string()),
+                    base_url: Some(server.uri()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("explicit api_key auth rejection must return an error");
+
+            assert!(err.is_auth_rejection());
+            assert_eq!(err.status(), Some(status));
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_api_key_ignores_stale_cached_key_for_rotation() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/agents"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer rk_live_explicit",
+            ))
+            .respond_with(api_error(401, "unauthorized", "invalid explicit key"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/workspaces"))
+            .respond_with(ok(json!({
+                "workspace_id": "ws_should_not_exist",
+                "api_key": "rk_live_unexpected",
+                "created_at": "2026-01-01T00:00:00.000Z"
+            })))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(dir.path().join("creds.json"));
+        store
+            .save(&AgentCredentials {
+                workspace_id: "ws_cached".into(),
+                agent_id: "a_cached".into(),
+                api_key: "rk_live_cached".into(),
+                agent_name: Some("worker".into()),
+                agent_token: Some("at_live_cached".into()),
+                updated_at: "2025-01-01T00:00:00Z".into(),
+            })
+            .unwrap();
+
+        let err = bootstrap_session(
+            &store,
+            BootstrapConfig {
+                preferred_name: Some("worker".to_string()),
+                api_key: Some("rk_live_explicit".to_string()),
+                base_url: Some(server.uri()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("explicit api_key 401 must fail rather than rotate or create workspace");
+
+        assert!(err.is_auth_rejection());
+        assert_eq!(err.status(), Some(401));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_replaces_existing_file_atomically_with_0600_and_no_temp_leftovers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("creds.json");
+        fs::write(&path, "old-content").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let store = CredentialStore::new(&path);
+        let creds = AgentCredentials {
+            workspace_id: "ws_new".into(),
+            agent_id: "a_new".into(),
+            api_key: "rk_new".into(),
+            agent_name: Some("agent".into()),
+            agent_token: Some("at_new".into()),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        };
+        store.save(&creds).unwrap();
+
+        let perms = fs::metadata(&path).unwrap().permissions();
+        assert_eq!(perms.mode() & 0o777, 0o600);
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.workspace_id, "ws_new");
+
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["creds.json".to_string()]);
     }
 
     #[tokio::test]

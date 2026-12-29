@@ -57,10 +57,23 @@ fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
     Some(seconds.saturating_mul(1000))
 }
 
+pub(crate) fn jitter_delay_ms(delay_ms: u64) -> u64 {
+    if delay_ms <= 1 {
+        return delay_ms;
+    }
+    use std::hash::{BuildHasher, Hasher};
+    let rand = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let half = delay_ms / 2;
+    let spread = delay_ms - half;
+    half + (rand % (spread + 1))
+}
+
 fn retry_delay_ms(headers: &HeaderMap, fallback_ms: u64) -> u64 {
     parse_retry_after_ms(headers)
         .map(|delay| delay.min(MAX_RETRY_AFTER_MS))
-        .unwrap_or(fallback_ms)
+        .unwrap_or_else(|| jitter_delay_ms(fallback_ms))
 }
 
 fn request_is_retryable(method: &Method, options: &RequestOptions) -> bool {
@@ -70,14 +83,28 @@ fn request_is_retryable(method: &Method, options: &RequestOptions) -> bool {
     ) || options.idempotency_key.is_some()
 }
 
-fn should_retry_server_error(
+fn should_retry_status(
     method: &Method,
     options: &RequestOptions,
     status: u16,
     attempt: usize,
     last_attempt: usize,
 ) -> bool {
-    request_is_retryable(method, options) && (500..=599).contains(&status) && attempt < last_attempt
+    request_is_retryable(method, options)
+        && (status == 429 || (500..=599).contains(&status))
+        && attempt < last_attempt
+}
+
+fn should_retry_transport_error(
+    method: &Method,
+    options: &RequestOptions,
+    error: &reqwest::Error,
+    attempt: usize,
+    last_attempt: usize,
+) -> bool {
+    request_is_retryable(method, options)
+        && attempt < last_attempt
+        && (error.is_connect() || error.is_timeout())
 }
 
 /// Workspace write admission decides before the engine handler runs, so a denial
@@ -340,7 +367,10 @@ impl HttpClient {
             api_key: options.api_key,
             base_url: options
                 .base_url
-                .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
+                .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+                .trim()
+                .trim_end_matches('/')
+                .to_string(),
             origin_client: options
                 .origin_client
                 .unwrap_or_else(|| DEFAULT_ORIGIN_CLIENT.to_string()),
@@ -403,9 +433,9 @@ impl HttpClient {
         let url = format!("{}{}", self.base_url, path);
         let options = options.unwrap_or_default();
         let last_attempt = RETRY_BACKOFFS_MS.len() - 1;
+        let client = self.transport.client().await?;
 
         for (attempt, backoff) in RETRY_BACKOFFS_MS.iter().enumerate() {
-            let client = self.transport.client().await?;
             let mut request = self.build_request(&client, method.clone(), &url, &options);
 
             if let Some(ref q) = query {
@@ -416,14 +446,24 @@ impl HttpClient {
                 request = request.json(b);
             }
 
-            let response = request.send().await?;
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(err)
+                    if should_retry_transport_error(&method, &options, &err, attempt, last_attempt) =>
+                {
+                    let delay_ms = jitter_delay_ms(*backoff);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
             let status = response.status().as_u16();
             let attempts = (attempt + 1) as u32;
 
-            // Retry on 5xx errors, but never after the final attempt: there is
+            // Retry on 429 and 5xx errors, but never after the final attempt: there is
             // nothing left to wait for, and the caller needs this response's
             // real diagnostic instead of a swallowed "max retries exceeded".
-            if should_retry_server_error(&method, &options, status, attempt, last_attempt) {
+            if should_retry_status(&method, &options, status, attempt, last_attempt) {
                 let delay_ms = retry_delay_ms(response.headers(), *backoff);
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 continue;
@@ -613,7 +653,7 @@ impl HttpClient {
 mod tests {
     use super::{
         error_body_summary, extract_request_id, parse_retry_after_ms, retry_delay_ms,
-        should_retry_server_error, ClientOptions, HttpClient, RequestOptions, MAX_RETRY_AFTER_MS,
+        should_retry_status, ClientOptions, HttpClient, RequestOptions, MAX_RETRY_AFTER_MS,
     };
     use reqwest::header::{HeaderMap, HeaderValue};
     use reqwest::Method;
@@ -774,34 +814,96 @@ mod tests {
         headers.insert("retry-after", HeaderValue::from_static("0"));
         assert_eq!(retry_delay_ms(&headers, 200), 0);
 
-        assert!(should_retry_server_error(
+        assert!(should_retry_status(
+            &Method::GET,
+            &RequestOptions::default(),
+            429,
+            0,
+            2
+        ));
+        assert!(!should_retry_status(
+            &Method::POST,
+            &RequestOptions::default(),
+            429,
+            0,
+            2
+        ));
+        assert!(should_retry_status(
             &Method::GET,
             &RequestOptions::default(),
             503,
             1,
             2
         ));
-        assert!(!should_retry_server_error(
+        assert!(!should_retry_status(
             &Method::GET,
             &RequestOptions::default(),
             503,
             2,
             2
         ));
-        assert!(!should_retry_server_error(
+        assert!(!should_retry_status(
             &Method::POST,
             &RequestOptions::default(),
             503,
             0,
             2
         ));
-        assert!(should_retry_server_error(
+        assert!(should_retry_status(
             &Method::POST,
             &RequestOptions::with_idempotency_key("retry-374"),
             503,
             0,
             2
         ));
+    }
+
+    #[test]
+    fn base_url_trims_trailing_slashes_and_whitespace() {
+        let client = HttpClient::new(
+            ClientOptions::new("rk_test").with_base_url("  https://relay.test///  "),
+        )
+        .unwrap();
+        assert_eq!(client.base_url(), "https://relay.test");
+    }
+
+    #[tokio::test]
+    async fn retries_429_rate_limit_for_get_requests() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/workspace"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "0")
+                    .set_body_json(json!({
+                        "ok": false,
+                        "error": { "code": "rate_limited", "message": "slow down" }
+                    })),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/workspace"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "data": { "id": "ws_ok" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = HttpClient::new(
+            ClientOptions::new("rk_test").with_base_url(format!("{}/", server.uri())),
+        )
+        .unwrap();
+        let value: serde_json::Value = client.get("/v1/workspace", None, None).await.unwrap();
+        assert_eq!(value, json!({ "id": "ws_ok" }));
     }
 
     #[test]

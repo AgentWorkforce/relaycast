@@ -432,8 +432,9 @@ impl WsClient {
 
 fn reconnect_delay_ms(attempt: u32, max_delay_ms: u64) -> u64 {
     let exp = attempt.saturating_sub(1);
-    let delay = 1_000u64.saturating_mul(2u64.saturating_pow(exp));
-    delay.min(max_delay_ms.max(1_000))
+    let base = 1_000u64.saturating_mul(2u64.saturating_pow(exp));
+    let capped = base.min(max_delay_ms.max(1_000));
+    crate::client::jitter_delay_ms(capped)
 }
 
 fn node_heartbeat(registration: &NodeRegistration) -> serde_json::Value {
@@ -663,6 +664,66 @@ fn normalize_node_deliver(value: &Value) -> Option<Value> {
                     .cloned()
                     .unwrap_or(serde_json::Value::String("unknown".to_string())),
                 "text": data_obj.get("text").cloned().unwrap_or(serde_json::Value::String(String::new())),
+            }
+        }));
+    }
+
+    if event_type == "message.updated" {
+        return Some(serde_json::json!({
+            "type": event_type,
+            "channel": data_obj
+                .get("channel_name")
+                .or_else(|| data_obj.get("channel"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+            "message": {
+                "id": data_obj.get("id").cloned().unwrap_or(serde_json::Value::Null),
+                "agent_id": data_obj.get("agent_id").cloned().unwrap_or(serde_json::Value::Null),
+                "agent_name": data_obj
+                    .get("agent_name")
+                    .or_else(|| data_obj.get("from_name"))
+                    .cloned()
+                    .unwrap_or(serde_json::Value::String("unknown".to_string())),
+                "text": data_obj.get("text").cloned().unwrap_or(serde_json::Value::String(String::new())),
+            }
+        }));
+    }
+
+    if event_type == "dm.received" || event_type == "group_dm.received" {
+        let nested = data_obj.get("message").and_then(|v| v.as_object());
+        let field = |key: &str| {
+            nested
+                .and_then(|m| m.get(key))
+                .or_else(|| data_obj.get(key))
+                .cloned()
+        };
+        return Some(serde_json::json!({
+            "type": event_type,
+            "conversation_id": data_obj
+                .get("conversation_id")
+                .cloned()
+                .unwrap_or_else(|| serde_json::Value::String(String::new())),
+            "message": {
+                "id": field("id").unwrap_or_else(|| serde_json::Value::String(String::new())),
+                "agent_id": nested
+                    .and_then(|m| m.get("agent_id"))
+                    .or_else(|| data_obj.get("from_agent_id"))
+                    .or_else(|| data_obj.get("agent_id"))
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::Value::String(String::new())),
+                "agent_name": nested
+                    .and_then(|m| m.get("agent_name"))
+                    .or_else(|| data_obj.get("agent_name"))
+                    .or_else(|| data_obj.get("from_name"))
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::Value::String("unknown".to_string())),
+                "text": field("text").unwrap_or_else(|| serde_json::Value::String(String::new())),
+                "attachments": nested
+                    .and_then(|m| m.get("attachments"))
+                    .or_else(|| data_obj.get("attachments"))
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([])),
+                "injection_mode": field("injection_mode").unwrap_or(serde_json::Value::Null),
             }
         }));
     }
@@ -910,6 +971,110 @@ mod tests {
             .unwrap()
             .unwrap();
         err
+    }
+
+    #[test]
+    fn normalizes_flat_dm_group_dm_and_message_updated_deliver_frames() {
+        let dm = normalize_node_message(&json!({
+            "type": "deliver",
+            "agent": "bob",
+            "delivery_id": "del_dm",
+            "seq": 1,
+            "payload": {
+                "type": "dm.received",
+                "data": {
+                    "conversation_id": "dm_123",
+                    "id": "msg_1",
+                    "from_agent_id": "agt_alice",
+                    "from_name": "alice",
+                    "text": "hello dm"
+                }
+            }
+        }))
+        .expect("dm.received deliver should normalize");
+        let dm_event: WsEvent = serde_json::from_value(dm).expect("dm.received should deserialize");
+        match dm_event {
+            WsEvent::DmReceived(e) => {
+                assert_eq!(e.conversation_id, "dm_123");
+                assert_eq!(e.message.id, "msg_1");
+                assert_eq!(e.message.agent_id, "agt_alice");
+                assert_eq!(e.message.agent_name, "alice");
+                assert_eq!(e.message.text, "hello dm");
+            }
+            other => panic!("expected DmReceived, got {other:?}"),
+        }
+
+        let group_dm = normalize_node_message(&json!({
+            "type": "deliver",
+            "agent": "bob",
+            "delivery_id": "del_gdm",
+            "seq": 2,
+            "payload": {
+                "type": "group_dm.received",
+                "data": {
+                    "conversation_id": "gdm_456",
+                    "id": "msg_2",
+                    "agent_id": "agt_carol",
+                    "from_name": "carol",
+                    "text": "hello group"
+                }
+            }
+        }))
+        .expect("group_dm.received deliver should normalize");
+        let group_event: WsEvent =
+            serde_json::from_value(group_dm).expect("group_dm.received should deserialize");
+        match group_event {
+            WsEvent::GroupDmReceived(e) => {
+                assert_eq!(e.conversation_id, "gdm_456");
+                assert_eq!(e.message.id, "msg_2");
+                assert_eq!(e.message.agent_id, "agt_carol");
+                assert_eq!(e.message.agent_name, "carol");
+                assert_eq!(e.message.text, "hello group");
+            }
+            other => panic!("expected GroupDmReceived, got {other:?}"),
+        }
+
+        let updated = normalize_node_message(&json!({
+            "type": "deliver",
+            "agent": "bob",
+            "delivery_id": "del_upd",
+            "seq": 3,
+            "payload": {
+                "type": "message.updated",
+                "data": {
+                    "channel_name": "general",
+                    "id": "msg_3",
+                    "agent_id": "agt_dave",
+                    "from_name": "dave",
+                    "text": "edited text"
+                }
+            }
+        }))
+        .expect("message.updated deliver should normalize");
+        let updated_event: WsEvent =
+            serde_json::from_value(updated).expect("message.updated should deserialize");
+        match updated_event {
+            WsEvent::MessageUpdated(e) => {
+                assert_eq!(e.channel, "general");
+                assert_eq!(e.message.id, "msg_3");
+                assert_eq!(e.message.agent_id.as_deref(), Some("agt_dave"));
+                assert_eq!(e.message.agent_name, "dave");
+                assert_eq!(e.message.text, "edited text");
+            }
+            other => panic!("expected MessageUpdated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reconnect_delay_is_jittered_and_bounded() {
+        let samples: Vec<u64> = (0..32)
+            .map(|_| super::reconnect_delay_ms(1, 1_000))
+            .collect();
+        assert!(samples.iter().all(|&d| (500..=1_000).contains(&d)));
+        let max_samples: Vec<u64> = (0..16)
+            .map(|_| super::reconnect_delay_ms(10, 5_000))
+            .collect();
+        assert!(max_samples.iter().all(|&d| (2_500..=5_000).contains(&d)));
     }
 
     #[test]
