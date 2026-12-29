@@ -12,8 +12,8 @@ import PackageDescription
 //
 //     .package(url: "https://github.com/AgentWorkforce/relaycast.git", from: "x.y.z")
 //
-// The sources are shared with `packages/sdk-swift/Package.swift`; only the
-// manifest location differs.
+// This root manifest is the sole SwiftPM manifest for `relaycast-swift`; there
+// is no separate `packages/sdk-swift/Package.swift`.
 let package = Package(
     name: "relaycast-swift",
     platforms: [
