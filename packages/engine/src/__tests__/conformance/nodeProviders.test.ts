@@ -1780,7 +1780,7 @@ describe('node providers', () => {
     const helper = await registerAgent(stack.app, ws.workspaceKey, 'detail-helper');
     const register = await stack.app.request('/v1/actions', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${helper.token}` },
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ws.workspaceKey}` },
       body: JSON.stringify({ name: 'resolve-me', description: 'agent wins', handler_agent: helper.name }),
     });
     expect(register.status).toBe(201);

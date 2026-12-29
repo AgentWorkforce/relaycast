@@ -10,6 +10,9 @@ type Db = ReturnType<typeof getDb>;
 type TriggerRow = typeof triggers.$inferSelect;
 
 const TRIGGER_RATE_LIMIT_MS = 5_000;
+export const MAX_TRIGGER_PATTERN_LENGTH = 256;
+export const MAX_TRIGGERS_PER_WORKSPACE = 100;
+const MAX_QUANTIFIER_BOUND = 100;
 
 export interface TriggerMessageInput {
   id: string;
@@ -28,13 +31,322 @@ function normalizeChannelName(name: string | null): string | null {
   return name.startsWith('#') ? name.slice(1) : name;
 }
 
+type QuantifierInfo = {
+  /** Can repeat more than once (`+`, `*`, `{m,}`, `{m,n}` with n > 1, `{m}` with m > 1). */
+  repeats: boolean;
+  /** Unbounded upper bound (`+`, `*`, `{m,}`). */
+  unbounded: boolean;
+  /** Variable repetition count (`*`, `+`, `?`, `{m,}`, `{m,n}` with n > m). */
+  variable: boolean;
+};
+
+function readQuantifier(pattern: string, start: number): { info: QuantifierInfo; end: number } | null {
+  const ch = pattern[start];
+  if (ch === '*') {
+    return { info: { repeats: true, unbounded: true, variable: true }, end: start + 1 };
+  }
+  if (ch === '+') {
+    return { info: { repeats: true, unbounded: true, variable: true }, end: start + 1 };
+  }
+  if (ch === '?') {
+    return { info: { repeats: false, unbounded: false, variable: true }, end: start + 1 };
+  }
+  if (ch === '{') {
+    const match = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(start));
+    if (!match) return null;
+    const min = Number.parseInt(match[1]!, 10);
+    const hasComma = match[0]!.includes(',');
+    const maxRaw = match[2];
+    const hasMax = hasComma && maxRaw !== undefined && maxRaw !== '';
+    const max = hasMax ? Number.parseInt(maxRaw, 10) : hasComma ? null : min;
+    if (min > MAX_QUANTIFIER_BOUND || (max !== null && max > MAX_QUANTIFIER_BOUND)) {
+      throw codedError(
+        `pattern quantifier bound must be at most ${MAX_QUANTIFIER_BOUND}`,
+        'invalid_pattern',
+        400,
+      );
+    }
+    return {
+      info: {
+        repeats: max === null || max > 1,
+        unbounded: max === null,
+        variable: max === null || max !== min,
+      },
+      end: start + match[0]!.length,
+    };
+  }
+  return null;
+}
+
+function skipCharClass(pattern: string, start: number): { end: number; isWildcard: boolean } {
+  let i = start + 1;
+  if (pattern[i] === '^') i += 1;
+  // First char `]` inside a character class is literal in JS RegExp.
+  if (pattern[i] === ']') i += 1;
+  while (i < pattern.length) {
+    if (pattern[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (pattern[i] === ']') {
+      const body = pattern.slice(start + 1, i);
+      const isWildcard = body.startsWith('^')
+        || body === '\\s\\S'
+        || body === '\\S\\s'
+        || body === '\\d\\D'
+        || body === '\\D\\d'
+        || body === '\\w\\W'
+        || body === '\\W\\w';
+      return { end: i + 1, isWildcard };
+    }
+    i += 1;
+  }
+  return { end: pattern.length, isWildcard: false };
+}
+
+function hasOverlappingAlternation(branches: string[]): boolean {
+  if (branches.length < 2) return false;
+  const firstChars = new Set<string>();
+  for (const branch of branches) {
+    if (branch.length === 0) return true;
+    // If a branch starts with a non-literal atom (escape, class, wildcard, group),
+    // treat it conservatively as potentially overlapping with another branch.
+    const ch = branch[0]!;
+    if (ch === '\\' || ch === '[' || ch === '.' || ch === '(' || ch === '^' || ch === '$') {
+      return true;
+    }
+    if (firstChars.has(ch)) {
+      return true;
+    }
+    firstChars.add(ch);
+  }
+  return false;
+}
+
+interface GroupFrame {
+  branchStart: number;
+  branches: string[];
+  hasRepeatingQuantifier: boolean;
+  lastAtomWasUnbounded: boolean;
+  lastUnboundedAtom: string | null;
+  unboundedWildcards: number;
+}
+
+function createFrame(branchStart: number): GroupFrame {
+  return {
+    branchStart,
+    branches: [],
+    hasRepeatingQuantifier: false,
+    lastAtomWasUnbounded: false,
+    lastUnboundedAtom: null,
+    unboundedWildcards: 0,
+  };
+}
+
+function assertSafePattern(pattern: string): void {
+  const stack: GroupFrame[] = [createFrame(0)];
+  let i = 0;
+
+  while (i < pattern.length) {
+    const ch = pattern[i]!;
+    const frame = stack[stack.length - 1]!;
+
+    if (ch === '\\') {
+      const next = pattern[i + 1];
+      if (next === undefined) break;
+      // Reject numeric and named backreferences (exponential backtracking risk).
+      if ((next >= '1' && next <= '9') || next === 'k') {
+        throw codedError('pattern must not contain backreferences', 'invalid_pattern', 400);
+      }
+      const atom = pattern.slice(i, i + 2);
+      i += 2;
+      const q = readQuantifier(pattern, i);
+      if (q) {
+        i = q.end;
+        // Consume optional lazy/possessive marker
+        if (pattern[i] === '?') i += 1;
+        if (q.info.repeats && q.info.variable) {
+          frame.hasRepeatingQuantifier = true;
+        }
+        if (q.info.unbounded) {
+          if (frame.lastAtomWasUnbounded && (frame.lastUnboundedAtom === atom || frame.lastUnboundedAtom === '.')) {
+            throw codedError('pattern contains unsafe overlapping repetition', 'invalid_pattern', 400);
+          }
+          frame.lastAtomWasUnbounded = true;
+          frame.lastUnboundedAtom = atom;
+          continue;
+        }
+      }
+      frame.lastAtomWasUnbounded = false;
+      frame.lastUnboundedAtom = null;
+      continue;
+    }
+
+    if (ch === '[') {
+      const cls = skipCharClass(pattern, i);
+      const atom = pattern.slice(i, cls.end);
+      i = cls.end;
+      const q = readQuantifier(pattern, i);
+      if (q) {
+        i = q.end;
+        if (pattern[i] === '?') i += 1;
+        if (q.info.repeats && q.info.variable) {
+          frame.hasRepeatingQuantifier = true;
+        }
+        if (q.info.unbounded) {
+          if (frame.lastAtomWasUnbounded && (frame.lastUnboundedAtom === atom || cls.isWildcard || frame.lastUnboundedAtom === '.')) {
+            throw codedError('pattern contains unsafe overlapping repetition', 'invalid_pattern', 400);
+          }
+          frame.lastAtomWasUnbounded = true;
+          frame.lastUnboundedAtom = cls.isWildcard ? '.' : atom;
+          if (cls.isWildcard) {
+            frame.unboundedWildcards += 1;
+            if (frame.unboundedWildcards >= 3) {
+              throw codedError('pattern contains too many unbounded wildcard repetitions', 'invalid_pattern', 400);
+            }
+          }
+          continue;
+        }
+      }
+      frame.lastAtomWasUnbounded = false;
+      frame.lastUnboundedAtom = null;
+      continue;
+    }
+
+    if (ch === '(') {
+      let bodyStart = i + 1;
+      if (pattern[bodyStart] === '?') {
+        if (pattern[bodyStart + 1] === ':' || pattern[bodyStart + 1] === '=' || pattern[bodyStart + 1] === '!') {
+          bodyStart += 2;
+        } else if (pattern[bodyStart + 1] === '<') {
+          if (pattern[bodyStart + 2] === '=' || pattern[bodyStart + 2] === '!') {
+            bodyStart += 3;
+          } else {
+            const close = pattern.indexOf('>', bodyStart + 2);
+            bodyStart = close === -1 ? pattern.length : close + 1;
+          }
+        }
+      }
+      stack.push(createFrame(bodyStart));
+      i = bodyStart;
+      continue;
+    }
+
+    if (ch === '|') {
+      frame.branches.push(pattern.slice(frame.branchStart, i));
+      frame.branchStart = i + 1;
+      frame.lastAtomWasUnbounded = false;
+      frame.lastUnboundedAtom = null;
+      frame.unboundedWildcards = 0;
+      i += 1;
+      continue;
+    }
+
+    if (ch === ')') {
+      if (stack.length === 1) {
+        i += 1;
+        continue;
+      }
+      const closed = stack.pop()!;
+      closed.branches.push(pattern.slice(closed.branchStart, i));
+      const parent = stack[stack.length - 1]!;
+      i += 1;
+      const q = readQuantifier(pattern, i);
+      if (q) {
+        i = q.end;
+        if (pattern[i] === '?') i += 1;
+        if (q.info.repeats) {
+          if (closed.hasRepeatingQuantifier) {
+            throw codedError('pattern contains unsafe nested quantifiers', 'invalid_pattern', 400);
+          }
+          if (closed.branches.length > 1 && hasOverlappingAlternation(closed.branches)) {
+            throw codedError('pattern contains unsafe repeated alternation', 'invalid_pattern', 400);
+          }
+          if (q.info.variable) {
+            parent.hasRepeatingQuantifier = true;
+          }
+        }
+        if (q.info.unbounded) {
+          if (parent.lastAtomWasUnbounded && (parent.lastUnboundedAtom === '.' || closed.unboundedWildcards > 0)) {
+            throw codedError('pattern contains unsafe overlapping repetition', 'invalid_pattern', 400);
+          }
+          parent.lastAtomWasUnbounded = true;
+          parent.lastUnboundedAtom = closed.unboundedWildcards > 0 ? '.' : null;
+          if (closed.unboundedWildcards > 0) {
+            parent.unboundedWildcards += 1;
+            if (parent.unboundedWildcards >= 3) {
+              throw codedError('pattern contains too many unbounded wildcard repetitions', 'invalid_pattern', 400);
+            }
+          }
+          continue;
+        }
+      }
+      if (closed.hasRepeatingQuantifier) {
+        parent.hasRepeatingQuantifier = true;
+      }
+      if (closed.unboundedWildcards > 0 && closed.lastAtomWasUnbounded) {
+        if (parent.lastAtomWasUnbounded && parent.lastUnboundedAtom === '.') {
+          throw codedError('pattern contains unsafe overlapping repetition', 'invalid_pattern', 400);
+        }
+        parent.lastAtomWasUnbounded = true;
+        parent.lastUnboundedAtom = '.';
+        parent.unboundedWildcards += closed.unboundedWildcards;
+        if (parent.unboundedWildcards >= 3) {
+          throw codedError('pattern contains too many unbounded wildcard repetitions', 'invalid_pattern', 400);
+        }
+      } else {
+        parent.lastAtomWasUnbounded = false;
+        parent.lastUnboundedAtom = null;
+      }
+      continue;
+    }
+
+    const isWildcard = ch === '.';
+    i += 1;
+    const q = readQuantifier(pattern, i);
+    if (q) {
+      i = q.end;
+      if (pattern[i] === '?') i += 1;
+      if (q.info.repeats && q.info.variable) {
+        frame.hasRepeatingQuantifier = true;
+      }
+      if (q.info.unbounded) {
+        if (frame.lastAtomWasUnbounded && (frame.lastUnboundedAtom === ch || (isWildcard && frame.lastUnboundedAtom !== null) || frame.lastUnboundedAtom === '.')) {
+          throw codedError('pattern contains unsafe overlapping repetition', 'invalid_pattern', 400);
+        }
+        frame.lastAtomWasUnbounded = true;
+        frame.lastUnboundedAtom = ch;
+        if (isWildcard) {
+          frame.unboundedWildcards += 1;
+          if (frame.unboundedWildcards >= 3) {
+            throw codedError('pattern contains too many unbounded wildcard repetitions', 'invalid_pattern', 400);
+          }
+        }
+        continue;
+      }
+    }
+    if (ch !== '^' && ch !== '$') {
+      frame.lastAtomWasUnbounded = false;
+      frame.lastUnboundedAtom = null;
+    }
+  }
+}
+
 function validatePattern(pattern?: string | null) {
   if (!pattern) return;
+  if (pattern.length > MAX_TRIGGER_PATTERN_LENGTH) {
+    throw codedError(
+      `pattern must be at most ${MAX_TRIGGER_PATTERN_LENGTH} characters`,
+      'invalid_pattern',
+      400,
+    );
+  }
   try {
     new RegExp(pattern);
   } catch {
     throw codedError('pattern must be a valid regular expression', 'invalid_pattern', 400);
   }
+  assertSafePattern(pattern);
 }
 
 function publicTrigger(row: TriggerRow) {
@@ -92,6 +404,18 @@ export async function createTrigger(
   },
 ) {
   validatePattern(data.pattern);
+  const existing = await db
+    .select({ id: triggers.id })
+    .from(triggers)
+    .where(eq(triggers.workspaceId, workspaceId))
+    .limit(MAX_TRIGGERS_PER_WORKSPACE);
+  if (existing.length >= MAX_TRIGGERS_PER_WORKSPACE) {
+    throw codedError(
+      `Workspace trigger limit (${MAX_TRIGGERS_PER_WORKSPACE}) reached`,
+      'trigger_limit_exceeded',
+      429,
+    );
+  }
   const [created] = await db
     .insert(triggers)
     .values({
@@ -163,7 +487,8 @@ export async function fireMessageTriggers(args: {
   const rows = await args.db
     .select()
     .from(triggers)
-    .where(and(eq(triggers.workspaceId, args.workspaceId), eq(triggers.enabled, true)));
+    .where(and(eq(triggers.workspaceId, args.workspaceId), eq(triggers.enabled, true)))
+    .limit(MAX_TRIGGERS_PER_WORKSPACE);
 
   const now = Date.now();
   const cutoff = new Date(now - TRIGGER_RATE_LIMIT_MS);

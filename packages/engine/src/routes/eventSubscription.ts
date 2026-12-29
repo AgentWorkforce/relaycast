@@ -52,6 +52,9 @@ eventSubscriptionRoutes.post('/subscriptions/signal', requireAuth, rateLimit, c 
 
 async function create(c: Context<AppEnv>, signal: boolean) {
   try {
+    if (!signal && c.get('agent')) {
+      return jsonError(c, 'forbidden', 'Workspace key required for full event subscriptions', 403);
+    }
     const db = c.get('db');
     const workspace = c.get('workspace');
     const parsed = await parseJsonBody(c, createSubscriptionSchema, (failure) => {
