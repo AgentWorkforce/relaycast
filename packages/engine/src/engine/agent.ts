@@ -556,7 +556,7 @@ export async function listAgents(
   // offline can only match rows that store it, or offline rows that saved it
   // and can still get it back. Read those as two disjoint branches, so neither
   // walks every offline row in the workspace.
-  let branches: [SQL, SQL] | undefined;
+  let branches: SQL[] | undefined;
   if (nodeLivenessAuthority(db) && requestedStatus && requestedStatus !== 'all' && requestedStatus !== 'offline') {
     const stored = requestedStatus === 'active' ? ['active', 'online'] : [requestedStatus];
     // A saved status only comes back through a live hosting node
@@ -566,7 +566,9 @@ export async function listAgents(
     // effectiveAgentStatusesWithAuthority: a node with no row or no checkpoint
     // is still a probe candidate. Keep the predicate of
     // idx_agents_liveness_restore literal so SQLite and D1 can prove it.
-    const checkpointCutoff = sqlx.numericParam(db, (now - NODE_ONLINE_CANDIDATE_RECENCY_MS) / 1_000);
+    // secondsBound: the cutoffs below are compared by >= and < only, so
+    // PostgreSQL can seek them as bigints (see sqlx.secondsBound).
+    const checkpointCutoff = sqlx.secondsBound(db, (now - NODE_ONLINE_CANDIDATE_RECENCY_MS) / 1_000);
     branches = [
       // Seeks idx_agents_roster on (workspace_id, status).
       sql`${agents.status} IN ${stored}`,
@@ -574,6 +576,46 @@ export async function listAgents(
         AND ${agents.statusBeforeLivenessLoss} IN ${stored}
         AND (${nodes.lastHeartbeatAt} IS NULL OR ${nodes.lastHeartbeatAt} >= ${checkpointCutoff})`,
     ];
+    if (requestedStatus === 'active') {
+      // Stored `active` rows hosted on dead nodes accumulate (the sweep skips
+      // hosted rows under node authority), and none of them can read active.
+      // So read stored-active rows node first, as two disjoint branches:
+      //
+      // - seen within the agent TTL, from idx_agents_roster on (workspace_id,
+      //   status, last_seen). This holds every row that can be active without
+      //   a live node: rows not hosted via a node, and direct rows (which fall
+      //   back to effectiveAgentStatus when their node is not live).
+      // - quiet rows hosted on a node that can still be reported online, sought
+      //   per node on idx_agents_location_node_liveness_revision. The nodes are
+      //   the distinct hosting nodes in that index (a loose index scan: one
+      //   seek per node, not per row), kept when their row is missing, has no
+      //   checkpoint, or has a recent one, exactly like the `settled` test in
+      //   effectiveAgentStatusesWithAuthority. Nodes are matched by id alone,
+      //   as the checkpoint join is. A quiet row on a settled node resolves
+      //   offline (direct ones through the TTL), so it is never read.
+      //
+      // `|| ''` keeps idx_agents_roster from seeking the quiet branch's status,
+      // which would walk every quiet stored-active row in the workspace. The
+      // partial-index predicate stays literal so SQLite and D1 can prove it.
+      const hosted = sql`"h"."workspace_id" = ${workspaceId} AND "h"."location_type" = 'via_node'
+        AND "h"."location_node_id" IS NOT NULL AND "h"."status" NOT IN ('offline', 'released')`;
+      const candidateNodes = sql`WITH RECURSIVE "hosts"("id") AS (
+          SELECT min("h"."location_node_id") FROM ${agents} "h" WHERE ${hosted}
+          UNION ALL
+          SELECT (SELECT min("h"."location_node_id") FROM ${agents} "h" WHERE ${hosted} AND "h"."location_node_id" > "hosts"."id")
+          FROM "hosts" WHERE "hosts"."id" IS NOT NULL
+        )
+        SELECT "hosts"."id" FROM "hosts" LEFT JOIN ${nodes} "c" ON "c"."id" = "hosts"."id"
+        WHERE "hosts"."id" IS NOT NULL AND ("c"."last_heartbeat_at" IS NULL OR "c"."last_heartbeat_at" >= ${checkpointCutoff})`;
+      const ttlCutoff = sqlx.secondsBound(db, cutoff);
+      branches = [
+        sql`${agents.status} IN ${stored} AND ${agents.lastSeen} >= ${ttlCutoff}`,
+        sql`${agents.status} || '' IN ${stored} AND ${agents.lastSeen} < ${ttlCutoff}
+          AND ${agents.locationType} = 'via_node' AND ${agents.locationNodeId} IS NOT NULL AND ${agents.status} NOT IN ('offline', 'released')
+          AND ${agents.locationNodeId} IN (${candidateNodes})`,
+        branches[1],
+      ];
+    }
   }
   if ((!requestedStatus || requestedStatus === 'all') && !options.includeStale && !byName) {
     const recent = sql`${agents.lastSeen} >= ${sqlx.numericParam(db, (now - AGENT_ROSTER_RECENCY_MS) / 1_000)}`;
@@ -617,11 +659,15 @@ export async function listAgents(
     // Released rows are tombstones retained only to keep history attributable;
     // they are not roster members, so `agent list` must not fill with them.
     .where(where);
-  // The branches are disjoint (a row stores the status or is offline), so
-  // UNION ALL returns each row once. Rows come back unordered, as before.
-  const rows = await (branches
-    ? select(and(...conditions, branches[0])).unionAll(select(and(...conditions, branches[1])))
-    : select(and(...conditions)));
+  // The branches are disjoint (a row stores the status or is offline; a stored
+  // row was seen within the TTL or not), so UNION ALL returns each row once.
+  // Rows come back unordered, as before.
+  const branch = (i: number) => select(and(...conditions, branches![i]));
+  const rows = await (!branches
+    ? select(and(...conditions))
+    : branches.length === 3
+      ? branch(0).unionAll(branch(1)).unionAll(branch(2))
+      : branch(0).unionAll(branch(1)));
 
   const checkpoints = new Map<string, NodeCheckpoint>();
   for (const { checkpoint } of rows) if (checkpoint?.id) checkpoints.set(checkpoint.id, checkpoint);

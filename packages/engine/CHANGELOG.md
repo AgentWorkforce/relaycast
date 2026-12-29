@@ -7,7 +7,17 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Patch]
+
+### Fixed
+
+- Under a node liveness authority, `listAgents` for `active` reads stored-`active` rows node first, so it no longer walks the stored-`active` rows that build up on dead nodes (the sweep skips hosted rows under node authority). The SELECT is now three disjoint `UNION ALL` branches:
+  - rows seen within the agent TTL, sought on `idx_agents_roster` `(workspace_id, status, last_seen)`;
+  - quiet `via_node` rows, sought per candidate node on `idx_agents_location_node_liveness_revision`. The candidates are the distinct hosting nodes found by a recursive loose index scan whose checkpoint is missing or newer than `NODE_ONLINE_CANDIDATE_RECENCY_MS`;
+  - the existing restore branch on `idx_agents_liveness_restore`.
+
+  Results and probes are unchanged, and rows stay unordered. No new migration.
+- On PostgreSQL, the TTL and checkpoint cutoffs of that read are now bound as whole-second `bigint` (new `sqlx.secondsBound`, the ceiling of the fractional cutoff; this is exact for `>=` and `<` on the whole-second columns) instead of `numeric`. A `numeric` bound cast `last_seen` and `last_heartbeat_at`, so their btrees could only filter, not seek the range. SQLite keeps the exact value.
 
 ## [15.2.1] - 2026-12-29
 

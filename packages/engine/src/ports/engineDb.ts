@@ -91,6 +91,12 @@ type CrossJoinFn<
   AppendToNullabilityMap<TNull, TJoinedName, 'cross'>
 >;
 
+/** A `UNION ALL` of selects shaped like `TArm`; awaiting it yields the rows. */
+export type EngineCompoundSelect<TResult, TArm> = PromiseLike<TResult> & SQLWrapper & {
+  unionAll(rhs: TArm): EngineCompoundSelect<TResult, TArm>;
+  toSQL(): Query;
+};
+
 /** A SELECT under construction; awaiting it yields the inferred rows. */
 export interface EngineSelect<
   TTableName extends string | undefined,
@@ -116,8 +122,8 @@ export interface EngineSelect<
   as<TAlias extends string>(
     alias: TAlias,
   ): Subquery<TAlias, EngineAliasedSelection<TSelectedFields, TAlias>> & EngineAliasedSelection<TSelectedFields, TAlias>;
-  /** `this UNION ALL rhs`; rows keep this select's shape. */
-  unionAll(rhs: this): PromiseLike<TResult> & SQLWrapper & { toSQL(): Query };
+  /** `this UNION ALL rhs`; rows keep this select's shape. Further arms chain on. */
+  unionAll(rhs: this): EngineCompoundSelect<TResult, this>;
   toSQL(): Query;
 }
 

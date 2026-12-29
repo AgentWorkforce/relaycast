@@ -1,10 +1,11 @@
 import pg from 'pg';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AGENT_ROSTER_RECENCY_MS, listAgents } from '../../engine/agent.js';
+import { AGENT_LIVENESS_TTL_MS, AGENT_ROSTER_RECENCY_MS, listAgents } from '../../engine/agent.js';
 import { directNodeIdForAgent, NODE_ONLINE_CANDIDATE_RECENCY_MS } from '../../engine/node.js';
 import { configureNodeLiveness, inspectNodesLiveness } from '../../engine/nodeLiveness.js';
 import { createWorkspace, makeNodeStack, type TestStack } from './harness.js';
-import { RESTORE_INDEX, RESTORE_INDEX_DDL } from './livenessRestoreIndex.js';
+import { RESTORE_INDEX } from './livenessRestoreIndex.js';
+import { pgTempTableDdl } from './pgSnapshotDdl.js';
 import type { NodeLivenessSnapshot } from '../../ports/nodeLiveness.js';
 
 // Rows a hosted (node-authority) roster holds in a large workspace: most are
@@ -197,13 +198,23 @@ const OLD_STATUS_READ = `SELECT "agents"."id" FROM "agents" LEFT JOIN "nodes" ON
 const userFunctions = !process.versions.bun;
 
 // visit() runs once per index entry a branch's cursor reaches. rowid is in
-// every index, so SQLite tests it before any table lookup.
-const counted = (source: string) => source.replaceAll('"agents"."workspace_id" = ?', '"agents"."workspace_id" = ? AND visit("agents".rowid)');
+// every index, so SQLite tests it before any table lookup. "h" is the active
+// read's loose scan over hosting nodes.
+const counted = (source: string) => source
+  .replaceAll('"agents"."workspace_id" = ?', '"agents"."workspace_id" = ? AND visit("agents".rowid)')
+  .replaceAll('"h"."workspace_id" = ?', '"h"."workspace_id" = ? AND visit("h".rowid)');
 
 // One SEARCH step: the index and the equality terms it seeks on, as SQLite
 // prints them (an IN list prints as one `column=?`).
 const SEARCH = /^SEARCH agents USING (?:COVERING )?INDEX (\w+) \((.+)\)$/;
 type Terms = Record<string, readonly unknown[]>;
+// A seek: equality terms, then at most one range term SQLite prints as
+// `column>?` (for > and >=) or `column<?` (for < and <=).
+type Seek = { terms: Terms; range?: [column: string, op: '>=' | '<', value: unknown] };
+const seekText = ({ terms, range }: Seek) => [
+  ...Object.keys(terms).map(column => `${column}=?`),
+  ...(range ? [`${range[0]}${range[1][0]}?`] : []),
+].join(' AND ');
 
 describe('status reads beside many offline rows', () => {
   // Rows that resolve offline whatever any authority says: dead hosted
@@ -309,7 +320,7 @@ describe('status reads beside many offline rows', () => {
    * one, counting index entries visited. Without the restore index, the
    * offline branch can seek only (workspace_id, status) of idx_agents_roster.
    */
-  async function measure(status: string, { index = true }: { index?: boolean } = {}) {
+  async function measure(status: string, { index = true, candidates = ['nd_live'] }: { index?: boolean; candidates?: string[] } = {}) {
     const db = stack.runtime.deps.db;
     const everything = await listAgents(db, workspaceId, 'all', { includeStale: true });
     const statusOf = new Map(everything.map(row => [row.id, row.status]));
@@ -329,31 +340,40 @@ describe('status reads beside many offline rows', () => {
       .map(step => step.detail);
     // Entries of `index` (so within its partial predicate) matching `terms`,
     // counted through a seek on exactly those terms.
-    const entries = (index: string, terms: Terms) => {
+    const entries = (index: string, seek: Seek) => {
+      const { terms, range } = seek;
       const { sql: ddl } = sqlite.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?").get(index) as { sql: string };
       const partial = /\sWHERE\s([\s\S]+)$/i.exec(ddl)?.[1];
       const where = Object.entries(terms).map(([column, values]) => `"agents"."${column}" IN (${values.map(() => '?').join(', ')})`);
+      if (range) where.push(`"agents"."${range[0]}" ${range[1]} ?`);
       const text = `SELECT count(*) AS n FROM agents INDEXED BY ${index} WHERE ${[...where, ...(partial ? [`(${partial})`] : [])].join(' AND ')}`;
-      const args = Object.values(terms).flat();
+      const args = [...Object.values(terms).flat(), ...(range ? [range[2]] : [])];
       const [step, ...rest] = plan(text, args);
       expect(rest).toEqual([]);
-      expect(SEARCH.exec(step)?.slice(1)).toEqual([index, Object.keys(terms).map(column => `${column}=?`).join(' AND ')]);
+      expect(SEARCH.exec(step)?.slice(1)).toEqual([index, seekText(seek)]);
       return (sqlite.prepare(text).get(...args) as { n: number }).n;
     };
+    // The active read's loose scan seeks idx_agents_location_node_liveness_revision
+    // once per distinct hosting node and reads one entry each time.
+    const hostingNodes = () => (sqlite.prepare(`SELECT count(DISTINCT location_node_id) AS n FROM agents
+      WHERE workspace_id = ? AND location_type = 'via_node' AND location_node_id IS NOT NULL AND status NOT IN ('offline', 'released')`)
+      .get(workspaceId) as { n: number }).n;
     // Per compound branch, in plan order: the one agents step must be a SEARCH
     // on exactly `terms`; the branch visits that range.
-    const ranges = (steps: string[], branches: Terms[]) => {
+    const ranges = (steps: string[], branches: Seek[]) => {
       const split = steps.join('\n').split('\nUNION ALL\n').map(branch => branch.split('\n').filter(step => /^(SCAN|SEARCH) agents\b/.test(step)));
       expect(split.map(branch => branch.length)).toEqual(branches.map(() => 1));
-      return branches.reduce((total, terms, i) => {
-        const [, index, seek] = SEARCH.exec(split[i][0]) ?? [];
-        expect(seek, split[i][0]).toBe(Object.keys(terms).map(column => `${column}=?`).join(' AND '));
-        return total + entries(index, terms);
+      return branches.reduce((total, seek, i) => {
+        const [, index, terms] = SEARCH.exec(split[i][0]) ?? [];
+        expect(terms, split[i][0]).toBe(seekText(seek));
+        return total + entries(index, seek);
       }, 0);
     };
-    const replay = (text: string, args: unknown[], branches: Terms[]) => {
+    const replay = (text: string, args: unknown[], branches: Seek[]) => {
       const steps = plan(text, args);
-      const ranged = ranges(steps, branches);
+      // Loose-scan seeks (alias "h"), each reading one index entry.
+      const loose = steps.some(step => /^SEARCH h USING/.test(step)) ? hostingNodes() : 0;
+      const ranged = ranges(steps, branches) + loose;
       const ids = (sqlite.prepare(text).raw(true).all(...args) as unknown[][]).map(row => row[0] as string);
       if (userFunctions) {
         // The counter measures the work; it does not change the plan or rows.
@@ -363,20 +383,22 @@ describe('status reads beside many offline rows', () => {
         expect(countedIds).toEqual(ids);
         expect(visits, 'entries the cursors reached').toBe(ranged);
       }
-      return { ids, visits: ranged, plan: steps };
+      return { ids, visits: ranged, loose, plan: steps };
     };
     const stored = ['active', 'online'];
     // The statement binds the stored statuses once per branch.
-    expect(params.filter(param => stored.includes(param as string))).toEqual([...stored, ...stored]);
+    expect(params.filter(param => stored.includes(param as string))).toEqual([...stored, ...stored, ...stored]);
     const workspace = { workspace_id: [workspaceId] };
+    const ttlCutoff = (NOW - AGENT_LIVENESS_TTL_MS) / 1_000;
     return {
       expected, statusOf, read, params,
-      before: replay(OLD_STATUS_READ, [workspaceId, ...stored, ...stored], [workspace]),
+      before: replay(OLD_STATUS_READ, [workspaceId, ...stored, ...stored], [{ terms: workspace }]),
       after: replay(source, params, [
-        { ...workspace, status: stored },
+        { terms: { ...workspace, status: stored }, range: ['last_seen', '>=', ttlCutoff] },
+        { terms: { ...workspace, location_node_id: candidates } },
         index
-          ? { ...workspace, status: ['offline'], status_before_liveness_loss: stored }
-          : { ...workspace, status: ['offline'] },
+          ? { terms: { ...workspace, status: ['offline'], status_before_liveness_loss: stored } }
+          : { terms: { ...workspace, status: ['offline'] } },
       ]),
     };
   }
@@ -408,19 +430,25 @@ describe('status reads beside many offline rows', () => {
     // Old: one range over the workspace prefix, visiting every row in it.
     expect(before.plan.join('\n')).toMatch(/^SEARCH agents USING INDEX idx_agents_roster \(workspace_id=\?\)$/m);
     expect(before.visits).toBe(VISIBLE.length + 1 + unrelated + restorable);
-    // New: stored rows from idx_agents_roster, offline rows from the restore
-    // index keyed on the saved status; never an offline range by workspace and status alone.
-    const [storedBranch, restoreBranch] = after.plan.join('\n').split('\nUNION ALL\n');
-    expect(storedBranch).toMatch(/^COMPOUND QUERY\nLEFT-MOST SUBQUERY\n/);
-    expect(storedBranch).toMatch(/^SEARCH agents USING INDEX idx_agents_roster \(workspace_id=\? AND status=\?\)$/m);
+    // New: recently seen stored rows from idx_agents_roster, quiet hosted ones
+    // per candidate node, offline rows from the restore index keyed on the
+    // saved status; never an offline range by workspace and status alone.
+    const [recentBranch, quietBranch, restoreBranch] = after.plan.join('\n').split('\nUNION ALL\n');
+    expect(recentBranch).toMatch(/^COMPOUND QUERY\nLEFT-MOST SUBQUERY\n/);
+    expect(recentBranch).toMatch(/^SEARCH agents USING INDEX idx_agents_roster \(workspace_id=\? AND status=\? AND last_seen>\?\)$/m);
+    expect(quietBranch).toMatch(/^SEARCH agents USING INDEX idx_agents_location_node_liveness_revision \(workspace_id=\? AND location_node_id=\?\)$/m);
     expect(restoreBranch).toMatch(/^SEARCH agents USING INDEX idx_agents_liveness_restore \(workspace_id=\? AND status=\? AND status_before_liveness_loss=\?\)$/m);
     expect(restoreBranch).not.toMatch(/idx_agents_roster/);
     expect(params).not.toContain('offline');
-    // Visited: live-a, then every offline hosted row that saved `active`. The
-    // dead sessions on settled nodes are in that range; the node join drops them.
+    // Visited: live-a in the recent range; one loose-scan seek for nd_live (the
+    // only node hosting a non-offline row) and live-a again in its node range,
+    // where it is too recent to match; then every offline hosted row that
+    // saved `active`. The dead sessions on settled nodes are in that range;
+    // the node join drops them.
     const settledSessions = Math.ceil(unrelated / 3);
-    expect(after.visits).toBe(1 + VISIBLE.length + restorable + settledSessions);
-    expect(after.ids).toHaveLength(after.visits - settledSessions);
+    expect(after.loose).toBe(1);
+    expect(after.visits).toBe(1 + 2 + VISIBLE.length + restorable + settledSessions);
+    expect(after.ids).toHaveLength(after.visits - settledSessions - 2);
     expect(after.visits).toBeLessThan(before.visits);
   });
 
@@ -431,8 +459,143 @@ describe('status reads beside many offline rows', () => {
     expect(read.probes).toEqual(probed());
     expect(after.plan.join('\n')).not.toMatch(/idx_agents_liveness_restore/);
     expect(after.plan.join('\n')).toMatch(/^SEARCH agents USING INDEX idx_agents_roster \(workspace_id=\? AND status=\?\)$/m);
-    // Every offline row in the workspace, as the old read did.
-    expect(after.visits).toBe(before.visits);
+    // Every offline row in the workspace, as the old read did, plus the quiet
+    // branch's loose-scan seek and node range (live-a's node, nd_live).
+    expect(after.visits).toBe(before.visits + 2);
+  });
+
+  /**
+   * `dead` stored-active hosted rows, quiet past the agent TTL, on 20 nodes
+   * whose checkpoints are too old to be reported online (the sweep leaves
+   * hosted rows' stored status alone under node authority), beside one row of
+   * each shape the active read must get right.
+   */
+  async function seedStoredDead(dead: number) {
+    const sqlite = stack.runtime.handle.sqlite;
+    const { workspaceId: otherWorkspace } = await createWorkspace(stack.app, `other-${dead}`);
+    const insertNode = sqlite.prepare('INSERT INTO nodes (id, workspace_id, name, token_hash, status, last_heartbeat_at) VALUES (?, ?, ?, ?, ?, ?)');
+    const insert = sqlite.prepare(`
+      INSERT INTO agents (id, workspace_id, name, token_hash, status, status_before_liveness_loss, last_seen, location_type, location_node_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const directFresh = directNodeIdForAgent('ag_direct-fresh');
+    const directQuiet = directNodeIdForAgent('ag_direct-quiet');
+    const nodeRows = [
+      ['nd_live', workspaceId, 'online', FRESH],
+      ['nd_nullhb', workspaceId, 'offline', null],
+      ['nd_edge', workspaceId, 'online', EDGE_AT],
+      ['nd_idle', workspaceId, 'online', FRESH],
+      // Matched by id alone, as the checkpoint join is.
+      ['nd_other', otherWorkspace, 'online', FRESH],
+      [directFresh, workspaceId, 'offline', SETTLED_AT],
+      [directQuiet, workspaceId, 'offline', SETTLED_AT],
+      // Checkpointed online once, a second past the bound: still settled.
+      ['nd_settled_0', workspaceId, 'online', SETTLED_AT],
+      ...Array.from({ length: 19 }, (_, n) => [`nd_settled_${n + 1}`, workspaceId, 'offline', SETTLED_AT - 30 * 86_400]),
+    ] as const;
+    const rows = [
+      // name, status, saved, last_seen, location, node
+      ['quiet-live', 'active', null, STALE, 'via_node', 'nd_live'],
+      ['quiet-online', 'online', null, STALE, 'via_node', 'nd_live'],
+      ['quiet-null', 'active', null, STALE, 'via_node', 'nd_nullhb'],
+      ['quiet-edge', 'active', null, STALE, 'via_node', 'nd_edge'],
+      ['quiet-gone', 'active', null, STALE, 'via_node', 'nd_gone'],
+      ['quiet-other', 'active', null, STALE, 'via_node', 'nd_other'],
+      ['restored', 'offline', 'active', STALE, 'via_node', 'nd_live'],
+      ['waiting-live', 'waiting', null, STALE, 'via_node', 'nd_live'],
+      ['waiting-idle', 'waiting', null, STALE, 'via_node', 'nd_idle'],
+      ['recent-dead', 'active', null, FRESH, 'via_node', 'nd_settled_0'],
+      ['direct-fresh', 'active', null, FRESH, 'via_node', directFresh],
+      ['direct-quiet', 'active', null, STALE, 'via_node', directQuiet],
+      ['self-fresh', 'active', null, FRESH, 'self_connected', null],
+      ['self-quiet', 'online', null, STALE, 'self_connected', null],
+      // A row hosted via a node that lost its node id (ON DELETE SET NULL).
+      ['orphan-fresh', 'active', null, FRESH, 'via_node', null],
+    ] as const;
+    // nd_gone has no row: leave the FK unenforced while inserting it.
+    sqlite.pragma('foreign_keys = OFF');
+    try {
+      sqlite.transaction(() => {
+        for (const [id, workspace, status, heartbeat] of nodeRows) insertNode.run(id, workspace, id, `hash-${id}`, status, heartbeat);
+        for (let i = 0; i < dead; i++) {
+          insert.run(`ag_dead_${i}`, workspaceId, `dead-${i}`, `hash-dead-${i}`, i % 2 ? 'online' : 'active', null,
+            STALE - i, 'via_node', `nd_settled_${i % 20}`);
+        }
+        for (const [name, status, saved, lastSeen, location, node] of rows) {
+          insert.run(`ag_${name}`, workspaceId, name, `hash-${name}`, status, saved, lastSeen, location, node);
+        }
+      })();
+    } finally {
+      sqlite.pragma('foreign_keys = ON');
+    }
+  }
+
+  // The stored-status branch before the node-first split.
+  const PRIOR_STORED_READ = `SELECT "agents"."id" FROM "agents" LEFT JOIN "nodes" ON "nodes"."id" = "agents"."location_node_id"
+    WHERE "agents"."workspace_id" = ? AND "agents"."status" <> 'released' AND "agents"."status" IN (?, ?)`;
+
+  it.each([['active'], ['online']])('status=%s reads stored-active rows node first: parity, same probes, visits flat in dead rows', async (status) => {
+    const runs = [];
+    for (const dead of [0, 3_000]) {
+      vi.restoreAllMocks();
+      stack.close();
+      // A fresh stack per size; beforeEach's spies and authority come back below.
+      stack = makeNodeStack();
+      ({ workspaceId } = await createWorkspace(stack.app, `stored-dead-${dead}`));
+      vi.spyOn(Date, 'now').mockReturnValue(NOW);
+      const sqlite = stack.runtime.handle.sqlite;
+      if (userFunctions) sqlite.function('visit', { deterministic: false }, (_rowid: unknown) => { visits++; return 1; });
+      configureNodeLiveness(stack.runtime.deps.db, {
+        inspect: async (_workspace, nodeId) => {
+          inspected.push(nodeId);
+          return nodeId === 'nd_edge' || nodeId.startsWith('nd_settled_') ? { status: 'offline', providers: [] } : live();
+        },
+      });
+      const prepare = sqlite.prepare.bind(sqlite);
+      vi.spyOn(sqlite, 'prepare').mockImplementation((source: string) => {
+        const statement = prepare(source);
+        if (/^select .* from "agents"/i.test(source)) {
+          const all = statement.all.bind(statement);
+          vi.spyOn(statement, 'all').mockImplementation((...params: unknown[]) => {
+            const rows = all(...params);
+            statements.push({ source, params });
+            materialized.push(rows.length);
+            return rows;
+          });
+        }
+        return statement;
+      });
+      await seedStoredDead(dead);
+      const result = await measure(status, { candidates: ['nd_live', 'nd_nullhb', 'nd_edge', 'nd_gone', 'nd_other', 'nd_idle'] });
+      // The old stored branch walked every stored-active row in the workspace.
+      const prior = sqlite.prepare(`EXPLAIN QUERY PLAN ${PRIOR_STORED_READ}`).all(workspaceId, 'active', 'online') as Array<{ detail: string }>;
+      expect(prior.map(step => step.detail).join('\n')).toMatch(/SEARCH agents USING INDEX idx_agents_roster \(workspace_id=\? AND status=\?\)/);
+      const priorVisits = (sqlite.prepare(`SELECT count(*) AS n FROM agents INDEXED BY idx_agents_roster
+        WHERE workspace_id = ? AND status IN ('active', 'online') AND status <> 'released'`).get(workspaceId) as { n: number }).n;
+      runs.push({ dead, ...result, priorVisits });
+    }
+    for (const { expected, read, after } of runs) {
+      // Parity with the unbounded read, which resolves every row.
+      expect(expected).toEqual(['direct-fresh', 'orphan-fresh', 'quiet-gone', 'quiet-live', 'quiet-null', 'quiet-online', 'quiet-other', 'restored', 'self-fresh']);
+      expect(read.names).toEqual(expected);
+      expect(new Set(after.ids).size).toBe(after.ids.length);
+      // Read: four recent stored rows (direct-fresh, orphan-fresh and self-fresh
+      // resolve by TTL; recent-dead's node is settled, so it reads offline
+      // unprobed), six quiet rows on candidate nodes, one restored
+      // row. The probes are exactly the candidate nodes of those rows; never a
+      // settled node, a direct node past its checkpoint, or nd_idle, which
+      // hosts no row that can read active.
+      expect(read.materialized).toEqual([11]);
+      expect(read.probes).toEqual(['nd_edge', 'nd_gone', 'nd_live', 'nd_nullhb', 'nd_other']);
+    }
+    const [empty, crowded] = runs;
+    // The old stored branch grows with every dead row; the new read grows only
+    // by one loose-scan seek per newly hosting dead node (19: nd_settled_0
+    // already hosts recent-dead), never per dead row.
+    expect(crowded.priorVisits - empty.priorVisits).toBe(3_000);
+    expect(crowded.after.loose - empty.after.loose).toBe(19);
+    expect(crowded.after.visits - empty.after.visits).toBe(19);
+    expect(crowded.after.visits).toBeLessThan(60);
   });
 
   it('keeps unrelated rows out of other bounded statuses', async () => {
@@ -442,43 +605,43 @@ describe('status reads beside many offline rows', () => {
     expect(inspected).toEqual([]);
   });
 
-  // PostgreSQL plan for the same statement. No local server and no PGlite in
-  // this workspace, so it runs only against a scratch server you point it at:
+  // PostgreSQL plan for the same statement. It runs only against a scratch
+  // server you point it at:
   //   RELAYCAST_PG_EXPLAIN_URL=postgres://… npx vitest run src/__tests__/conformance/agentRosterAuthority.test.ts
-  // It works in temporary tables (which shadow any real ones) inside a
-  // transaction it rolls back, so nothing persists and no migration runs.
+  // It works in temporary tables built from the latest migrations-pg snapshot
+  // (which shadow any real ones) inside a transaction it rolls back, so
+  // nothing persists and no migration runs. agentRosterNodeFirstPg.test.ts
+  // checks the statement listAgents actually renders for PostgreSQL.
   it.skipIf(!process.env.RELAYCAST_PG_EXPLAIN_URL)('PostgreSQL seeks the restore branch on idx_agents_liveness_restore', async () => {
     seed({ unrelated: 300, restorable: 0 });
     await listAgents(stack.runtime.deps.db, workspaceId, 'active');
     const [{ source, params }] = statements;
     // The SQLite text is the PostgreSQL text but for placeholders and the
-    // numericParam cast (sqlx.numericParam).
+    // whole-second bigint bounds (sqlx.secondsBound) on every seconds comparison.
     let n = 0;
-    const text = source.replace('"nodes"."last_heartbeat_at" >= ?', '"nodes"."last_heartbeat_at" >= ?::numeric')
-      .replace(/\?/g, () => `$${++n}`);
+    const pgParams = [...params];
+    const text = source.replace(/("(?:last_seen|last_heartbeat_at)" (?:>=|<) )?\?/g, (_, seconds: string | undefined) => {
+      const i = n++;
+      if (!seconds) return `$${i + 1}`;
+      pgParams[i] = Math.ceil(params[i] as number);
+      return `${seconds}$${i + 1}::bigint`;
+    });
+    expect(n).toBe(params.length);
     const client = new pg.Client({ connectionString: process.env.RELAYCAST_PG_EXPLAIN_URL });
     await client.connect();
     try {
       await client.query('BEGIN');
-      await client.query(`
-        CREATE TEMP TABLE nodes (id text PRIMARY KEY, workspace_id text NOT NULL, name text NOT NULL, role text, machine_id text,
-          status text NOT NULL DEFAULT 'offline', last_heartbeat_at bigint);
-        CREATE TEMP TABLE agents (id text PRIMARY KEY, workspace_id text NOT NULL, name text NOT NULL, type text NOT NULL DEFAULT 'agent',
-          status text NOT NULL, status_before_liveness_loss text, location_type text NOT NULL, location_node_id text,
-          provider_name text NOT NULL DEFAULT 'default', persona text, capabilities jsonb, metadata jsonb DEFAULT '{}',
-          created_at bigint NOT NULL DEFAULT 0, last_seen bigint NOT NULL);
-        CREATE INDEX idx_agents_roster ON agents (workspace_id, status, last_seen) WHERE status <> 'released';
-        ${RESTORE_INDEX_DDL};
-      `);
+      // The real columns and indexes, from the latest migrations-pg snapshot.
+      await client.query(`${pgTempTableDdl('nodes')};\n${pgTempTableDdl('agents')}`);
       // 200 workspaces of 500 rows; in each, mostly dead offline rows.
       await client.query(`
-        INSERT INTO nodes (id, workspace_id, name, status, last_heartbeat_at)
-        SELECT 'nd_' || w || '_' || k, CASE WHEN w = 0 THEN $1 ELSE 'ws_' || w END, 'n' || k,
+        INSERT INTO nodes (id, workspace_id, name, token_hash, status, last_heartbeat_at)
+        SELECT 'nd_' || w || '_' || k, CASE WHEN w = 0 THEN $1 ELSE 'ws_' || w END, 'n' || k, 'nh_' || w || '_' || k,
           CASE WHEN k = 0 THEN 'online' ELSE 'offline' END, CASE WHEN k = 0 THEN $2::bigint ELSE $3::bigint END
         FROM generate_series(0, 199) w, generate_series(0, 9) k`, [workspaceId, FRESH, SETTLED_AT - 30 * 86_400]);
       await client.query(`
-        INSERT INTO agents (id, workspace_id, name, status, status_before_liveness_loss, location_type, location_node_id, last_seen)
-        SELECT 'ag_' || w || '_' || i, CASE WHEN w = 0 THEN $1 ELSE 'ws_' || w END, 'a' || i,
+        INSERT INTO agents (id, workspace_id, name, token_hash, status, status_before_liveness_loss, location_type, location_node_id, last_seen)
+        SELECT 'ag_' || w || '_' || i, CASE WHEN w = 0 THEN $1 ELSE 'ws_' || w END, 'a' || i, 'ah_' || w || '_' || i,
           CASE WHEN i % 50 = 0 THEN 'active' ELSE 'offline' END,
           CASE WHEN i % 3 = 2 THEN NULL ELSE 'active' END,
           CASE WHEN i % 3 = 1 THEN 'self_connected' ELSE 'via_node' END,
@@ -486,17 +649,22 @@ describe('status reads beside many offline rows', () => {
           $2::bigint - i
         FROM generate_series(0, 199) w, generate_series(0, 499) i`, [workspaceId, STALE]);
       await client.query('ANALYZE nodes; ANALYZE agents');
-      const { rows } = await client.query(`EXPLAIN (FORMAT JSON) ${text}`, params);
-      const scans: Array<{ type: string; index?: string; relation?: string; cond?: string }> = [];
+      const { rows } = await client.query(`EXPLAIN (FORMAT JSON) ${text}`, pgParams);
+      const scans: Array<{ type: string; index?: string; relation?: string; cond?: string; filter?: string }> = [];
       const walk = (node: Record<string, unknown>) => {
         scans.push({ type: node['Node Type'] as string, index: node['Index Name'] as string | undefined,
-          relation: node['Relation Name'] as string | undefined, cond: node['Index Cond'] as string | undefined });
+          relation: node['Relation Name'] as string | undefined, cond: node['Index Cond'] as string | undefined,
+          filter: node.Filter as string | undefined });
         for (const child of (node.Plans as Array<Record<string, unknown>> | undefined) ?? []) walk(child);
       };
       walk((rows[0]['QUERY PLAN'] as Array<{ Plan: Record<string, unknown> }>)[0].Plan);
       expect(scans.find(scan => scan.index === RESTORE_INDEX)?.cond).toMatch(/status_before_liveness_loss/);
       expect(scans.filter(scan => scan.relation === 'agents' && scan.type === 'Seq Scan')).toEqual([]);
       expect(scans.filter(scan => scan.index === 'idx_agents_roster' && /offline/.test(scan.cond ?? ''))).toEqual([]);
+      // The TTL range is part of the recent arm's seek (on whichever last_seen
+      // index the planner prefers at this size), never a cast filter.
+      expect(scans.filter(scan => scan.relation === 'agents' && /last_seen >= '\d+'::bigint/.test(scan.cond ?? ''))).toHaveLength(1);
+      expect(scans.filter(scan => /::numeric/.test(`${scan.cond ?? ''} ${scan.filter ?? ''}`))).toEqual([]);
     } finally {
       await client.query('ROLLBACK').catch(() => {});
       await client.end();

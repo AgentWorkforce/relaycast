@@ -16,7 +16,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased]
+## [Unreleased - Patch]
+
+### Fixed
+
+- `GET /v1/agents?status=active` on a hosted server under node liveness authority no longer reads every stored-`active` agent whose hosting node has died. It now reads recently seen agents, plus quiet agents on nodes that can still be online, plus restore candidates. Results are unchanged.
 
 ## [15.2.1] - 2026-12-29
 

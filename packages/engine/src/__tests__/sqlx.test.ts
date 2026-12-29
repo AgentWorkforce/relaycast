@@ -274,6 +274,23 @@ const cases: Case[] = [
     pgParams: [['idx_a', 'idx_b']],
   },
   {
+    // An integer column is >= 1799999970.25 exactly when it is >= 1799999971.
+    helper: 'secondsBound (fractional)', site: 'engine/agent.ts:listAgents',
+    build: (s) => sqlx.secondsBound(s, 1_799_999_970.25),
+    sqlite: '?',
+    sqliteParams: [1_799_999_970.25],
+    pg: '$1::bigint',
+    pgParams: [1_799_999_971],
+  },
+  {
+    helper: 'secondsBound (whole)', site: 'engine/agent.ts:listAgents',
+    build: (s) => sqlx.secondsBound(s, 1_799_999_970),
+    sqlite: '?',
+    sqliteParams: [1_799_999_970],
+    pg: '$1::bigint',
+    pgParams: [1_799_999_970],
+  },
+  {
     helper: 'indexedBy', site: 'engine/delivery.ts:555',
     build: (s) => sqlx.indexedBy(s, 'idx_deliveries_id_lookup'),
     sqlite: 'INDEXED BY idx_deliveries_id_lookup',
