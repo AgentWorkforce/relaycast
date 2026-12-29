@@ -55,12 +55,11 @@ describe('route response helpers', () => {
 
   it('returns invalid_json for malformed bodies handled by the shared parser', async () => {
     const ws = await createWorkspace(stack.app, 'malformed-trigger-ws');
-    const agent = await registerAgent(stack.app, ws.workspaceKey, 'parser-agent');
 
     const res = await stack.app.request('/v1/triggers', {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${agent.token}`,
+        authorization: `Bearer ${ws.workspaceKey}`,
         'content-type': 'application/json',
       },
       body: '{',

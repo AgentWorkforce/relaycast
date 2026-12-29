@@ -387,9 +387,20 @@ export async function registerAction(
     output_schema?: Record<string, unknown>;
     available_to?: string[];
   },
-  options: { completionDeps?: InvocationCompletionDeps } = {},
+  options: {
+    completionDeps?: InvocationCompletionDeps;
+    callerAgent?: { id: string; name: string };
+  } = {},
 ) {
   requireOneHandler(data);
+
+  if (options.callerAgent && (data.handler_node || data.handler_agent !== options.callerAgent.name)) {
+    throw codedError(
+      `Agent "${options.callerAgent.name}" may only register actions it will handle itself`,
+      'forbidden',
+      403,
+    );
+  }
 
   let handlerAgentId: string | null = null;
   let handlerAgentName: string | null = null;
@@ -454,6 +465,36 @@ export async function registerAction(
       // Read the row the upsert may refresh so a handler move can be detected.
       // The agent branch conflicts on the agent-hosted partial index, the node
       // branch on the per-node index.
+      if (options.callerAgent) {
+        const existingRows = await tx
+          .select({
+            id: actions.id,
+            handlerAgentId: actions.handlerAgentId,
+            handlerNodeId: actions.handlerNodeId,
+            handlerProvider: actions.handlerProvider,
+            isGlobal: actions.isGlobal,
+          })
+          .from(actions)
+          .where(and(eq(actions.workspaceId, workspaceId), eq(actions.name, data.name)));
+        const ownsAgentAction = existingRows.some(
+          (existing) =>
+            existing.handlerNodeId === null
+            && existing.handlerProvider === null
+            && !existing.isGlobal
+            && existing.handlerAgentId === options.callerAgent!.id,
+        );
+        if (!ownsAgentAction) {
+          for (const existing of existingRows) {
+            if (existing.isGlobal || existing.handlerNodeId !== null || existing.handlerProvider !== null) {
+              throw codedError(
+                `Agent "${options.callerAgent.name}" cannot overwrite global or provider-owned action "${data.name}"`,
+                'forbidden',
+                403,
+              );
+            }
+          }
+        }
+      }
       const [previous] = await tx
         .select({ id: actions.id, handlerAgentId: actions.handlerAgentId })
         .from(actions)
@@ -609,7 +650,10 @@ export async function deleteAction(
   db: Db,
   workspaceId: string,
   name: string,
-  options: { completionDeps?: InvocationCompletionDeps } = {},
+  options: {
+    completionDeps?: InvocationCompletionDeps;
+    callerAgent?: { id: string; name: string };
+  } = {},
 ) {
   // Fail open invocations WITH the delete in one atomic step: actionId is set
   // null on action delete, which would orphan them outside every
@@ -620,9 +664,37 @@ export async function deleteAction(
   const hasInteractiveTransaction = typeof (db as Db & { withTransaction?: unknown }).withTransaction === 'function';
   const { deleted, stranded } = await runAtomic(db, async (tx) => {
     const rows = await tx
-      .select({ id: actions.id, handlerProvider: actions.handlerProvider })
+      .select({
+        id: actions.id,
+        handlerAgentId: actions.handlerAgentId,
+        handlerNodeId: actions.handlerNodeId,
+        handlerProvider: actions.handlerProvider,
+        isGlobal: actions.isGlobal,
+      })
       .from(actions)
       .where(and(eq(actions.workspaceId, workspaceId), eq(actions.name, name)));
+    if (options.callerAgent) {
+      if (rows.length === 0) return { deleted: false, stranded: [] };
+      const ownAgentRow = rows.find(
+        (row) =>
+          row.handlerNodeId === null
+          && row.handlerProvider === null
+          && !row.isGlobal
+          && row.handlerAgentId === options.callerAgent!.id,
+      );
+      const unauthorizedNonProvider = rows.some(
+        (row) =>
+          row.handlerProvider === null
+          && (row.handlerNodeId !== null || row.isGlobal || row.handlerAgentId !== options.callerAgent!.id),
+      );
+      if (!ownAgentRow || unauthorizedNonProvider) {
+        throw codedError(
+          `Agent "${options.callerAgent.name}" cannot delete action "${name}"`,
+          'forbidden',
+          403,
+        );
+      }
+    }
     const ids = rows.filter((row) => row.handlerProvider === null).map((row) => row.id);
     if (ids.length === 0 && rows.length > 0) {
       throw codedError(

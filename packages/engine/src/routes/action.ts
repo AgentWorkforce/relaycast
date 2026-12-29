@@ -102,6 +102,7 @@ actionRoutes.post('/actions', requireAuth, rateLimit, async (c) => {
 
     const { created, action } = await actionEngine.registerAction(db, workspace.id, parsed.data, {
       completionDeps: c.get('engine'),
+      callerAgent: callerAgent ? { id: callerAgent.id, name: callerAgent.name } : undefined,
     });
 
     emitServerEvent(c, workspace.id, 'action.registered', {
@@ -157,8 +158,10 @@ actionRoutes.delete('/actions/:name', requireAuth, rateLimit, async (c) => {
   try {
     const db = c.get('db');
     const workspace = c.get('workspace');
+    const callerAgent = c.get('agent');
     const deleted = await actionEngine.deleteAction(db, workspace.id, c.req.param('name'), {
       completionDeps: c.get('engine'),
+      callerAgent: callerAgent ? { id: callerAgent.id, name: callerAgent.name } : undefined,
     });
     if (!deleted) {
       return jsonNotFound(c, 'action_not_found', 'Action not found');

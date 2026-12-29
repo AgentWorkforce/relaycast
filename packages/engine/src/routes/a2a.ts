@@ -256,6 +256,9 @@ a2aRoutes.post('/v1/a2a/register', requireAuth, rateLimit, async (c) => {
     // Registration hands back a relay agent token that would outlive the device.
     const deviceRefusal = refuseAgentDeviceToken(c);
     if (deviceRefusal) return deviceRefusal;
+    if (c.get('agent')) {
+      return jsonError(c, 'forbidden', 'Workspace key required to register an A2A agent', 403);
+    }
     const db = c.get('db');
     const workspace = c.get('workspace');
     const parsed = await parseJsonBody(c, registerA2aSchema, 'agent_card_url or agent_card is required');
@@ -287,6 +290,11 @@ a2aRoutes.post('/v1/a2a/register', requireAuth, rateLimit, async (c) => {
 // PATCH /v1/a2a/agents/:name
 a2aRoutes.patch('/v1/a2a/agents/:name', requireAuth, rateLimit, async (c) => {
   try {
+    const deviceRefusal = refuseAgentDeviceToken(c);
+    if (deviceRefusal) return deviceRefusal;
+    if (c.get('agent')) {
+      return jsonError(c, 'forbidden', 'Workspace key required to update an A2A agent', 403);
+    }
     const parsed = await parseJsonBody(c, updateA2aConnectionSchema, 'At least one connection field is required');
     if (!parsed.ok) {
       return parsed.response;
@@ -320,6 +328,11 @@ a2aRoutes.patch('/v1/a2a/agents/:name', requireAuth, rateLimit, async (c) => {
 // DELETE /v1/a2a/agents/:name
 a2aRoutes.delete('/v1/a2a/agents/:name', requireAuth, rateLimit, async (c) => {
   try {
+    const deviceRefusal = refuseAgentDeviceToken(c);
+    if (deviceRefusal) return deviceRefusal;
+    if (c.get('agent')) {
+      return jsonError(c, 'forbidden', 'Workspace key required to delete an A2A agent', 403);
+    }
     const deleted = await a2aEngine.removeA2aAgent(c.get('db'), c.get('workspace').id, c.req.param('name'));
     if (!deleted) {
       return a2aAgentNotFound(c);

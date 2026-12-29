@@ -29,6 +29,8 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - Hardened outbound SSRF checks across `@relaycast/engine`: `isSafeExternalUrl` now defaults to strict mode and rejects trailing-dot hostnames such as `https://localhost./`; A2A certification endpoints (`POST /v1/certify`, `POST /v1/certify/monitor`) now require a workspace key, validate target URLs, reject redirects, and avoid echoing raw failure bodies; and A2A card fetches and health checks enforce strict SSRF checks, manual redirects, and bounded timeouts.
 - Self-hosted file downloads (`GET /_relayfiles`) now always send `x-content-type-options: nosniff` and serve active content types (HTML, SVG/XML, PDF, JavaScript) with `content-security-policy: sandbox` and `content-disposition: attachment`.
+- Hardened engine authorization boundaries: full webhook subscriptions, A2A agent registration/updates/deletion, and trigger mutations now require a workspace key (agent-owned recipient-pinned signal subscriptions and `403 device_token_forbidden` responses for device tokens on A2A routes are preserved); agents can no longer delete other agents' actions or shadow/delete global, node, or provider-owned actions.
+- Added ReDoS protections for message triggers: patterns are capped at 256 characters, workspaces are capped at 100 triggers, and unsafe regex constructs (nested quantifiers, overlapping repeated alternations, overlapping unbounded repetitions, backreferences, and quantifier bounds over 100) are rejected with `400 invalid_pattern`.
 
 ## [15.2.1] - 2026-12-29
 

@@ -1,5 +1,5 @@
 import type { SubscriptionPayloadMode } from '@relaycast/types';
-import { eq, and, or, sql } from 'drizzle-orm';
+import { eq, and, sql } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { eventSubscriptions } from '../db/tables.js';
 import * as sqlx from '../db/sqlx.js';
@@ -20,12 +20,9 @@ function redactHeaders(headers: Record<string, string> | null | undefined): Reco
   return Object.fromEntries(Object.keys(headers).map((name) => [name, '[redacted]']));
 }
 
-/** Existing full subscriptions retain their workspace-wide management rules. */
+/** Agents may manage only their own recipient-pinned signal subscriptions. */
 export function visibleSubscription(agentId?: string) {
-  return agentId === undefined ? undefined : or(
-    eq(eventSubscriptions.payloadMode, 'full'),
-    eq(eventSubscriptions.signalAgentId, agentId),
-  );
+  return agentId === undefined ? undefined : eq(eventSubscriptions.signalAgentId, agentId);
 }
 
 function requireOwnInbox(agentId: string, filter: SubscriptionFilter | null | undefined) {

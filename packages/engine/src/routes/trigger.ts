@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppEnv } from '../env.js';
-import { requireAuth } from '../middleware/auth.js';
+import { requireAuth, requireWorkspaceKey } from '../middleware/auth.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import { errorResponse } from '../lib/httpError.js';
 import {
@@ -26,7 +26,7 @@ const triggerBodySchema = z.object({
 const updateTriggerBodySchema = triggerBodySchema.partial();
 
 // POST /v1/triggers
-triggerRoutes.post('/triggers', requireAuth, rateLimit, async (c) => {
+triggerRoutes.post('/triggers', requireWorkspaceKey, rateLimit, async (c) => {
   try {
     const parsed = await parseJsonBody(c, triggerBodySchema, 'invalid trigger body');
     if (!parsed.ok) {
@@ -63,7 +63,7 @@ triggerRoutes.get('/triggers/:id', requireAuth, rateLimit, async (c) => {
 });
 
 // PATCH /v1/triggers/:id
-triggerRoutes.patch('/triggers/:id', requireAuth, rateLimit, async (c) => {
+triggerRoutes.patch('/triggers/:id', requireWorkspaceKey, rateLimit, async (c) => {
   try {
     const parsed = await parseJsonBody(c, updateTriggerBodySchema, 'invalid trigger body');
     if (!parsed.ok) {
@@ -80,7 +80,7 @@ triggerRoutes.patch('/triggers/:id', requireAuth, rateLimit, async (c) => {
 });
 
 // DELETE /v1/triggers/:id
-triggerRoutes.delete('/triggers/:id', requireAuth, rateLimit, async (c) => {
+triggerRoutes.delete('/triggers/:id', requireWorkspaceKey, rateLimit, async (c) => {
   try {
     const deleted = await triggerEngine.deleteTrigger(c.get('db'), c.get('workspace').id, c.req.param('id'));
     if (!deleted) {
