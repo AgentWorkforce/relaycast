@@ -3065,11 +3065,19 @@ export async function recoverAgentViaNode(
         }
         throw err;
       }
+      const [committedCursor] = cursorHandshake
+        ? await tx.select({ deliveryAckSeq: agents.deliveryAckSeq }).from(agents).where(and(
+          eq(agents.workspaceId, workspaceId), eq(agents.id, target.id),
+        ))
+        : [];
+      if (cursorHandshake && !committedCursor) {
+        throw codedError(`Agent "${message.name}" disappeared after node recovery`, 'agent_identity_conflict', 409);
+      }
       return {
         agent_id: target.id,
         name: target.name,
         token: rotated.token,
-        ...(cursorHandshake ? { delivery_ack_seq: target.deliveryAckSeq } : {}),
+        ...(cursorHandshake ? { delivery_ack_seq: committedCursor?.deliveryAckSeq } : {}),
       };
     }
     let reservedTargetSlot = false;

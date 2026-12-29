@@ -288,6 +288,12 @@ export async function rotateAgentIdentity(
   const tokenHash = await sha256Hex(token);
   const auditId = `aid_${generateId()}`;
   const graceExpiresAtSeconds = Math.floor((Date.now() + AGENT_TOKEN_GRACE_MS) / 1000);
+  // A rollback to an older handler must not restore authority to the former
+  // origin node. This reserved direct-node id can never be enrolled through
+  // the public node API; its credential is random and never issued.
+  const takeoverFenceNodeId = action === 'takeover' ? `node_direct_takeover_${target.agentId}` : null;
+  const takeoverFenceTokenHash = takeoverFenceNodeId
+    ? await sha256Hex(`takeover-fence:${randomHex(32)}`) : null;
 
   const buildWrites = (writeDb: Db) => {
     const recoveryAllowed = options.abortBatchOnConflict ? and(
@@ -309,6 +315,34 @@ export async function rotateAgentIdentity(
         : undefined,
     ) : undefined;
     return [
+    ...(takeoverFenceNodeId && takeoverFenceTokenHash ? [writeDb.insert(nodes).values({
+      id: takeoverFenceNodeId,
+      workspaceId: target.workspaceId,
+      name: `takeover-fence-${target.agentId}`,
+      tokenHash: takeoverFenceTokenHash,
+      kind: 'ws',
+      role: 'direct',
+      deliveryAdapter: 'ws.node.v1',
+      deliveryConfig: { implicit: true, takeover_fence: true, agent_id: target.agentId },
+      capabilities: [],
+      maxAgents: 1,
+      activeAgents: 0,
+      tags: ['implicit', 'takeover-fence'],
+      version: 'implicit',
+      status: 'offline',
+      handlersLive: false,
+      load: 0,
+      lastHeartbeatAt: null,
+    }).onConflictDoNothing()] : []),
+    // Enrollment locks this same agent row before replacing its verifier.
+    // On PostgreSQL READ COMMITTED, waiting here and then checking proof in
+    // the next statement gives recovery a fresh snapshot after enrollment.
+    // Both paths acquire the agent lock first, so they cannot deadlock by
+    // taking the proof row and agent row in opposite orders.
+    ...(options.recoveryProofHash ? [writeDb.update(agents)
+      .set({ tokenHash: sql`${agents.tokenHash}` })
+      .where(and(targetPredicate(target), eq(agents.tokenHash, options.expectedTokenHash!)))
+      .returning({ id: agents.id })] : []),
     writeDb
       .update(agents)
       .set({
@@ -316,6 +350,7 @@ export async function rotateAgentIdentity(
         // takeover must fence every old shared credential immediately.
         previousTokenHash: action === 'takeover' ? null : sql`${agents.tokenHash}`,
         previousTokenExpiresAt: action === 'takeover' ? null : sql`${graceExpiresAtSeconds}`,
+        originNodeId: takeoverFenceNodeId ?? undefined,
         // A D1 batch cannot inspect this statement's returned rows. Force a
         // constraint failure on a stale recovery so routing/capacity writes in
         // the same batch roll back too.
@@ -397,7 +432,8 @@ export async function rotateAgentIdentity(
     }
   }
 
-  if (!firstReturnedRow<{ id: string }>(results[0])) {
+  const identityIndex = (options.recoveryProofHash ? 1 : 0) + (takeoverFenceNodeId ? 1 : 0);
+  if (!firstReturnedRow<{ id: string }>(results[identityIndex])) {
     throw codedError(
       `Agent "${target.agentName}" changed before identity recovery completed`,
       'agent_identity_conflict',
@@ -405,7 +441,7 @@ export async function rotateAgentIdentity(
     );
   }
 
-  const deletedDevices = (results[2] as Array<{ tokenHash: string }> | undefined)?.map((row) => row.tokenHash) ?? [];
+  const deletedDevices = (results[identityIndex + 2] as Array<{ tokenHash: string }> | undefined)?.map((row) => row.tokenHash) ?? [];
   options.onRevokedDeviceTokens?.(deletedDevices);
   return { agent_id: target.agentId, name: target.agentName, token, audit_id: auditId };
 }

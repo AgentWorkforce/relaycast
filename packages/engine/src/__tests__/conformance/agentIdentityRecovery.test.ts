@@ -764,14 +764,30 @@ describe('explicit agent identity recovery', () => {
     });
     expect(taken.status).toBe(200);
     const newToken = await responseToken(taken);
+    const [fenced] = await stack.runtime.deps.db.select({
+      id: agents.id,
+      originNodeId: agents.originNodeId,
+      locationNodeId: agents.locationNodeId,
+    }).from(agents).where(eq(agents.id, agentId));
+    expect(fenced).toMatchObject({
+      id: agentId,
+      originNodeId: `node_direct_takeover_${agentId}`,
+      locationNodeId: 'origin-node',
+    });
+    const stolenFence = await post('/v1/nodes', workspace.workspaceKey, {
+      node_id: fenced.originNodeId,
+      name: 'takeover-fence',
+      role: 'direct',
+    });
+    expect(stolenFence.status).toBe(400);
 
     const reclaimed = await post('/v1/agents/contested/recover', nodeToken, {
       expected_agent_id: agentId,
       node_id: 'origin-node',
     });
-    expect(reclaimed.status).toBe(409);
+    expect(reclaimed.status).toBe(403);
     await expect(reclaimed.json()).resolves.toMatchObject({
-      error: { code: 'agent_identity_conflict' },
+      error: { code: 'agent_recovery_not_authorized' },
     });
     await send(JSON.stringify({
       v: 1,
@@ -781,8 +797,15 @@ describe('explicit agent identity recovery', () => {
       expected_agent_id: agentId,
     }));
     expect(socket.received.findLast(frame => frame.id === 'origin-reclaim')).toMatchObject({
-      type: 'error', ok: false, code: 'agent_identity_conflict',
+      type: 'error', ok: false, code: 'agent_recovery_not_authorized',
     });
+    await send(JSON.stringify({
+      v: 1, id: 'origin-inventory', type: 'inventory.sync',
+      agents: [{ agent_id: agentId, name: 'contested', session_ref: 'session-test' }],
+    }));
+    const [afterInventory] = await stack.runtime.deps.db.select({ originNodeId: agents.originNodeId })
+      .from(agents).where(eq(agents.id, agentId));
+    expect(afterInventory.originNodeId).toBe(`node_direct_takeover_${agentId}`);
     expect((await authenticate(newToken)).status).toBe(200);
   });
 
@@ -808,7 +831,7 @@ describe('explicit agent identity recovery', () => {
       name: 'contested-d1', expected_agent_id: agentId,
     }));
     expect(socket.received.findLast(frame => frame.id === 'd1-origin-reclaim')).toMatchObject({
-      type: 'error', ok: false, code: 'agent_identity_conflict',
+      type: 'error', ok: false, code: 'agent_recovery_not_authorized',
     });
     const [after] = await db.select().from(agents).where(eq(agents.id, agentId));
     expect(after).toEqual(before);
@@ -877,6 +900,54 @@ describe('explicit agent identity recovery', () => {
       await holder.query('ROLLBACK').catch(() => {});
       holder.release();
       await enrolling?.catch(() => {});
+    }
+  });
+
+  it.skipIf(!conformancePgDb())('rejects a proof replaced while PostgreSQL recovery waits on the agent row', async () => {
+    const workspace = await createWorkspace(stack.app, 'pg-proof-replacement-race');
+    const incumbent = await registerAgent(stack.app, workspace.workspaceKey, 'contested');
+    const db = stack.runtime.deps.db as PostgresEngineDb;
+    const oldProof = 'proof-before-replacement';
+    const replacementProof = 'proof-after-replacement';
+    expect((await post('/v1/agent/recovery-credential', incumbent.token, {
+      recovery_proof_hash: await sha256Hex(oldProof),
+    })).status).toBe(200);
+    const holder = await db.$client.connect();
+    let recovering: Promise<Response> | undefined;
+    try {
+      await holder.query('BEGIN');
+      await holder.query('UPDATE agents SET token_hash = token_hash WHERE id = $1', [incumbent.agentId]);
+      await holder.query('UPDATE agent_recovery_credentials SET verifier_hash = $1 WHERE agent_id = $2', [
+        await sha256Hex(replacementProof), incumbent.agentId,
+      ]);
+      recovering = post('/v1/agents/contested/recover', workspace.workspaceKey, {
+        expected_agent_id: incumbent.agentId, recovery_proof: oldProof,
+      });
+      let blocked = false;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const { rows } = await holder.query<{ blocked: boolean }>(`
+          SELECT EXISTS (
+            SELECT 1 FROM pg_locks lock
+            WHERE NOT lock.granted AND lock.pid IS NOT NULL
+              AND pg_backend_pid() = ANY(pg_blocking_pids(lock.pid))
+          ) AS blocked
+        `);
+        if (rows[0]?.blocked) { blocked = true; break; }
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      expect(blocked).toBe(true);
+      await holder.query('COMMIT');
+      const attempted = await recovering;
+      expect(attempted.status).toBe(409);
+      await expect(attempted.json()).resolves.toMatchObject({ error: { code: 'agent_identity_conflict' } });
+      expect((await authenticate(incumbent.token)).status).toBe(200);
+      const [proof] = await db.select({ verifierHash: agentRecoveryCredentials.verifierHash })
+        .from(agentRecoveryCredentials).where(eq(agentRecoveryCredentials.agentId, incumbent.agentId));
+      expect(proof.verifierHash).toBe(await sha256Hex(replacementProof));
+    } finally {
+      await holder.query('ROLLBACK').catch(() => {});
+      holder.release();
+      await recovering?.catch(() => {});
     }
   });
 

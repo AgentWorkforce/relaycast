@@ -695,11 +695,12 @@ components:
           type: string
           nullable: true
           description: >-
-            The node whose authenticated connection registered this agent, set
-            once by the server; an agent registered over HTTP gets its own
-            direct node. Unlike `metadata.fleet`, it cannot be patched, so use
-            it to decide which node spawned an agent. Present on agent detail
-            responses.
+            The server-owned node authorized for origin-node recovery. Initially
+            this is the node whose authenticated connection registered the agent;
+            an HTTP registration gets its own direct node. An admin takeover
+            replaces it with a reserved, non-enrollable fence node so an older
+            server cannot restore the former node's authority after rollback.
+            Agents cannot patch this field. Present on agent detail responses.
         created_at:
           type: string
           format: date-time
