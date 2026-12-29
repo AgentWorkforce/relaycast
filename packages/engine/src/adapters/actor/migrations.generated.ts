@@ -1004,6 +1004,12 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
       "CREATE INDEX idx_owner_inbox_alerts_unplanned ON owner_inbox_alerts(created_at, id) WHERE planned_at IS NULL",
       "CREATE INDEX idx_owner_inbox_deliveries_due ON owner_inbox_alert_deliveries(lease_until, alert_id) WHERE status = 'pending'"
     ]
+  ],
+  [
+    "0100_agents_liveness_restore_index.sql",
+    [
+      "CREATE INDEX IF NOT EXISTS idx_agents_liveness_restore\n  ON agents(workspace_id, status, status_before_liveness_loss)\n  WHERE status = 'offline' AND location_type = 'via_node' AND location_node_id IS NOT NULL"
+    ]
   ]
 ];
 
