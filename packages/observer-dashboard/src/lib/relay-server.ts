@@ -73,11 +73,10 @@ export function resolveRelayServerCandidatesFromHost(
     return [override];
   }
 
-  if (
-    (!normalized || isLocalHost(normalized)) &&
-    isLoopbackHostAllowed(normalized, options?.allowedHosts)
-  ) {
-    return [LOCAL_ENGINE_URL];
+  if (!normalized || isLocalHost(normalized)) {
+    return isLoopbackHostAllowed(normalized, options?.allowedHosts)
+      ? [LOCAL_ENGINE_URL]
+      : [];
   }
 
   return [HOSTED_ENGINE_URL];
@@ -116,15 +115,15 @@ export function resolveRelayServerCandidatesFromRequest(
 export function resolveRelayServerUrlFromHost(
   host: string | null | undefined,
   options?: RelayHostResolutionOptions
-): string {
-  return resolveRelayServerCandidatesFromHost(host, options)[0]!;
+): string | undefined {
+  return resolveRelayServerCandidatesFromHost(host, options)[0];
 }
 
 export function resolveRelayServerUrlFromRequest(
   request: NextRequest | Request,
   options?: RelayHostResolutionOptions
-): string {
-  return resolveRelayServerCandidatesFromRequest(request, options)[0]!;
+): string | undefined {
+  return resolveRelayServerCandidatesFromRequest(request, options)[0];
 }
 
 /**

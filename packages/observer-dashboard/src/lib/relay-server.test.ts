@@ -65,7 +65,7 @@ describe('relay server resolution', () => {
     ]);
   });
 
-  it('refuses loopback fallback outside development mode for untrusted host headers', () => {
+  it('fails closed outside development mode for loopback or missing host headers', () => {
     vi.stubEnv('NODE_ENV', 'production');
 
     for (const host of [
@@ -80,12 +80,11 @@ describe('relay server resolution', () => {
       '[::1]:3100',
       '0.0.0.0:3000',
     ]) {
-      expect(resolveRelayServerCandidatesFromHost(host)).toEqual([
-        'https://cast.agentrelay.com',
-      ]);
+      expect(resolveRelayServerCandidatesFromHost(host)).toEqual([]);
     }
 
-    for (const headerName of ['x-relaycast-observer-host', 'x-forwarded-host', 'host']) {
+    // Untrusted loopback proxy headers are ignored when a valid hosted `host` is present.
+    for (const headerName of ['x-relaycast-observer-host', 'x-forwarded-host']) {
       for (const value of ['localhost:3100', '127.0.0.1:3890', '::1', '[::1]:3100']) {
         const req = new Request('https://observer.relaycast.dev/observer/api/auth/login', {
           headers: {
@@ -97,6 +96,14 @@ describe('relay server resolution', () => {
           'https://cast.agentrelay.com',
         ]);
       }
+    }
+
+    // Requests arriving directly from a loopback host without RELAY_SERVER_URL fail closed.
+    for (const value of ['localhost:3100', '127.0.0.1:3890', '::1', '[::1]:3100']) {
+      const req = new Request('http://localhost:3100/observer/api/auth/login', {
+        headers: { host: value },
+      });
+      expect(resolveRelayServerCandidatesFromRequest(req)).toEqual([]);
     }
   });
 
@@ -118,7 +125,7 @@ describe('relay server resolution', () => {
     ).toEqual(['http://localhost:3890']);
     expect(
       resolveRelayServerCandidatesFromHost('127.0.0.1:3890', { allowedHosts: ['::1'] })
-    ).toEqual(['https://cast.agentrelay.com']);
+    ).toEqual([]);
 
     const req = new Request('http://localhost:3100/observer/api/auth/session', {
       headers: {
@@ -131,7 +138,7 @@ describe('relay server resolution', () => {
     ).toEqual(['http://localhost:3890']);
     expect(
       resolveRelayServerCandidatesFromRequest(req, { allowedHosts: ['::1'] })
-    ).toEqual(['https://cast.agentrelay.com']);
+    ).toEqual([]);
   });
 
   it('only accepts remembered engines from the current host candidates', () => {

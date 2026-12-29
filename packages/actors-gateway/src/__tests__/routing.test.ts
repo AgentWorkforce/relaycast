@@ -189,26 +189,53 @@ describe('routing', () => {
 
     const sendRaw = (path: string, headers: Record<string, string>, body: string, chunked = false) =>
       new Promise<{ status: number; connection: string | undefined; json: { ok: boolean; error?: { code: string; message: string } } }>((resolve, reject) => {
+        let responded = false;
         const req = request({
           hostname,
           port,
           path,
           method: 'POST',
-          headers: chunked ? headers : { ...headers, 'content-length': String(Buffer.byteLength(body)) },
+          headers: chunked
+            ? { ...headers, 'transfer-encoding': 'chunked' }
+            : { ...headers, 'content-length': String(Buffer.byteLength(body)) },
         }, (res) => {
+          responded = true;
           const chunks: Buffer[] = [];
           res.on('data', (chunk: Buffer) => chunks.push(chunk));
-          res.on('end', () => resolve({
-            status: res.statusCode ?? 0,
-            connection: res.headers.connection,
-            json: JSON.parse(Buffer.concat(chunks).toString('utf8')),
-          }));
+          res.on('end', () => {
+            req.destroy();
+            resolve({
+              status: res.statusCode ?? 0,
+              connection: res.headers.connection,
+              json: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+            });
+          });
+          res.on('error', reject);
         });
-        // An early 413 with `connection: close` can reset the socket before a 1 MiB+ write finishes.
+        // An early 413 with `connection: close` can reset the write side before a 1 MiB+ stream finishes.
         req.on('error', (error: NodeJS.ErrnoException) => {
           if (error.code !== 'EPIPE' && error.code !== 'ECONNRESET') reject(error);
         });
-        req.end(body);
+        if (chunked) {
+          // Stream in 64 KiB chunks so Node never auto-computes Content-Length and stops on response.
+          const chunkSize = 64 * 1024;
+          let offset = 0;
+          const writeNext = () => {
+            if (responded || req.destroyed) return;
+            if (offset >= body.length) {
+              req.end();
+              return;
+            }
+            const slice = body.slice(offset, offset + chunkSize);
+            offset += chunkSize;
+            req.write(slice, () => setImmediate(writeNext));
+          };
+          writeNext();
+        } else {
+          // Send only the headers + a tiny prefix for declared Content-Length checks so the
+          // gateway's early 413 + connection: close isn't raced by a 1 MiB unread TCP buffer RST.
+          req.write(body.slice(0, 1024));
+        }
       });
 
     // Public workspace create: declared length over MAX_JSON_BODY_BYTES is rejected with 413.
