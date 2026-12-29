@@ -1,5 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { fetchAgentCard, healthCheckAgent, sendToExternalAgent } from '../a2a.js';
+import { eq } from 'drizzle-orm';
+import { a2aAgents, agents } from '../../db/tables.js';
+import { fetchAgentCard, healthCheckAgent, registerA2aAgent, sendToExternalAgent } from '../a2a.js';
+import { createWorkspace, makeNodeStack } from '../../__tests__/conformance/harness.js';
 
 const payload = { jsonrpc: '2.0' as const, id: 'retry', method: 'message/send', params: { message: { message_id: 'retry', role: 'user' as const, parts: [{ kind: 'text' as const, text: 'hello' }] } } };
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
@@ -102,4 +105,41 @@ it('uses manual redirects and rejects 3xx responses in fetchAgentCard and health
     expect(init.redirect).toBe('manual');
     expect(init.signal).toBeInstanceOf(AbortSignal);
   }
+});
+
+it('rejects private/loopback/FQDN-dot card endpoints in registerA2aAgent without creating proxy rows', async () => {
+  const stack = makeNodeStack();
+  const ws = await createWorkspace(stack.app, 'a2a-register-ssrf-ws');
+  const fetchSpy = vi.fn();
+  vi.stubGlobal('fetch', fetchSpy);
+
+  for (const url of ['http://127.0.0.1:8080/a2a', 'https://localhost./a2a', 'http://10.0.0.5/a2a']) {
+    await expect(registerA2aAgent(stack.runtime.deps.db, ws.workspaceId, {
+      agentCard: { name: 'priv', url, version: '1.0.0', skills: [{ name: 's' }] },
+    })).rejects.toMatchObject({ code: 'a2a_agent_url_forbidden', status: 400 });
+  }
+
+  expect(fetchSpy).not.toHaveBeenCalled();
+  expect(await stack.runtime.deps.db.select().from(a2aAgents).where(eq(a2aAgents.workspaceId, ws.workspaceId))).toEqual([]);
+  expect(await stack.runtime.deps.db.select().from(agents).where(eq(agents.workspaceId, ws.workspaceId))).toEqual([]);
+});
+
+it('uses injected fetchImpl for fetchAgentCard and healthCheckAgent', async () => {
+  const globalSpy = vi.fn(() => {
+    throw new Error('globalThis.fetch should not be called');
+  });
+  vi.stubGlobal('fetch', globalSpy);
+
+  const injected = vi.fn(async () => Response.json({
+    name: 'peer',
+    url: 'https://peer.example/a2a',
+    version: '1.0.0',
+    skills: [{ name: 'echo' }],
+  }));
+
+  await expect(fetchAgentCard('https://peer.example/.well-known/agent-card.json', injected))
+    .resolves.toMatchObject({ name: 'peer' });
+  await expect(healthCheckAgent('https://peer.example', injected)).resolves.toBe(true);
+  expect(injected).toHaveBeenCalledTimes(2);
+  expect(globalSpy).not.toHaveBeenCalled();
 });

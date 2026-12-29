@@ -120,4 +120,47 @@ describe('runA2aHealthChecks SSRF and redirect hardening', () => {
     expect(init.redirect).toBe('manual');
     expect(init.signal).toBeInstanceOf(AbortSignal);
   });
+
+  it('uses injected fetch option instead of globalThis.fetch', async () => {
+    const stack = makeNodeStack();
+    const globalSpy = vi.fn(() => {
+      throw new Error('globalThis.fetch should not be called');
+    });
+    vi.stubGlobal('fetch', globalSpy);
+
+    const injectedFetch = vi.fn(async () => Response.json({
+      name: 'pub',
+      url: 'https://peer.example/a2a',
+      version: '1.0.0',
+      skills: [{ name: 's' }],
+    }));
+
+    const ws = await createWorkspace(stack.app, 'a2a-health-injected-fetch-ws');
+    const proxy = await registerAgent(stack.app, ws.workspaceKey, 'ext-injected-proxy');
+    const now = new Date();
+
+    await stack.runtime.deps.db.insert(a2aAgents).values({
+      id: 'a2a_pub_injected',
+      workspaceId: ws.workspaceId,
+      relayAgentId: proxy.agentId,
+      agentCard: { name: 'pub', url: 'https://peer.example/a2a', version: '1.0.0', skills: [{ name: 's' }] },
+      externalUrl: 'https://peer.example/a2a',
+      status: 'active',
+      healthFailures: 0,
+      messagesSent: 0,
+      messagesRecv: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const result = await runA2aHealthChecks(stack.runtime.deps.db, { fetch: injectedFetch });
+    expect(result).toEqual({
+      checked: 1,
+      healthy: 1,
+      failed: 0,
+      suspended: 0,
+    });
+    expect(injectedFetch).toHaveBeenCalledTimes(1);
+    expect(globalSpy).not.toHaveBeenCalled();
+  });
 });

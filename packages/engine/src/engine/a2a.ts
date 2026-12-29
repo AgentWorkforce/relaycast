@@ -94,6 +94,8 @@ export interface RegisterA2aAgentInput {
   targetAgent?: string;
   /** Host admission, consulted only when a NEW proxy identity is provisioned. */
   admitRegistration?: RegistrationAdmission;
+  /** Outbound transport; hosts with a DNS-pinning connector pass it. */
+  fetch?: typeof globalThis.fetch;
 }
 
 export interface RegisterA2aAgentResult {
@@ -166,11 +168,14 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export async function fetchAgentCard(agentCardUrl: string): Promise<A2aAgentCard> {
+export async function fetchAgentCard(
+  agentCardUrl: string,
+  fetchImpl: typeof globalThis.fetch = globalThis.fetch,
+): Promise<A2aAgentCard> {
   if (!isSafeExternalUrl(agentCardUrl, { strict: true })) {
     throw codedError(`Refusing to fetch agent card from non-public URL: ${agentCardUrl}`, 'a2a_agent_url_forbidden', 400);
   }
-  const response = await globalThis.fetch(agentCardUrl, {
+  const response = await fetchImpl(agentCardUrl, {
     method: 'GET',
     redirect: 'manual',
     headers: { accept: 'application/json' },
@@ -294,10 +299,14 @@ export async function registerA2aAgent(
   workspaceId: string,
   input: RegisterA2aAgentInput,
 ): Promise<RegisterA2aAgentResult> {
+  const fetchImpl = input.fetch ?? globalThis.fetch;
   const resolvedCard = input.agentCard
-    ?? await fetchAgentCard(ensureString(input.agentCardUrl, 'agent_card_url is required when agent_card is not provided'));
+    ?? await fetchAgentCard(ensureString(input.agentCardUrl, 'agent_card_url is required when agent_card is not provided'), fetchImpl);
   const agentCard = A2aAgentCardSchema.parse(resolvedCard);
   const externalUrl = normalizeBaseUrl(agentCard.url);
+  if (!isSafeExternalUrl(externalUrl, { strict: true }) || !isSafeExternalUrl(wellKnownAgentCardUrl(externalUrl), { strict: true })) {
+    throw codedError(`Refusing to register non-public A2A URL: ${externalUrl}`, 'a2a_agent_url_forbidden', 400);
+  }
   const relayName = await deriveRelayName(agentCard);
   const remoteSkillNames = new Set(agentCard.skills.flatMap((skill) => [skill.id, skill.name].filter(Boolean) as string[]));
   if (input.targetAgent && !remoteSkillNames.has(input.targetAgent)) {
@@ -360,7 +369,7 @@ export async function registerA2aAgent(
     relayToken = provisioned.token;
   }
 
-  const healthOk = await healthCheckAgent(externalUrl);
+  const healthOk = await healthCheckAgent(externalUrl, fetchImpl);
   let certification: 'level_0' | 'level_1' = healthOk ? 'level_1' : 'level_0';
 
   await db.insert(a2aAgents).values({
@@ -385,6 +394,7 @@ export async function registerA2aAgent(
       agentUrl: externalUrl,
       level: 1,
       source: 'registration',
+      fetch: fetchImpl,
     });
     certification = certificationRun.passed ? 'level_1' : 'level_0';
   } catch {
@@ -743,13 +753,16 @@ export function mapRelayTaskState(relayState: string | null | undefined): A2aTas
   }
 }
 
-export async function healthCheckAgent(agentUrl: string): Promise<boolean> {
+export async function healthCheckAgent(
+  agentUrl: string,
+  fetchImpl: typeof globalThis.fetch = globalThis.fetch,
+): Promise<boolean> {
   try {
     const cardUrl = wellKnownAgentCardUrl(agentUrl);
     if (!isSafeExternalUrl(agentUrl, { strict: true }) || !isSafeExternalUrl(cardUrl, { strict: true })) {
       return false;
     }
-    const response = await globalThis.fetch(cardUrl, {
+    const response = await fetchImpl(cardUrl, {
       method: 'GET',
       redirect: 'manual',
       headers: { accept: 'application/json' },

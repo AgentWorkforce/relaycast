@@ -56,9 +56,28 @@ describe('certification SSRF and redirect hardening', () => {
     expect(cardTest?.passed).toBe(false);
     expect(cardTest?.details).toMatchObject({ status: 302, error: 'redirect_forbidden' });
 
+    const rpcReachable = result.tests.find((t) => t.id === 'rpc_reachable');
+    expect(rpcReachable?.passed).toBe(false);
+    expect(rpcReachable?.details).toMatchObject({ status: 0 });
+
     const serialized = JSON.stringify(result);
     expect(serialized).not.toContain('secret internal redirect body');
     expect(serialized).not.toContain('169.254.169.254');
+  });
+
+  it('gives zero level-3 certification credit for rejected 3xx redirects', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, {
+      status: 302,
+      headers: { location: 'http://127.0.0.1:8080/internal' },
+    })));
+
+    const result = await runCertification('https://peer.example/a2a', 3);
+    expect(result.passed).toBe(false);
+    expect(result.passed_tests).toBe(0);
+    for (const id of ['rpc_reachable', 'error_handling', 'response_time', 'availability', 'cancellation_latency']) {
+      const test = result.tests.find((t) => t.id === id);
+      expect(test?.passed, id).toBe(false);
+    }
   });
 
   it('does not echo raw non-JSON or internal failure bodies', async () => {
@@ -120,5 +139,44 @@ describe('POST /v1/certify and /v1/certify/monitor routes', () => {
     }
 
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('routes POST /v1/certify through engine outboundExternalFetch instead of globalThis.fetch', async () => {
+    const globalSpy = vi.fn(() => {
+      throw new Error('globalThis.fetch should not be called');
+    });
+    vi.stubGlobal('fetch', globalSpy);
+
+    const injectedFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/.well-known/agent-card.json')) {
+        return Response.json({ name: 'peer', url: 'https://peer.example/a2a', version: '1.0.0', skills: [{ name: 'echo' }] });
+      }
+      return Response.json({ jsonrpc: '2.0', id: '1', result: { ok: true } });
+    });
+
+    const stack = makeNodeStack({ environment: 'production', outboundExternalFetch: injectedFetch });
+    const ws = await createWorkspace(stack.app, 'certify-pinned-fetch-ws');
+
+    const res = await stack.app.request('/v1/certify', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${ws.workspaceKey}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ agent_url: 'https://peer.example/a2a', level: 1 }),
+    });
+    expect(res.status).toBe(201);
+    expect(injectedFetch).toHaveBeenCalled();
+    expect(globalSpy).not.toHaveBeenCalled();
+  });
+
+  it('wires nodeSafeExternalFetch by default outside test environment', async () => {
+    const stack = makeNodeStack({ environment: 'production' });
+    expect(stack.runtime.deps.config?.outboundExternalFetch).toBeTypeOf('function');
+    expect(stack.runtime.deps.config?.outboundExternalFetch).not.toBe(globalThis.fetch);
+    await expect(
+      stack.runtime.deps.config!.outboundExternalFetch!('http://127.0.0.1/test'),
+    ).rejects.toThrow('Unsafe outbound external URL');
   });
 });

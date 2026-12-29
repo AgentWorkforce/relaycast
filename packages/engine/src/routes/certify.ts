@@ -48,6 +48,7 @@ certifyRoutes.post('/certify', requireWorkspaceKey, rateLimit, async (c) => {
       level: parsed.data.level,
       source: 'manual',
       strict,
+      fetch: c.get('engine').config?.outboundExternalFetch,
     });
 
     return jsonCreated(c, {

@@ -70,6 +70,37 @@ export function createNodeSafeWebhookFetch(
 
 export const nodeSafeWebhookFetch = createNodeSafeWebhookFetch();
 
+/**
+ * External-request fetch (allows public http and https) whose connector
+ * validates and pins DNS answers at connect time to prevent DNS rebinding.
+ */
+export function createNodeSafeExternalFetch(
+  fetchImpl: typeof undiciFetch = pinnedTransport,
+  options: { requireHttps?: boolean } = {},
+): typeof globalThis.fetch {
+  const requireHttps = options.requireHttps ?? false;
+  return async (input, init) => {
+    const rawUrl = typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+    if (!isSafeExternalUrl(rawUrl, { strict: true, requireHttps })) {
+      throw new Error('Unsafe outbound external URL');
+    }
+    const requestInput = input instanceof Request
+      ? input as unknown as Parameters<typeof undiciFetch>[0]
+      : rawUrl;
+    return fetchImpl(requestInput, {
+      ...(init as UndiciRequestInit),
+      redirect: 'manual',
+      dispatcher,
+    }) as unknown as Response;
+  };
+}
+
+export const nodeSafeExternalFetch = createNodeSafeExternalFetch();
+
 function normalizedUrl(input: string | URL | Request): string | null {
   try {
     const rawUrl = typeof input === 'string'

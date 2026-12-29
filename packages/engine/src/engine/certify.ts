@@ -76,10 +76,12 @@ interface RpcOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   strict?: boolean;
+  fetch?: typeof globalThis.fetch;
 }
 
 interface CertifyOptions {
   strict?: boolean;
+  fetch?: typeof globalThis.fetch;
 }
 
 interface PersistCertificationInput {
@@ -89,6 +91,7 @@ interface PersistCertificationInput {
   monitorEnabled?: boolean;
   monitorIntervalMinutes?: number;
   strict?: boolean;
+  fetch?: typeof globalThis.fetch;
 }
 
 function assertSafeCertifyUrl(url: string, strict: boolean): void {
@@ -134,8 +137,9 @@ async function rpcCall(agentUrl: string, method: string, params: Record<string, 
   const abortHandler = () => controller.abort('aborted');
   options.signal?.addEventListener('abort', abortHandler, { once: true });
 
+  const fetchImpl = options.fetch ?? globalThis.fetch;
   try {
-    const res = await globalThis.fetch(agentUrl, {
+    const res = await fetchImpl(agentUrl, {
       method: 'POST',
       redirect: 'manual',
       headers: {
@@ -154,7 +158,7 @@ async function rpcCall(agentUrl: string, method: string, params: Record<string, 
     if (isRedirectResponse(res)) {
       return {
         ok: false,
-        status: res.status,
+        status: 0,
         body: null,
         parsed: null,
         parse_error: null,
@@ -216,8 +220,9 @@ async function fetchAgentCard(agentUrl: string, options: CertifyOptions = {}) {
       card: null,
     };
   }
+  const fetchImpl = options.fetch ?? globalThis.fetch;
   try {
-    const response = await globalThis.fetch(cardUrl, {
+    const response = await fetchImpl(cardUrl, {
       method: 'GET',
       redirect: 'manual',
       headers: { accept: 'application/json' },
@@ -536,7 +541,7 @@ export async function runCertification(
   assertSafeCertifyUrl(normalizedUrl, strict);
   assertSafeCertifyUrl(normalizeCardUrl(normalizedUrl), strict);
   const startedAt = new Date();
-  const effectiveOptions: CertifyOptions = { strict };
+  const effectiveOptions: CertifyOptions = { strict, fetch: options.fetch };
 
   const tests = [
     ...(await levelOneTests(normalizedUrl, effectiveOptions)),
@@ -621,7 +626,7 @@ export async function createAndRunCertification(
 ) {
   const strict = input.strict ?? true;
   const id = await createCertificationRun(db, workspaceId, { ...input, strict });
-  const result = await runCertification(input.agentUrl, input.level, { strict });
+  const result = await runCertification(input.agentUrl, input.level, { strict, fetch: input.fetch });
   await completeCertificationRun(db, workspaceId, id, result);
   return { id, ...result };
 }

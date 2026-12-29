@@ -26,7 +26,7 @@ import { sendNodePresenceContext } from '../../engine/nodeContext.js';
 import { createDeliveryMaintenanceRunner } from './delivery-maintenance.js';
 import { sweepPendingA2aEgress } from '../../engine/a2aEgress.js';
 import { reapExpiredWorkspaces } from '../../engine/workspace.js';
-import { createNodeOutboundWebhookFetch } from './ssrf-fetch.js';
+import { createNodeOutboundWebhookFetch, nodeSafeExternalFetch } from './ssrf-fetch.js';
 import { InProcessDeliveryWaiters } from '../../ports/deliveryWaiters.js';
 import { ApnsClient, type ApnsConfig } from './apns.js';
 import { OwnerInboxDispatcher, type OwnerInboxDispatcherOptions } from './ownerInboxDispatcher.js';
@@ -241,6 +241,8 @@ function assembleRuntime(
     ?? (testEnvironment
       ? testFetch
       : createNodeOutboundWebhookFetch(options.config?.httpPushProxy?.url));
+  const outboundExternalFetch = options.config?.outboundExternalFetch
+    ?? (testEnvironment ? testFetch : nodeSafeExternalFetch);
   const realtime = new InProcessRealtime(db);
   const upstreamOnPresenceEvent = options.presence?.onPresenceEvent;
   const presence = new InProcessPresence(realtime, {
@@ -304,6 +306,7 @@ function assembleRuntime(
   const config: EngineConfig = {
     ...options.config,
     outboundWebhookFetch,
+    outboundExternalFetch,
     retention: options.config?.retention ?? { messageTtlDays },
   };
 
