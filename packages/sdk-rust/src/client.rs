@@ -95,6 +95,22 @@ fn should_retry_status(
         && attempt < last_attempt
 }
 
+fn is_transient_reqwest_error(error: &reqwest::Error) -> bool {
+    if error.is_connect() || error.is_timeout() || error.is_body() {
+        return true;
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(err) = source {
+        if let Some(reqwest_err) = err.downcast_ref::<reqwest::Error>() {
+            if reqwest_err.is_connect() || reqwest_err.is_timeout() || reqwest_err.is_body() {
+                return true;
+            }
+        }
+        source = err.source();
+    }
+    false
+}
+
 fn should_retry_transport_error(
     method: &Method,
     options: &RequestOptions,
@@ -104,7 +120,7 @@ fn should_retry_transport_error(
 ) -> bool {
     request_is_retryable(method, options)
         && attempt < last_attempt
-        && (error.is_connect() || error.is_timeout())
+        && is_transient_reqwest_error(error)
 }
 
 /// Workspace write admission decides before the engine handler runs, so a denial
@@ -482,7 +498,23 @@ impl HttpClient {
                 return Ok((empty_json, None));
             }
 
-            let bytes = response.bytes().await?;
+            let bytes = match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(err)
+                    if should_retry_transport_error(
+                        &method,
+                        &options,
+                        &err,
+                        attempt,
+                        last_attempt,
+                    ) =>
+                {
+                    let delay_ms = jitter_delay_ms(*backoff);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
             let json: HttpResponse = match serde_json::from_slice(&bytes) {
                 Ok(json) => json,
                 Err(err) => {
@@ -904,6 +936,47 @@ mod tests {
         .unwrap();
         let value: serde_json::Value = client.get("/v1/workspace", None, None).await.unwrap();
         assert_eq!(value, json!({ "id": "ws_ok" }));
+    }
+
+    #[tokio::test]
+    async fn retries_transient_response_body_read_failure_for_get_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Attempt 1: send headers claiming 100 bytes, truncate body, and drop socket.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf).await;
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"ok\":true",
+            )
+            .await
+            .unwrap();
+            s1.shutdown().await.unwrap();
+            drop(s1);
+
+            // Attempt 2: return a valid complete response.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await;
+            let body = r#"{"ok":true,"data":{"id":"recovered"}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s2.write_all(resp.as_bytes()).await.unwrap();
+            s2.shutdown().await.unwrap();
+        });
+
+        let client =
+            HttpClient::new(ClientOptions::new("rk_test").with_base_url(format!("http://{addr}")))
+                .unwrap();
+        let value: serde_json::Value = client.get("/v1/workspace", None, None).await.unwrap();
+        assert_eq!(value, serde_json::json!({ "id": "recovered" }));
+        server.await.unwrap();
     }
 
     #[test]

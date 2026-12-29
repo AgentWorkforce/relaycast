@@ -393,10 +393,10 @@ pub async fn bootstrap_session(
                 // fallback inside registration.
                 let existing_agent_token = cached
                     .as_ref()
-                    .and_then(|c| c.agent_token.clone())
-                    .filter(|_| {
-                        cached.as_ref().and_then(|c| c.agent_name.as_deref()) == Some(name.as_str())
+                    .filter(|c| {
+                        c.api_key == api_key && c.agent_name.as_deref() == Some(name.as_str())
                     })
+                    .and_then(|c| c.agent_token.clone())
                     .ok_or_else(|| RelayError::Api {
                         status: 409,
                         message: format!(
@@ -836,6 +836,56 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["creds.json".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn conflict_rotate_existing_refuses_cached_token_from_different_workspace() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/agents"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer rk_live_explicit",
+            ))
+            .respond_with(api_error(409, "agent_already_exists", "name taken"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/agents/lead/rotate"))
+            .respond_with(ok(json!({ "token": "at_should_not_rotate" })))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(dir.path().join("creds.json"));
+        store
+            .save(&AgentCredentials {
+                workspace_id: "ws_other".into(),
+                agent_id: "a_other".into(),
+                api_key: "rk_live_other".into(),
+                agent_name: Some("lead".into()),
+                agent_token: Some("at_live_other".into()),
+                updated_at: "2025-01-01T00:00:00Z".into(),
+            })
+            .unwrap();
+
+        let err = bootstrap_session(
+            &store,
+            BootstrapConfig {
+                preferred_name: Some("lead".to_string()),
+                api_key: Some("rk_live_explicit".to_string()),
+                base_url: Some(server.uri()),
+                conflict_strategy: NameConflictStrategy::RotateExisting,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("must not rotate using cached token from a different workspace");
+
+        assert!(err.is_conflict());
+        assert_eq!(err.code(), Some("agent_already_exists"));
     }
 
     #[tokio::test]

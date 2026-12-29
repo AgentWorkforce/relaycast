@@ -2,6 +2,12 @@ import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
+#if canImport(Darwin)
+import Darwin
+#endif
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 import XCTest
 @testable import Relaycast
 
@@ -195,6 +201,100 @@ final class ReliabilityTests: XCTestCase {
         XCTAssertEqual(reconnectAttempts.get(), [1])
     }
 
+    func testWsClientManualConnectResetsReconnectAttemptsAfterExhaustion() {
+        let client = WsClient(
+            options: WsClientOptions(
+                token: "test",
+                baseURL: "ws://127.0.0.1:1",
+                maxReconnectAttempts: 2,
+                reconnectBaseDelayMilliseconds: 10,
+                reconnectMaxDelayMilliseconds: 20,
+                reconnectJitter: false
+            )
+        )
+
+        let reconnectAttempts = LockedState<[Int]>([])
+        let firstExhausted = expectation(description: "first connect exhausted")
+        let secondExhausted = expectation(description: "second manual connect exhausted")
+        let exhaustionCount = LockedState(0)
+
+        _ = client.on.reconnecting { attempt in
+            reconnectAttempts.modify { $0.append(attempt) }
+        }
+        _ = client.on.permanentlyDisconnected { attempt in
+            XCTAssertEqual(attempt, 2)
+            let count = exhaustionCount.modify { value -> Int in
+                value += 1
+                return value
+            }
+            if count == 1 {
+                firstExhausted.fulfill()
+            } else if count == 2 {
+                secondExhausted.fulfill()
+            }
+        }
+
+        client.connect()
+        wait(for: [firstExhausted], timeout: 5)
+        XCTAssertEqual(reconnectAttempts.get(), [1, 2])
+
+        client.connect()
+        wait(for: [secondExhausted], timeout: 5)
+        XCTAssertEqual(reconnectAttempts.get(), [1, 2, 1, 2])
+    }
+
+    #if canImport(Darwin) && canImport(CryptoKit)
+    func testWsClientEmitsOpenOnceAndSendsQueuedSubscribeAfterHandshake() throws {
+        let server = try LoopbackWebSocketServer()
+        defer { server.close() }
+
+        let client = WsClient(
+            options: WsClientOptions(
+                token: "test-token",
+                baseURL: "ws://127.0.0.1:\(server.port)",
+                maxReconnectAttempts: 0,
+                reconnectJitter: false
+            )
+        )
+
+        let openCount = LockedState(0)
+        let opened = expectation(description: "open emitted once")
+        let subscribeReceived = expectation(description: "subscribe frame received")
+        let receivedText = LockedState<String?>(nil)
+
+        _ = client.on.connected {
+            let count = openCount.modify { value -> Int in
+                value += 1
+                return value
+            }
+            if count == 1 {
+                opened.fulfill()
+            }
+        }
+
+        server.start { frameText in
+            receivedText.modify { $0 = frameText }
+            subscribeReceived.fulfill()
+        }
+
+        client.subscribe(["#general"])
+        client.connect()
+
+        wait(for: [opened, subscribeReceived], timeout: 5)
+        XCTAssertEqual(openCount.get(), 1)
+        XCTAssertTrue(client.connected)
+
+        let raw = try XCTUnwrap(receivedText.get())
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+        XCTAssertEqual(json["type"] as? String, "subscribe")
+        XCTAssertEqual(json["channels"] as? [String], ["general"])
+
+        client.disconnect()
+        XCTAssertFalse(client.connected)
+        XCTAssertEqual(openCount.get(), 1)
+    }
+    #endif
+
     func testConcurrentHttpClientRequestsDecodeAndEncodeIndependently() async throws {
         ReliabilityMockURLProtocol.handler = { request in
             let response = HTTPURLResponse(
@@ -287,3 +387,169 @@ private func makeReliabilityMockSession() -> URLSession {
     configuration.protocolClasses = [ReliabilityMockURLProtocol.self]
     return URLSession(configuration: configuration)
 }
+
+#if canImport(Darwin) && canImport(CryptoKit)
+private final class LoopbackWebSocketServer: @unchecked Sendable {
+    private let listenFD: Int32
+    private var clientFD: Int32 = -1
+    private let lock = NSLock()
+    let port: UInt16
+
+    init() throws {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0, Darwin.listen(fd, 1) == 0 else {
+            let err = POSIXErrorCode(rawValue: errno) ?? .EIO
+            Darwin.close(fd)
+            throw POSIXError(err)
+        }
+
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameResult = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        guard nameResult == 0 else {
+            let err = POSIXErrorCode(rawValue: errno) ?? .EIO
+            Darwin.close(fd)
+            throw POSIXError(err)
+        }
+
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: bound.sin_port)
+    }
+
+    func start(onFirstTextFrame: @escaping @Sendable (String) -> Void) {
+        let fd = listenFD
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var clientAddr = sockaddr()
+            var clientLen = socklen_t(MemoryLayout<sockaddr>.size)
+            let accepted = Darwin.accept(fd, &clientAddr, &clientLen)
+            guard accepted >= 0 else { return }
+            self?.lock.withLock { self?.clientFD = accepted }
+
+            guard let header = Self.readHTTPHeader(from: accepted),
+                  let key = Self.headerValue("sec-websocket-key", in: header) else {
+                return
+            }
+
+            let acceptInput = Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8)
+            let accept = Data(Insecure.SHA1.hash(data: acceptInput)).base64EncodedString()
+            let response = "HTTP/1.1 101 Switching Protocols\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Accept: \(accept)\r\n\r\n"
+            Self.writeAll(Data(response.utf8), to: accepted)
+
+            if let text = Self.readMaskedTextFrame(from: accepted) {
+                onFirstTextFrame(text)
+            }
+        }
+    }
+
+    func close() {
+        let cfd = lock.withLock { () -> Int32 in
+            let current = clientFD
+            clientFD = -1
+            return current
+        }
+        if cfd >= 0 {
+            Darwin.close(cfd)
+        }
+        Darwin.close(listenFD)
+    }
+
+    private static func readHTTPHeader(from fd: Int32) -> String? {
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 1024)
+        let terminator = Data("\r\n\r\n".utf8)
+        while buffer.count < 16_384 {
+            let n = Darwin.recv(fd, &chunk, chunk.count, 0)
+            if n <= 0 { return nil }
+            buffer.append(contentsOf: chunk[0..<n])
+            if buffer.range(of: terminator) != nil {
+                return String(decoding: buffer, as: UTF8.self)
+            }
+        }
+        return nil
+    }
+
+    private static func headerValue(_ name: String, in rawHeader: String) -> String? {
+        for line in rawHeader.split(separator: "\r\n") {
+            let parts = line.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            if parts[0].trimmingCharacters(in: .whitespaces).lowercased() == name.lowercased() {
+                return parts[1].trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
+    }
+
+    private static func readExact(_ count: Int, from fd: Int32) -> [UInt8]? {
+        var out = [UInt8](repeating: 0, count: count)
+        var offset = 0
+        while offset < count {
+            let n = out.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.recv(fd, base.advanced(by: offset), count - offset, 0)
+            }
+            if n <= 0 { return nil }
+            offset += n
+        }
+        return out
+    }
+
+    private static func readMaskedTextFrame(from fd: Int32) -> String? {
+        guard let header = readExact(2, from: fd) else { return nil }
+        let opcode = header[0] & 0x0F
+        let masked = (header[1] & 0x80) != 0
+        var length = Int(header[1] & 0x7F)
+        guard opcode == 0x1, masked else { return nil }
+
+        if length == 126 {
+            guard let ext = readExact(2, from: fd) else { return nil }
+            length = (Int(ext[0]) << 8) | Int(ext[1])
+        } else if length == 127 {
+            guard let ext = readExact(8, from: fd) else { return nil }
+            length = ext.reduce(0) { ($0 << 8) | Int($1) }
+        }
+
+        guard let mask = readExact(4, from: fd),
+              var payload = readExact(length, from: fd) else { return nil }
+        for idx in 0..<payload.count {
+            payload[idx] ^= mask[idx % 4]
+        }
+        return String(decoding: payload, as: UTF8.self)
+    }
+
+    private static func writeAll(_ data: Data, to fd: Int32) {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < data.count {
+                let n = Darwin.send(fd, base.advanced(by: offset), data.count - offset, 0)
+                if n <= 0 { return }
+                offset += n
+            }
+        }
+    }
+}
+#endif

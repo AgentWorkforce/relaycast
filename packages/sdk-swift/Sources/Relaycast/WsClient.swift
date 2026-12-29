@@ -194,6 +194,7 @@ public final class WsClient: @unchecked Sendable {
             return
         }
         closed = false
+        reconnectAttempt = 0
         reconnectTask?.cancel()
         reconnectTask = nil
         lock.unlock()
