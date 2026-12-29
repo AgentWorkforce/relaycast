@@ -121,7 +121,7 @@ Each row is a reviewable workstream. Keep engine, product and client changes ind
 
 ## Keep future product rules out of the engine
 
-Add a short ownership rule to the contributing guidance and PR template. For a new route, stored field, reserved sender or SDK option, name the invariant, a second application that benefits, the service that decides policy, and what happens when that service is absent. Have an independent engine reviewer and the affected product maintainer review new boundaries.
+Follow the [ownership guidance](../../AGENTS.md#product-boundaries). For a new route, stored field, reserved sender or SDK option, name the invariant, a second application that benefits, the service that decides policy, and what happens when that service is absent. Have an independent engine reviewer and the affected product maintainer review new boundaries.
 
 Use a CI comparison against the existing baseline for new product IDs, hardcoded providers, branded notice text and business-specific enums. Also run a standalone fixture using a different organization, no Cloud account and no Apple credentials. It should exchange messages and use its own provider information without Agent Relay dependencies.
 
