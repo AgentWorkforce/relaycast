@@ -16,7 +16,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased]
+## [Unreleased - Patch]
+
+### Fixed
+
+- An explicit workspace-admin agent takeover now rejects the former agent tokens, enrolled recovery proof and origin-node recovery authority immediately, including in-flight proof enrollment or recovery. Origin-node authority moves to an unissuable fence node so an older server cannot restore it after rollback. The agent ID and message history remain in place.
 
 ## [15.2.0] - 2026-12-29
 

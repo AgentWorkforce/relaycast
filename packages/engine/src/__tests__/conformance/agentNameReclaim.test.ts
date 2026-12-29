@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { and, eq } from 'drizzle-orm';
-import { createWorkspace, FakeSocket, makeNodeStack, type TestStack } from './harness.js';
+import { attachFakeBatch, createWorkspace, FakeSocket, makeNodeStack, type TestStack } from './harness.js';
 import { agentNodeBindings, agents, nodes } from '../../db/tables.js';
-import type { TransactionCapability } from '../../ports/database.js';
+import { sha256Hex } from '../../lib/crypto.js';
+import { conformancePgDb } from './pgMode.js';
 
 /**
  * Registration is create-only. Recovery is a distinct, proof-carrying action:
@@ -128,7 +129,7 @@ describe('agent identity recovery across nodes', () => {
     expect(after.previousTokenHash).toBe(before.tokenHash);
   });
 
-  it('leaves D1 state untouched when the origin node is at capacity', async () => {
+  it.skipIf(Boolean(conformancePgDb()))('leaves D1 state untouched when the origin node is at capacity', async () => {
     const ws = await createWorkspace(stack.app, 'recover-capacity-d1');
     const alpha = await bringNodeOnline(ws, 'node_alpha', 'alpha');
     await bringNodeOnline(ws, 'node_beta', 'beta');
@@ -159,7 +160,7 @@ describe('agent identity recovery across nodes', () => {
     ));
 
     const before = await agentRow(ws.workspaceId, 'capacity-worker');
-    delete (db() as unknown as Partial<TransactionCapability>).withTransaction;
+    attachFakeBatch(stack, db());
     const rejected = await send(alpha, {
       id: 'capacity-recover',
       type: 'agent.recover',
@@ -179,6 +180,67 @@ describe('agent identity recovery across nodes', () => {
     expect(bindings).toEqual(expect.arrayContaining([
       { nodeId: 'node_alpha', status: 'inactive' },
       { nodeId: 'node_beta', status: 'active' },
+    ]));
+  });
+
+  it.skipIf(Boolean(conformancePgDb()))('rolls back D1 routing and capacity when a concurrent recovery changes the token', async () => {
+    const ws = await createWorkspace(stack.app, 'recover-token-race-d1');
+    const alpha = await bringNodeOnline(ws, 'node_alpha', 'alpha');
+    await bringNodeOnline(ws, 'node_beta', 'beta');
+    await send(alpha, { id: 'create', type: 'agent.register', name: 'race-worker' });
+    const created = await agentRow(ws.workspaceId, 'race-worker');
+    await db().update(agentNodeBindings).set({ status: 'inactive' }).where(and(
+      eq(agentNodeBindings.agentId, created.id), eq(agentNodeBindings.nodeId, 'node_alpha'),
+    ));
+    await db().insert(agentNodeBindings).values({
+      id: 'anb_race_d1', workspaceId: ws.workspaceId, agentId: created.id,
+      nodeId: 'node_beta', status: 'active', sessionRef: 'before-race', priority: 0,
+    });
+    await db().update(agents).set({ locationNodeId: 'node_beta', sessionRef: 'before-race' })
+      .where(eq(agents.id, created.id));
+    await db().update(nodes).set({ activeAgents: 0 }).where(eq(nodes.id, 'node_alpha'));
+    await db().update(nodes).set({ activeAgents: 1 }).where(eq(nodes.id, 'node_beta'));
+    const beforeRace = await agentRow(ws.workspaceId, 'race-worker');
+
+    const replacementHash = await sha256Hex('concurrent-http-recovery');
+    let raced = false;
+    const batches = attachFakeBatch(stack, db(), async () => {
+      if (raced) return;
+      raced = true;
+      await db().update(agents).set({ tokenHash: replacementHash }).where(eq(agents.id, created.id));
+    });
+    const rejected = await send(alpha, {
+      id: 'raced-recover', type: 'agent.recover', name: 'race-worker', expected_agent_id: created.id,
+    });
+    expect(rejected).toMatchObject({ type: 'error', ok: false, code: 'agent_identity_conflict' });
+    expect(batches.some(batch => batch.some(sql => sql.includes('agent_node_bindings'))
+      && batch.some(sql => sql.includes('agent_identity_audit')))).toBe(true);
+    expect(await agentRow(ws.workspaceId, 'race-worker')).toMatchObject({
+      ...beforeRace, tokenHash: replacementHash,
+    });
+    const bindings = await db().select({ nodeId: agentNodeBindings.nodeId, status: agentNodeBindings.status })
+      .from(agentNodeBindings).where(eq(agentNodeBindings.agentId, created.id));
+    expect(bindings).toEqual(expect.arrayContaining([
+      { nodeId: 'node_alpha', status: 'inactive' },
+      { nodeId: 'node_beta', status: 'active' },
+    ]));
+    const nodeCounts = await db().select({ id: nodes.id, activeAgents: nodes.activeAgents })
+      .from(nodes).where(eq(nodes.workspaceId, ws.workspaceId));
+    expect(nodeCounts).toEqual(expect.arrayContaining([
+      { id: 'node_alpha', activeAgents: 0 }, { id: 'node_beta', activeAgents: 1 },
+    ]));
+
+    const recovered = await send(alpha, {
+      id: 'retry-recover', type: 'agent.recover', name: 'race-worker', expected_agent_id: created.id,
+    });
+    expect(recovered).toMatchObject({ type: 'reply', ok: true });
+    expect(await agentRow(ws.workspaceId, 'race-worker')).toMatchObject({
+      id: created.id, locationNodeId: 'node_alpha', previousTokenHash: replacementHash,
+    });
+    const countsAfterRetry = await db().select({ id: nodes.id, activeAgents: nodes.activeAgents })
+      .from(nodes).where(eq(nodes.workspaceId, ws.workspaceId));
+    expect(countsAfterRetry).toEqual(expect.arrayContaining([
+      { id: 'node_alpha', activeAgents: 1 }, { id: 'node_beta', activeAgents: 0 },
     ]));
   });
 });

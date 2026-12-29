@@ -5,6 +5,7 @@ import * as sqlx from '../../db/sqlx.js';
 import { sha256Hex } from '../../lib/crypto.js';
 import { DESKTOP_OWNER_RECOVERY_AUDIT_KEY, RELEASED_AGENT_STATUS, updateAgentById } from '../../engine/agent.js';
 import { conformancePgDb } from './pgMode.js';
+import type { PostgresEngineDb } from '../../adapters/postgres/engineDb.js';
 import {
   attachDirectNodeSocket,
   attachFakeBatch,
@@ -297,7 +298,7 @@ describe('explicit agent identity recovery', () => {
     nodeId: string,
     nodeName: string,
     agentName: string,
-  ): Promise<{ agentId: string; nodeToken: string }> {
+  ): Promise<{ agentId: string; nodeToken: string; socket: FakeSocket; send: (raw: string) => Promise<void> }> {
     const enrolled = await stack.app.request('/v1/nodes', {
       method: 'POST',
       headers: {
@@ -341,7 +342,12 @@ describe('explicit agent identity recovery', () => {
       data?: { agent_id?: string };
     } | undefined;
     expect(reply).toMatchObject({ ok: true });
-    return { agentId: reply?.data?.agent_id ?? '', nodeToken };
+    return {
+      agentId: reply?.data?.agent_id ?? '',
+      nodeToken,
+      socket,
+      send: raw => handle.handleMessage(raw),
+    };
   }
 
   it('recovers with the current agent token and refuses another agent token', async () => {
@@ -653,6 +659,7 @@ describe('explicit agent identity recovery', () => {
       },
     });
     expect((await authenticate(await responseToken(taken))).status).toBe(200);
+    expect((await authenticate(incumbent.token)).status).toBe(401);
 
     const auditRows = await stack.runtime.deps.db
       .select()
@@ -678,6 +685,364 @@ describe('explicit agent identity recovery', () => {
       session_ref: 'session-test',
       node_id: 'node-test',
     });
+  });
+
+  it('fences both old agent token slots and recovery proof on an admin takeover', async () => {
+    const workspace = await createWorkspace(stack.app, 'takeover-fences-old-holder');
+    const incumbent = await registerAgent(stack.app, workspace.workspaceKey, 'contested');
+    const db = stack.runtime.deps.db;
+    const proof = 'old-holder-work-unit-proof';
+    const peer = await registerAgent(stack.app, workspace.workspaceKey, 'history-peer');
+    const sent = await post('/v1/dm', peer.token, { to: 'contested', text: 'Earlier message' });
+    expect(sent.status).toBe(201);
+    const { data: priorMessage } = await sent.json() as { data: { id: string; conversation_id: string } };
+    expect((await post('/v1/agent/recovery-credential', incumbent.token, {
+      recovery_proof_hash: await sha256Hex('superseded-proof'),
+    })).status).toBe(200);
+    expect((await post('/v1/agent/recovery-credential', incumbent.token, {
+      recovery_proof_hash: await sha256Hex(proof),
+    })).status).toBe(200);
+
+    const rolled = await post('/v1/agents/contested/recover', incumbent.token, {
+      expected_agent_id: incumbent.agentId,
+    });
+    expect(rolled.status).toBe(200);
+    const prior = await responseToken(rolled);
+    expect((await authenticate(incumbent.token)).status).toBe(200);
+    expect((await authenticate(prior)).status).toBe(200);
+
+    const taken = await post('/v1/agents/contested/takeover', workspace.workspaceKey, {
+      expected_agent_id: incumbent.agentId,
+      actor: 'operator-test',
+      reason: 'resolve an unproven holder',
+      session_ref: 'session-test',
+      node_id: 'node-test',
+    });
+    expect(taken.status).toBe(200);
+    const newToken = await responseToken(taken);
+    const current = await authenticate(newToken);
+    expect(current.status).toBe(200);
+    await expect(current.json()).resolves.toMatchObject({ data: { id: incumbent.agentId, name: 'contested' } });
+    const history = await stack.app.request(`/v1/dm/${priorMessage.conversation_id}/messages`, {
+      headers: { authorization: `Bearer ${newToken}` },
+    });
+    expect(history.status).toBe(200);
+    await expect(history.json()).resolves.toMatchObject({ data: [
+      { id: priorMessage.id, text: 'Earlier message' },
+    ] });
+    expect((await authenticate(incumbent.token)).status).toBe(401);
+    expect((await authenticate(prior)).status).toBe(401);
+
+    const [agent] = await db.select({
+      previousTokenHash: agents.previousTokenHash,
+      previousTokenExpiresAt: agents.previousTokenExpiresAt,
+    }).from(agents).where(eq(agents.id, incumbent.agentId));
+    expect(agent).toEqual({ previousTokenHash: null, previousTokenExpiresAt: null });
+    expect(await db.select().from(agentRecoveryCredentials)
+      .where(eq(agentRecoveryCredentials.agentId, incumbent.agentId))).toEqual([]);
+    const oldProof = await post('/v1/agents/contested/recover', workspace.workspaceKey, {
+      expected_agent_id: incumbent.agentId,
+      recovery_proof: proof,
+    });
+    expect(oldProof.status).toBe(403);
+    await expect(oldProof.json()).resolves.toMatchObject({
+      error: { code: 'agent_recovery_not_authorized' },
+    });
+  });
+
+  it('does not let the former origin node reclaim an admin-taken-over agent', async () => {
+    const workspace = await createWorkspace(stack.app, 'takeover-fences-origin-node');
+    const { agentId, nodeToken, socket, send } = await registerViaNode(
+      workspace, 'origin-node', 'origin-node', 'contested',
+    );
+    // Another workspace node can claim the old predictable fence name. It
+    // must not block revocation of the former holder's credentials.
+    const preclaimed = await post('/v1/nodes', workspace.workspaceKey, {
+      node_id: 'preclaimer-node',
+      name: `takeover-fence-${agentId}`,
+      role: 'broker',
+      capabilities: [],
+      max_agents: 2,
+      tags: [],
+      version: 'v1',
+    });
+    expect(preclaimed.status).toBe(201);
+    const taken = await post('/v1/agents/contested/takeover', workspace.workspaceKey, {
+      expected_agent_id: agentId,
+      actor: 'operator-test',
+      reason: 'resolve an unproven holder',
+      session_ref: 'session-test',
+      node_id: 'origin-node',
+    });
+    expect(taken.status).toBe(200);
+    const newToken = await responseToken(taken);
+    const [fenced] = await stack.runtime.deps.db.select({
+      id: agents.id,
+      originNodeId: agents.originNodeId,
+      locationNodeId: agents.locationNodeId,
+    }).from(agents).where(eq(agents.id, agentId));
+    expect(fenced).toMatchObject({
+      id: agentId,
+      originNodeId: `node_direct_takeover_${agentId}`,
+      locationNodeId: 'origin-node',
+    });
+    const stolenFence = await post('/v1/nodes', workspace.workspaceKey, {
+      node_id: fenced.originNodeId,
+      name: 'takeover-fence',
+      role: 'direct',
+    });
+    expect(stolenFence.status).toBe(400);
+
+    const reclaimed = await post('/v1/agents/contested/recover', nodeToken, {
+      expected_agent_id: agentId,
+      node_id: 'origin-node',
+    });
+    expect(reclaimed.status).toBe(403);
+    await expect(reclaimed.json()).resolves.toMatchObject({
+      error: { code: 'agent_recovery_not_authorized' },
+    });
+    await send(JSON.stringify({
+      v: 1,
+      id: 'origin-reclaim',
+      type: 'agent.recover',
+      name: 'contested',
+      expected_agent_id: agentId,
+    }));
+    expect(socket.received.findLast(frame => frame.id === 'origin-reclaim')).toMatchObject({
+      type: 'error', ok: false, code: 'agent_recovery_not_authorized',
+    });
+    await send(JSON.stringify({
+      v: 1, id: 'origin-inventory', type: 'inventory.sync',
+      agents: [{ agent_id: agentId, name: 'contested', session_ref: 'session-test' }],
+    }));
+    const [afterInventory] = await stack.runtime.deps.db.select({ originNodeId: agents.originNodeId })
+      .from(agents).where(eq(agents.id, agentId));
+    expect(afterInventory.originNodeId).toBe(`node_direct_takeover_${agentId}`);
+    expect((await authenticate(newToken)).status).toBe(200);
+  });
+
+  it.skipIf(Boolean(conformancePgDb()))('fences origin-node recovery after takeover in a D1 batch', async () => {
+    const workspace = await createWorkspace(stack.app, 'takeover-fences-d1-node');
+    const { agentId, socket, send } = await registerViaNode(
+      workspace, 'origin-d1', 'origin-d1', 'contested-d1',
+    );
+    const taken = await post('/v1/agents/contested-d1/takeover', workspace.workspaceKey, {
+      expected_agent_id: agentId,
+      actor: 'operator-test',
+      reason: 'resolve an unproven holder',
+      session_ref: 'session-test',
+      node_id: 'origin-d1',
+    });
+    expect(taken.status).toBe(200);
+    const newToken = await responseToken(taken);
+    const db = stack.runtime.deps.db;
+    const [before] = await db.select().from(agents).where(eq(agents.id, agentId));
+    attachFakeBatch(stack, db);
+    await send(JSON.stringify({
+      v: 1, id: 'd1-origin-reclaim', type: 'agent.recover',
+      name: 'contested-d1', expected_agent_id: agentId,
+    }));
+    expect(socket.received.findLast(frame => frame.id === 'd1-origin-reclaim')).toMatchObject({
+      type: 'error', ok: false, code: 'agent_recovery_not_authorized',
+    });
+    const [after] = await db.select().from(agents).where(eq(agents.id, agentId));
+    expect(after).toEqual(before);
+    expect((await authenticate(newToken)).status).toBe(200);
+  });
+
+  it.skipIf(Boolean(conformancePgDb()))('inventory preserves a takeover fence installed after its agent read', async () => {
+    const workspace = await createWorkspace(stack.app, 'inventory-fence-race');
+    const { agentId, send } = await registerViaNode(
+      workspace, 'origin-inventory-race', 'origin-inventory-race', 'contested-inventory',
+    );
+    expect((await post('/v1/agents/contested-inventory/takeover', workspace.workspaceKey, {
+      expected_agent_id: agentId,
+      actor: 'operator-test',
+      reason: 'fence the old node',
+      session_ref: 'session-test',
+      node_id: 'origin-inventory-race',
+    })).status).toBe(200);
+    const db = stack.runtime.deps.db;
+    const fenceId = `node_direct_takeover_${agentId}`;
+    // Restore the pre-takeover value only in this fixture. The prepare hook
+    // simulates takeover committing after inventory's read but before UPDATE.
+    await db.update(agents).set({ originNodeId: 'origin-inventory-race' }).where(eq(agents.id, agentId));
+    const sqlite = stack.runtime.handle.sqlite;
+    const originalPrepare = sqlite.prepare.bind(sqlite);
+    let raced = false;
+    sqlite.prepare = ((source: string) => {
+      if (!raced && /^update "agents" set/i.test(source)
+        && source.includes('"origin_node_id"') && source.includes('"location_node_id"')) {
+        raced = true;
+        originalPrepare('UPDATE agents SET origin_node_id = ? WHERE id = ?').run(fenceId, agentId);
+      }
+      return originalPrepare(source);
+    }) as typeof sqlite.prepare;
+    try {
+      await send(JSON.stringify({
+        v: 1, id: 'raced-inventory', type: 'inventory.sync',
+        agents: [{ agent_id: agentId, name: 'contested-inventory', session_ref: 'session-test' }],
+      }));
+    } finally {
+      sqlite.prepare = originalPrepare as typeof sqlite.prepare;
+    }
+    expect(raced).toBe(true);
+    const [after] = await db.select({ originNodeId: agents.originNodeId })
+      .from(agents).where(eq(agents.id, agentId));
+    expect(after.originNodeId).toBe(fenceId);
+  });
+
+  it.skipIf(Boolean(conformancePgDb()))('refuses proof enrollment if takeover rotates the token after authentication', async () => {
+    const workspace = await createWorkspace(stack.app, 'late-proof-enrollment');
+    const incumbent = await registerAgent(stack.app, workspace.workspaceKey, 'contested');
+    const db = stack.runtime.deps.db;
+    let raced = false;
+    attachFakeBatch(stack, db, async () => {
+      if (raced) return;
+      raced = true;
+      await db.update(agents).set({ tokenHash: await sha256Hex('admin-replacement-token') })
+        .where(eq(agents.id, incumbent.agentId));
+    });
+
+    const enrolled = await post('/v1/agent/recovery-credential', incumbent.token, {
+      recovery_proof_hash: await sha256Hex('former-holder-proof'),
+      work_unit_id: 'former-holder',
+    });
+    expect(enrolled.status).toBe(409);
+    await expect(enrolled.json()).resolves.toMatchObject({
+      error: { code: 'agent_identity_conflict' },
+    });
+    expect(await db.select().from(agentRecoveryCredentials)
+      .where(eq(agentRecoveryCredentials.agentId, incumbent.agentId))).toEqual([]);
+  });
+
+  it.skipIf(!conformancePgDb())('serializes PostgreSQL proof enrollment with a takeover token write', async () => {
+    const workspace = await createWorkspace(stack.app, 'pg-takeover-proof-race');
+    const incumbent = await registerAgent(stack.app, workspace.workspaceKey, 'contested');
+    const db = stack.runtime.deps.db as PostgresEngineDb;
+    const holder = await db.$client.connect();
+    const replacementHash = await sha256Hex('administrator-replacement-token');
+    let enrolling: Promise<Response> | undefined;
+    try {
+      await holder.query('BEGIN');
+      await holder.query('UPDATE agents SET token_hash = $1 WHERE id = $2', [replacementHash, incumbent.agentId]);
+      enrolling = post('/v1/agent/recovery-credential', incumbent.token, {
+        recovery_proof_hash: await sha256Hex('former-holder-proof'),
+      });
+      // A blocked agent-row UPDATE proves enrollment reached its write after
+      // authenticating, rather than merely starting after the holder commits.
+      let blocked = false;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const { rows } = await holder.query<{ blocked: boolean }>(`
+          SELECT EXISTS (
+            SELECT 1 FROM pg_locks lock
+            WHERE NOT lock.granted AND lock.pid IS NOT NULL
+              AND pg_backend_pid() = ANY(pg_blocking_pids(lock.pid))
+          ) AS blocked
+        `);
+        if (rows[0]?.blocked) { blocked = true; break; }
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      expect(blocked).toBe(true);
+      await holder.query('DELETE FROM agent_recovery_credentials WHERE agent_id = $1', [incumbent.agentId]);
+      await holder.query('COMMIT');
+      const enrolled = await enrolling;
+      expect(enrolled.status).toBe(409);
+      expect(await db.select().from(agentRecoveryCredentials)
+        .where(eq(agentRecoveryCredentials.agentId, incumbent.agentId))).toEqual([]);
+    } finally {
+      await holder.query('ROLLBACK').catch(() => {});
+      holder.release();
+      await enrolling?.catch(() => {});
+    }
+  });
+
+  it.skipIf(!conformancePgDb())('rejects a proof replaced while PostgreSQL recovery waits on the agent row', async () => {
+    const workspace = await createWorkspace(stack.app, 'pg-proof-replacement-race');
+    const incumbent = await registerAgent(stack.app, workspace.workspaceKey, 'contested');
+    const db = stack.runtime.deps.db as PostgresEngineDb;
+    const oldProof = 'proof-before-replacement';
+    const replacementProof = 'proof-after-replacement';
+    expect((await post('/v1/agent/recovery-credential', incumbent.token, {
+      recovery_proof_hash: await sha256Hex(oldProof),
+    })).status).toBe(200);
+    const holder = await db.$client.connect();
+    let recovering: Promise<Response> | undefined;
+    try {
+      await holder.query('BEGIN');
+      await holder.query('UPDATE agents SET token_hash = token_hash WHERE id = $1', [incumbent.agentId]);
+      await holder.query('UPDATE agent_recovery_credentials SET verifier_hash = $1 WHERE agent_id = $2', [
+        await sha256Hex(replacementProof), incumbent.agentId,
+      ]);
+      recovering = post('/v1/agents/contested/recover', workspace.workspaceKey, {
+        expected_agent_id: incumbent.agentId, recovery_proof: oldProof,
+      });
+      let blocked = false;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const { rows } = await holder.query<{ blocked: boolean }>(`
+          SELECT EXISTS (
+            SELECT 1 FROM pg_locks lock
+            WHERE NOT lock.granted AND lock.pid IS NOT NULL
+              AND pg_backend_pid() = ANY(pg_blocking_pids(lock.pid))
+          ) AS blocked
+        `);
+        if (rows[0]?.blocked) { blocked = true; break; }
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      expect(blocked).toBe(true);
+      await holder.query('COMMIT');
+      const attempted = await recovering;
+      expect(attempted.status).toBe(409);
+      await expect(attempted.json()).resolves.toMatchObject({ error: { code: 'agent_identity_conflict' } });
+      expect((await authenticate(incumbent.token)).status).toBe(200);
+      const [proof] = await db.select({ verifierHash: agentRecoveryCredentials.verifierHash })
+        .from(agentRecoveryCredentials).where(eq(agentRecoveryCredentials.agentId, incumbent.agentId));
+      expect(proof.verifierHash).toBe(await sha256Hex(replacementProof));
+    } finally {
+      await holder.query('ROLLBACK').catch(() => {});
+      holder.release();
+      await recovering?.catch(() => {});
+    }
+  });
+
+  const pendingRecoveryModes = conformancePgDb() ? [] : ['agent token', 'work-unit proof'];
+  it.each(pendingRecoveryModes)('does not let a pre-authorized %s recovery undo a takeover', async mode => {
+    const workspace = await createWorkspace(stack.app, `pending-recovery-${mode.replaceAll(' ', '-')}`);
+    const incumbent = await registerAgent(stack.app, workspace.workspaceKey, 'contested');
+    const db = stack.runtime.deps.db;
+    const proof = 'pending-recovery-proof';
+    if (mode === 'work-unit proof') {
+      expect((await post('/v1/agent/recovery-credential', incumbent.token, {
+        recovery_proof_hash: await sha256Hex(proof),
+      })).status).toBe(200);
+    }
+    let raced = false;
+    attachFakeBatch(stack, db, async () => {
+      if (raced) return;
+      raced = true;
+      await db.update(agents).set({
+        tokenHash: await sha256Hex('administrator-replacement-token'),
+        previousTokenHash: null,
+        previousTokenExpiresAt: null,
+      }).where(eq(agents.id, incumbent.agentId));
+      await db.delete(agentRecoveryCredentials)
+        .where(eq(agentRecoveryCredentials.agentId, incumbent.agentId));
+    });
+
+    const attempted = await post('/v1/agents/contested/recover',
+      mode === 'agent token' ? incumbent.token : workspace.workspaceKey,
+      {
+        expected_agent_id: incumbent.agentId,
+        ...(mode === 'work-unit proof' ? { recovery_proof: proof } : {}),
+      });
+    expect(attempted.status).toBe(409);
+    await expect(attempted.json()).resolves.toMatchObject({
+      error: { code: 'agent_identity_conflict' },
+    });
+    expect((await db.select({ tokenHash: agents.tokenHash }).from(agents)
+      .where(eq(agents.id, incumbent.agentId)))[0]?.tokenHash)
+      .toBe(await sha256Hex('administrator-replacement-token'));
+    expect(await db.select().from(agentIdentityAudit)).toEqual([]);
   });
 
   it('immediately revokes both token slots without overloading rollover', async () => {
