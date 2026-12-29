@@ -314,6 +314,10 @@ export const agents = pgTable(
     index('idx_agents_location_node_liveness_revision')
       .on(table.workspaceId, table.locationNodeId, table.nodeLivenessRevision)
       .where(sql`${table.locationType} = 'via_node' AND ${table.locationNodeId} IS NOT NULL AND ${table.status} NOT IN ('offline', 'released')`),
+    // See schema.ts.
+    index('idx_agents_liveness_restore')
+      .on(table.workspaceId, table.status, table.statusBeforeLivenessLoss)
+      .where(sql`${table.status} = 'offline' AND ${table.locationType} = 'via_node' AND ${table.locationNodeId} IS NOT NULL`),
     index('idx_agents_origin_node_fk').on(table.originNodeId)
       .where(sql`${table.originNodeId} IS NOT NULL`),
     index('idx_agents_token').on(table.tokenHash),
