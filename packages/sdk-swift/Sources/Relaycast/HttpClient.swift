@@ -81,8 +81,6 @@ public final class HttpClient: @unchecked Sendable {
     public let agentRelayDistinctID: String?
 
     private let session: URLSession
-    private let encoder: JSONEncoder
-    private let decoder: JSONDecoder
 
     public init(options: ClientOptions, session: URLSession = .shared) throws {
         guard let baseURL = URL(string: options.baseURL ?? "https://cast.agentrelay.com") else {
@@ -97,8 +95,6 @@ public final class HttpClient: @unchecked Sendable {
         self.harness = sanitizeHarness(options.harness)
         self.agentRelayDistinctID = sanitizeAgentRelayDistinctID(options.agentRelayDistinctID)
         self.session = session
-        self.encoder = makeRelaycastEncoder()
-        self.decoder = makeRelaycastDecoder()
     }
 
     public func withApiKey(_ apiKey: String) throws -> HttpClient {
@@ -224,7 +220,7 @@ public final class HttpClient: @unchecked Sendable {
 
                 let envelope: ApiResponse<T>
                 do {
-                    envelope = try decoder.decode(ApiResponse<T>.self, from: data)
+                    envelope = try makeRelaycastDecoder().decode(ApiResponse<T>.self, from: data)
                 } catch {
                     throw RelayError.invalidResponse("Invalid Relaycast API response", statusCode: http.statusCode)
                 }
@@ -247,6 +243,9 @@ public final class HttpClient: @unchecked Sendable {
             } catch let error as RelayError {
                 throw error
             } catch {
+                if isCancellationError(error) {
+                    throw CancellationError()
+                }
                 if shouldRetry, attempt < retryPolicy.maxRetries {
                     let delay = retryDelayMilliseconds(policy: retryPolicy, attempt: attempt, response: nil)
                     attempt += 1
@@ -301,7 +300,7 @@ public final class HttpClient: @unchecked Sendable {
 
         if let body, method.uppercased() != "GET" {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try encoder.encode(body)
+            request.httpBody = try makeRelaycastEncoder().encode(body)
         }
 
         return request
@@ -325,6 +324,17 @@ public final class HttpClient: @unchecked Sendable {
     }
 }
 
+private func isCancellationError(_ error: Error) -> Bool {
+    if error is CancellationError || Task.isCancelled {
+        return true
+    }
+    let nsError = error as NSError
+    if nsError.domain == "Swift.CancellationError" {
+        return true
+    }
+    return (error as? URLError)?.code == .cancelled
+}
+
 private func isRetrySafe(method: String, idempotencyKey: String?) -> Bool {
     switch method.uppercased() {
     case "GET", "HEAD", "OPTIONS", "PUT", "DELETE":
@@ -334,9 +344,13 @@ private func isRetrySafe(method: String, idempotencyKey: String?) -> Bool {
     }
 }
 
-private func retryDelayMilliseconds(policy: RetryPolicy, attempt: Int, response: HTTPURLResponse?) -> Int {
-    if response?.statusCode == 429, let retryAfter = parseRetryAfterMilliseconds(response) {
-        return retryAfter
+let maxRetryAfterMilliseconds = 60_000
+
+func retryDelayMilliseconds(policy: RetryPolicy, attempt: Int, response: HTTPURLResponse?) -> Int {
+    if let statusCode = response?.statusCode,
+       statusCode == 429 || statusCode == 503,
+       let retryAfter = parseRetryAfterMilliseconds(response) {
+        return min(retryAfter, maxRetryAfterMilliseconds)
     }
 
     let exponential = Double(policy.backoffMilliseconds) * pow(policy.backoffMultiplier, Double(attempt))
@@ -344,13 +358,16 @@ private func retryDelayMilliseconds(policy: RetryPolicy, attempt: Int, response:
     return max(0, Int((exponential * jitterFactor).rounded()))
 }
 
-private func parseRetryAfterMilliseconds(_ response: HTTPURLResponse?) -> Int? {
-    guard let header = response?.value(forHTTPHeaderField: "Retry-After") else {
+func parseRetryAfterMilliseconds(_ response: HTTPURLResponse?) -> Int? {
+    guard let header = response?.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !header.isEmpty else {
         return nil
     }
 
-    if let seconds = Double(header) {
-        return max(0, Int((seconds * 1_000).rounded()))
+    let capSeconds = Double(maxRetryAfterMilliseconds) / 1_000.0
+    if let seconds = Double(header), seconds.isFinite {
+        let clamped = min(max(0, seconds), capSeconds)
+        return Int((clamped * 1_000).rounded())
     }
 
     let formatter = DateFormatter()
@@ -361,7 +378,8 @@ private func parseRetryAfterMilliseconds(_ response: HTTPURLResponse?) -> Int? {
     guard let date = formatter.date(from: header) else {
         return nil
     }
-    return max(0, Int(date.timeIntervalSinceNow * 1_000))
+    let clamped = min(max(0, date.timeIntervalSinceNow), capSeconds)
+    return Int((clamped * 1_000).rounded())
 }
 
 private func sleep(milliseconds: Int) async throws {

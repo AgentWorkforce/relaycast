@@ -3,6 +3,8 @@ import { z } from 'zod';
 import type { getDb } from '../db/index.js';
 import { certifications } from '../db/tables.js';
 import { randomUuid } from '../lib/crypto.js';
+import { codedError } from '../lib/httpError.js';
+import { isSafeExternalUrl } from '../lib/ssrf.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -73,6 +75,13 @@ export interface CertificationRunResult {
 interface RpcOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
+  strict?: boolean;
+  fetch?: typeof globalThis.fetch;
+}
+
+interface CertifyOptions {
+  strict?: boolean;
+  fetch?: typeof globalThis.fetch;
 }
 
 interface PersistCertificationInput {
@@ -81,6 +90,18 @@ interface PersistCertificationInput {
   source?: string;
   monitorEnabled?: boolean;
   monitorIntervalMinutes?: number;
+  strict?: boolean;
+  fetch?: typeof globalThis.fetch;
+}
+
+function assertSafeCertifyUrl(url: string, strict: boolean): void {
+  if (!isSafeExternalUrl(url, { strict })) {
+    throw codedError('Certification URL must be a public http(s) URL', 'unsafe_url', 400);
+  }
+}
+
+function isRedirectResponse(response: Response): boolean {
+  return response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400);
 }
 
 function normalizeAgentUrl(agentUrl: string): string {
@@ -98,15 +119,29 @@ function normalizeCardUrl(agentUrl: string): string {
 }
 
 async function rpcCall(agentUrl: string, method: string, params: Record<string, unknown>, options: RpcOptions = {}) {
+  const strict = options.strict ?? true;
+  if (!isSafeExternalUrl(agentUrl, { strict })) {
+    return {
+      ok: false,
+      status: 0,
+      body: null,
+      parsed: null,
+      parse_error: null,
+      transport_error: 'Refusing to probe non-public URL',
+    };
+  }
+
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs ?? 8_000;
   const timeout = setTimeout(() => controller.abort('timeout'), timeoutMs);
   const abortHandler = () => controller.abort('aborted');
   options.signal?.addEventListener('abort', abortHandler, { once: true });
 
+  const fetchImpl = options.fetch ?? globalThis.fetch;
   try {
-    const res = await globalThis.fetch(agentUrl, {
+    const res = await fetchImpl(agentUrl, {
       method: 'POST',
+      redirect: 'manual',
       headers: {
         'content-type': 'application/json',
         accept: 'application/json',
@@ -120,13 +155,39 @@ async function rpcCall(agentUrl: string, method: string, params: Record<string, 
       signal: controller.signal,
     });
 
+    if (isRedirectResponse(res)) {
+      void res.body?.cancel().catch(() => {});
+      controller.abort('redirect_rejected');
+      return {
+        ok: false,
+        status: 0,
+        body: null,
+        parsed: null,
+        parse_error: null,
+        transport_error: 'Redirect responses are not allowed',
+      };
+    }
+
     const text = await res.text();
-    const json = text ? JSON.parse(text) : null;
+    let json: unknown = null;
+    if (text) {
+      try {
+        json = JSON.parse(text);
+      } catch {
+        return {
+          ok: false,
+          status: res.status,
+          body: null,
+          parsed: null,
+          parse_error: { formErrors: ['Invalid JSON response'], fieldErrors: {} },
+        };
+      }
+    }
     const parsed = JsonRpcResponseSchema.safeParse(json);
     return {
       ok: res.ok && parsed.success && !parsed.data.error,
       status: res.status,
-      body: json,
+      body: parsed.success ? parsed.data : null,
       parsed: parsed.success ? parsed.data : null,
       parse_error: parsed.success ? null : parsed.error.flatten(),
     };
@@ -145,21 +206,79 @@ async function rpcCall(agentUrl: string, method: string, params: Record<string, 
   }
 }
 
-async function fetchAgentCard(agentUrl: string) {
+async function fetchAgentCard(agentUrl: string, options: CertifyOptions = {}) {
   const started = Date.now();
+  const strict = options.strict ?? true;
   const cardUrl = normalizeCardUrl(agentUrl);
+  if (!isSafeExternalUrl(cardUrl, { strict })) {
+    return {
+      passed: false,
+      duration_ms: Date.now() - started,
+      message: 'Agent card URL is not allowed',
+      details: {
+        url: cardUrl,
+        error: 'unsafe_url',
+      },
+      card: null,
+    };
+  }
+  const fetchImpl = options.fetch ?? globalThis.fetch;
   try {
-    const response = await globalThis.fetch(cardUrl, {
+    const response = await fetchImpl(cardUrl, {
       method: 'GET',
+      redirect: 'manual',
       headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(8_000),
     });
+    if (isRedirectResponse(response)) {
+      void response.body?.cancel().catch(() => {});
+      return {
+        passed: false,
+        duration_ms: Date.now() - started,
+        message: 'Agent card redirect responses are not allowed',
+        details: {
+          url: cardUrl,
+          status: response.status,
+          error: 'redirect_forbidden',
+        },
+        card: null,
+      };
+    }
+    if (!response.ok) {
+      return {
+        passed: false,
+        duration_ms: Date.now() - started,
+        message: `Agent card fetch failed with status ${response.status}`,
+        details: {
+          url: cardUrl,
+          status: response.status,
+        },
+        card: null,
+      };
+    }
     const text = await response.text();
-    const json = text ? JSON.parse(text) : null;
+    let json: unknown = null;
+    if (text) {
+      try {
+        json = JSON.parse(text);
+      } catch {
+        return {
+          passed: false,
+          duration_ms: Date.now() - started,
+          message: 'Agent card response was not valid JSON',
+          details: {
+            url: cardUrl,
+            status: response.status,
+          },
+          card: null,
+        };
+      }
+    }
     const parsed = AgentCardSchema.safeParse(json);
     return {
-      passed: response.ok && parsed.success,
+      passed: parsed.success,
       duration_ms: Date.now() - started,
-      message: response.ok && parsed.success ? 'Agent card fetched successfully' : `Agent card fetch failed with status ${response.status}`,
+      message: parsed.success ? 'Agent card fetched successfully' : `Agent card validation failed with status ${response.status}`,
       details: {
         url: cardUrl,
         status: response.status,
@@ -227,8 +346,8 @@ function buildMessageParams() {
   };
 }
 
-async function levelOneTests(agentUrl: string): Promise<CertificationTestResult[]> {
-  const cardProbe = await fetchAgentCard(agentUrl);
+async function levelOneTests(agentUrl: string, options: CertifyOptions = {}): Promise<CertificationTestResult[]> {
+  const cardProbe = await fetchAgentCard(agentUrl, options);
   const sendParams = buildMessageParams();
   const taskId = String(sendParams.task_id);
 
@@ -242,7 +361,7 @@ async function levelOneTests(agentUrl: string): Promise<CertificationTestResult[
       details: cardProbe.details,
     },
     await runTest('rpc_reachable', 'JSON-RPC endpoint reachable', async () => {
-      const response = await rpcCall(agentUrl, 'message/send', sendParams);
+      const response = await rpcCall(agentUrl, 'message/send', sendParams, options);
       return {
         passed: response.status > 0,
         message: response.status > 0 ? `Endpoint responded with HTTP ${response.status}` : 'Endpoint did not respond',
@@ -250,7 +369,7 @@ async function levelOneTests(agentUrl: string): Promise<CertificationTestResult[
       };
     }),
     await runTest('message_send', 'Message send request', async () => {
-      const response = await rpcCall(agentUrl, 'message/send', sendParams);
+      const response = await rpcCall(agentUrl, 'message/send', sendParams, options);
       return {
         passed: response.ok,
         message: response.ok ? 'message/send returned a success response' : 'message/send failed',
@@ -258,7 +377,7 @@ async function levelOneTests(agentUrl: string): Promise<CertificationTestResult[
       };
     }),
     await runTest('task_get', 'Task retrieval', async () => {
-      const response = await rpcCall(agentUrl, 'tasks/get', { id: taskId, task_id: taskId });
+      const response = await rpcCall(agentUrl, 'tasks/get', { id: taskId, task_id: taskId }, options);
       return {
         passed: response.ok,
         message: response.ok ? 'tasks/get returned a success response' : 'tasks/get failed',
@@ -283,13 +402,13 @@ async function levelOneTests(agentUrl: string): Promise<CertificationTestResult[
   ];
 }
 
-async function levelTwoTests(agentUrl: string): Promise<CertificationTestResult[]> {
+async function levelTwoTests(agentUrl: string, options: CertifyOptions = {}): Promise<CertificationTestResult[]> {
   const params = buildMessageParams();
   const taskId = String(params.task_id);
 
   return [
     await runTest('message_send_subscribe', 'Streaming message flow', async () => {
-      const response = await rpcCall(agentUrl, 'message/sendSubscribe', params, { timeoutMs: 10_000 });
+      const response = await rpcCall(agentUrl, 'message/sendSubscribe', params, { ...options, timeoutMs: 10_000 });
       return {
         passed: response.ok,
         message: response.ok ? 'message/sendSubscribe returned a success response' : 'message/sendSubscribe failed',
@@ -297,7 +416,7 @@ async function levelTwoTests(agentUrl: string): Promise<CertificationTestResult[
       };
     }),
     await runTest('task_lifecycle', 'Task lifecycle state response', async () => {
-      const response = await rpcCall(agentUrl, 'tasks/get', { id: taskId, task_id: taskId });
+      const response = await rpcCall(agentUrl, 'tasks/get', { id: taskId, task_id: taskId }, options);
       const lifecycle = taskLifecycleSchema.safeParse(response.body);
       const state = lifecycle.success ? lifecycle.data.result.task.status.state : undefined;
       const allowed = ['submitted', 'working', 'input-required', 'completed', 'failed', 'canceled', 'unknown'];
@@ -308,7 +427,7 @@ async function levelTwoTests(agentUrl: string): Promise<CertificationTestResult[
       };
     }),
     await runTest('task_cancel', 'Task cancellation', async () => {
-      const response = await rpcCall(agentUrl, 'tasks/cancel', { id: taskId, task_id: taskId });
+      const response = await rpcCall(agentUrl, 'tasks/cancel', { id: taskId, task_id: taskId }, options);
       return {
         passed: response.ok,
         message: response.ok ? 'tasks/cancel returned a success response' : 'tasks/cancel failed',
@@ -316,7 +435,7 @@ async function levelTwoTests(agentUrl: string): Promise<CertificationTestResult[
       };
     }),
     await runTest('task_resubscribe', 'Task resubscribe flow', async () => {
-      const response = await rpcCall(agentUrl, 'tasks/resubscribe', { id: taskId, task_id: taskId }, { timeoutMs: 10_000 });
+      const response = await rpcCall(agentUrl, 'tasks/resubscribe', { id: taskId, task_id: taskId }, { ...options, timeoutMs: 10_000 });
       return {
         passed: response.ok,
         message: response.ok ? 'tasks/resubscribe returned a success response' : 'tasks/resubscribe failed',
@@ -324,7 +443,7 @@ async function levelTwoTests(agentUrl: string): Promise<CertificationTestResult[
       };
     }),
     await runTest('jsonrpc_shape', 'JSON-RPC envelope shape', async () => {
-      const response = await rpcCall(agentUrl, 'message/send', params);
+      const response = await rpcCall(agentUrl, 'message/send', params, options);
       const envelope = jsonRpcEnvelopeSchema.safeParse(response.body);
       // JSON-RPC 2.0 requires exactly one of `result`/`error` — never both.
       const hasPayload = envelope.success
@@ -336,7 +455,7 @@ async function levelTwoTests(agentUrl: string): Promise<CertificationTestResult[
       };
     }),
     await runTest('error_handling', 'Protocol error handling', async () => {
-      const response = await rpcCall(agentUrl, 'method/doesNotExist', {});
+      const response = await rpcCall(agentUrl, 'method/doesNotExist', {}, options);
       const errorBody = jsonRpcErrorCodeSchema.safeParse(response.body);
       const errorCode = errorBody.success ? errorBody.data.error.code : undefined;
       return {
@@ -348,11 +467,11 @@ async function levelTwoTests(agentUrl: string): Promise<CertificationTestResult[
   ];
 }
 
-async function levelThreeTests(agentUrl: string): Promise<CertificationTestResult[]> {
+async function levelThreeTests(agentUrl: string, options: CertifyOptions = {}): Promise<CertificationTestResult[]> {
   return [
     await runTest('response_time', 'Response time under 2 seconds', async () => {
       const started = Date.now();
-      const response = await rpcCall(agentUrl, 'message/send', buildMessageParams(), { timeoutMs: 4_000 });
+      const response = await rpcCall(agentUrl, 'message/send', buildMessageParams(), { ...options, timeoutMs: 4_000 });
       const elapsed = Date.now() - started;
       return {
         passed: response.status > 0 && elapsed < 2_000,
@@ -362,9 +481,9 @@ async function levelThreeTests(agentUrl: string): Promise<CertificationTestResul
     }),
     await runTest('availability', 'Availability across repeated probes', async () => {
       const probes = await Promise.all([
-        rpcCall(agentUrl, 'message/send', buildMessageParams()),
-        rpcCall(agentUrl, 'message/send', buildMessageParams()),
-        rpcCall(agentUrl, 'message/send', buildMessageParams()),
+        rpcCall(agentUrl, 'message/send', buildMessageParams(), options),
+        rpcCall(agentUrl, 'message/send', buildMessageParams(), options),
+        rpcCall(agentUrl, 'message/send', buildMessageParams(), options),
       ]);
       const successes = probes.filter((probe) => probe.status > 0).length;
       return {
@@ -375,10 +494,10 @@ async function levelThreeTests(agentUrl: string): Promise<CertificationTestResul
     }),
     await runTest('concurrency', 'Concurrent request handling', async () => {
       const probes = await Promise.all([
-        rpcCall(agentUrl, 'message/send', buildMessageParams()),
-        rpcCall(agentUrl, 'message/send', buildMessageParams()),
-        rpcCall(agentUrl, 'message/send', buildMessageParams()),
-        rpcCall(agentUrl, 'message/send', buildMessageParams()),
+        rpcCall(agentUrl, 'message/send', buildMessageParams(), options),
+        rpcCall(agentUrl, 'message/send', buildMessageParams(), options),
+        rpcCall(agentUrl, 'message/send', buildMessageParams(), options),
+        rpcCall(agentUrl, 'message/send', buildMessageParams(), options),
       ]);
       const successful = probes.filter((probe) => probe.ok).length;
       return {
@@ -388,8 +507,8 @@ async function levelThreeTests(agentUrl: string): Promise<CertificationTestResul
       };
     }),
     await runTest('health_consistency', 'Health consistency across runs', async () => {
-      const first = await fetchAgentCard(agentUrl);
-      const second = await fetchAgentCard(agentUrl);
+      const first = await fetchAgentCard(agentUrl, options);
+      const second = await fetchAgentCard(agentUrl, options);
       return {
         passed: first.passed && second.passed,
         message: first.passed && second.passed ? 'Agent card remained healthy across consecutive checks' : 'Agent card was inconsistent across checks',
@@ -401,9 +520,9 @@ async function levelThreeTests(agentUrl: string): Promise<CertificationTestResul
       await rpcCall(agentUrl, 'message/send', {
         ...buildMessageParams(),
         task_id: taskId,
-      });
+      }, options);
       const started = Date.now();
-      const response = await rpcCall(agentUrl, 'tasks/cancel', { id: taskId, task_id: taskId }, { timeoutMs: 4_000 });
+      const response = await rpcCall(agentUrl, 'tasks/cancel', { id: taskId, task_id: taskId }, { ...options, timeoutMs: 4_000 });
       const elapsed = Date.now() - started;
       return {
         passed: response.status > 0 && elapsed < 2_000,
@@ -414,14 +533,23 @@ async function levelThreeTests(agentUrl: string): Promise<CertificationTestResul
   ];
 }
 
-export async function runCertification(agentUrl: string, level: 1 | 2 | 3): Promise<CertificationRunResult> {
+export async function runCertification(
+  agentUrl: string,
+  level: 1 | 2 | 3,
+  options: CertifyOptions = {},
+): Promise<CertificationRunResult> {
+  const strict = options.strict ?? true;
+  assertSafeCertifyUrl(agentUrl, strict);
   const normalizedUrl = normalizeAgentUrl(agentUrl);
+  assertSafeCertifyUrl(normalizedUrl, strict);
+  assertSafeCertifyUrl(normalizeCardUrl(normalizedUrl), strict);
   const startedAt = new Date();
+  const effectiveOptions: CertifyOptions = { strict, fetch: options.fetch };
 
   const tests = [
-    ...(await levelOneTests(normalizedUrl)),
-    ...(level >= 2 ? await levelTwoTests(normalizedUrl) : []),
-    ...(level >= 3 ? await levelThreeTests(normalizedUrl) : []),
+    ...(await levelOneTests(normalizedUrl, effectiveOptions)),
+    ...(level >= 2 ? await levelTwoTests(normalizedUrl, effectiveOptions) : []),
+    ...(level >= 3 ? await levelThreeTests(normalizedUrl, effectiveOptions) : []),
   ];
 
   const passedTests = tests.filter((test) => test.passed).length;
@@ -442,13 +570,19 @@ export async function createCertificationRun(
   workspaceId: string,
   input: PersistCertificationInput,
 ) {
+  const strict = input.strict ?? true;
+  assertSafeCertifyUrl(input.agentUrl, strict);
+  const normalizedUrl = normalizeAgentUrl(input.agentUrl);
+  assertSafeCertifyUrl(normalizedUrl, strict);
+  assertSafeCertifyUrl(normalizeCardUrl(normalizedUrl), strict);
+
   const id = `cert_${randomUuid()}`;
   const now = new Date();
 
   await db.insert(certifications).values({
     id,
     workspaceId,
-    agentUrl: normalizeAgentUrl(input.agentUrl),
+    agentUrl: normalizedUrl,
     level: input.level,
     source: input.source ?? 'manual',
     status: 'pending',
@@ -493,8 +627,9 @@ export async function createAndRunCertification(
   workspaceId: string,
   input: PersistCertificationInput,
 ) {
-  const id = await createCertificationRun(db, workspaceId, input);
-  const result = await runCertification(input.agentUrl, input.level);
+  const strict = input.strict ?? true;
+  const id = await createCertificationRun(db, workspaceId, { ...input, strict });
+  const result = await runCertification(input.agentUrl, input.level, { strict, fetch: input.fetch });
   await completeCertificationRun(db, workspaceId, id, result);
   return { id, ...result };
 }
@@ -531,6 +666,7 @@ export async function enableCertificationMonitoring(
   agentUrl: string,
   level: 1 | 2 | 3,
   intervalMinutes = 60,
+  options: CertifyOptions = {},
 ) {
   const id = await createCertificationRun(db, workspaceId, {
     agentUrl,
@@ -538,6 +674,7 @@ export async function enableCertificationMonitoring(
     source: 'monitor',
     monitorEnabled: true,
     monitorIntervalMinutes: intervalMinutes,
+    strict: options.strict,
   });
 
   return getCertificationRun(db, workspaceId, id);

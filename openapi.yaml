@@ -11052,7 +11052,14 @@ paths:
   /certify:
     post:
       summary: Create a certification run
+      description: >-
+        Requires a workspace key (`rk_live_*` or `ar_ws_*`); agent, node, and
+        observer tokens are rejected with HTTP 401. Outside `environment: 'test'`,
+        `agent_url` and the normalized agent-card URL must be public http(s) URLs.
+        Redirects are rejected and raw non-JSON failure bodies are not echoed.
       tags: [Certify]
+      security:
+        - workspaceKey: []
       responses:
         '201':
           description: Certification created
@@ -11060,6 +11067,20 @@ paths:
             application/json:
               schema:
                 type: object
+        '400':
+          description: >-
+            Invalid request, malformed JSON, or `unsafe_url` when `agent_url`
+            or its normalized agent-card URL is not a public http(s) URL.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Workspace key required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /certify/{id}:
     get:
@@ -11100,7 +11121,13 @@ paths:
   /certify/monitor:
     post:
       summary: Enable certification monitoring
+      description: >-
+        Requires a workspace key (`rk_live_*` or `ar_ws_*`); agent, node, and
+        observer tokens are rejected with HTTP 401. Outside `environment: 'test'`,
+        `agent_url` and the normalized agent-card URL must be public http(s) URLs.
       tags: [Certify]
+      security:
+        - workspaceKey: []
       responses:
         '200':
           description: Monitor configured
@@ -11108,6 +11135,20 @@ paths:
             application/json:
               schema:
                 type: object
+        '400':
+          description: >-
+            Invalid request, malformed JSON, or `unsafe_url` when `agent_url`
+            or its normalized agent-card URL is not a public http(s) URL.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Workspace key required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   # ── Console ─────────────────────────────────────────────────────────
   /console/messages:

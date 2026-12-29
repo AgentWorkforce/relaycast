@@ -194,6 +194,14 @@ export interface EngineConfig {
    */
   outboundWebhookFetch?: typeof globalThis.fetch;
   /**
+   * SSRF-safe transport for external non-webhook requests (A2A card fetches,
+   * health checks, RPC probes, certification probes). Unlike
+   * `outboundWebhookFetch`, this allows unauthenticated public HTTP as well as
+   * HTTPS and is never wrapped in an actor maintenance-only guard. The Node
+   * adapter defaults to DNS validation and IP pinning at socket-connect time.
+   */
+  outboundExternalFetch?: typeof globalThis.fetch;
+  /**
    * Transport for best-effort ephemeral http_push events (context updates,
    * reactions, receipts), which have no delivery row to retry from. Defaults
    * to `outboundWebhookFetch`. A host that cannot do outbound HTTP while it

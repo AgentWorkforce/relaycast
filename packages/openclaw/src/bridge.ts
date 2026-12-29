@@ -39,6 +39,12 @@ export interface OpenClawBridgeOptions {
  * await bridge.send('#general', 'Online and ready.');
  * ```
  */
+function isNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { status?: unknown; statusCode?: unknown; code?: unknown };
+  return err.status === 404 || err.statusCode === 404 || err.code === 'not_found';
+}
+
 export class OpenClawBridge {
   private relay: RelayCast;
   private agent: AgentClient | null = null;
@@ -73,11 +79,19 @@ export class OpenClawBridge {
         const name = ch.startsWith('#') ? ch.slice(1) : ch;
         try {
           await this.agent.channels.join(name);
-        } catch {
-          // Channel may not exist yet — create and join
+        } catch (error) {
+          if (!isNotFoundError(error)) {
+            throw error;
+          }
+          // Channel does not exist yet — create and join
           await this.agent.channels.create({ name });
         }
       }
+    }
+
+    if (this.ws) {
+      this.ws.disconnect();
+      this.ws = null;
     }
 
     if (this.options.realtime) {
@@ -96,7 +110,9 @@ export class OpenClawBridge {
       }
     }
 
-    return result as unknown as Agent;
+    const { token: _token, ...agentInfo } = result;
+    void _token;
+    return agentInfo as unknown as Agent;
   }
 
   /** Get the underlying AgentClient for direct SDK access. */

@@ -3,6 +3,7 @@ import { ClientContext, StoreContext } from '../context.js';
 import type { UseChannelReturn, ChannelDetail } from '../types.js';
 
 const EMPTY: ChannelDetail = { channel: null, members: [], loading: true, error: null };
+const getServerSnapshot = (): ChannelDetail => EMPTY;
 
 export function useChannel(name: string): UseChannelReturn {
   const ctx = useContext(ClientContext);
@@ -36,6 +37,7 @@ export function useChannel(name: string): UseChannelReturn {
   const data = useSyncExternalStore(
     store.subscribe,
     () => store.getState().channelDetails[name] ?? EMPTY,
+    getServerSnapshot,
   );
 
   return {

@@ -39,6 +39,7 @@ export function useThread(messageId: string): UseThreadReturn {
   const data = useSyncExternalStore(
     store.subscribe,
     () => store.getState().threads[messageId] ?? fallback,
+    () => fallback,
   );
 
   return {

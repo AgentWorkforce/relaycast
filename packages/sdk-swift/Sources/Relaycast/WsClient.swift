@@ -150,12 +150,13 @@ public final class WsClient: @unchecked Sendable {
 
     private var options: WsClientOptions
     private let session: URLSession
-    private let decoder = makeRelaycastDecoder()
-    private let encoder = makeRelaycastEncoder()
     private let lock = NSLock()
 
     private var ready = false
     private var socket: URLSessionWebSocketTask?
+    #if !canImport(FoundationNetworking)
+    private var socketDelegate: WebSocketOpenDelegate?
+    #endif
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
@@ -193,6 +194,7 @@ public final class WsClient: @unchecked Sendable {
             return
         }
         closed = false
+        reconnectAttempt = 0
         reconnectTask?.cancel()
         reconnectTask = nil
         lock.unlock()
@@ -210,6 +212,9 @@ public final class WsClient: @unchecked Sendable {
         closed = true
         socketToCancel = socket
         socket = nil
+        #if !canImport(FoundationNetworking)
+        socketDelegate = nil
+        #endif
         ready = false
         receiveTask?.cancel()
         receiveTask = nil
@@ -224,33 +229,39 @@ public final class WsClient: @unchecked Sendable {
     }
 
     public func subscribe(_ channels: [String]) {
-        guard options.nodeRegistration == nil else { return }
+        guard lock.withLock({ options.nodeRegistration == nil }) else { return }
         let normalized = channels
             .map { stripHash($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             .filter { !$0.isEmpty && $0 != "@self" }
         guard !normalized.isEmpty else { return }
 
-        lock.withLock {
+        let shouldSend = lock.withLock {
             for channel in normalized {
                 desiredChannels.insert(channel)
             }
+            return ready
         }
-        send(command: ClientWsCommand(type: "subscribe", channels: normalized))
+        if shouldSend {
+            send(command: ClientWsCommand(type: "subscribe", channels: normalized))
+        }
     }
 
     public func unsubscribe(_ channels: [String]) {
-        guard options.nodeRegistration == nil else { return }
+        guard lock.withLock({ options.nodeRegistration == nil }) else { return }
         let normalized = channels
             .map { stripHash($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             .filter { !$0.isEmpty && $0 != "@self" }
         guard !normalized.isEmpty else { return }
 
-        lock.withLock {
+        let shouldSend = lock.withLock {
             for channel in normalized {
                 desiredChannels.remove(channel)
             }
+            return ready
         }
-        send(command: ClientWsCommand(type: "unsubscribe", channels: normalized))
+        if shouldSend {
+            send(command: ClientWsCommand(type: "unsubscribe", channels: normalized))
+        }
     }
 
     @discardableResult
@@ -265,11 +276,22 @@ public final class WsClient: @unchecked Sendable {
         }
 
         let task = session.webSocketTask(with: url)
-        lock.withLock {
-            guard !closed, socket == nil else { return }
-            socket = task
-            task.resume()
+        let started = lock.withLock { () -> Bool in
+            guard !closed, socket == nil else { return false }
             let registration = options.nodeRegistration
+            #if !canImport(FoundationNetworking)
+            if registration == nil {
+                let delegate = WebSocketOpenDelegate { [weak self, weak task] in
+                    guard let task else { return }
+                    self?.didOpen(task)
+                }
+                task.delegate = delegate
+                socketDelegate = delegate
+            } else {
+                socketDelegate = nil
+            }
+            #endif
+            socket = task
             receiveTask = Task { [weak self] in
                 do {
                     if let registration {
@@ -277,10 +299,16 @@ public final class WsClient: @unchecked Sendable {
                         self?.didOpen(task)
                         for data in pending { self?.handle(data, from: task) }
                     } else {
+                        #if canImport(FoundationNetworking)
+                        try await Self.awaitHandshake(on: task)
                         self?.didOpen(task)
+                        #endif
                     }
                     while !Task.isCancelled {
                         if let data = try await task.receive().bytes {
+                            if registration == nil {
+                                self?.didOpen(task)
+                            }
                             self?.handle(data, from: task)
                         }
                     }
@@ -288,12 +316,16 @@ public final class WsClient: @unchecked Sendable {
                     self?.handleSocketFailure(error, from: task)
                 }
             }
+            return true
+        }
+        if started {
+            task.resume()
         }
     }
 
     private func didOpen(_ task: URLSessionWebSocketTask) {
         let channels: [String]? = lock.withLock {
-            guard socket === task, !closed else { return nil }
+            guard socket === task, !closed, !ready else { return nil }
             ready = true
             reconnectAttempt = 0
             startPingLoop()
@@ -318,6 +350,8 @@ public final class WsClient: @unchecked Sendable {
 
     private func handle(_ data: Data, from task: URLSessionWebSocketTask) {
         guard lock.withLock({ socket === task && ready }) else { return }
+        let decoder = makeRelaycastDecoder()
+        let encoder = makeRelaycastEncoder()
         do {
             if let delivery = try? decoder.decode(NodeDeliverFrame.self, from: data), delivery.type == "deliver" {
                 let ack = delivery.acknowledgement
@@ -342,7 +376,7 @@ public final class WsClient: @unchecked Sendable {
             let event = try decoder.decode(WsEvent.self, from: data)
             if event.type != "deliver" { emit(event) }
         } catch {
-            if options.debug {
+            if lock.withLock({ options.debug }) {
                 emitLifecycle(.error("Dropped malformed WebSocket message"))
             }
         }
@@ -354,6 +388,9 @@ public final class WsClient: @unchecked Sendable {
             guard !closed, socket === task else { return nil }
             closed = terminal
             socket = nil
+            #if !canImport(FoundationNetworking)
+            socketDelegate = nil
+            #endif
             ready = false
             receiveTask = nil
             pingTask?.cancel()
@@ -389,21 +426,32 @@ public final class WsClient: @unchecked Sendable {
 
         reconnectAttempt += 1
         let attempt = reconnectAttempt
+        let delay = reconnectDelayMillisecondsLocked(attempt: attempt)
         lock.unlock()
 
         emitLifecycle(.reconnecting(attempt: attempt))
-        reconnectTask = Task { [weak self] in
-            let delay = self?.reconnectDelayMilliseconds(attempt: attempt) ?? 1_000
+        let task = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) } catch { return }
-            guard let self else { return }
-            self.lock.withLock {
+            guard let self, !Task.isCancelled else { return }
+            let shouldReconnect = self.lock.withLock {
+                guard !Task.isCancelled else { return false }
                 self.reconnectTask = nil
+                return !self.closed && self.socket == nil
             }
+            guard shouldReconnect else { return }
             self.openSocket()
+        }
+        let cancelled = lock.withLock { () -> Bool in
+            guard !closed else { return true }
+            reconnectTask = task
+            return false
+        }
+        if cancelled {
+            task.cancel()
         }
     }
 
-    private func reconnectDelayMilliseconds(attempt: Int) -> Int {
+    private func reconnectDelayMillisecondsLocked(attempt: Int) -> Int {
         let base = Double(options.reconnectBaseDelayMilliseconds)
         let exponential = min(Double(options.reconnectMaxDelayMilliseconds), base * pow(2, Double(max(0, attempt - 1))))
         let jitter = options.reconnectJitter ? Double.random(in: 0.5...1.5) : 1
@@ -411,7 +459,7 @@ public final class WsClient: @unchecked Sendable {
     }
 
     private func sendPing() {
-        if let registration = options.nodeRegistration {
+        if let registration = lock.withLock({ options.nodeRegistration }) {
             let heartbeat: [String: JSONValue] = [
                 "v": 1,
                 "type": "node.heartbeat",
@@ -429,6 +477,20 @@ public final class WsClient: @unchecked Sendable {
         }
         send(raw: #"{"type":"ping"}"#)
     }
+
+    #if canImport(FoundationNetworking)
+    private static func awaitHandshake(on task: URLSessionWebSocketTask) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            task.sendPing { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+    #endif
 
     // The queue and reply belong to this socket alone, even if a new socket
     // reuses the same registration ID. Unconfirmed work can replay on failure.
@@ -457,7 +519,7 @@ public final class WsClient: @unchecked Sendable {
 
     private func send(command: ClientWsCommand) {
         do {
-            let data = try encoder.encode(command)
+            let data = try makeRelaycastEncoder().encode(command)
             guard let raw = String(data: data, encoding: .utf8) else { return }
             send(raw: raw)
         } catch {
@@ -476,7 +538,7 @@ public final class WsClient: @unchecked Sendable {
 
     private func send(json: [String: JSONValue]) {
         do {
-            let data = try encoder.encode(json)
+            let data = try makeRelaycastEncoder().encode(json)
             guard let raw = String(data: data, encoding: .utf8) else { return }
             send(raw: raw)
         } catch {
@@ -575,6 +637,24 @@ public final class WsClient: @unchecked Sendable {
         }
     }
 }
+
+#if !canImport(FoundationNetworking)
+private final class WebSocketOpenDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    private let onOpen: @Sendable () -> Void
+
+    init(onOpen: @escaping @Sendable () -> Void) {
+        self.onOpen = onOpen
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didOpenWithProtocol protocol: String?
+    ) {
+        onOpen()
+    }
+}
+#endif
 
 private extension URLSessionWebSocketTask.Message {
     var bytes: Data? {

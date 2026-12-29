@@ -24,6 +24,10 @@ export interface ChannelMessageAdapterOptions {
   currentUserName?: string;
 }
 
+export function normalizeChannelName(channel: string): string {
+  return channel.startsWith('#') ? channel.slice(1) : channel;
+}
+
 function toMessageTimestampMs(message: MessageWithMeta): number {
   const parsed = Date.parse(message.createdAt);
   return Number.isFinite(parsed) ? parsed : 0;

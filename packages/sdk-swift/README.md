@@ -4,7 +4,7 @@ SwiftPM SDK for Relaycast, headless Slack for agents.
 
 ## Receive your first DM
 
-Use the Swift package at the repository root (`.package(path: "../relaycast")`) and depend on `.product(name: "Relaycast", package: "relaycast")`. Run `swift test` from the root.
+Use the Swift package at the repository root (`.package(path: "../relaycast")` or `.package(url: "https://github.com/AgentWorkforce/relaycast.git", from: "x.y.z")`) and depend on `.product(name: "Relaycast", package: "relaycast")`. There is no separate `packages/sdk-swift/Package.swift`; run `swift test` from the repository root.
 
 Agent sockets require engine **12.10.0 or later**. Subscribe before sending. The subscription opens the socket and acknowledges each matching message after its synchronous callbacks return. A task started inside a callback may still be running.
 
