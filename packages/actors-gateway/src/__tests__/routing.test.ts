@@ -1,6 +1,7 @@
 import { request } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import { deriveKeyedWorkspaceId, type ActorHttpRequest, type ActorHttpResponse } from '@relaycast/engine/gateway';
+import { MAX_JSON_BODY_BYTES } from '../router.js';
 import { jsonResponse, type FakeWorkspace } from './fakeControlPlane.js';
 import { OTHER_WORKSPACE_ID, WORKSPACE_ID, foreignCredential, readJson, startHarness, type Harness } from './harness.js';
 
@@ -179,6 +180,109 @@ describe('routing', () => {
     expect(streamed.status).toBe(413);
     expect((await readJson(streamed)).error).toMatchObject({ code: 'payload_too_large' });
     expect(harness.controlPlane.invocations).toHaveLength(0);
+  });
+
+  it('caps non-upload API request bodies at MAX_JSON_BODY_BYTES even when maxUploadBytes is larger', async () => {
+    harness = await startHarness({ workspace: echoWorkspace, env: { RELAYCAST_MAX_UPLOAD_BYTES: String(16 * 1024 * 1024) } });
+    const token = await harness.credential();
+    const { hostname, port } = new URL(harness.baseUrl);
+
+    const sendRaw = (path: string, headers: Record<string, string>, body: string, chunked = false) =>
+      new Promise<{ status: number; connection: string | undefined; json: { ok: boolean; error?: { code: string; message: string } } }>((resolve, reject) => {
+        let responded = false;
+        const req = request({
+          hostname,
+          port,
+          path,
+          method: 'POST',
+          headers: chunked
+            ? { ...headers, 'transfer-encoding': 'chunked' }
+            : { ...headers, 'content-length': String(Buffer.byteLength(body)) },
+        }, (res) => {
+          responded = true;
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(chunk));
+          res.on('end', () => {
+            req.destroy();
+            resolve({
+              status: res.statusCode ?? 0,
+              connection: res.headers.connection,
+              json: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+            });
+          });
+          res.on('error', reject);
+        });
+        // An early 413 with `connection: close` can reset the write side before a 1 MiB+ stream finishes.
+        req.on('error', (error: NodeJS.ErrnoException) => {
+          if (error.code !== 'EPIPE' && error.code !== 'ECONNRESET') reject(error);
+        });
+        if (chunked) {
+          // Stream in 64 KiB chunks so Node never auto-computes Content-Length and stops on response.
+          const chunkSize = 64 * 1024;
+          let offset = 0;
+          const writeNext = () => {
+            if (responded || req.destroyed) return;
+            if (offset >= body.length) {
+              req.end();
+              return;
+            }
+            const slice = body.slice(offset, offset + chunkSize);
+            offset += chunkSize;
+            req.write(slice, () => setImmediate(writeNext));
+          };
+          writeNext();
+        } else {
+          // Send only the headers + a tiny prefix for declared Content-Length checks so the
+          // gateway's early 413 + connection: close isn't raced by a 1 MiB unread TCP buffer RST.
+          req.write(body.slice(0, 1024));
+        }
+      });
+
+    // Public workspace create: declared length over MAX_JSON_BODY_BYTES is rejected with 413.
+    const createOversized = await sendRaw('/v1/workspaces', { 'content-type': 'application/json' }, 'x'.repeat(MAX_JSON_BODY_BYTES + 1));
+    expect(createOversized.status).toBe(413);
+    expect(createOversized.connection).toBe('close');
+    expect(createOversized.json.error).toMatchObject({
+      code: 'payload_too_large',
+      message: `Request body exceeds ${MAX_JSON_BODY_BYTES} bytes`,
+    });
+
+    // General API route: declared length over MAX_JSON_BODY_BYTES is rejected with 413.
+    const apiOversized = await sendRaw(
+      '/v1/channels',
+      { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      'x'.repeat(MAX_JSON_BODY_BYTES + 1),
+    );
+    expect(apiOversized.status).toBe(413);
+    expect(apiOversized.connection).toBe('close');
+    expect(apiOversized.json.error).toMatchObject({
+      code: 'payload_too_large',
+      message: `Request body exceeds ${MAX_JSON_BODY_BYTES} bytes`,
+    });
+
+    // General API route: streamed body without content-length past MAX_JSON_BODY_BYTES is rejected with 413.
+    const streamedOversized = await sendRaw(
+      '/v1/channels',
+      { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      'x'.repeat(MAX_JSON_BODY_BYTES + 1),
+      true,
+    );
+    expect(streamedOversized.status).toBe(413);
+    expect(streamedOversized.connection).toBe('close');
+    expect(streamedOversized.json.error).toMatchObject({
+      code: 'payload_too_large',
+      message: `Request body exceeds ${MAX_JSON_BODY_BYTES} bytes`,
+    });
+    expect(harness.controlPlane.invocations).toHaveLength(0);
+
+    // Body exactly at MAX_JSON_BODY_BYTES is allowed through.
+    const exact = await fetch(`${harness.baseUrl}/v1/channels`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'general', pad: 'a'.repeat(MAX_JSON_BODY_BYTES - '{"name":"general","pad":""}'.length) }),
+    });
+    expect(exact.status).toBe(200);
+    expect(harness.controlPlane.invocations).toHaveLength(1);
   });
 
   it('routes a keyed create (Idempotency-Key) to one actor derived from the key, so a retry gets the same workspace', async () => {

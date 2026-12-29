@@ -70,9 +70,10 @@ export function RelaySessionProvider({
     const observerIdParam = searchParams.get('observer_id');
     const fragmentKey = mode === 'connect' ? new URLSearchParams(window.location.hash.slice(1)).get('key') : null;
     const urlKey = searchParams.get('key') ?? fragmentKey;
+    const hasWorkspaceKeyParam = mode === 'workspace' && searchParams.has('key');
     const expiresAt = searchParams.get('expires_at');
-    const resumesAbortedOpen = mode === 'connect' && !urlKey && Boolean(inFlight.current?.signal.aborted)
-      && connectIdentity.current === connectObserverIdentity(observerIdParam, expiresAt);
+    const resumesAbortedOpen = !urlKey && Boolean(inFlight.current?.signal.aborted)
+      && (mode !== 'connect' || connectIdentity.current === connectObserverIdentity(observerIdParam, expiresAt));
     const keyParam = urlKey ?? (resumesAbortedOpen ? capturedCapability.current : null);
     const priorMode = previousMode.current;
     previousMode.current = mode;
@@ -82,16 +83,33 @@ export function RelaySessionProvider({
     ) {
       return;
     }
+    if (
+      mode === 'workspace'
+      && priorMode === 'workspace'
+      && !hasWorkspaceKeyParam
+      && capturedCapability.current !== null
+      && !inFlight.current?.signal.aborted
+    ) {
+      return;
+    }
     if (mode === 'connect') {
       connectIdentity.current = connectObserverIdentity(observerIdParam, expiresAt);
     }
     const seq = ++requestSeq.current;
-    if (mode === 'connect') capturedCapability.current = keyParam;
+    if (keyParam) capturedCapability.current = keyParam;
     if (mode === 'connect' && keyParam) {
       // Capture the capability above, then remove it before any asynchronous
       // validation so success, rejection, expiry, and network failure all
       // leave a non-replayable address-bar entry.
       window.history.replaceState({}, '', connectObserverUrlWithoutCapability(window.location.href));
+    } else if (hasWorkspaceKeyParam) {
+      // Remove `?key=` from the address bar immediately on mount before any
+      // asynchronous login/session request completes, keeping it in memory.
+      const cleanUrl = new URL(window.location.href);
+      if (cleanUrl.searchParams.has('key')) {
+        cleanUrl.searchParams.delete('key');
+        window.history.replaceState({}, '', cleanUrl.toString());
+      }
     }
     // An identity change is an authorization boundary. Unmount the room view
     // immediately so its message cache cannot survive into another session.
@@ -149,7 +167,7 @@ export function RelaySessionProvider({
         if (keyParam !== null && (isWorkspaceKey(keyParam) || isObserverToken(keyParam))) {
           const result = await login(
             keyParam,
-            mode === 'connect' ? { connectObserverId: observerIdParam!, signal: controller.signal } : undefined,
+            mode === 'connect' ? { connectObserverId: observerIdParam!, signal: controller.signal } : { signal: controller.signal },
           );
           if (controller.signal.aborted) return;
           if (seq !== requestSeq.current) return;
@@ -159,6 +177,7 @@ export function RelaySessionProvider({
               else setAccessFailure('unavailable');
               return;
             }
+            capturedCapability.current = null;
             router.replace('/login');
             return;
           }
@@ -173,6 +192,7 @@ export function RelaySessionProvider({
             else setAccessFailure('unavailable');
             return;
           }
+          capturedCapability.current = null;
           router.replace('/login');
           return;
         }
@@ -203,6 +223,7 @@ export function RelaySessionProvider({
             setAccessFailure('unavailable');
             return;
           }
+          capturedCapability.current = null;
           router.replace('/login');
         }
       } catch {
@@ -211,6 +232,7 @@ export function RelaySessionProvider({
           failTemporarily();
           return;
         }
+        capturedCapability.current = null;
         router.replace('/login');
       } finally {
         if (seq !== requestSeq.current) return;
