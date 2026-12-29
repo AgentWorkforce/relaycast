@@ -179,6 +179,8 @@ export function registerRegistrationTools(
   strictAgentName?: boolean,
   preferredAgentName?: string,
   forcedAgentType?: 'agent' | 'human',
+  createRelayForKey?: (apiKey: string) => RelayCast,
+  onWorkspaceKeyRotated?: (oldKey: string, newKey: string) => void,
 ): void {
   // Tool 1: create_workspace
   server.registerTool(
@@ -315,6 +317,17 @@ export function registerRegistrationTools(
       const session = getSession();
       requireWorkspaceKey(session);
       const currentKey = session.workspaceKey!;
+      const capturedContext = session.workspaces.get(currentKey);
+      const capturedSnapshot = session.agentToken && session.agentName
+        ? {
+            agentToken: session.agentToken,
+            agentName: session.agentName,
+            agents: new Map(session.agents),
+            wsBridge: session.wsBridge,
+            subscriptions: session.subscriptions,
+            wsInitAttempted: session.wsInitAttempted,
+          }
+        : null;
 
       const rotated = await rotateWorkspaceKey(
         currentKey,
@@ -328,26 +341,51 @@ export function registerRegistrationTools(
         );
       }
 
-      // Protected persistence: carry the session's saved context (agent
-      // identity and tokens survive rotation) forward under the new key, then
-      // drop the copy indexed by the superseded one.
-      const priorContext = session.workspaces.get(currentKey);
-      if (session.agentToken && session.agentName) {
-        saveWorkspaceContext(session, newKey, session.agentToken, session.agentName, {
+      // Re-read session after the async rotation call. If the caller switched
+      // workspaces while rotating, only migrate the rotated workspace's own
+      // context instead of attaching the active workspace's identity to newKey.
+      const latestSession = getSession();
+      const isStillActive = latestSession.workspaceKey === currentKey;
+      const priorContext = latestSession.workspaces.get(currentKey) ?? capturedContext;
+
+      if (isStillActive && latestSession.agentToken && latestSession.agentName) {
+        const mergedAgents = new Map(priorContext?.agents ?? []);
+        for (const [name, agent] of latestSession.agents) {
+          mergedAgents.set(name, agent);
+        }
+        latestSession.workspaces.set(newKey, {
+          workspaceKey: newKey,
+          agentToken: latestSession.agentToken,
+          agentName: latestSession.agentName,
+          agents: mergedAgents,
           workspaceName: priorContext?.workspaceName,
           workspaceLabel: priorContext?.workspaceLabel,
+          wsBridge: latestSession.wsBridge ?? priorContext?.wsBridge ?? null,
+          subscriptions: latestSession.subscriptions ?? priorContext?.subscriptions ?? null,
+          wsInitAttempted: latestSession.wsInitAttempted || (priorContext?.wsInitAttempted ?? false),
         });
       } else if (priorContext) {
-        session.workspaces.set(newKey, {
+        latestSession.workspaces.set(newKey, {
           ...priorContext,
           workspaceKey: newKey,
+        });
+      } else if (capturedSnapshot) {
+        latestSession.workspaces.set(newKey, {
+          workspaceKey: newKey,
+          agentToken: capturedSnapshot.agentToken,
+          agentName: capturedSnapshot.agentName,
+          agents: capturedSnapshot.agents,
           wsBridge: null,
           subscriptions: null,
           wsInitAttempted: false,
         });
       }
-      session.workspaces.delete(currentKey);
-      setSession({ workspaceKey: newKey });
+      latestSession.workspaces.delete(currentKey);
+      if (onWorkspaceKeyRotated) {
+        onWorkspaceKeyRotated(currentKey, newKey);
+      } else if (isStillActive) {
+        setSession({ workspaceKey: newKey });
+      }
 
       const result = {
         rotated: true,
@@ -607,19 +645,18 @@ export function registerRegistrationTools(
       const session = getSession();
       const canonicalWorkspaceName = await fetchWorkspaceName(api_key, baseUrl);
 
-      // Save current workspace context before switching.
-      if (session.workspaceKey && session.agentToken && session.agentName) {
-        saveWorkspaceContext(
-          session,
-          session.workspaceKey,
-          session.agentToken,
-          session.agentName,
-        );
-      }
-
       // Check if already joined this workspace.
       const existing = session.workspaces.get(api_key);
       if (existing) {
+        // Save current workspace context before switching.
+        if (session.workspaceKey && session.agentToken && session.agentName && session.workspaceKey !== api_key) {
+          saveWorkspaceContext(
+            session,
+            session.workspaceKey,
+            session.agentToken,
+            session.agentName,
+          );
+        }
         if (canonicalWorkspaceName && existing.workspaceName !== canonicalWorkspaceName) {
           existing.workspaceName = canonicalWorkspaceName;
         }
@@ -642,22 +679,43 @@ export function registerRegistrationTools(
         };
       }
 
-      // Switch to new workspace and register.
-      setSession({ workspaceKey: api_key, agentToken: null, agentName: null, agents: new Map() });
-
-      const relay = getRelay();
+      // Register in the target workspace BEFORE mutating the active session or
+      // tearing down the current workspace's WS bridge, so a failed join never
+      // strands the session.
+      const relay = createRelayForKey ? createRelayForKey(api_key) : getRelay();
       const regResult = await relay.agents.register({ name, type, persona });
-      setSession({
+
+      // Save current workspace context before switching.
+      const latestSession = getSession();
+      if (latestSession.workspaceKey && latestSession.agentToken && latestSession.agentName && latestSession.workspaceKey !== api_key) {
+        saveWorkspaceContext(
+          latestSession,
+          latestSession.workspaceKey,
+          latestSession.agentToken,
+          latestSession.agentName,
+        );
+      }
+
+      // Seed the new workspace context (including metadata) before setSession
+      // so syncActiveWorkspaceContext retains metadata alongside the new WS bridge.
+      const newAgents = new Map([[name, createRegisteredAgent(name, regResult.token)]]);
+      latestSession.workspaces.set(api_key, {
+        workspaceKey: api_key,
         agentToken: regResult.token,
         agentName: name,
-        agents: new Map([[name, createRegisteredAgent(name, regResult.token)]]),
-      });
-
-      // Save the new workspace context.
-      const updatedSession = getSession();
-      saveWorkspaceContext(updatedSession, api_key, regResult.token, name, {
+        agents: newAgents,
         workspaceName: canonicalWorkspaceName,
         workspaceLabel: workspace_name,
+        wsBridge: null,
+        subscriptions: null,
+        wsInitAttempted: false,
+      });
+
+      setSession({
+        workspaceKey: api_key,
+        agentToken: regResult.token,
+        agentName: name,
+        agents: newAgents,
       });
 
       const result = {

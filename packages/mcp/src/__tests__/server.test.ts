@@ -431,4 +431,58 @@ describe('createRelayMcpServer', () => {
     expect(wsFactory).toHaveBeenCalledTimes(2);
     expect(retryConnect).toHaveBeenCalledTimes(1);
   });
+
+  it('preserves WS bridge continuity and updates workspace routing keys on workspace.rotate_key', async () => {
+    const { createInternalRelayCast } = await import('@relaycast/sdk/internal');
+    const wsFactory = vi.mocked(createInternalWsClient);
+    const disconnect = vi.fn();
+    wsFactory.mockImplementationOnce(() => ({
+      on: vi.fn().mockReturnValue(() => {}),
+      connect: vi.fn(),
+      disconnect,
+    }) as unknown as ReturnType<typeof createInternalWsClient>);
+
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      ok: true,
+      data: {
+        workspace_id: 'ws_alpha',
+        api_key: 'rk_live_alpha_rotated',
+        previous_key_expires_at: '2026-10-15T00:01:00.000Z',
+      },
+    })));
+
+    const server = createRelayMcpServer({
+      apiKey: 'rk_live_alpha_initial',
+      agentToken: 'tok_alpha',
+      agentName: 'AlphaBot',
+      workspaces: [
+        {
+          workspace_id: 'ws_alpha',
+          workspace_alias: 'alpha',
+          api_key: 'rk_live_alpha_initial',
+          agent_token: 'tok_alpha',
+          agent_name: 'AlphaBot',
+        },
+      ],
+    });
+    const c = new Client({ name: 'rotate-client', version: '0.1.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([c.connect(ct), server.connect(st)]);
+
+    const rotated = await c.callTool({ name: 'workspace.rotate_key', arguments: {} });
+    expect(rotated.isError).toBeFalsy();
+    // Same agent identity and workspace — WS bridge must stay connected.
+    expect(disconnect).not.toHaveBeenCalled();
+
+    vi.mocked(createInternalRelayCast).mockClear();
+    const routed = await c.callTool({
+      name: 'message.post',
+      arguments: { channel: 'general', text: 'after rotate', workspace_id: 'ws_alpha' },
+    });
+    expect(routed.isError).toBeFalsy();
+    expect(createInternalRelayCast).toHaveBeenCalledWith(
+      expect.objectContaining({ apiKey: 'tok_alpha' }),
+      expect.anything(),
+    );
+  });
 });
