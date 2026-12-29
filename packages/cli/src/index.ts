@@ -194,6 +194,7 @@ async function createCliMcpSession(config: CliConfig) {
     defaultWorkspace: config.defaultWorkspace,
     workspaces: config.workspacesJson ? parseWorkspaceEnv(config.workspacesJson) : undefined,
     telemetryTransport: 'stdio',
+    localFiles: true,
   };
   const server = createRelayMcpServer(options);
   const client = new Client({ name: 'relaycast', version: CLI_VERSION });
@@ -377,8 +378,16 @@ function splitFlag(token: string): { name: string; inlineValue?: string; negated
   };
 }
 
+const NEGATIVE_NUMBER_RE = /^-(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
 function isFlag(token: string): boolean {
-  return token.startsWith('-') && token.length > 1;
+  if (token.length <= 1 || !token.startsWith('-')) return false;
+  if (NEGATIVE_NUMBER_RE.test(token)) return false;
+  return true;
+}
+
+function isMissingValueBoundary(token: string): boolean {
+  return (token.startsWith('--') && token.length > 2) || token === '-h';
 }
 
 function readFlagValue(
@@ -388,7 +397,7 @@ function readFlagValue(
   allowBooleanDefault = false,
 ): { value: string | boolean; consumed: boolean } {
   const next = argv[index + 1];
-  if (!next || isFlag(next)) {
+  if (next === undefined || isMissingValueBoundary(next)) {
     if (allowBooleanDefault) {
       return { value: true, consumed: false };
     }

@@ -738,4 +738,140 @@ describe('registration tools', () => {
     // Session still holds the unchanged key.
     expect(session.workspaceKey).toBe('rk_live_test');
   });
+
+  it('join_workspace does not mutate session or strand active workspace when registration fails', async () => {
+    const wsBridge = { stop: vi.fn() } as any;
+    const subscriptions = { clear: vi.fn() } as any;
+    const priorSession = createInitialSession({
+      workspaceKey: 'rk_live_ws1',
+      agentToken: 'at_live_ws1',
+      agentName: 'bot1',
+    });
+    priorSession.wsBridge = wsBridge;
+    priorSession.subscriptions = subscriptions;
+    priorSession.wsInitAttempted = true;
+    const setSessionSpy = vi.fn((partial: Partial<SessionState>) => {
+      Object.assign(priorSession, partial);
+    });
+    const targetRelay = {
+      agents: {
+        register: vi.fn().mockRejectedValue(new Error('name already exists')),
+        list: vi.fn(),
+      },
+    };
+    const createRelayForKey = vi.fn(() => targetRelay as any);
+
+    const localServer = new McpServer({ name: 'join-fail-test', version: '0.1.0' });
+    registerRegistrationTools(
+      localServer,
+      () => mockRelay as any,
+      getAgentClient,
+      () => priorSession,
+      setSessionSpy,
+      'https://api.test.dev',
+      undefined,
+      undefined,
+      undefined,
+      createRelayForKey,
+    );
+    const localClient = new Client({ name: 'join-fail-client', version: '0.1.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([localClient.connect(ct), localServer.connect(st)]);
+
+    const result = await localClient.callTool({
+      name: 'workspace.join',
+      arguments: { api_key: 'rk_live_ws2', name: 'bot1' },
+    });
+
+    expect(result.isError).toBe(true);
+    expect(createRelayForKey).toHaveBeenCalledWith('rk_live_ws2');
+    expect(setSessionSpy).not.toHaveBeenCalled();
+    expect(wsBridge.stop).not.toHaveBeenCalled();
+    expect(subscriptions.clear).not.toHaveBeenCalled();
+    expect(priorSession.workspaceKey).toBe('rk_live_ws1');
+    expect(priorSession.agentToken).toBe('at_live_ws1');
+    expect(priorSession.agentName).toBe('bot1');
+    expect(priorSession.workspaces.has('rk_live_ws2')).toBe(false);
+  });
+
+  it('rotate_key preserves wsBridge continuity and calls onWorkspaceKeyRotated', async () => {
+    const wsBridge = { stop: vi.fn() } as any;
+    const subscriptions = { clear: vi.fn() } as any;
+    const rotateSession = createInitialSession({
+      workspaceKey: 'rk_live_old',
+      agentToken: 'tok_keep',
+      agentName: 'bot1',
+    });
+    rotateSession.wsBridge = wsBridge;
+    rotateSession.subscriptions = subscriptions;
+    rotateSession.wsInitAttempted = true;
+    rotateSession.workspaces.set('rk_live_old', {
+      workspaceKey: 'rk_live_old',
+      agentToken: 'tok_keep',
+      agentName: 'bot1',
+      agents: new Map([['helper', { agentName: 'helper', agentToken: 'tok_helper' }]]),
+      workspaceName: 'Old Workspace',
+      workspaceLabel: 'primary',
+      wsBridge,
+      subscriptions,
+      wsInitAttempted: true,
+    });
+    const setSessionSpy = vi.fn((partial: Partial<SessionState>) => {
+      Object.assign(rotateSession, partial);
+    });
+    const onRotated = vi.fn((oldKey: string, newKey: string) => {
+      if (rotateSession.workspaceKey === oldKey) rotateSession.workspaceKey = newKey;
+    });
+    global.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          data: {
+            workspace_id: 'ws_1',
+            api_key: 'rk_live_new',
+            previous_key_expires_at: '2026-10-15T00:00:30.000Z',
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    ) as unknown as typeof global.fetch;
+
+    const localServer = new McpServer({ name: 'rotate-continuity-test', version: '0.1.0' });
+    registerRegistrationTools(
+      localServer,
+      () => mockRelay as any,
+      getAgentClient,
+      () => rotateSession,
+      setSessionSpy,
+      'https://api.test.dev',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      onRotated,
+    );
+    const localClient = new Client({ name: 'rotate-continuity-client', version: '0.1.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([localClient.connect(ct), localServer.connect(st)]);
+
+    const result = await localClient.callTool({
+      name: 'workspace.rotate_key',
+      arguments: { grace_seconds: 30 },
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(setSessionSpy).not.toHaveBeenCalled();
+    expect(onRotated).toHaveBeenCalledWith('rk_live_old', 'rk_live_new');
+    expect(wsBridge.stop).not.toHaveBeenCalled();
+    expect(subscriptions.clear).not.toHaveBeenCalled();
+    expect(rotateSession.workspaceKey).toBe('rk_live_new');
+    expect(rotateSession.workspaces.has('rk_live_old')).toBe(false);
+    const migrated = rotateSession.workspaces.get('rk_live_new');
+    expect(migrated?.wsBridge).toBe(wsBridge);
+    expect(migrated?.subscriptions).toBe(subscriptions);
+    expect(migrated?.wsInitAttempted).toBe(true);
+    expect(migrated?.workspaceName).toBe('Old Workspace');
+    expect(migrated?.workspaceLabel).toBe('primary');
+    expect(migrated?.agents.get('helper')).toEqual({ agentName: 'helper', agentToken: 'tok_helper' });
+  });
 });

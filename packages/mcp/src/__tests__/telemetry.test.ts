@@ -55,7 +55,7 @@ vi.mock('node:https', () => ({
   },
 }));
 
-import { createMcpTelemetry } from '../telemetry.js';
+import { createMcpTelemetry, resetTelemetryCache } from '../telemetry.js';
 
 describe('createMcpTelemetry', () => {
   const consentPath = path.join(mockHomedir, '.relay', 'telemetry.json');
@@ -74,6 +74,7 @@ describe('createMcpTelemetry', () => {
     return value;
   };
   beforeEach(() => {
+    resetTelemetryCache();
     for (const name of ['DO_NOT_TRACK', 'RELAYCAST_TELEMETRY_DISABLED', 'RELAYCAST_POSTHOG_HOST', 'POSTHOG_HOST', 'RELAYCAST_POSTHOG_API_KEY', 'POSTHOG_API_KEY', 'RELAYCAST_TELEMETRY_DISTINCT_ID']) delete process.env[name];
     files = new Map(); consent();
     vi.mocked(fs.readFileSync).mockImplementation(read as typeof fs.readFileSync);
@@ -360,4 +361,43 @@ describe('createMcpTelemetry', () => {
     finally { vi.unstubAllGlobals(); }
   });
   it('flushes without pending events', async () => { await expect(create().flush()).resolves.toBeUndefined(); });
+
+  it('caches unchanged telemetry files and ENOENT results across captures, refreshing on stat changes', async () => {
+    const stats = new Map<string, { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number }>();
+    const setFile = (filePath: string, content: string, mtimeMs: number, ino = 1) => {
+      files.set(filePath, content);
+      stats.set(filePath, { dev: 1, ino, size: content.length, mtimeMs, ctimeMs: mtimeMs });
+    };
+    vi.mocked(fs.statSync).mockImplementation((file) => {
+      const s = stats.get(String(file));
+      if (!s) throw Object.assign(Error('missing'), { code: 'ENOENT' });
+      return s as unknown as fs.Stats;
+    });
+
+    setFile(consentPath, JSON.stringify({ anonymousId: 'cached-id', telemetryDisabled: false }), 1000, 1);
+    setFile(identityPath, JSON.stringify({ anonymousId: 'cached-id' }), 1000, 2);
+    // Leave revokedPath missing (ENOENT) to confirm missing files are cached too.
+
+    const telemetry = create();
+    const readSpy = vi.mocked(fs.readFileSync);
+    telemetry.capture(event);
+    const readsAfterFirst = readSpy.mock.calls.length;
+    expect(readsAfterFirst).toBe(3); // consent, identity, revoked — read once each.
+
+    // Subsequent captures with unchanged stat signatures perform zero readFileSync calls.
+    telemetry.capture(event);
+    telemetry.capture(event);
+    const secondInstance = create();
+    secondInstance.capture(event);
+    expect(readSpy.mock.calls.length).toBe(readsAfterFirst);
+    expect(bodies()).toHaveLength(4);
+
+    // Updating consent file stat signature immediately triggers refresh and honors opt-out.
+    // Reads once for the changed consent file, plus once for the post-write rotation recheck.
+    setFile(consentPath, JSON.stringify({ anonymousId: 'cached-id', telemetryDisabled: true }), 2000, 3);
+    telemetry.capture(event);
+    await telemetry.flush();
+    expect(readSpy.mock.calls.length).toBe(readsAfterFirst + 2);
+    expect(bodies()).toHaveLength(4);
+  });
 });

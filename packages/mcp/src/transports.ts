@@ -172,29 +172,111 @@ export interface SessionLifecycle {
 }
 
 /**
- * Session map for HTTP transport (multi-agent).
- * Each session gets its own MCP server + transport + telemetry instance.
+ * Options controlling HTTP session lifecycle and eviction.
  */
-const sessions = new Map<string, { transport: StreamableHTTPServerTransport }>();
+export interface HttpHandlerOptions {
+  /** Idle TTL in milliseconds after which unused sessions are closed and evicted. Default: 30 minutes. */
+  sessionTtlMs?: number;
+  /** Maximum number of concurrent HTTP sessions retained by this handler. Default: 1000. */
+  maxSessions?: number;
+  /** Clock function (primarily for tests). Defaults to `Date.now`. */
+  now?: () => number;
+}
+
+const DEFAULT_HTTP_SESSION_TTL_MS = 30 * 60 * 1000;
+const DEFAULT_HTTP_MAX_SESSIONS = 1_000;
+
+interface HttpSessionEntry {
+  transport: StreamableHTTPServerTransport;
+  lastSeenAt: number;
+  close: () => Promise<void>;
+}
 
 /**
- * Create Express middleware for HTTP+SSE transport (multi-agent).
- * Each connecting client gets its own session with isolated state and telemetry.
+ * Create HTTP request handler for Streamable HTTP transport (multi-agent).
+ * Each connecting client gets its own isolated session map entry, server, transport, and telemetry.
  */
-export function createHttpHandler(baseOptions: McpServerOptions, lifecycle?: SessionLifecycle) {
+export function createHttpHandler(
+  baseOptions: McpServerOptions,
+  lifecycle?: SessionLifecycle,
+  handlerOptions?: HttpHandlerOptions,
+) {
+  const sessions = new Map<string, HttpSessionEntry>();
+  const sessionTtlMs = handlerOptions?.sessionTtlMs ?? DEFAULT_HTTP_SESSION_TTL_MS;
+  const maxSessions = Math.max(1, Math.floor(handlerOptions?.maxSessions ?? DEFAULT_HTTP_MAX_SESSIONS));
+  const now = handlerOptions?.now ?? Date.now;
+
+  const pruneExpiredSessions = (currentTime: number): void => {
+    if (!Number.isFinite(sessionTtlMs) || sessionTtlMs <= 0) return;
+    for (const [id, entry] of sessions) {
+      if (currentTime - entry.lastSeenAt >= sessionTtlMs) {
+        sessions.delete(id);
+        lifecycle?.onClosed?.(id);
+        void entry.close();
+      }
+    }
+  };
+
+  const evictExcessSessions = (currentTime: number): void => {
+    pruneExpiredSessions(currentTime);
+    while (sessions.size >= maxSessions) {
+      const oldestId = sessions.keys().next().value;
+      if (oldestId === undefined) break;
+      const oldest = sessions.get(oldestId);
+      sessions.delete(oldestId);
+      if (oldest) {
+        lifecycle?.onClosed?.(oldestId);
+        void oldest.close();
+      }
+    }
+  };
+
   return {
-    /** Check whether a session ID is owned by this process. */
-    hasSession: (sessionId: string) => sessions.has(sessionId),
+    /** Check whether a session ID is owned by this handler and not expired. */
+    hasSession: (sessionId: string) => {
+      pruneExpiredSessions(now());
+      return sessions.has(sessionId);
+    },
+
+    /** Close all active sessions managed by this handler. */
+    close: async () => {
+      const active = Array.from(sessions.entries());
+      sessions.clear();
+      await Promise.allSettled(
+        active.map(async ([id, entry]) => {
+          lifecycle?.onClosed?.(id);
+          await entry.close();
+        }),
+      );
+    },
 
     handleRequest: async (
       req: import('node:http').IncomingMessage,
       res: import('node:http').ServerResponse,
     ) => {
-      // Check for existing session
-      const sessionId = req.headers['mcp-session-id'] as string | undefined;
+      pruneExpiredSessions(now());
 
-      if (sessionId && sessions.has(sessionId)) {
-        const session = sessions.get(sessionId)!;
+      // Check for existing session header
+      const rawSessionId = req.headers['mcp-session-id'];
+      const sessionId = Array.isArray(rawSessionId) ? rawSessionId[0] : rawSessionId;
+
+      if (sessionId !== undefined) {
+        const session = sessionId ? sessions.get(sessionId) : undefined;
+        if (!session) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              error: { code: -32001, message: 'Session not found' },
+              id: null,
+            }),
+          );
+          return;
+        }
+        session.lastSeenAt = now();
+        // Refresh insertion order so Map iteration remains LRU -> MRU.
+        sessions.delete(sessionId);
+        sessions.set(sessionId, session);
         await session.transport.handleRequest(req, res);
         return;
       }
@@ -217,27 +299,53 @@ export function createHttpHandler(baseOptions: McpServerOptions, lifecycle?: Ses
         telemetry,
       });
 
-      transport.onclose = () => {
-        if (transport.sessionId) {
-          sessions.delete(transport.sessionId);
+      let closing = false;
+      let closePromise: Promise<void> | undefined;
+      const closeSession = (): Promise<void> => {
+        if (closing) return closePromise ?? Promise.resolve();
+        closing = true;
+        if (transport.sessionId && sessions.delete(transport.sessionId)) {
           lifecycle?.onClosed?.(transport.sessionId);
         }
+        closePromise = mcpServer.close().catch(() => {});
+        return closePromise;
       };
 
-      await mcpServer.connect(transport);
+      const entry: HttpSessionEntry = {
+        transport,
+        lastSeenAt: now(),
+        close: closeSession,
+      };
 
-      // handleRequest must run first — the session ID is generated during
-      // the initialize handshake, not during connect().
-      await transport.handleRequest(req, res);
+      transport.onclose = () => {
+        void closeSession();
+      };
 
-      if (transport.sessionId && !sessions.has(transport.sessionId)) {
-        sessions.set(transport.sessionId, { transport });
-        lifecycle?.onCreated?.(transport.sessionId);
-        telemetry.capture('relaycast_mcp_http_session_started', {
-          source_surface: 'mcp',
-          transport: 'http',
-          mcp_transport_session_id: transport.sessionId,
-        });
+      try {
+        await mcpServer.connect(transport);
+
+        // handleRequest must run first — the session ID is generated during
+        // the initialize handshake, not during connect().
+        await transport.handleRequest(req, res);
+      } catch (err) {
+        await closeSession();
+        throw err;
+      }
+
+      if (transport.sessionId && !closing) {
+        if (!sessions.has(transport.sessionId)) {
+          evictExcessSessions(now());
+          entry.lastSeenAt = now();
+          sessions.set(transport.sessionId, entry);
+          lifecycle?.onCreated?.(transport.sessionId);
+          telemetry.capture('relaycast_mcp_http_session_started', {
+            source_surface: 'mcp',
+            transport: 'http',
+            mcp_transport_session_id: transport.sessionId,
+          });
+        }
+      } else if (!closing) {
+        await closeSession();
       }
     },
   };

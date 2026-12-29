@@ -49,9 +49,16 @@ export function registerProgrammabilityTools(
       webhooks: z.array(z.object({}).passthrough()).describe('Array of webhook objects with id, name, channel, and URL'),
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-  }, async () => {
+  }, async ({ channel }) => {
     const relay = getRelay();
-    const webhooks = await relay.webhooks.list();
+    const allWebhooks = await relay.webhooks.list();
+    const targetChannel = channel?.trim().replace(/^#/, '');
+    const webhooks = targetChannel
+      ? allWebhooks.filter((wh) => {
+          const candidate = (wh.channel ?? wh.channelName ?? '').replace(/^#/, '');
+          return candidate === targetChannel;
+        })
+      : allWebhooks;
     return {
       content: [{ type: 'text' as const, text: JSON.stringify(webhooks, null, 2) }],
       structuredContent: { webhooks: webhooks as unknown as Record<string, unknown>[] },
@@ -144,9 +151,13 @@ export function registerProgrammabilityTools(
       subscriptions: z.array(z.object({}).passthrough()).describe('Array of subscription objects with id, URL, events, and filters'),
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-  }, async () => {
+  }, async ({ event }) => {
     const relay = getRelay();
-    const subs = await relay.subscriptions.list();
+    const allSubs = await relay.subscriptions.list();
+    const targetEvent = event?.trim();
+    const subs = targetEvent
+      ? allSubs.filter((sub) => Array.isArray(sub.events) && sub.events.includes(targetEvent))
+      : allSubs;
     return {
       content: [{ type: 'text' as const, text: JSON.stringify(subs, null, 2) }],
       structuredContent: { subscriptions: subs as unknown as Record<string, unknown>[] },
