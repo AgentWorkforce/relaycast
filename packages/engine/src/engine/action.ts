@@ -2054,30 +2054,30 @@ async function dispatchRelease(args: {
   // The provider can disconnect between the liveness check and send. Complete
   // the DB lifecycle locally instead of creating an ownerless pending request.
   if (!dispatched.accepted) {
-    if (expectedTokenHash || expectedAgentId) {
-      const [settled] = await args.db
-        .select({ error: actionInvocations.error })
-        .from(actionInvocations)
-        .where(and(
-          eq(actionInvocations.workspaceId, args.workspaceId),
-          eq(actionInvocations.id, invocation.id),
-        ));
-      if (settled?.error === RELEASE_GENERATION_CONFLICT_CODE || settled?.error === RELEASE_IDENTITY_MISMATCH_CODE) {
-        throw codedError(
-          expectedAgentId
-            ? `Agent "${name}" no longer matches the expected immutable identity`
-            : `Agent "${name}" no longer matches the expected token generation`,
-          expectedAgentId ? RELEASE_IDENTITY_MISMATCH_CODE : RELEASE_GENERATION_CONFLICT_CODE,
-          409,
-        );
-      }
-      if (settled?.error === 'node_dispatch_unavailable') {
-        throw codedError(
-          'Node adapter does not support generation-authorized release dispatch',
-          'node_dispatch_unavailable',
-          503,
-        );
-      }
+    // Also for an unguarded release: a takeover or revocation that ended its
+    // target's host mid-send failed it, and nothing was released.
+    const [settled] = await args.db
+      .select({ error: actionInvocations.error })
+      .from(actionInvocations)
+      .where(and(
+        eq(actionInvocations.workspaceId, args.workspaceId),
+        eq(actionInvocations.id, invocation.id),
+      ));
+    if (settled?.error === RELEASE_GENERATION_CONFLICT_CODE || settled?.error === RELEASE_IDENTITY_MISMATCH_CODE) {
+      throw codedError(
+        expectedAgentId
+          ? `Agent "${name}" no longer matches the expected immutable identity`
+          : `Agent "${name}" no longer matches the expected token generation`,
+        expectedAgentId ? RELEASE_IDENTITY_MISMATCH_CODE : RELEASE_GENERATION_CONFLICT_CODE,
+        409,
+      );
+    }
+    if (settled?.error === 'node_dispatch_unavailable') {
+      throw codedError(
+        'Node adapter does not support generation-authorized release dispatch',
+        'node_dispatch_unavailable',
+        503,
+      );
     }
     return input.delete_agent === true ? completeLocally() : failClosed();
   }
@@ -4340,7 +4340,7 @@ async function dispatchNodeInvocation(args: {
     );
     return { accepted: false, pending: false, sent: true, settled };
   }
-  if (!accepted && args.invocationOrigin === 'builtin' && isReleaseInvocation(args.action)) {
+  if (!accepted && (guardedReleaseHash || guardedReleaseAgentId)) {
     const [settled] = await args.db
       .select()
       .from(actionInvocations)
@@ -4348,11 +4348,7 @@ async function dispatchNodeInvocation(args: {
         eq(actionInvocations.workspaceId, args.workspaceId),
         eq(actionInvocations.id, args.invocationId),
       ));
-    // An unguarded release fails with this code when a takeover or revocation
-    // ended its target's host; local completion must not report it released.
-    if (settled && (guardedReleaseHash || guardedReleaseAgentId
-      ? !OPEN_INVOCATION_STATUSES.some((status) => status === settled.status)
-      : settled.status === 'failed' && settled.error === RELEASE_GENERATION_CONFLICT_CODE)) {
+    if (settled && !OPEN_INVOCATION_STATUSES.some((status) => status === settled.status)) {
       return { accepted: false, pending: false, sent: true, settled };
     }
   }

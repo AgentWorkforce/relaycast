@@ -92,6 +92,8 @@ interface NodeConn {
   superseded: boolean;
   /** The hash of the node token that opened this socket, when the host passed it. */
   nodeTokenHash?: string;
+  /** The opening token is still being re-checked after attach: nothing is sent to this socket yet. */
+  tokenPending?: boolean;
   /** Force-disconnected: frames that still arrive on the closing socket are dropped. */
   disconnected?: boolean;
   /** The provider this connection held before a reconnect superseded it; settling frames resolve to it. */
@@ -246,7 +248,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     if (conns && conns.size === 1) {
       const [only] = [...conns];
       const conn = this.nodeConnections.get(only);
-      if (conn && !conn.providerName) return conn.socket;
+      if (conn && !conn.providerName && !conn.tokenPending) return conn.socket;
     }
     return undefined;
   }
@@ -1070,7 +1072,10 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
       ? (async () => {
         try {
           if ((!conn.deviceTokenHash || await deviceTokenLive(this.db, conn.deviceTokenHash))
-            && (!directTokenHash || await nodeHoldsTokenHash(this.db, workspaceId, nodeId, directTokenHash))) return true;
+            && (!directTokenHash || await nodeHoldsTokenHash(this.db, workspaceId, nodeId, directTokenHash))) {
+            conn.tokenPending = false;
+            return true;
+          }
         } catch (err) {
           console.warn('[node.realtime] post-attach token check failed; closing socket', {
             workspaceId, nodeId, error: String(err),
@@ -1084,6 +1089,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
         return false;
       })()
       : null;
+    conn.tokenPending = tokenVerified !== null && conn.tokenPending !== false;
     const handle: SocketHandle = {
       connectionId,
       handleMessage: async (raw) => {

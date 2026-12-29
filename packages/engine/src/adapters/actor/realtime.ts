@@ -402,7 +402,7 @@ export class ActorRealtime implements RealtimeBus, ConnectionRegistry, NodeConne
   /* --------------------------- socket lifecycle ------------------------- */
 
   /** Replayed rows whose device token died while the actor slept, torn down after the survivors are back. */
-  private readonly deadDeviceRows: ActorSocketRow[] = [];
+  private readonly deadRows: ActorSocketRow[] = [];
 
   /**
    * Reconcile the registry with the control plane, once at the start of
@@ -487,9 +487,9 @@ export class ActorRealtime implements RealtimeBus, ConnectionRegistry, NodeConne
       }
     }
 
-    // Survivors are all back: now tear down the sockets whose device died while
+    // Survivors are all back: now tear down the sockets whose device or identity ended while
     // the actor slept, as a close would (offline only if nothing else holds the node).
-    for (const row of this.deadDeviceRows.splice(0)) {
+    for (const row of this.deadRows.splice(0)) {
       if (!row.nodeId) continue;
       // One failed teardown must not drop the rest of the batch.
       try {
@@ -562,7 +562,15 @@ export class ActorRealtime implements RealtimeBus, ConnectionRegistry, NodeConne
       // Its teardown is deferred until every surviving socket is back (end of
       // rehydrate), so it never takes a node offline under a healthy socket.
       if (row.deviceTokenHash && !await deviceTokenLive(this.db, row.deviceTokenHash)) {
-        this.deadDeviceRows.push(row);
+        this.deadRows.push(row);
+        return false;
+      }
+      // Likewise a direct-node socket whose agent was taken over or revoked
+      // after it attached, when the close did not reach it.
+      if (row.nodeId.startsWith(IMPLICIT_DIRECT_NODE_ID_PREFIX) && await identityEndedSince(
+        this.db, workspaceId, row.nodeId.slice(IMPLICIT_DIRECT_NODE_ID_PREFIX.length), row.attachedAt,
+      )) {
+        this.deadRows.push(row);
         return false;
       }
       const handle = this.inner.attachNodeSocket(workspaceId, row.nodeId, this.engineSocket(row.socketId), {

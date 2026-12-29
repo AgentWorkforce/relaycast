@@ -1298,7 +1298,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 Earlier releases are available on the [GitHub releases page](https://github.com/AgentWorkforce/relaycast/releases).
 
-[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v15.2.1...HEAD
+[Unreleased - Patch]: https://github.com/AgentWorkforce/relaycast/compare/v15.2.1...HEAD
 [15.2.1]: https://github.com/AgentWorkforce/relaycast/compare/v15.2.0...v15.2.1
 [15.2.0]: https://github.com/AgentWorkforce/relaycast/compare/v15.1.0...v15.2.0
 [15.1.0]: https://github.com/AgentWorkforce/relaycast/compare/v15.0.0...v15.1.0

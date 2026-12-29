@@ -147,7 +147,8 @@ export async function authenticateNodeWs(deps: WsAuthDeps, token: string): Promi
     const upgraded = await upgradedLegacyCredential(deps.db, 'node', await sha256Hex(token));
     if (upgraded) {
       const byId = await getNodeById(deps.db, upgraded.workspaceId, upgraded.principalId);
-      if (byId && !await nodeBindingDead(deps.db, byId.workspaceId, byId.id)) node = byId;
+      // Rotated or fenced since the upgrade was read: the credential has ended.
+      if (byId?.tokenHash === upgraded.arHash && !await nodeBindingDead(deps.db, byId.workspaceId, byId.id)) node = byId;
     }
   }
   if (!node) {

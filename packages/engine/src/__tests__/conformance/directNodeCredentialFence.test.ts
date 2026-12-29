@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { actionInvocations, agents, nodes } from '../../db/tables.js';
+import { createCredentialTagSigner } from '../../auth/credentialTags.js';
 import { sha256Hex } from '../../lib/crypto.js';
 import { attachAuthenticatedNodeSocket, authenticateNodeWs } from '../../engine/wsAuth.js';
 import {
@@ -288,6 +289,21 @@ describe('direct node credential fencing', () => {
       });
     }
 
+    it(`${path} sends nothing to a late socket before its token check settles`, async () => {
+      const ctx = await seed();
+      const auth = await wsAuth((await mintNodeToken(ctx.ada.token)).token);
+      if (!auth.ok) throw new Error('node token did not authenticate');
+      expect((await end(ctx)).status).toBe(200);
+      const sock = new FakeSocket();
+      attachAuthenticatedNodeSocket(stack.runtime.realtime, auth, sock);
+      await stack.runtime.realtime.sendToProvider(ctx.ws.workspaceId, auth.node.id, 'default', {
+        v: 1, type: 'action.invoke', invocation_id: 'inv_late', action: 'secret', input: {},
+      });
+      await stack.settle();
+      expect(sock.received).toEqual([]);
+      expect(sock.closed).toBe(true);
+    });
+
     for (const guarded of [true, false]) {
       it(`${path} settles a ${guarded ? 'guarded' : 'legacy'} release sent but not yet recorded as dispatched`, async () => {
         const ctx = await seed();
@@ -318,6 +334,21 @@ describe('direct node credential fencing', () => {
         expect(agent.name).toBe('ada');
       });
     }
+
+    it(`${path} answers a conflict for a legacy release whose send the host then refuses`, async () => {
+      const ctx = await seed();
+      await openSocket(await mintNodeToken(ctx.ada.token));
+      const realtime = stack.runtime.realtime;
+      const send = realtime.sendToProvider.bind(realtime);
+      realtime.sendToProvider = async (...args) => {
+        if (args[3].type !== 'action.invoke') return send(...args);
+        expect((await end(ctx)).status).toBe(200);
+        return false;
+      };
+      const released = await post('/v1/agents/release', ctx.ws.workspaceKey, { name: 'ada', delete_agent: true });
+      expect(released.status).toBe(409);
+      expect(await released.json()).toMatchObject({ error: { code: 'agent_release_generation_conflict' } });
+    });
 
     it(`${path} settles a legacy release sent to the former holder just before its socket closes`, async () => {
       const ctx = await seed();
@@ -378,6 +409,33 @@ describe('direct node credential fencing', () => {
     const [agent] = await stack.runtime.deps.db.select({ origin: agents.originNodeId }).from(agents)
       .where(eq(agents.id, ctx.ada.id));
     expect(agent.origin).toBe(`node_direct_takeover_${ctx.ada.id}`);
+  });
+
+  it('refuses an upgraded legacy node token rotated away while its socket authenticates', async () => {
+    await stack.close();
+    stack = makeNodeStack({ credentialTagger: createCredentialTagSigner({ current: 'a', keys: { a: 'direct-node-fence-secret' } }) });
+    const ctx = await seed();
+    const node = await mintNodeToken(ctx.ada.token);
+    expect(node.token).toMatch(/^nt_live_/);
+    expect((await post('/v1/credentials/upgrade', node.token, {})).status).toBe(200);
+    expect(await wsAuth(node.token)).toMatchObject({ ok: true }); // grace
+    const db = stack.runtime.deps.db;
+    const select = db.select.bind(db) as (...args: any[]) => any;
+    let reads = 0;
+    // Reads: the node by hash, the upgrade, its principal's hash, then the node by id.
+    const racing = new Proxy(db, {
+      get(target, key) {
+        if (key !== 'select') return Reflect.get(target, key);
+        return (...args: any[]) => {
+          if (++reads === 4) {
+            (target.update(nodes).set({ tokenHash: 'f'.repeat(64) }).where(eq(nodes.id, node.node_id)) as any).run();
+          }
+          return select(...args);
+        };
+      },
+    });
+    expect(await authenticateNodeWs({ auth: stack.runtime.deps.auth, db: racing } as never, node.token)).toMatchObject({ ok: false });
+    expect(reads).toBeGreaterThanOrEqual(4);
   });
 
   it('still mints for the caller holding the grace slot after a concurrent rotation', async () => {
