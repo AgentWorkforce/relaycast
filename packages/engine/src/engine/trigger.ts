@@ -104,7 +104,22 @@ function skipCharClass(pattern: string, start: number): { end: number; isWildcar
   return { end: pattern.length, isWildcard: false };
 }
 
-const ASCII_PROBE_CHARS: string[] = Array.from({ length: 128 }, (_, code) => String.fromCharCode(code));
+const OVERLAP_PROBE_CHARS: string[] = [
+  ...Array.from({ length: 128 }, (_, code) => String.fromCharCode(code)),
+  '\u00A0',
+  '\u00E9',
+  '\u2028',
+  '\u2603',
+  '\u4E2D',
+];
+
+/**
+ * Matches any backslash escape followed by an ASCII letter or digit other than
+ * the known ASCII-only / control escapes (`\d`, `\w`, `\n`, `\r`, `\t`, `\f`,
+ * `\v`, `\b`). This catches `\D`, `\W`, `\S`, `\s`, `\p`, `\P`, `\u`, `\x`,
+ * `\c`, and octal escapes like `\240` without falsely flagging `\]`, `\-`, or `\.`.
+ */
+const UNPROBED_NON_ASCII_ESCAPE_RE = /\\(?![dwntrfvb])[A-Za-z0-9]/;
 
 function escapeRegexLiteral(ch: string): string {
   return /[\\^$.*+?()[\]{}|]/.test(ch) ? `\\${ch}` : ch;
@@ -115,13 +130,11 @@ function escapeRegexLiteral(ch: string): string {
  * enumerated by ASCII probing plus the atom's own literal characters.
  */
 function hasUnprobedNonAscii(atom: string): boolean {
-  if (atom === '.' || atom === '\\D' || atom === '\\W' || atom === '\\S' || atom === '\\s') {
-    return true;
-  }
+  if (atom === '.') return true;
   if (atom.startsWith('[')) {
     const body = atom.slice(1, -1);
     if (body.startsWith('^')) return true;
-    if (/\\(?:D|W|S|s|p|P|u|x)/.test(body)) return true;
+    if (UNPROBED_NON_ASCII_ESCAPE_RE.test(body)) return true;
     for (let i = 0; i < body.length; i += 1) {
       if (body[i] === '\\') {
         i += 1;
@@ -136,7 +149,7 @@ function hasUnprobedNonAscii(atom: string): boolean {
     }
     return false;
   }
-  return atom.startsWith('\\') && /^\\(?:p|P|u|x)/.test(atom);
+  return atom.startsWith('\\') && UNPROBED_NON_ASCII_ESCAPE_RE.test(atom);
 }
 
 function atomsOverlap(atomA: string, atomB: string): boolean {
@@ -151,7 +164,7 @@ function atomsOverlap(atomA: string, atomB: string): boolean {
   } catch {
     return true;
   }
-  for (const ch of ASCII_PROBE_CHARS) {
+  for (const ch of OVERLAP_PROBE_CHARS) {
     if (reA.test(ch) && reB.test(ch)) {
       return true;
     }
@@ -262,8 +275,19 @@ function assertSafePattern(pattern: string): void {
       if ((next >= '1' && next <= '9') || next === 'k') {
         throw codedError('pattern must not contain backreferences', 'invalid_pattern', 400);
       }
-      const atom = pattern.slice(i, i + 2);
-      i += 2;
+      let atomEnd = i + 2;
+      if (next === 'x' && /^[0-9A-Fa-f]{2}/.test(pattern.slice(i + 2))) {
+        atomEnd = i + 4;
+      } else if (next === 'u') {
+        if (pattern[i + 2] === '{') {
+          const close = pattern.indexOf('}', i + 3);
+          if (close !== -1) atomEnd = close + 1;
+        } else if (/^[0-9A-Fa-f]{4}/.test(pattern.slice(i + 2))) {
+          atomEnd = i + 6;
+        }
+      }
+      const atom = pattern.slice(i, atomEnd);
+      i = atomEnd;
       const q = readQuantifier(pattern, i);
       if (q) {
         i = q.end;

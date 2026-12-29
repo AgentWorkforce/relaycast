@@ -348,6 +348,8 @@ describe('engine auth boundary hardening and trigger ReDoS protection', () => {
         '^[α-ω]+(αβ)+$',
         '^[α-γ]+[β-ω]+$',
         '^[α-ω]+α+$',
+        '^\\s+[\\240]+$',
+        '^\\s+\\u00a0+$',
         'a+a+',
         'a.*b.*c.*',
         '(a)\\1',
