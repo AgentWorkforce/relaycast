@@ -248,6 +248,25 @@ describe('direct node credential fencing', () => {
     expect(sock.closed).toBe(true);
   });
 
+  for (const [path, end] of [['takeover', takeover], ['revoke-token', revoke]] as const) {
+    for (const minter of ['shared', 'device'] as const) {
+      it(`${path} takes the node and the agent offline (${minter} token socket)`, async () => {
+        const ctx = await seed();
+        const node = await mintNodeToken(await holderToken(ctx, minter));
+        await openSocket(node);
+        const db = stack.runtime.deps.db;
+        const state = async () => {
+          const [row] = await db.select({ status: nodes.status }).from(nodes).where(eq(nodes.id, node.node_id));
+          const [agent] = await db.select({ status: agents.status }).from(agents).where(eq(agents.id, ctx.ada.id));
+          return { node: row.status, agent: agent.status };
+        };
+        expect(await state()).toEqual({ node: 'online', agent: 'active' });
+        expect((await end(ctx)).status).toBe(200);
+        expect(await state()).toEqual({ node: 'offline', agent: 'offline' });
+      });
+    }
+  }
+
   it('takeover lets the new holder mint a node token, connect and speak, and tells the former holder once', async () => {
     const ctx = await seed();
     const former = await mintNodeToken(ctx.ada.token);

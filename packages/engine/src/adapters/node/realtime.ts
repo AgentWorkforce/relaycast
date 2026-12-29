@@ -983,20 +983,21 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     for (const [connId, conn] of this.nodeConnections) {
       if (conn.nodeId === nodeId && conn.workspaceId === workspaceId) connIds.add(connId);
     }
+    // Close every socket before the first teardown yields.
     for (const connId of connIds) {
       const conn = this.nodeConnections.get(connId);
-      this.nodeConnections.delete(connId);
-      if (conn) {
-        conn.disconnected = true;
-        try {
-          conn.socket.close(1000, 'force-disconnect');
-        } catch {
-          // already closed
-        }
+      if (!conn) continue;
+      conn.disconnected = true;
+      try {
+        conn.socket.close(1000, 'force-disconnect');
+      } catch {
+        // already closed
       }
     }
-    this.providerIndex.delete(nodeKey);
-    this.nodeConnIndex.delete(nodeKey);
+    // The same teardown as a socket that dropped: provider, agents and node go
+    // offline, and dispatched work is rescheduled. The socket's own close event
+    // then finds the connection gone.
+    for (const connId of connIds) await this.onNodeConnectionClose(connId);
   }
 
   /* --------------------- Node transport attach helpers ----------------- */
