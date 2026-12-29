@@ -3112,6 +3112,11 @@ paths:
         '404':
           description: Message absent or outside permitted DM/filter scope
   /health:
+    servers:
+      - url: https://cast.agentrelay.com
+        description: Hosted engine gateway (root, no /v1 prefix)
+      - url: http://localhost:8787
+        description: Self-hosted engine (root, no /v1 prefix)
     get:
       summary: Health check
       description: Check API health and readiness
@@ -3133,6 +3138,11 @@ paths:
                     type: string
 
   /health/ready:
+    servers:
+      - url: https://cast.agentrelay.com
+        description: Hosted engine gateway (root, no /v1 prefix)
+      - url: http://localhost:8787
+        description: Self-hosted engine (root, no /v1 prefix)
     get:
       summary: Readiness probe
       description: >-
@@ -3158,6 +3168,11 @@ paths:
           description: Database unreachable
 
   /health/live:
+    servers:
+      - url: https://cast.agentrelay.com
+        description: Hosted engine gateway (root, no /v1 prefix)
+      - url: http://localhost:8787
+        description: Self-hosted engine (root, no /v1 prefix)
     get:
       summary: Liveness probe
       description: >-

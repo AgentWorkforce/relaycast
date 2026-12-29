@@ -9,6 +9,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- `SubscribableEventTypeSchema` now includes `'*'`, `'member.channel_muted'`, and `'member.channel_unmuted'` so valid engine wildcard and channel-mute subscriptions parse cleanly.
+
 ## [15.1.0] - 2026-12-27
 
 ### Added

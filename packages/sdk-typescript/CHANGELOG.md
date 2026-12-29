@@ -9,6 +9,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- `normalizeRelayErrorCode` maps `mailbox_full` to `'backpressure'`.
+- `HttpClient` cancels response body streams (`res.body?.cancel()`) before retrying responses or body-read timeouts.
+
 ## [15.1.0] - 2026-12-27
 
 ### Added

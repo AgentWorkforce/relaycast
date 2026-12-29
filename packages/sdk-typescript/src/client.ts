@@ -357,6 +357,7 @@ export class HttpClient {
             parseRetryAfterMs(res) ?? computeBackoffMs(this._retryPolicy, attempt),
             MAX_AUTOMATIC_RETRY_DELAY_MS,
           );
+          await res.body?.cancel().catch(() => {});
           attempt += 1;
           await sleep(waitMs);
           continue;
@@ -373,6 +374,7 @@ export class HttpClient {
         } catch (err) {
           if (signal?.aborted) {
             // A body that outlives the timeout is a timeout, not a malformed response.
+            await res.body?.cancel().catch(() => {});
             if (attempt < maxRetries) {
               const waitMs = computeBackoffMs(this._retryPolicy, attempt);
               attempt += 1;

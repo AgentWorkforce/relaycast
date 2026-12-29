@@ -72,6 +72,11 @@ describe('normalizeRelayErrorCode', () => {
     expect(normalizeRelayErrorCode('backpressure')).toBe('backpressure');
   });
 
+  it('maps mailbox_full to backpressure', () => {
+    expect(normalizeRelayErrorCode('mailbox_full')).toBe('backpressure');
+    expect(relayErrorFromApi('mailbox_full', 'mailbox full', 503).retryable).toBe(true);
+  });
+
   it('maps queue_overloaded to backpressure', () => {
     expect(normalizeRelayErrorCode('queue_overloaded')).toBe('backpressure');
   });

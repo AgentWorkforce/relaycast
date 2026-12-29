@@ -24,6 +24,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - `@relaycast/mcp`: telemetry caches `~/.relay/telemetry*.json` state by file stat signature (including `ENOENT`) to eliminate per-`capture()` synchronous `readFileSync` storms while still refreshing immediately on changes and after writes.
 - `@relaycast/mcp`: `workspace.join` registers in the target workspace before mutating session state or tearing down the prior WebSocket bridge, `workspace.rotate_key` preserves WebSocket continuity and updates cached workspace routing keys, `integration.webhook.list` (`channel`) and `integration.subscription.list` (`event`) apply their declared filters, and `MCP_VERSION` is read from `packages/mcp/package.json`.
 - `relaycast` (CLI): enables `localFiles: true` in CLI MCP sessions so local file upload/download tools work, and fixes flag parsing so empty strings (`--text ""`), negative numbers, and `-`-prefixed values are accepted without breaking missing-value checks.
+- `@relaycast/types`: `SubscribableEventTypeSchema` now allows `'*'`, `'member.channel_muted'`, and `'member.channel_unmuted'` so valid wildcard and channel-mute subscriptions parse cleanly in `@relaycast/types` and `@relaycast/mcp`.
+- `@relaycast/a2a`: `JsonRpcResponseSchema` accepts `id: null` and enforces JSON-RPC 2.0 mutual exclusion between `result` and `error`; Ratify metadata now bounds `grant` (128 KiB UTF-8), `revoked_certs` (1,000 entries, 256 chars each), and base64 key/signature fields (8,192 chars).
+- `@relaycast/sdk`: maps `mailbox_full` API error codes to `'backpressure'` and cancels response body streams before retrying HTTP requests.
+- `openapi.yaml`: adds root `servers` overrides on `/health`, `/health/ready`, and `/health/live` so they advertise `/health*` instead of `/v1/health*`.
 
 ### Security
 

@@ -204,6 +204,25 @@ describe('programmability tools', () => {
     });
   });
 
+  it('create_subscription accepts wildcard and channel mute events', async () => {
+    mockRelay.subscriptions.create.mockResolvedValue({ id: 'sub_wild' });
+    const result = await client.callTool({
+      name: 'integration.subscription.create',
+      arguments: {
+        events: ['*', 'member.channel_muted', 'member.channel_unmuted'],
+        url: 'https://example.com/hook-wild',
+      },
+    });
+    expect(result.isError).not.toBe(true);
+    expect(mockRelay.subscriptions.create).toHaveBeenCalledWith({
+      events: ['*', 'member.channel_muted', 'member.channel_unmuted'],
+      url: 'https://example.com/hook-wild',
+      filter: undefined,
+      headers: undefined,
+      secret: undefined,
+    });
+  });
+
   it('list_subscriptions calls relay.subscriptions.list()', async () => {
     mockRelay.subscriptions.list.mockResolvedValue([]);
     await client.callTool({ name: 'integration.subscription.list', arguments: {} });

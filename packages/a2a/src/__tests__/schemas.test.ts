@@ -14,7 +14,11 @@ import {
   JsonRpcErrorSchema,
   JsonRpcResponseSchema,
   A2aResponseSchema,
+  MAX_BASE64_FIELD_LENGTH,
+  MAX_GRANT_BYTES,
   MAX_PROOF_BUNDLE_BYTES,
+  MAX_REVOKED_CERT_ID_LENGTH,
+  MAX_REVOKED_CERTS,
   RATIFY_A2A_METADATA_KEY,
   RatifyA2aMetadataSchema,
 } from '../index.js';
@@ -353,6 +357,67 @@ describe('Ratify A2A metadata', () => {
     expect(hasIssueAtPath(overLimit, 'bundle')).toBe(true);
   });
 
+  it('enforces size and length caps on grant, revoked_certs, and base64 fields', () => {
+    const grantAtLimit = RatifyA2aMetadataSchema.safeParse({
+      version: 1,
+      kind: 'proof_bundle',
+      correlation_id: 'grant-boundary',
+      bundle: '{"ok":true}',
+      grant: 'g'.repeat(MAX_GRANT_BYTES),
+    });
+    expect(grantAtLimit.success).toBe(true);
+
+    const grantOverLimit = RatifyA2aMetadataSchema.safeParse({
+      version: 1,
+      kind: 'proof_bundle',
+      correlation_id: 'grant-boundary',
+      bundle: '{"ok":true}',
+      grant: 'g'.repeat(MAX_GRANT_BYTES + 1),
+    });
+    expect(grantOverLimit.success).toBe(false);
+    expect(hasIssueAtPath(grantOverLimit, 'grant')).toBe(true);
+
+    const grantOverUtf8Limit = RatifyA2aMetadataSchema.safeParse({
+      version: 1,
+      kind: 'proof_bundle',
+      correlation_id: 'grant-utf8',
+      bundle: '{"ok":true}',
+      grant: 'é'.repeat(MAX_GRANT_BYTES / 2 + 1),
+    });
+    expect(grantOverUtf8Limit.success).toBe(false);
+    expect(hasIssueAtPath(grantOverUtf8Limit, 'grant')).toBe(true);
+
+    const certsAtLimit = RatifyA2aMetadataSchema.safeParse({
+      ...revocation,
+      revoked_certs: Array.from({ length: MAX_REVOKED_CERTS }, (_, i) => `cert-${i}`),
+    });
+    expect(certsAtLimit.success).toBe(true);
+
+    const certsOverCount = RatifyA2aMetadataSchema.safeParse({
+      ...revocation,
+      revoked_certs: Array.from({ length: MAX_REVOKED_CERTS + 1 }, (_, i) => `cert-${i}`),
+    });
+    expect(certsOverCount.success).toBe(false);
+    expect(hasIssueAtPath(certsOverCount, 'revoked_certs')).toBe(true);
+
+    const certIdOverLength = RatifyA2aMetadataSchema.safeParse({
+      ...revocation,
+      revoked_certs: ['c'.repeat(MAX_REVOKED_CERT_ID_LENGTH + 1)],
+    });
+    expect(certIdOverLength.success).toBe(false);
+    expect(hasIssueAtPath(certIdOverLength, 'revoked_certs', 0)).toBe(true);
+
+    const base64OverLength = RatifyA2aMetadataSchema.safeParse({
+      ...revocation,
+      signature: {
+        ...revocation.signature,
+        ml_dsa_65: 'A'.repeat(MAX_BASE64_FIELD_LENGTH + 4),
+      },
+    });
+    expect(base64OverLength.success).toBe(false);
+    expect(hasIssueAtPath(base64OverLength, 'signature', 'ml_dsa_65')).toBe(true);
+  });
+
   it('rejects an unknown version and incomplete hybrid signature components', () => {
     const wrongVersion = RatifyA2aMetadataSchema.safeParse({ ...revocation, version: 2 });
     expect(wrongVersion.success).toBe(false);
@@ -507,6 +572,34 @@ describe('JsonRpcRequestSchema', () => {
     }
   });
 
+  it('accepts an error response with id: null', () => {
+    expect(
+      JsonRpcResponseSchema.safeParse({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: 'Parse error' },
+      }).success,
+    ).toBe(true);
+  });
+
+  it('rejects responses containing both result and error', () => {
+    const result = JsonRpcResponseSchema.safeParse({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { task: { id: 't1', status: { state: 'completed' } } },
+      error: { code: -32000, message: 'boom' },
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it('rejects responses containing neither result nor error', () => {
+    const result = JsonRpcResponseSchema.safeParse({
+      jsonrpc: '2.0',
+      id: 1,
+    });
+    expect(result.success).toBe(false);
+  });
+
   it('rejects a wrong jsonrpc version literal', () => {
     const result = JsonRpcRequestSchema.safeParse({ jsonrpc: '1.0', method: 'x' });
     expect(result.success).toBe(false);
@@ -586,6 +679,34 @@ describe('JsonRpcResponseSchema', () => {
     if (result.success) {
       expect(result.data.result).toMatchObject({ cursor: 'abc' });
     }
+  });
+
+  it('accepts an error response with id: null', () => {
+    expect(
+      JsonRpcResponseSchema.safeParse({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: 'Parse error' },
+      }).success,
+    ).toBe(true);
+  });
+
+  it('rejects responses containing both result and error', () => {
+    const result = JsonRpcResponseSchema.safeParse({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { task: { id: 't1', status: { state: 'completed' } } },
+      error: { code: -32000, message: 'boom' },
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it('rejects responses containing neither result nor error', () => {
+    const result = JsonRpcResponseSchema.safeParse({
+      jsonrpc: '2.0',
+      id: 1,
+    });
+    expect(result.success).toBe(false);
   });
 
   it('rejects a wrong jsonrpc version literal', () => {
