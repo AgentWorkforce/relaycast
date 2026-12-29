@@ -238,4 +238,30 @@ describe('HttpClient retry policy', () => {
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
+
+  it('does not hang retries when response body.cancel() never resolves', async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const client = new HttpClient({
+      apiKey: 'at_live_test123',
+      retryPolicy: { maxRetries: 1, backoffMs: 5, jitter: false, retryOn: [503] },
+    });
+
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        headers: new Headers(),
+        body: { cancel },
+        json: () => Promise.resolve({ ok: false, error: { code: 'mailbox_full', message: 'full' } }),
+      })
+      .mockImplementationOnce(() => mockResponse({ id: 'ws_ok' }));
+
+    const promise = client.get<{ id: string }>('/v1/workspace');
+    await vi.advanceTimersByTimeAsync(5);
+
+    await expect(promise).resolves.toEqual({ id: 'ws_ok' });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
 });

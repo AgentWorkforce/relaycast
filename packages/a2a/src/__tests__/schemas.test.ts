@@ -572,34 +572,6 @@ describe('JsonRpcRequestSchema', () => {
     }
   });
 
-  it('accepts an error response with id: null', () => {
-    expect(
-      JsonRpcResponseSchema.safeParse({
-        jsonrpc: '2.0',
-        id: null,
-        error: { code: -32700, message: 'Parse error' },
-      }).success,
-    ).toBe(true);
-  });
-
-  it('rejects responses containing both result and error', () => {
-    const result = JsonRpcResponseSchema.safeParse({
-      jsonrpc: '2.0',
-      id: 1,
-      result: { task: { id: 't1', status: { state: 'completed' } } },
-      error: { code: -32000, message: 'boom' },
-    });
-    expect(result.success).toBe(false);
-  });
-
-  it('rejects responses containing neither result nor error', () => {
-    const result = JsonRpcResponseSchema.safeParse({
-      jsonrpc: '2.0',
-      id: 1,
-    });
-    expect(result.success).toBe(false);
-  });
-
   it('rejects a wrong jsonrpc version literal', () => {
     const result = JsonRpcRequestSchema.safeParse({ jsonrpc: '1.0', method: 'x' });
     expect(result.success).toBe(false);
@@ -689,6 +661,16 @@ describe('JsonRpcResponseSchema', () => {
         error: { code: -32700, message: 'Parse error' },
       }).success,
     ).toBe(true);
+  });
+
+  it('rejects a result response with id: null', () => {
+    const result = JsonRpcResponseSchema.safeParse({
+      jsonrpc: '2.0',
+      id: null,
+      result: { task: { id: 't1', status: { state: 'completed' } } },
+    });
+    expect(result.success).toBe(false);
+    expect(hasIssueAtPath(result, 'id')).toBe(true);
   });
 
   it('rejects responses containing both result and error', () => {

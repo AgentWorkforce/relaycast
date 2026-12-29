@@ -238,6 +238,12 @@ export const JsonRpcResponseSchema = z.object({
       code: 'custom',
       message: 'JSON-RPC 2.0 response must contain exactly one of result or error',
     });
+  } else if (value.id === null && hasResult) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['id'],
+      message: 'JSON-RPC 2.0 result response cannot have id: null',
+    });
   }
 });
 
