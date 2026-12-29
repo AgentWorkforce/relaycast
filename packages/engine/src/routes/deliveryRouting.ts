@@ -1,6 +1,6 @@
 import { replyIntentField } from '../engine/replyIntent.js';
 import type { Context } from 'hono';
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, eq, exists, inArray, isNull, sql } from 'drizzle-orm';
 import type { AppEnv, EngineRuntime } from '../env.js';
 import * as deliveryEngine from '../engine/delivery.js';
 import { backfillMessageMentionFts } from '../engine/inbox.js';
@@ -9,6 +9,7 @@ import type {
   DeliveryFanoutRecord,
   DeliveryRejectionRecord,
 } from '../engine/deliveryWrites.js';
+import { isNotDistinct } from '../db/sqlx.js';
 import { agents, agentNodeBindings, deliveries as deliveryRows, nodes, messages } from '../db/tables.js';
 import { buildHttpPushHeaders, postHttpPush, resolveHttpPushProxy } from '../engine/httpPushDispatch.js';
 import { isSafeExternalUrl } from '../lib/ssrf.js';
@@ -18,6 +19,7 @@ import { isProviderAgentDeliveryReady, type EngineDb, type EngineDeps } from '..
 import { fanoutToAgents } from './fanout.js';
 import { publishEvent, publishEventsToAgents } from '../engine/eventDispatch.js';
 import { notifySenderDeliveryReceipts, type SenderDeliveryReceiptStatus } from '../engine/deliveryReceipts.js';
+import { isRelayConnectProbePullSql } from '../engine/connectDelivery.js';
 import { isApprovalDecisionNotice } from '../engine/messageMetadata.js';
 type HonoContext = Context<AppEnv>;
 type RoutingEngine = EngineRuntime | EngineDeps;
@@ -26,6 +28,8 @@ type RoutingContext = {
   workspaceId: string;
   engine: RoutingEngine;
 };
+
+type LiveTarget = DeliveryTarget | 'probe_pull';
 
 type DeliveryTarget = {
   locationType: string;
@@ -87,7 +91,7 @@ async function fanoutToAgentsForContext(
 async function resolveLiveLocations(
   ctx: RoutingContext,
   deliveries: DeliveryFanoutRecord[],
-): Promise<Map<string, DeliveryTarget>> {
+): Promise<Map<string, LiveTarget>> {
   const uniqueAgentIds = [...new Set(deliveries.map((delivery) => delivery.agentId))];
   if (uniqueAgentIds.length === 0) return new Map();
 
@@ -115,7 +119,7 @@ async function resolveLiveLocations(
     ))
     .orderBy(sql`${agentNodeBindings.priority} DESC`, agentNodeBindings.createdAt));
 
-  const byAgent = new Map<string, DeliveryTarget>();
+  const byAgent = new Map<string, LiveTarget>();
   for (const binding of bindings) {
     if (byAgent.has(binding.agentId)) continue;
     byAgent.set(binding.agentId, {
@@ -139,12 +143,18 @@ async function resolveLiveLocations(
       deliveryAdapter: nodes.deliveryAdapter,
       deliveryConfig: nodes.deliveryConfig,
       providerName: agents.providerName,
+      probePull: isRelayConnectProbePullSql(ctx.db),
     })
     .from(agents)
     .leftJoin(nodes, eq(agents.locationNodeId, nodes.id))
     .where(and(eq(agents.workspaceId, ctx.workspaceId), inArray(agents.id, chunk))));
 
   for (const row of fallbackRows) {
+    // This read covers every recipient, including those with active bindings.
+    if (row.probePull) {
+      byAgent.set(row.id, 'probe_pull');
+      continue;
+    }
     if (byAgent.has(row.id)) continue;
     byAgent.set(row.id, {
       locationType: row.locationType,
@@ -205,9 +215,22 @@ function normalizeDeliveryAdapter(adapter: string | null | undefined, nodeKind: 
   return null;
 }
 
+// A concurrent sweep may have cleared this snapshot while a send was in
+// flight. Neither a late failure nor an HTTP claim may restore its deadline.
+function sameDispatchRoute(db: EngineDb, delivery: DeliveryFanoutRecord) {
+  return and(
+    eq(deliveryRows.locationType, delivery.locationType),
+    isNotDistinct(db, deliveryRows.locationNodeId, sql`${delivery.locationNodeId}`),
+    isNotDistinct(db, deliveryRows.routeNodeId, sql`${delivery.routeNodeId}`),
+    isNotDistinct(db, deliveryRows.routeNodeKind, sql`${delivery.routeNodeKind}`),
+    isNotDistinct(db, deliveryRows.routeNodeRole, sql`${delivery.routeNodeRole}`),
+    isNotDistinct(db, deliveryRows.deliveryAdapter, sql`${delivery.deliveryAdapter}`),
+  )!;
+}
+
 async function recordDispatchRetry(
   ctx: RoutingContext,
-  deliveryId: string,
+  delivery: DeliveryFanoutRecord,
   error: string,
   opts: { incrementAttempts?: boolean } = {},
 ): Promise<void> {
@@ -221,8 +244,43 @@ async function recordDispatchRetry(
     })
     .where(and(
       eq(deliveryRows.workspaceId, ctx.workspaceId),
+      eq(deliveryRows.id, delivery.id),
+      sameDispatchRoute(ctx.db, delivery),
+      eq(deliveryRows.status, 'queued'),
+    ));
+}
+
+/**
+ * Remove a stale node snapshot without erasing the failed node attempt. The
+ * queued row remains visible to GET /deliveries, where the Connect probe owns
+ * acknowledgment and local handoff.
+ */
+async function normalizeProbePullDelivery(
+  ctx: RoutingContext,
+  deliveryId: string,
+): Promise<void> {
+  await ctx.db
+    .update(deliveryRows)
+    .set({
+      locationType: 'self_connected',
+      locationNodeId: null,
+      routeNodeId: null,
+      routeNodeKind: null,
+      routeNodeRole: null,
+      deliveryAdapter: null,
+      nextAttemptAt: null,
+      updatedAt: new Date(),
+    })
+    .where(and(
+      eq(deliveryRows.workspaceId, ctx.workspaceId),
       eq(deliveryRows.id, deliveryId),
       eq(deliveryRows.status, 'queued'),
+      // A handoff back to node delivery can race an ordered backlog sweep.
+      exists(ctx.db.select({ id: agents.id }).from(agents).where(and(
+        eq(agents.workspaceId, ctx.workspaceId),
+        eq(agents.id, deliveryRows.agentId),
+        isRelayConnectProbePullSql(ctx.db),
+      ))),
     ));
 }
 
@@ -240,12 +298,12 @@ async function dispatchHttpPush(args: {
   const config = args.target.deliveryConfig ?? {};
   const url = typeof config.url === 'string' ? config.url : null;
   if (!url) {
-    await recordDispatchRetry(args.ctx, args.delivery.id, 'invalid http_push delivery config: missing url', { incrementAttempts: true });
+    await recordDispatchRetry(args.ctx, args.delivery, 'invalid http_push delivery config: missing url', { incrementAttempts: true });
     return 'failed';
   }
   const strict = strictExternalUrl(args.ctx.engine);
   if (!isSafeExternalUrl(url, { strict, requireHttps: strict })) {
-    await recordDispatchRetry(args.ctx, args.delivery.id, 'unsafe http_push delivery url', { incrementAttempts: true });
+    await recordDispatchRetry(args.ctx, args.delivery, 'unsafe http_push delivery url', { incrementAttempts: true });
     return 'failed';
   }
 
@@ -257,7 +315,7 @@ async function dispatchHttpPush(args: {
   // above; the proxy requires both a url and a secret.
   const proxied = resolveHttpPushProxy(url, config, args.ctx.engine.config?.httpPushProxy);
   if (!proxied.ok) {
-    await recordDispatchRetry(args.ctx, args.delivery.id, proxied.reason, { incrementAttempts: true });
+    await recordDispatchRetry(args.ctx, args.delivery, proxied.reason, { incrementAttempts: true });
     return 'failed';
   }
   const requestUrl = proxied.requestUrl;
@@ -285,6 +343,7 @@ async function dispatchHttpPush(args: {
     const claimConditions = [
       eq(deliveryRows.workspaceId, args.ctx.workspaceId),
       eq(deliveryRows.id, args.delivery.id),
+      sameDispatchRoute(args.ctx.db, args.delivery),
       eq(deliveryRows.status, 'queued'),
     ];
     if (args.delivery.nextAttemptAt) {
@@ -326,12 +385,12 @@ async function dispatchHttpPush(args: {
     // `redirect: 'manual'` surfaces a redirect as a 3xx status (or an
     // opaqueredirect response with status 0); treat both as a hard failure.
     if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
-      await recordDispatchRetry(args.ctx, args.delivery.id, `redirect not allowed (HTTP ${response.status})`);
+      await recordDispatchRetry(args.ctx, args.delivery, `redirect not allowed (HTTP ${response.status})`);
       return 'failed';
     }
 
     if (!response.ok) {
-      await recordDispatchRetry(args.ctx, args.delivery.id, `HTTP ${response.status}`);
+      await recordDispatchRetry(args.ctx, args.delivery, `HTTP ${response.status}`);
       return 'failed';
     }
 
@@ -371,13 +430,13 @@ async function dispatchHttpPush(args: {
           return 'acked';
         }
       }
-      await recordDispatchRetry(args.ctx, args.delivery.id, 'response ack not signaled');
+      await recordDispatchRetry(args.ctx, args.delivery, 'response ack not signaled');
       return 'failed';
     }
 
     return 'delivered';
   } catch (err) {
-    await recordDispatchRetry(args.ctx, args.delivery.id, err instanceof Error ? err.message : 'HTTP delivery failed');
+    await recordDispatchRetry(args.ctx, args.delivery, err instanceof Error ? err.message : 'HTTP delivery failed');
     return 'failed';
   }
 }
@@ -401,9 +460,15 @@ async function dispatchHttpPush(args: {
  * - `deferred`: the row stayed queued and was stamped for a later retry (a
  *   readiness skip or a failed live send). An ordered ws redrive stops its
  *   agent's backlog here so a later seq never outruns this one.
+ * - `probe_pull`: the row stayed queued for the Connect probe. A legacy node
+ *   snapshot is rewritten to `self_connected` without erasing dispatch history;
+ *   a row already snapshotted that way is left untouched. An ordered redrive
+ *   continues so the rest of that backlog is normalized in the same sweep.
+ * - `skipped`: the socket owner confirmed a replay row was already covered
+ *   or expired. Continue in order without reporting a send.
  * - `noop`: no realtime target remained (legacy/unbound row); nothing to do.
  */
-type DeliveryDispatchOutcome = 'delivered' | 'accepted' | 'resent' | 'acked' | 'deferred' | 'noop';
+type DeliveryDispatchOutcome = 'delivered' | 'accepted' | 'resent' | 'acked' | 'deferred' | 'probe_pull' | 'skipped' | 'noop';
 
 /**
  * Tell senders about the rows a routing pass transitioned, one read per
@@ -447,9 +512,18 @@ async function notifySendersForOutcomes(
   }
 }
 
+function isCleanProbePullSnapshot(delivery: DeliveryFanoutRecord): boolean {
+  return delivery.locationType === 'self_connected'
+    && delivery.locationNodeId == null
+    && delivery.routeNodeId == null
+    && delivery.routeNodeKind == null
+    && delivery.routeNodeRole == null
+    && delivery.deliveryAdapter == null;
+}
+
 async function routeOneDeliveryOutcome(
   ctx: RoutingContext,
-  liveLocations: Map<string, DeliveryTarget>,
+  liveLocations: Map<string, LiveTarget>,
   recordedTargets: Map<string, DeliveryTarget>,
   delivery: DeliveryFanoutRecord,
   eventType: string,
@@ -461,11 +535,29 @@ async function routeOneDeliveryOutcome(
 ): Promise<DeliveryDispatchOutcome> {
   const recordedTarget = recordedTargets.get(delivery.id);
   const liveLocation = liveLocations.get(delivery.agentId);
+  if (liveLocation === 'probe_pull') {
+    // New rows are inserted as self_connected with null route fields. Rewriting
+    // every one of them on the inline pass is unnecessary; legacy via_node rows
+    // still need the snapshot removed.
+    if (!isCleanProbePullSnapshot(delivery)) {
+      await normalizeProbePullDelivery(ctx, delivery.id);
+    }
+    return 'probe_pull';
+  }
   const target = recordedTarget ?? liveLocation;
   const locationType = target?.locationType ?? delivery.locationType;
   const locationNodeId = target?.locationNodeId ?? delivery.locationNodeId;
   const nodeKind = target?.nodeKind ?? (locationNodeId ? 'ws' : null);
   const deliveryAdapter = normalizeDeliveryAdapter(target?.deliveryAdapter ?? delivery.deliveryAdapter, nodeKind);
+
+  // A Connect handoff requests live WebSocket replay. Never turn that
+  // request into an HTTP push if the binding changed before the retry.
+  const liveWsRetry = delivery.routeNodeKind === 'ws' && delivery.deliveryAdapter === 'ws.node.v1'
+    && !delivery.routeNodeId && !delivery.locationNodeId && !delivery.routeNodeRole;
+  if (liveWsRetry && nodeKind === 'http_push') {
+    await recordDispatchRetry(ctx, delivery, 'WebSocket handoff deferred: live binding is http_push');
+    return 'deferred';
+  }
 
   if (locationType === 'via_node' && locationNodeId && deliveryAdapter === 'ws.node.v1') {
     const providerName = liveLocation?.providerName ?? recordedTarget?.providerName ?? 'default';
@@ -481,7 +573,7 @@ async function routeOneDeliveryOutcome(
       // skip is observable and a later sweep retries it, instead of the row
       // silently sitting until its mailbox TTL dead-letters it. This is a skip,
       // not a dispatch attempt, so dispatch_attempts is not incremented.
-      await recordDispatchRetry(ctx, delivery.id, 'provider connection not delivery-ready for agent');
+      await recordDispatchRetry(ctx, delivery, 'provider connection not delivery-ready for agent');
       console.warn('[delivery.route] provider not delivery-ready; delivery deferred', {
         workspace_id: ctx.workspaceId,
         node_id: locationNodeId,
@@ -491,7 +583,7 @@ async function routeOneDeliveryOutcome(
       });
       return 'deferred';
     }
-    const result = await ctx.engine.nodeConnections.sendDurableDeliveryBatchToProvider?.(ctx.workspaceId, locationNodeId, providerName, [{ frame: buildDeliverFrame({
+    const frame = buildDeliverFrame({
       delivery_id: delivery.id,
       agent_id: delivery.agentId,
       agent: delivery.agentName,
@@ -499,18 +591,26 @@ async function routeOneDeliveryOutcome(
       seq: delivery.seq,
       mode: wireMode(delivery.mode),
       payload: buildDeliverPayload(eventType, eventData),
-    }), projection: { replyRequired }, ...(delivery.routeNodeId ? { route: 'recorded' as const } : {}) }]);
+    });
+    const result = await ctx.engine.nodeConnections.sendDurableDeliveryBatchToProvider?.(
+      ctx.workspaceId, locationNodeId, providerName, [{
+        frame, projection: { replyRequired },
+        ...(delivery.routeNodeId ? { route: 'recorded' as const } : {}),
+        ...(liveWsRetry ? { replay: true as const } : {}),
+      }],
+    );
     if (result?.sent.includes(delivery.id)) {
       repliedIds.push(...result.replied);
       return result.delivered.includes(delivery.id) ? 'delivered' : 'resent';
     }
+    if (liveWsRetry && result?.interrupted === false && result.sent.length === 0) return 'skipped';
     // The provider was delivery-ready but the live send did not land (no open
     // socket, the provider detached mid-send, or `socket.send` threw). Leave the
     // row queued but stamp it so the periodic node sweep re-attempts with ~30s
     // spacing, instead of the row sitting silently until its mailbox TTL
     // dead-letters it. Unlike the readiness skip above this is a real dispatch
     // attempt, so it counts toward dispatch_attempts.
-    await recordDispatchRetry(ctx, delivery.id, 'node socket send failed', { incrementAttempts: true });
+    await recordDispatchRetry(ctx, delivery, 'node socket send failed', { incrementAttempts: true });
     console.warn('[delivery.route] node send failed; delivery deferred', {
       workspace_id: ctx.workspaceId,
       node_id: locationNodeId,
@@ -678,7 +778,7 @@ async function redriveWsBacklogForAgent(
         event.replyRequired,
       );
       outcomes.push({ deliveryId: event.delivery.id, outcome });
-      if (outcome !== 'delivered' && outcome !== 'accepted' && outcome !== 'resent') break;
+      if (outcome !== 'delivered' && outcome !== 'accepted' && outcome !== 'resent' && outcome !== 'probe_pull' && outcome !== 'skipped') break;
     }
   } finally {
     await notifySendersForOutcomes(ctx, outcomes, repliedIds);

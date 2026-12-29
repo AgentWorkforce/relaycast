@@ -54,6 +54,7 @@ import {
   agentLivenessRefresh,
   RELEASED_AGENT_STATUS,
 } from './agent.js';
+import { preserveDirectOrigin } from './connectDelivery.js';
 import { rotateAgentIdentity } from './agentIdentity.js';
 import { isNodeLive, isReusableForMachineMatch, nodeHasCapacity, NODE_LIVENESS_TTL_MS } from './placement.js';
 import {
@@ -2567,13 +2568,18 @@ export async function deleteNode(
     // Deleted explicitly rather than by cascade so the count reports the rows
     // actually removed.
     w.delete(actions).where(and(hostedActions, nodeStillDeletable)).returning({ id: actions.id }),
+    // The same guard and atomic group as DELETE: losing a liveness race must
+    // never create a direct-origin record for a node we cannot remove.
+    ...(node.id.startsWith(IMPLICIT_DIRECT_NODE_ID_PREFIX) ? [preserveDirectOrigin(
+      w, workspaceId, node.id.slice(IMPLICIT_DIRECT_NODE_ID_PREFIX.length), node.id, nodeStillDeletable,
+    )] : []),
     w.delete(nodes).where(deletable).returning({ id: nodes.id }),
     // A deleted global alias passes to another node's default provider.
     claimOrphanedGlobalAliases(w, workspaceId),
   ], { requireAtomic: true });
-  const [failed, , removedActions, deleted] = results as [
-    Array<typeof actionInvocations.$inferSelect>, unknown, Array<{ id: string }>, Array<{ id: string }>,
-  ];
+  const failed = results[0] as Array<typeof actionInvocations.$inferSelect>;
+  const removedActions = results[2] as Array<{ id: string }>;
+  const deleted = results.at(-2) as Array<{ id: string }>;
 
   if (deleted.length === 0) {
     const stillThere = await getNodeById(db, workspaceId, node.id);

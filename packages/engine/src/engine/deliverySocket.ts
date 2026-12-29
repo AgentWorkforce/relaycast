@@ -1,10 +1,11 @@
 import { inPgTransaction } from '../db/sqlx.js';
 import { workspaceBatch } from './pgWorkspaceBatch.js';
-import { and, eq, gt, inArray, lte, or, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, lte, not, or, sql } from 'drizzle-orm';
 import { agents, deliveries } from '../db/tables.js';
 import type { EngineDb } from '../ports/database.js';
 import type { DurableDeliveryBatchResult, DurableDeliveryFrame } from '../ports/realtime.js';
 import { markDeliveriesDelivered } from './delivery.js';
+import { isRelayConnectProbePullSql } from './connectDelivery.js';
 import { serializeNodeDeliveryOp } from './deliveryLock.js';
 
 // Channel fanout writes one frame per node. Share the existing atomic
@@ -51,6 +52,8 @@ export function sendDurableDeliveryBatch(
         eq(deliveries.workspaceId, workspaceId), eq(deliveries.id, frame.delivery_id),
         eq(deliveries.agentId, frame.agent_id), eq(deliveries.messageId, frame.msg_id),
         eq(deliveries.seq, frame.seq), eq(agents.name, frame.agent),
+        // A probe may take ownership while a live or replay batch is in flight.
+        not(isRelayConnectProbePullSql(db)),
         item.route === 'recorded'
           ? eq(deliveries.routeNodeId, nodeId)
           : and(eq(agents.locationType, 'via_node'), eq(agents.locationNodeId, nodeId)),

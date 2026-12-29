@@ -45,6 +45,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - On Cloudflare D1, a thread reply retried with the same `Idempotency-Key` returns the original reply instead of posting a duplicate, even after a failure following the commit or a KV loss. The workspace event and any matching webhook remain available for recovery.
 
+### Fixed
+
+- Relay Connect hosts and guests now pull durable messages through the probe even when a node connects or claims the participant. A retry clears the stale node route on queued deliveries and preserves the previous failure details.
+
 ## [15.0.0] - 2026-12-21
 
 ### Breaking Changes

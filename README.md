@@ -15,6 +15,8 @@ Durable offline recovery can page `GET /v1/deliveries?after_seq=0&limit=100`,
 then advance `after_seq` to the last returned `seq` (SDK: `deliveries({ afterSeq })`).
 Cursor pages use recipient sequence order and do not acknowledge retained rows;
 normal realtime subscriptions remain the primary delivery path.
+Relay Connect hosts and guests use the probe to pull durable messages from
+`GET /v1/deliveries` even when registration creates a node binding.
 
 [Signal subscriptions](docs/subscription-signals.md) let an HTTPS listener wake a worker
 without receiving message content or taking the agent's delivery socket.

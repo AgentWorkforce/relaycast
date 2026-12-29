@@ -1,8 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { and, eq, inArray } from 'drizzle-orm';
 import { FLEET_DELIVERY_CURSOR_CAPABILITY } from '@relaycast/types';
 import {
   makeNodeStack,
+  attachFakeBatch,
+  injectUpdateFailure,
   createWorkspace,
   registerAgent,
   FakeSocket,
@@ -11,7 +13,9 @@ import {
   contextUpdatesOfType,
   type TestStack,
 } from './harness.js';
+import { conformancePgDb } from './pgMode.js';
 import { agents, deliveries, messages, nodeProviders } from '../../db/tables.js';
+import * as agentEngine from '../../engine/agent.js';
 import * as messageEngine from '../../engine/message.js';
 import * as deliveryEngine from '../../engine/delivery.js';
 import { ensureDirectNodeForAgent } from '../../engine/node.js';
@@ -1579,6 +1583,483 @@ describe('durable delivery api', () => {
     expect(row.lastDispatchError).toBe('node socket send failed');
     expect(row.nextAttemptAt).toBeInstanceOf(Date);
     expect(row.dispatchAttempts).toBe(1);
+  });
+
+  const connectMetadata = {
+    source: 'cloud-relay-connect', connect_id: 'abc_DEF-0123456789'.repeat(2), role: 'host', owner_hash: 'a'.repeat(64),
+  };
+
+  async function registerHosted(workspaceKey: string, name: string, metadata: Record<string, unknown>) {
+    const registration = await stack.app.request('/v1/agents', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${workspaceKey}` },
+      body: JSON.stringify({
+        name, type: 'agent', auto_join_general: false, direct_machine_prefix: 'cloud', metadata,
+        recovery_proof_hash: 'a'.repeat(64),
+      }),
+    });
+    expect(registration.status).toBe(201);
+    const { data } = (await registration.json()) as { data: { id: string; token: string; name: string } };
+    return { agentId: data.id, token: data.token, name: data.name };
+  }
+
+  it.each(['host', 'guest'])('keeps Relay Connect %s DMs and mixed fanout on probe pull with a live node', async role => {
+    const ws = await createWorkspace(stack.app, 'connect-probe-' + role);
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const peer = await registerAgent(stack.app, ws.workspaceKey, 'peer');
+    const peerNode = await attachDirectNodeSocket(stack, ws.workspaceId, peer);
+    const participant = await registerHosted(ws.workspaceKey, 'connect-' + role, { ...connectMetadata, role });
+    const node = await attachDirectNodeSocket(stack, ws.workspaceId, participant);
+    const joined = await stack.app.request('/v1/channels/general/join', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${participant.token}` },
+    });
+    expect(joined.status).toBe(200);
+
+    async function post(path: string, body: Record<string, unknown>) {
+      const result = await stack.app.request(path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}` },
+        body: JSON.stringify(body),
+      });
+      expect(result.status).toBe(201);
+      await stack.settle();
+      return ((await result.json()) as { data: { id: string } }).data.id;
+    }
+
+    await post('/v1/channels/general/messages', { text: 'channel' });
+    await post('/v1/dm', { to: participant.name, text: 'direct' });
+    const group = await post('/v1/dm/group', { participants: [participant.name, peer.name] });
+    await post('/v1/dm/' + group + '/messages', { text: 'group' });
+
+    expect(peerNode.sock.ofType('deliver')).toHaveLength(2);
+    expect(node.sock.ofType('deliver')).toHaveLength(0);
+    expect(await deliverPendingToNode(
+      stack.runtime.deps.db, stack.runtime.realtime, ws.workspaceId, node.nodeId,
+    )).toBe(0);
+    expect(node.sock.ofType('deliver')).toHaveLength(0);
+    const rows = await stack.runtime.deps.db.select().from(deliveries)
+      .where(and(eq(deliveries.workspaceId, ws.workspaceId), eq(deliveries.agentId, participant.agentId)));
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      expect(row).toMatchObject({
+        status: 'queued', locationType: 'self_connected', locationNodeId: null, routeNodeId: null,
+        routeNodeKind: null, routeNodeRole: null, deliveryAdapter: null, dispatchAttempts: 0,
+        nextAttemptAt: null, lastDispatchError: null, updatedAt: null,
+      });
+    }
+    const pulled = await listDeliveries(participant.token);
+    expect(pulled).toHaveLength(3);
+    expect(pulled).toEqual(expect.arrayContaining(rows.map(row => expect.objectContaining({
+      id: row.id, status: 'queued', location_type: 'self_connected', delivery_adapter: null,
+    }))));
+  });
+
+  it.each([
+    { source: 'cloud-relay-connect' },
+    { ...connectMetadata, source: 'cloud-hosted-mcp' },
+    { ...connectMetadata, role: 'observer' },
+    { ...connectMetadata, connect_id: 'malformed' },
+    { ...connectMetadata, connect_id: '!'.repeat(43) },
+    { ...connectMetadata, connect_id: ['a'.repeat(43)] },
+  ])('keeps incidental metadata on the normal node route: %j', async metadata => {
+    const ws = await createWorkspace(stack.app, 'connect-control');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const peer = await registerHosted(ws.workspaceKey, 'peer', metadata);
+    const node = await attachDirectNodeSocket(stack, ws.workspaceId, peer);
+    const patch = await stack.app.request('/v1/agents/peer', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${peer.token}` },
+      body: JSON.stringify({ metadata: connectMetadata }),
+    });
+    expect(patch.status).toBe(401);
+    const dm = await stack.app.request('/v1/dm', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}` },
+      body: JSON.stringify({ to: peer.name, text: 'ordinary delivery' }),
+    });
+    expect(dm.status).toBe(201);
+    await stack.settle();
+    expect(node.sock.ofType('deliver')).toHaveLength(1);
+    expect(await listDeliveries(peer.token)).toMatchObject([
+      { status: 'delivered', location_type: 'via_node', delivery_adapter: 'ws.node.v1' },
+    ]);
+  });
+
+  it('keeps a broker with recovery enrollment on its node despite copied Connect metadata', async () => {
+    const ws = await createWorkspace(stack.app, 'connect-enrolled-broker');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const fleet = await enrollAndAttachNode(ws);
+    const broker = await registerViaNode(fleet, 'worker');
+    const enrolled = await stack.app.request('/v1/agent/recovery-credential', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${broker.token}` },
+      body: JSON.stringify({ recovery_proof_hash: 'f'.repeat(64) }),
+    });
+    expect(enrolled.status).toBe(200);
+    const copied = await stack.app.request('/v1/agents/worker', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ws.workspaceKey}` },
+      body: JSON.stringify({ metadata: connectMetadata }),
+    });
+    expect(copied.status).toBe(200);
+    const dm = await stack.app.request('/v1/dm', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}` },
+      body: JSON.stringify({ to: broker.name, text: 'ordinary fleet delivery' }),
+    });
+    expect(dm.status).toBe(201);
+    await stack.settle();
+    expect(fleet.sock.ofType('deliver')).toHaveLength(1);
+    expect(await listDeliveries(broker.token)).toMatchObject([
+      { status: 'delivered', location_type: 'via_node', route_node_id: fleet.id },
+    ]);
+    expect(await deliverPendingToNode(stack.runtime.deps.db, stack.runtime.realtime, ws.workspaceId, fleet.id)).toBe(1);
+  });
+
+  it.skipIf(!!conformancePgDb())('rolls back a Connect metadata handoff when scheduling the retry fails on D1', async () => {
+    const ws = await createWorkspace(stack.app, 'connect-batch');
+    const host = await registerHosted(ws.workspaceKey, 'connect-host', connectMetadata);
+    const { db } = stack.runtime.deps;
+    attachFakeBatch(stack, db);
+    const restore = injectUpdateFailure(db, deliveries, 'cannot schedule retry');
+    try {
+      const res = await stack.app.request('/v1/agents/connect-host', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${ws.workspaceKey}` },
+        body: JSON.stringify({ metadata: { source: 'ordinary' } }),
+      });
+      expect(res.status).toBe(500);
+    } finally {
+      restore();
+    }
+    const [agent] = await db.select({ metadata: agents.metadata }).from(agents).where(eq(agents.id, host.agentId));
+    expect(agent.metadata).toMatchObject(connectMetadata);
+  });
+
+  it.each(['source', 'unrelated'])('rechecks the Connect route when an overlapping PATCH wins (%s)', async change => {
+    const ws = await createWorkspace(stack.app, 'connect-overlap');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const host = await registerHosted(ws.workspaceKey, 'connect-host', { source: 'ordinary' });
+    const node = await attachDirectNodeSocket(stack, ws.workspaceId, host);
+    const { db } = stack.runtime.deps;
+    const stale = await agentEngine.getAgentByName(db, ws.workspaceId, host.name);
+    const patch = (metadata: Record<string, unknown>) => stack.app.request('/v1/agents/connect-host', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ws.workspaceKey}` },
+      body: JSON.stringify({ metadata }),
+    });
+    expect((await patch(connectMetadata)).status).toBe(200);
+    const dm = await stack.app.request('/v1/dm', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}` },
+      body: JSON.stringify({ to: host.name, text: 'queued during PATCH' }),
+    });
+    expect(dm.status).toBe(201);
+    await stack.settle();
+    expect(node.sock.ofType('deliver')).toHaveLength(0);
+
+    // Resume the request that had already read the ordinary agent.
+    const read = vi.spyOn(agentEngine, 'getAgentByName').mockResolvedValueOnce(stale);
+    try {
+      const result = await patch(change === 'source' ? { source: 'ordinary' } : { objective: 'keep route' });
+      expect(result.status).toBe(200);
+      await stack.settle();
+    } finally {
+      read.mockRestore();
+    }
+    const [row] = await db.select().from(deliveries).where(eq(deliveries.agentId, host.agentId));
+    expect(row).toMatchObject(change === 'source'
+      ? { status: 'delivered', routeNodeKind: 'ws' }
+      : { status: 'queued', locationType: 'self_connected', routeNodeKind: null });
+    expect(node.sock.ofType('deliver')).toHaveLength(change === 'source' ? 1 : 0);
+  });
+
+  it.each(['live', 'interrupted', 'partial', 'rebound', 'probe returns', 'HTTP binding', 'late ACK'])('replays normalized and new probe rows after a Connect metadata handoff (%s)', async scenario => {
+    const ws = await createWorkspace(stack.app, 'connect-handoff');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const host = await registerHosted(ws.workspaceKey, 'connect-host', connectMetadata);
+    const node = await attachDirectNodeSocket(stack, ws.workspaceId, host);
+    for (const text of ['legacy', 'new']) {
+      const dm = await stack.app.request('/v1/dm', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}` },
+        body: JSON.stringify({ to: host.name, text }),
+      });
+      expect(dm.status).toBe(201);
+      await stack.settle();
+    }
+    await stack.runtime.deps.db.update(deliveries).set({
+      locationType: 'via_node', locationNodeId: node.nodeId, routeNodeId: node.nodeId,
+      routeNodeKind: 'ws', deliveryAdapter: 'ws.node.v1', nextAttemptAt: strandedAt(),
+    }).where(and(eq(deliveries.agentId, host.agentId), eq(deliveries.seq, 1)));
+    expect(await sweepDueNodeDeliveries(stack.runtime.deps)).toBe(1);
+    expect(await listDeliveries(host.token)).toMatchObject([
+      { status: 'queued', location_type: 'self_connected' }, { status: 'queued', location_type: 'self_connected' },
+    ]);
+
+    async function patch(metadata: Record<string, unknown>) {
+      const res = await stack.app.request('/v1/agents/connect-host', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${ws.workspaceKey}` },
+        body: JSON.stringify({ metadata }),
+      });
+      expect(res.status).toBe(200);
+      await stack.settle();
+    }
+    await patch({ role: 'guest' });
+    expect(node.sock.ofType('deliver')).toHaveLength(0);
+    // Interrupt replay before or after the first write, without a reconnect.
+    const registry = stack.runtime.realtime;
+    const write = registry.sendDurableDeliveryBatchToProvider.bind(registry);
+    const send = vi.spyOn(registry, 'sendDurableDeliveryBatchToProvider');
+    if (scenario === 'partial') {
+      send.mockImplementationOnce(async (workspace, id, provider, frames) => ({
+        ...await write(workspace, id, provider, frames.slice(0, 1)), interrupted: true,
+      }));
+    } else if (scenario !== 'live') {
+      send.mockResolvedValueOnce({ sent: [], delivered: [], replied: [], interrupted: true });
+    }
+    await patch({ source: 'ordinary' });
+    expect(send).toHaveBeenCalledOnce();
+    send.mockRestore();
+    if (scenario !== 'live') {
+      expect(node.sock.ofType('deliver')).toHaveLength(scenario === 'partial' ? 1 : 0);
+      if (scenario === 'probe returns') await patch(connectMetadata);
+      const replacement = scenario === 'rebound' ? await enrollAndAttachNode(ws) : undefined;
+      if (replacement) {
+        // Simulate a binding change without its own replay.
+        await stack.runtime.deps.db.update(agents).set({ locationNodeId: replacement.id })
+          .where(eq(agents.id, host.agentId));
+      }
+      const now = new Date(Date.now() + 31_000);
+      const sweep = () => sweepDueNodeDeliveries(stack.runtime.deps, { now, workspaceId: ws.workspaceId });
+      const { db } = stack.runtime.deps;
+      if (scenario === 'HTTP binding') {
+        const response = await stack.app.request('/v1/nodes', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${ws.workspaceKey}` },
+          body: JSON.stringify({
+            name: 'http-node', kind: 'http_push',
+            delivery: { url: 'https://receiver.example.test/relaycast', ack_mode: 'manual' },
+          }),
+        });
+        expect(response.status).toBe(201);
+        const { data } = await response.json() as { data: { id: string } };
+        await db.update(agents).set({ locationNodeId: data.id }).where(eq(agents.id, host.agentId));
+        await db.update(deliveries).set({ nextAttemptAt: strandedAt() }).where(eq(deliveries.agentId, host.agentId));
+        const http = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected HTTP push'));
+        try {
+          expect(await sweepDueNodeDeliveries(stack.runtime.deps)).toBe(2);
+          expect(http).not.toHaveBeenCalled();
+        } finally {
+          http.mockRestore();
+        }
+        const [first, second] = await db.select().from(deliveries)
+          .where(eq(deliveries.agentId, host.agentId)).orderBy(deliveries.seq);
+        expect(first).toMatchObject({
+          status: 'queued', dispatchAttempts: 0, lastDispatchError: expect.stringContaining('http_push'),
+        });
+        expect(first.nextAttemptAt!.getTime()).toBeGreaterThan(Date.now());
+        expect(second).toMatchObject({ status: 'queued', dispatchAttempts: 0, lastDispatchError: null });
+        expect(node.sock.ofType('deliver')).toHaveLength(0);
+        await db.update(agents).set({ locationNodeId: node.nodeId }).where(eq(agents.id, host.agentId));
+      }
+      if (scenario === 'late ACK') {
+        const late = vi.spyOn(registry, 'sendDurableDeliveryBatchToProvider')
+          .mockImplementationOnce(async (workspace, id, provider, frames) => {
+            const ack = await stack.app.request(`/v1/deliveries/${frames[0].frame.delivery_id}/ack`, {
+              method: 'POST', headers: { authorization: `Bearer ${host.token}` },
+            });
+            expect(ack.status).toBe(200);
+            return write(workspace, id, provider, frames);
+          });
+        try {
+          expect(await sweep()).toBe(2);
+          expect(node.sock.ofType('deliver').map(frame => frame.seq)).toEqual([2]);
+          expect(late).toHaveBeenCalledTimes(2);
+        } finally {
+          late.mockRestore();
+        }
+        return;
+      }
+      expect(await sweep()).toBe(scenario === 'partial' ? 1 : 2);
+      if (replacement) {
+        expect(node.sock.ofType('deliver')).toHaveLength(0);
+        expect(replacement.sock.ofType('deliver').map(frame => frame.seq)).toEqual([1, 2]);
+        return;
+      }
+      if (scenario === 'probe returns') {
+        expect(node.sock.ofType('deliver')).toHaveLength(0);
+        expect(await listDeliveries(host.token)).toMatchObject([1, 2].map(seq => ({
+          seq, status: 'queued', location_type: 'self_connected', route_node_kind: null, next_attempt_at: null,
+        })));
+        expect(await sweep()).toBe(0);
+        return;
+      }
+    }
+    expect(node.sock.ofType('deliver').map(frame => frame.seq)).toEqual([1, 2]);
+    await patch({ role: 'host' });
+    expect(node.sock.ofType('deliver')).toHaveLength(2);
+  });
+
+  it('fences an obsolete node retry after a concurrent sweep clears the Connect route', async () => {
+    const ws = await createWorkspace(stack.app, 'connect-retry-race');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const host = await registerAgent(stack.app, ws.workspaceKey, 'connect-host');
+    const dm = await stack.app.request('/v1/dm', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}` },
+      body: JSON.stringify({ to: host.name, text: 'late failure' }),
+    });
+    expect(dm.status).toBe(201);
+    await stack.settle();
+    const { deps } = stack.runtime;
+    const filter = eq(deliveries.agentId, host.agentId);
+    await deps.db.update(deliveries).set({
+      nextAttemptAt: strandedAt(), lastDispatchError: 'previous failure', dispatchAttempts: 1,
+    }).where(filter);
+    let normalized = 0;
+    const nodeConnections = {
+      isProviderAgentDeliveryReady: () => true,
+      sendDurableDeliveryBatchToProvider: async () => {
+        await deps.db.update(agents).set({ metadata: connectMetadata }).where(eq(agents.id, host.agentId));
+        normalized = await sweepDueNodeDeliveries(deps);
+        return { sent: [], delivered: [], replied: [], interrupted: true };
+      },
+    } as unknown as NodeConnectionRegistry;
+    expect(await sweepDueNodeDeliveries({ ...deps, nodeConnections })).toBe(1);
+    expect(normalized).toBe(1);
+    const [row] = await deps.db.select().from(deliveries).where(filter);
+    expect(row).toMatchObject({
+      status: 'queued', locationType: 'self_connected', routeNodeId: null, nextAttemptAt: null,
+      lastDispatchError: 'previous failure', dispatchAttempts: 1,
+    });
+  });
+
+  it('keeps Relay Connect on probe pull after deleting the original node and rebinding', async () => {
+    const ws = await createWorkspace(stack.app, 'connect-node-removal');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const host = await registerHosted(ws.workspaceKey, 'connect-host', connectMetadata);
+    const fleet = await enrollAndAttachNode(ws);
+    const headers = { 'content-type': 'application/json', authorization: `Bearer ${ws.workspaceKey}` };
+    async function bind(name: string) {
+      const result = await stack.app.request(`/v1/nodes/${name}/agents`, {
+        method: 'POST', headers, body: JSON.stringify({ agent_name: host.name }),
+      });
+      expect(result.status).toBe(201);
+      await stack.settle();
+    }
+    await bind(fleet.name);
+    const removed = await stack.app.request('/v1/nodes/node_direct_' + host.agentId, { method: 'DELETE', headers });
+    expect(removed.status).toBe(200);
+    const db = stack.runtime.deps.db;
+    const [moved] = await db.select({ origin: agents.originNodeId, current: agents.locationNodeId })
+      .from(agents).where(eq(agents.id, host.agentId));
+    expect(moved).toEqual({ origin: null, current: fleet.id });
+
+    const dm = await stack.app.request('/v1/dm', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}` },
+      body: JSON.stringify({ to: host.name, text: 'probe still owns this' }),
+    });
+    expect(dm.status).toBe(201);
+    await stack.settle();
+    expect(fleet.sock.ofType('deliver')).toHaveLength(0);
+    expect(await deliverPendingToNode(db, stack.runtime.realtime, ws.workspaceId, fleet.id)).toBe(0);
+
+    // A subsequent claim can repopulate origin_node_id with a broker id.
+    await fleet.handle.handleClose();
+    await stack.settle();
+    const second = await enrollAndAttachNode(ws, { id: 'node_second', name: 'second' });
+    await bind(second.name);
+    expect(await deliverPendingToNode(db, stack.runtime.realtime, ws.workspaceId, second.id)).toBe(0);
+    expect(second.sock.ofType('deliver')).toHaveLength(0);
+    expect(await listDeliveries(host.token)).toMatchObject([
+      { status: 'queued', location_type: 'self_connected', delivery_adapter: null, dispatch_attempts: 0 },
+    ]);
+  });
+
+  it('moves a previously failed Connect node backlog onto the probe pull path', async () => {
+    const ws = await createWorkspace(stack.app, 'connect-probe-fallback');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const host = await registerAgent(stack.app, ws.workspaceKey, 'connect-host');
+    const node = await attachDirectNodeSocket(stack, ws.workspaceId, host);
+
+    const post = await stack.app.request('/v1/channels/general/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}` },
+      body: JSON.stringify({ text: 'legacy node-routed Connect delivery' }),
+    });
+    expect(post.status).toBe(201);
+    await waitForAssertion(() => expect(node.sock.ofType('deliver')).toHaveLength(1));
+    const secondPost = await stack.app.request('/v1/channels/general/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${alice.token}` },
+      body: JSON.stringify({ text: 'second legacy node-routed Connect delivery' }),
+    });
+    expect(secondPost.status).toBe(201);
+    await waitForAssertion(() => expect(node.sock.ofType('deliver')).toHaveLength(2));
+
+    await stack.settle();
+    const db = stack.runtime.deps.db;
+    const rowFilter = and(
+      eq(deliveries.workspaceId, ws.workspaceId),
+      eq(deliveries.agentId, host.agentId),
+    );
+    await db
+      .update(deliveries)
+      .set({
+        status: 'queued',
+        deliveredAt: null,
+        dispatchAttempts: 1,
+        nextAttemptAt: new Date(Date.now() - 10_000),
+        lastDispatchError: 'node socket send failed',
+      })
+      .where(rowFilter);
+    await db
+      .update(agents)
+      .set({ metadata: connectMetadata })
+      .where(and(eq(agents.workspaceId, ws.workspaceId), eq(agents.id, host.agentId)));
+    const beforeDeliver = node.sock.ofType('deliver').length;
+
+    expect(await deliverPendingToNode(
+      stack.runtime.deps.db,
+      stack.runtime.realtime,
+      ws.workspaceId,
+      node.nodeId,
+    )).toBe(0);
+    expect(node.sock.ofType('deliver')).toHaveLength(beforeDeliver);
+    expect(await sweepDueNodeDeliveries(stack.runtime.deps, { now: new Date() })).toBe(2);
+    expect(node.sock.ofType('deliver')).toHaveLength(beforeDeliver);
+
+    expect(await sweepDueNodeDeliveries(stack.runtime.deps, { now: new Date() })).toBe(0);
+    const rows = await db.select().from(deliveries).where(rowFilter);
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row).toMatchObject({
+        status: 'queued',
+        locationType: 'self_connected',
+        locationNodeId: null,
+        routeNodeId: null,
+        routeNodeKind: null,
+        routeNodeRole: null,
+        deliveryAdapter: null,
+        dispatchAttempts: 1,
+        nextAttemptAt: null,
+        lastDispatchError: 'node socket send failed',
+      });
+    }
+    const pulled = await listDeliveries(host.token);
+    expect(pulled).toHaveLength(2);
+    expect(pulled).toEqual(expect.arrayContaining(rows.map((row) => expect.objectContaining({
+      id: row.id,
+      status: 'queued',
+      location_type: 'self_connected',
+      delivery_adapter: null,
+      dispatch_attempts: 1,
+      last_dispatch_error: 'node socket send failed',
+    }))));
   });
 
   it('sweep redrives two queued ws-node rows for one agent in ascending seq order', async () => {
