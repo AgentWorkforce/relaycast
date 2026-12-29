@@ -16,7 +16,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased]
+## [Unreleased - Patch]
+
+### Security
+
+- Taking over an agent or revoking its token now also ends the former holder's direct-node token and closes its open node sockets. Before, a node token minted with the shared agent token kept speaking and receiving as the agent, and after a revocation could recover a new agent token. No migration is needed.
 
 ## [15.2.1] - 2026-12-29
 

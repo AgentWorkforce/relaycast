@@ -436,8 +436,9 @@ describe('atomic write paths', () => {
       }, 'takeover');
 
       expect(batches).toHaveLength(1);
-      expect(batches[0]).toHaveLength(6);
+      expect(batches[0]).toHaveLength(7);
       expect(batches[0].some((statement) => statement.startsWith('insert into "nodes"'))).toBe(true);
+      expectStatementOn(batches[0], 'update', 'nodes');
       expect(batches[0].some((statement) => statement.startsWith('delete from "agent_recovery_credentials"'))).toBe(true);
       const [after] = await db.select({
         previousTokenHash: agents.previousTokenHash,

@@ -90,6 +90,10 @@ interface NodeConn {
    * processed still knows (the registry forgets the connection at close).
    */
   superseded: boolean;
+  /** The hash of the node token that opened this socket, when the host passed it. */
+  nodeTokenHash?: string;
+  /** Force-disconnected: frames that still arrive on the closing socket are dropped. */
+  disconnected?: boolean;
   /** The provider this connection held before a reconnect superseded it; settling frames resolve to it. */
   supersededProviderName?: string;
 }
@@ -961,6 +965,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     const dead = new Set(deviceTokenHashes);
     for (const [connId, conn] of [...this.nodeConnections]) {
       if (conn.workspaceId !== workspaceId || conn.nodeId !== nodeId || !conn.deviceTokenHash || !dead.has(conn.deviceTokenHash)) continue;
+      conn.disconnected = true;
       try {
         conn.socket.close(1008, 'device token revoked');
       } catch {
@@ -982,6 +987,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
       const conn = this.nodeConnections.get(connId);
       this.nodeConnections.delete(connId);
       if (conn) {
+        conn.disconnected = true;
         try {
           conn.socket.close(1000, 'force-disconnect');
         } catch {
@@ -1031,7 +1037,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     workspaceId: string,
     nodeId: string,
     socket: EngineSocket,
-    options: { connectionId?: string; earlyDrain?: boolean; deviceTokenHash?: string | null } = {},
+    options: { connectionId?: string; earlyDrain?: boolean; deviceTokenHash?: string | null; nodeTokenHash?: string } = {},
   ): SocketHandle {
     const connectionId = options.connectionId ?? `nconn_${++this.connectionSeq}`;
     const nodeKey = this.nodeKey(workspaceId, nodeId);
@@ -1040,6 +1046,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
       workspaceId,
       nodeId,
       deviceTokenHash: options.deviceTokenHash ?? null,
+      nodeTokenHash: options.nodeTokenHash,
       lastSeen: Date.now(),
       attaches: 0,
       superseded: false,
@@ -1076,6 +1083,8 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
       connectionId,
       handleMessage: async (raw) => {
         if (deviceVerified && !(await deviceVerified)) return;
+        // The peer can keep sending until its side of the close completes.
+        if (conn.disconnected) return;
         conn.lastSeen = Date.now();
         if (deliveriesClosing(this.db)) {
           try { socket.close(1012, 'server restarting'); } catch { /* already closed */ }
@@ -1092,6 +1101,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
           socket,
           connectionId,
           connectionDeviceTokenHash: conn.deviceTokenHash,
+          connectionNodeTokenHash: conn.nodeTokenHash,
           // Read under the node lock from the handle's own connection object:
           // outlives the registry's marker, which goes with the close.
           connectionSuperseded: () => conn.superseded,

@@ -4620,8 +4620,9 @@ paths:
         Workspace-owner escape hatch for lost recovery proof. Requires the
         exact immutable id and complete operator audit context. The incumbent
         receives an agent.identity_taken_over context event when connected.
-        Former shared-agent tokens, recovery proof, and origin-node recovery
-        authority are fenced immediately; the agent id and history remain.
+        Former shared-agent tokens, the direct node token, recovery proof, and
+        origin-node recovery authority are fenced immediately, and the direct
+        node's sockets are closed; the agent id and history remain.
       tags: [Agents]
       security:
         - workspaceKey: []
@@ -4813,8 +4814,9 @@ paths:
       summary: Immediately revoke an agent credential
       description: >-
         Workspace-owner compromise response. Clears both current and prior
-        grace-period token slots and appends an audit record. This does not
-        issue a replacement token.
+        grace-period token slots, ends the agent's direct node token, closes
+        that node's sockets and appends an audit record. This does not issue a
+        replacement token.
       tags: [Agents]
       security:
         - workspaceKey: []

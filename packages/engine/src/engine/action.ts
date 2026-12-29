@@ -3,7 +3,7 @@ import { invalidateDirectPresence, nodeLive, nodeReady, providerLive } from './n
 import { and, asc, eq, gt, inArray, isNotNull, isNull, like, lt, lte, or, sql, type AnyColumn } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { actions, actionInvocations, agentDeviceTokens, agents, agentNodeBindings, channelMembers, dmParticipants, nodes } from '../db/tables.js';
-import { disconnectDeadNodeDeviceSockets, forgetDeviceLiveness } from './agentDevice.js';
+import { disconnectFencedNode, forgetDeviceLiveness } from './agentDevice.js';
 import { waitForPendingInvocationRetry } from './invocationRetry.js';
 import { generateId } from './snowflake.js';
 import {
@@ -1891,13 +1891,8 @@ async function dispatchRelease(args: {
         : [];
       if (deletedDeviceHashes.length > 0) forgetDeviceLiveness(deletedDeviceHashes);
       if (args.registry) {
-        await disconnectDeadNodeDeviceSockets(
-          args.db,
-          args.registry,
-          args.workspaceId,
-          `node_direct_${agent.id}`,
-          deletedDeviceHashes,
-        );
+        // The direct node row is gone, whichever token opened its sockets.
+        await disconnectFencedNode(args.registry, args.workspaceId, `node_direct_${agent.id}`);
       }
       await invalidateDirectPresence(args.db, args.workspaceId, [agent.id]);
     }
@@ -3494,7 +3489,7 @@ async function completeReleaseNodeInvocation(
       // Completing on the agent's own direct node may run inside its
       // `serializeNodeOp` lock — avoid awaiting disconnect synchronously so
       // closing a provider-attached socket cannot deadlock on the same lock.
-      const disconnect = disconnectDeadNodeDeviceSockets(db, registry, workspaceId, directNodeId, deletedDeviceHashes);
+      const disconnect = disconnectFencedNode(registry, workspaceId, directNodeId);
       if (nodeId === directNodeId) {
         void disconnect.catch((err) => {
           console.warn('[action.release] direct device disconnect failed', {

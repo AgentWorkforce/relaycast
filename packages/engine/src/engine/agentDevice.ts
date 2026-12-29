@@ -357,7 +357,7 @@ export async function nodeBindingDeadCached(db: Db, workspaceId: string, nodeId:
   return false;
 }
 
-/** Attempts to close a revoked device's sockets before giving up to the heartbeat check. */
+/** Attempts to close a revoked credential's sockets before giving up. */
 const DISCONNECT_ATTEMPTS = 3;
 
 async function retryDisconnect(close: () => Promise<void>): Promise<void> {
@@ -371,6 +371,24 @@ async function retryDisconnect(close: () => Promise<void>): Promise<void> {
       if (attempt >= DISCONNECT_ATTEMPTS - 1) throw err;
       await new Promise((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
     }
+  }
+}
+
+/**
+ * Close every socket of a direct node whose credentials were fenced or whose
+ * row was deleted. Best-effort like the device close below: node auth already
+ * refuses the token, so a host that keeps failing only leaves an open socket.
+ */
+export async function disconnectFencedNode(
+  registry: Pick<NodeConnectionRegistry, 'disconnectNode'>,
+  workspaceId: string,
+  nodeId: string,
+): Promise<void> {
+  try {
+    nodeBindingLiveness.delete(`${workspaceId}:${nodeId}`);
+    await retryDisconnect(() => registry.disconnectNode(workspaceId, nodeId));
+  } catch (err) {
+    console.warn('[agent.identity] fenced node disconnect failed', { workspaceId, nodeId, error: String(err) });
   }
 }
 

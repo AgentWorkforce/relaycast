@@ -4,6 +4,7 @@ import { agentIdentityAudit, agentRecoveryCredentials, agents, nodes, senderInca
 import { randomHex, sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
 import { deleteAgentDeviceTokens } from './agentDevice.js';
+import { directNodeIdForAgent } from './node.js';
 import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import { generateId } from './snowflake.js';
 import { AGENT_TOKEN_GRACE_MS } from './tokenRotate.js';
@@ -42,6 +43,39 @@ function targetPredicate(target: AgentIdentityTarget) {
     ne(agents.status, RELEASED_AGENT_STATUS),
   );
 }
+
+/**
+ * End the direct-node token (`POST /v1/agent/node-token`) of a holder whose
+ * agent credentials this atomic unit just replaced with `newTokenHash`. That
+ * node token speaks as the agent, and on the agent's origin node also recovers
+ * its shared token. The hash is overwritten in the row, so an older handler
+ * refuses the token too. The row stays: the next holder mints on it. Its
+ * device binding also stays, as the dead binding refuses sockets of hosts that
+ * do not track which token opened each one.
+ */
+function fenceDirectNodeCredential(
+  writeDb: Db,
+  target: AgentIdentityTarget,
+  newTokenHash: string,
+  fencedNodeTokenHash: string,
+): AtomicWrite {
+  return writeDb.update(nodes).set({
+    tokenHash: fencedNodeTokenHash,
+    previousTokenHash: null,
+    previousTokenExpiresAt: null,
+    rotationIdempotencyKeyHash: null,
+    rotationRequestDigest: null,
+    provenLiveAt: null,
+  }).where(and(
+    eq(nodes.workspaceId, target.workspaceId),
+    eq(nodes.id, directNodeIdForAgent(target.agentId)),
+    exists(writeDb.select({ id: agents.id }).from(agents).where(and(
+      targetPredicate(target), eq(agents.tokenHash, newTokenHash),
+    ))),
+  ));
+}
+
+const fencedNodeTokenHash = () => sha256Hex(`direct-node-fence:${randomHex(32)}`);
 
 function auditInsertAfterIdentityChange(
   writeDb: Db,
@@ -270,6 +304,12 @@ export async function rotateAgentIdentity(
     alreadyAtomic?: boolean;
     expectedTokenHash?: string;
     recoveryProofHash?: string;
+    /**
+     * With `origin_node` authority: the hash of the node token that proved it.
+     * The recovery applies only while the node still holds it, so a token that
+     * authenticated just before a revocation cannot undo it.
+     */
+    originNodeTokenHash?: string;
     onRevokedDeviceTokens?: (hashes: string[]) => void;
     /** Additional writes that must commit with the identity change (D1 batch). */
     atomicWrites?: (writeDb: Db, newTokenHash: string) => AtomicWrite[];
@@ -297,11 +337,20 @@ export async function rotateAgentIdentity(
   const takeoverFenceNodeName = takeoverFenceNodeId ? `takeover-fence-${randomHex(16)}` : null;
   const takeoverFenceTokenHash = takeoverFenceNodeId
     ? await sha256Hex(`takeover-fence:${randomHex(32)}`) : null;
+  const directNodeFenceHash = action === 'takeover' ? await fencedNodeTokenHash() : null;
 
   const buildWrites = (writeDb: Db) => {
+    const originNodeCurrent = options.originNodeTokenHash && audit.nodeId
+      ? exists(writeDb.select({ id: nodes.id }).from(nodes).where(and(
+        eq(nodes.workspaceId, target.workspaceId),
+        eq(nodes.id, audit.nodeId),
+        eq(nodes.tokenHash, options.originNodeTokenHash),
+      )))
+      : undefined;
     const recoveryAllowed = options.abortBatchOnConflict ? and(
       targetPredicate(target),
       eq(agents.tokenHash, options.expectedTokenHash!),
+      originNodeCurrent,
       options.recoveryProofHash ? exists(writeDb.select({ id: agentRecoveryCredentials.id })
         .from(agentRecoveryCredentials).where(and(
           eq(agentRecoveryCredentials.workspaceId, target.workspaceId),
@@ -366,6 +415,7 @@ export async function rotateAgentIdentity(
           ? and(eq(agents.workspaceId, target.workspaceId), eq(agents.id, target.agentId))
           : targetPredicate(target),
         !options.abortBatchOnConflict && action === 'recover' ? eq(agents.tokenHash, options.expectedTokenHash!) : undefined,
+        !options.abortBatchOnConflict ? originNodeCurrent : undefined,
         !options.abortBatchOnConflict && options.recoveryProofHash ? exists(writeDb.select({ id: agentRecoveryCredentials.id })
           .from(agentRecoveryCredentials).where(and(
             eq(agentRecoveryCredentials.workspaceId, target.workspaceId),
@@ -411,6 +461,7 @@ export async function rotateAgentIdentity(
         targetPredicate(target), eq(agents.tokenHash, tokenHash),
       ))),
     ))] : []),
+    ...(directNodeFenceHash ? [fenceDirectNodeCredential(writeDb, target, tokenHash, directNodeFenceHash)] : []),
     writeDb.update(senderIncarnations).set({ retiredAt: sqlx.greatest(writeDb, sqlx.now(writeDb), senderIncarnations.issuedAt), fence: sql`${senderIncarnations.fence} + 1` }).where(and(
       eq(senderIncarnations.workspaceId, target.workspaceId), eq(senderIncarnations.agentId, target.agentId), isNull(senderIncarnations.retiredAt),
       exists(writeDb.select({ id: agents.id }).from(agents).where(and(targetPredicate(target), eq(agents.tokenHash, tokenHash)))),
@@ -468,6 +519,7 @@ export async function revokeAgentIdentityTokens(
   options: { onRevokedDeviceTokens?: (hashes: string[]) => void } = {},
 ): Promise<{ agent_id: string; name: string; audit_id: string }> {
   const replacementHash = await sha256Hex(`revoked:${target.agentId}:${randomHex(16)}`);
+  const directNodeFenceHash = await fencedNodeTokenHash();
   const auditId = `aid_${generateId()}`;
   const results = await runAtomicWrites(db, (writeDb) => [
     writeDb
@@ -493,6 +545,7 @@ export async function revokeAgentIdentityTokens(
       originActor: audit.originActor,
     }),
     deleteAgentDeviceTokens(writeDb, target.workspaceId, target.agentId, replacementHash),
+    fenceDirectNodeCredential(writeDb, target, replacementHash, directNodeFenceHash),
     writeDb.update(senderIncarnations).set({ retiredAt: sqlx.greatest(writeDb, sqlx.now(writeDb), senderIncarnations.issuedAt), fence: sql`${senderIncarnations.fence} + 1` }).where(and(
       eq(senderIncarnations.workspaceId, target.workspaceId), eq(senderIncarnations.agentId, target.agentId), isNull(senderIncarnations.retiredAt),
       exists(writeDb.select({ id: agents.id }).from(agents).where(and(targetPredicate(target), eq(agents.tokenHash, replacementHash)))),

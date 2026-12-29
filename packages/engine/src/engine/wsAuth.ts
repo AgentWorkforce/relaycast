@@ -119,16 +119,17 @@ export async function authenticateRealtimeWs(deps: WsAuthDeps, token: string): P
 
 /**
  * Attach an authenticated node socket to a registry so that it remembers the
- * binding of the token that opened it (engine/agentDevice.ts): every host that
+ * token that opened it and its device binding (engine/agentDevice.ts): every host that
  * attaches node sockets from `authenticateNodeWs` goes through here.
  */
 export function attachAuthenticatedNodeSocket<H>(
-  registry: { attachNodeSocket(workspaceId: string, nodeId: string, socket: never, options: { deviceTokenHash: string | null }): H },
+  registry: { attachNodeSocket(workspaceId: string, nodeId: string, socket: never, options: { deviceTokenHash: string | null; nodeTokenHash?: string }): H },
   auth: Extract<NodeWsAuthResult, { ok: true }>,
   socket: unknown,
 ): H {
   return registry.attachNodeSocket(auth.node.workspaceId, auth.node.id, socket as never, {
     deviceTokenHash: auth.node.deviceTokenHash ?? null,
+    nodeTokenHash: auth.node.tokenHash,
   });
 }
 
