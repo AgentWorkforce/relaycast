@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import React from 'react';
+import React, { useContext } from 'react';
 import { act, render, waitFor } from '@testing-library/react';
 import { RelayProvider } from '../provider.js';
+import { StoreContext } from '../context.js';
+import type { RelayStore } from '../types.js';
 
 const sdkMock = vi.hoisted(() => {
   const wsInstances: Array<{
@@ -98,5 +100,61 @@ describe('RelayProvider', () => {
 
     unmount();
     expect(sdkMock.wsInstances[0]!.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('recreates the store when apiKey, agentToken, wsToken, or baseUrl changes', () => {
+    const stores: RelayStore[] = [];
+    function StoreCapture() {
+      const store = useContext(StoreContext);
+      if (store && stores[stores.length - 1] !== store) {
+        stores.push(store);
+      }
+      return null;
+    }
+
+    const { rerender } = render(
+      <RelayProvider apiKey="rk_1" agentToken="at_1" wsToken="wt_1" baseUrl="https://a.example">
+        <StoreCapture />
+      </RelayProvider>,
+    );
+
+    expect(stores).toHaveLength(1);
+    act(() => {
+      stores[0]!.updateChannelMessages('general', () => ({
+        messages: [],
+        loading: false,
+        error: null,
+      }));
+    });
+    expect(stores[0]!.getState().channelMessages['general']).toBeDefined();
+
+    rerender(
+      <RelayProvider apiKey="rk_2" agentToken="at_1" wsToken="wt_1" baseUrl="https://a.example">
+        <StoreCapture />
+      </RelayProvider>,
+    );
+    expect(stores).toHaveLength(2);
+    expect(stores[1]!.getState().channelMessages['general']).toBeUndefined();
+
+    rerender(
+      <RelayProvider apiKey="rk_2" agentToken="at_2" wsToken="wt_1" baseUrl="https://a.example">
+        <StoreCapture />
+      </RelayProvider>,
+    );
+    expect(stores).toHaveLength(3);
+
+    rerender(
+      <RelayProvider apiKey="rk_2" agentToken="at_2" wsToken="wt_2" baseUrl="https://a.example">
+        <StoreCapture />
+      </RelayProvider>,
+    );
+    expect(stores).toHaveLength(4);
+
+    rerender(
+      <RelayProvider apiKey="rk_2" agentToken="at_2" wsToken="wt_2" baseUrl="https://b.example">
+        <StoreCapture />
+      </RelayProvider>,
+    );
+    expect(stores).toHaveLength(5);
   });
 });

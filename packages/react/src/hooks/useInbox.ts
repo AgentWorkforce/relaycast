@@ -1,6 +1,9 @@
 import { useContext, useEffect, useCallback, useSyncExternalStore } from 'react';
 import { ClientContext, StoreContext } from '../context.js';
+import { DEFAULT_INBOX } from '../store.js';
 import type { UseInboxReturn } from '../types.js';
+
+const getServerSnapshot = () => DEFAULT_INBOX;
 
 export function useInbox(): UseInboxReturn {
   const ctx = useContext(ClientContext);
@@ -30,6 +33,7 @@ export function useInbox(): UseInboxReturn {
   const state = useSyncExternalStore(
     store.subscribe,
     () => store.getState().inbox,
+    getServerSnapshot,
   );
 
   return {

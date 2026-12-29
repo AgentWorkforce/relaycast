@@ -1,4 +1,4 @@
-import { mkdir, writeFile, readFile } from 'node:fs/promises';
+import { mkdir, writeFile, readFile, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import { detectOpenClaw } from './config.js';
 
@@ -67,6 +67,24 @@ RELAY_CLAW_NAME=__CLAW_NAME__
 RELAY_BASE_URL=__BASE_URL__
 `;
 
+const SECRET_FILE_MODE = 0o600;
+
+function assertNoControlChars(value: string, fieldName: string): void {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      throw new Error(`Invalid ${fieldName}: control characters and newlines are not allowed.`);
+    }
+  }
+}
+
+async function writeSecretFile(filePath: string, content: string): Promise<void> {
+  await writeFile(filePath, content, { encoding: 'utf-8', mode: SECRET_FILE_MODE });
+  if (process.platform !== 'win32') {
+    await chmod(filePath, SECRET_FILE_MODE);
+  }
+}
+
 /**
  * Install the Relaycast skill into an OpenClaw workspace.
  *
@@ -75,6 +93,13 @@ RELAY_BASE_URL=__BASE_URL__
  * - .env (API key and claw identity)
  */
 export async function setupSkill(options: SetupOptions): Promise<SetupResult> {
+  const clawName = options.clawName ?? 'my-claw';
+  const baseUrl = options.baseUrl ?? 'https://cast.agentrelay.com';
+
+  assertNoControlChars(options.apiKey, 'apiKey');
+  assertNoControlChars(clawName, 'clawName');
+  assertNoControlChars(baseUrl, 'baseUrl');
+
   const detection = await detectOpenClaw();
   const skillDir = join(detection.workspaceDir, 'relaycast');
 
@@ -84,12 +109,12 @@ export async function setupSkill(options: SetupOptions): Promise<SetupResult> {
   // Write SKILL.md
   await writeFile(join(skillDir, 'SKILL.md'), SKILL_MD, 'utf-8');
 
-  // Write .env
+  // Write .env using function replacers so special patterns ($&, $$) stay literal
   const env = ENV_TEMPLATE
-    .replace('__API_KEY__', options.apiKey)
-    .replace('__CLAW_NAME__', options.clawName ?? 'my-claw')
-    .replace('__BASE_URL__', options.baseUrl ?? 'https://cast.agentrelay.com');
-  await writeFile(join(skillDir, '.env'), env, 'utf-8');
+    .replace('__API_KEY__', () => options.apiKey)
+    .replace('__CLAW_NAME__', () => clawName)
+    .replace('__BASE_URL__', () => baseUrl);
+  await writeSecretFile(join(skillDir, '.env'), env);
 
   // If openclaw.json exists, add MCP server config
   let mcpConfigAdded = false;
@@ -114,10 +139,9 @@ export async function setupSkill(options: SetupOptions): Promise<SetupResult> {
           },
         };
 
-        await writeFile(
+        await writeSecretFile(
           detection.configFile,
           JSON.stringify(config, null, 2) + '\n',
-          'utf-8',
         );
         mcpConfigAdded = true;
       }

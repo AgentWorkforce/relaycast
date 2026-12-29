@@ -21,6 +21,12 @@ const mockAgentClient = {
   react: mockReact,
 };
 
+const mockWsInstances: Array<{
+  connect: ReturnType<typeof vi.fn>;
+  disconnect: ReturnType<typeof vi.fn>;
+  subscribe: ReturnType<typeof vi.fn>;
+}> = [];
+
 vi.mock('@relaycast/sdk', () => ({
   RelayCast: vi.fn().mockImplementation(function RelayCast() {
     return {
@@ -29,11 +35,13 @@ vi.mock('@relaycast/sdk', () => ({
     };
   }),
   WsClient: vi.fn().mockImplementation(function WsClient() {
-    return {
+    const ws = {
       connect: vi.fn(),
       disconnect: vi.fn(),
       subscribe: vi.fn(),
     };
+    mockWsInstances.push(ws);
+    return ws;
   }),
 }));
 
@@ -42,6 +50,7 @@ import { OpenClawBridge } from '../bridge.js';
 describe('OpenClawBridge', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockWsInstances.length = 0;
     mockRegister.mockResolvedValue({
       id: '1',
       name: 'test-claw',
@@ -66,7 +75,25 @@ describe('OpenClawBridge', () => {
       persona: 'Test bot',
     });
     expect(agent.name).toBe('test-claw');
+    expect('token' in agent).toBe(false);
     expect(bridge.getToken()).toBe('at_live_test');
+  });
+
+  it('disconnects existing ws when connect() is called again', async () => {
+    const bridge = new OpenClawBridge({
+      apiKey: 'rk_test_key',
+      claw: { name: 'test-claw' },
+      realtime: true,
+    });
+
+    await bridge.connect();
+    expect(mockWsInstances).toHaveLength(1);
+    expect(mockWsInstances[0].disconnect).not.toHaveBeenCalled();
+
+    await bridge.connect();
+    expect(mockWsInstances).toHaveLength(2);
+    expect(mockWsInstances[0].disconnect).toHaveBeenCalledTimes(1);
+    expect(mockWsInstances[1].connect).toHaveBeenCalledTimes(1);
   });
 
   it('joins specified channels on connect', async () => {
@@ -82,8 +109,8 @@ describe('OpenClawBridge', () => {
     expect(mockJoin).toHaveBeenCalledWith('alerts');
   });
 
-  it('creates channel when join fails', async () => {
-    mockJoin.mockRejectedValueOnce(new Error('not found'));
+  it('creates channel when join fails with 404', async () => {
+    mockJoin.mockRejectedValueOnce(Object.assign(new Error('not found'), { status: 404 }));
     mockCreate.mockResolvedValue({ name: 'new-channel' });
 
     const bridge = new OpenClawBridge({
@@ -96,6 +123,41 @@ describe('OpenClawBridge', () => {
 
     expect(mockJoin).toHaveBeenCalledWith('new-channel');
     expect(mockCreate).toHaveBeenCalledWith({ name: 'new-channel' });
+  });
+
+  it('creates channel when join fails with not_found code', async () => {
+    mockJoin.mockRejectedValueOnce(Object.assign(new Error('missing'), { code: 'not_found' }));
+    mockCreate.mockResolvedValue({ name: 'new-channel' });
+
+    const bridge = new OpenClawBridge({
+      apiKey: 'rk_test_key',
+      claw: { name: 'test-claw' },
+      channels: ['new-channel'],
+    });
+
+    await bridge.connect();
+
+    expect(mockCreate).toHaveBeenCalledWith({ name: 'new-channel' });
+  });
+
+  it('does not create channel on auth or 5xx errors', async () => {
+    const authError = Object.assign(new Error('unauthorized'), { statusCode: 401 });
+    mockJoin.mockRejectedValueOnce(authError);
+
+    const bridge = new OpenClawBridge({
+      apiKey: 'rk_test_key',
+      claw: { name: 'test-claw' },
+      channels: ['private-channel'],
+    });
+
+    await expect(bridge.connect()).rejects.toBe(authError);
+    expect(mockCreate).not.toHaveBeenCalled();
+
+    const serverError = Object.assign(new Error('server error'), { status: 500 });
+    mockJoin.mockRejectedValueOnce(serverError);
+
+    await expect(bridge.connect()).rejects.toBe(serverError);
+    expect(mockCreate).not.toHaveBeenCalled();
   });
 
   it('proxies send() to agent client', async () => {
