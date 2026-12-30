@@ -7,7 +7,11 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Patch]
+
+### Fixed
+
+- Channel posts and thread replies bind their mention handles as one JSON array. Each handle was bound twice in the delivery insert, so 38 or more distinct `@handle` tokens went over D1's 100-parameter limit and the send answered `500` with nothing stored.
 
 ## [15.2.2] - 2026-12-29
 

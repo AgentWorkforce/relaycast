@@ -65,6 +65,7 @@ function deliveryId(messageId: string, agentId: unknown) {
 }
 
 function channelReasonSql(
+  db: EngineDb,
   mentionHandles: readonly string[],
   fallback: ChannelDeliveryReason,
 ) {
@@ -72,15 +73,14 @@ function channelReasonSql(
     return sql<string>`${fallback}`;
   }
 
-  const mentionList = sql.join(mentionHandles.map((handle) => sql`${handle}`), sql`, `);
-  return sql<string>`case when ${agents.name} in (${mentionList}) then ${'mention'} else ${fallback} end`;
+  return sql<string>`case when ${sqlx.inJsonArray(db, agents.name, mentionHandles)} then ${'mention'} else ${fallback} end`;
 }
 
-function channelMuteDeliveryFilter(mentionHandles: readonly string[]) {
+function channelMuteDeliveryFilter(db: EngineDb, mentionHandles: readonly string[]) {
   if (mentionHandles.length === 0) {
     return eq(channelMembers.isMuted, false);
   }
-  return or(eq(channelMembers.isMuted, false), inArray(agents.name, mentionHandles));
+  return or(eq(channelMembers.isMuted, false), sqlx.inJsonArray(db, agents.name, mentionHandles));
 }
 
 /** Materialize the exact rows that will be inserted, including routing, mute,
@@ -244,7 +244,7 @@ export function buildChannelDeliveryWrite(
   },
 ): AtomicWrite {
   const mentionHandles = input.mentionHandles ?? [];
-  const reason = channelReasonSql(mentionHandles, input.reason ?? 'message');
+  const reason = channelReasonSql(db, mentionHandles, input.reason ?? 'message');
   const workspaceId = guardedWorkspaceIdSql({
     workspaceId: input.workspaceId,
     perRecipientOk: input.rejectOnOverflow
@@ -314,7 +314,7 @@ export function buildChannelDeliveryWrite(
         .where(
           and(
             eq(channelMembers.channelId, input.channelId),
-            channelMuteDeliveryFilter(mentionHandles),
+            channelMuteDeliveryFilter(db, mentionHandles),
             ne(channelMembers.agentId, input.senderAgentId),
             newDeliveryIdentitySql(input.messageId, channelMembers.agentId),
             notLongOfflineSql(db, input.offlineExcludeMs, input.authorityLeases),
@@ -610,7 +610,7 @@ export async function fetchChannelDeliveryOutcomes(
       ))
       .where(and(
         eq(channelMembers.channelId, input.channelId),
-        channelMuteDeliveryFilter(mentionHandles),
+        channelMuteDeliveryFilter(db, mentionHandles),
         ne(channelMembers.agentId, input.senderAgentId),
             newDeliveryIdentitySql(input.messageId, channelMembers.agentId),
       )),
