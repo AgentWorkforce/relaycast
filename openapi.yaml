@@ -3164,6 +3164,11 @@ paths:
         '404':
           description: Message absent or outside permitted DM/filter scope
   /health:
+    servers:
+      - url: https://cast.agentrelay.com
+        description: Hosted engine gateway (root, no /v1 prefix)
+      - url: http://localhost:8787
+        description: Self-hosted engine (root, no /v1 prefix)
     get:
       summary: Health check
       description: Check API health and readiness
@@ -3185,6 +3190,11 @@ paths:
                     type: string
 
   /health/ready:
+    servers:
+      - url: https://cast.agentrelay.com
+        description: Hosted engine gateway (root, no /v1 prefix)
+      - url: http://localhost:8787
+        description: Self-hosted engine (root, no /v1 prefix)
     get:
       summary: Readiness probe
       description: >-
@@ -3210,6 +3220,11 @@ paths:
           description: Database unreachable
 
   /health/live:
+    servers:
+      - url: https://cast.agentrelay.com
+        description: Hosted engine gateway (root, no /v1 prefix)
+      - url: http://localhost:8787
+        description: Self-hosted engine (root, no /v1 prefix)
     get:
       summary: Liveness probe
       description: >-
@@ -4676,8 +4691,9 @@ paths:
         Workspace-owner escape hatch for lost recovery proof. Requires the
         exact immutable id and complete operator audit context. The incumbent
         receives an agent.identity_taken_over context event when connected.
-        Former shared-agent tokens, recovery proof, and origin-node recovery
-        authority are fenced immediately. The agent id and history remain.
+        Former shared-agent tokens, the direct node token, recovery proof, and
+        origin-node recovery authority are fenced immediately, and the direct
+        node's sockets are closed. The agent id and history remain.
         Takeover clears owner projections and disqualifies this registration
         from historical owner recovery. Prior audit records remain intact.
       tags: [Agents]
@@ -4871,8 +4887,9 @@ paths:
       summary: Immediately revoke an agent credential
       description: >-
         Workspace-owner compromise response. Clears both current and prior
-        grace-period token slots and appends an audit record. This does not
-        issue a replacement token.
+        grace-period token slots, ends the agent's direct node token, closes
+        that node's sockets and appends an audit record. This does not issue a
+        replacement token.
       tags: [Agents]
       security:
         - workspaceKey: []
@@ -8092,6 +8109,12 @@ paths:
       responses:
         '204':
           description: Action deleted
+        '403':
+          description: '`forbidden` — agent token cannot delete another agent, node, or provider-owned action'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: '`action_not_found` — no action has this name'
           content:
@@ -9089,7 +9112,6 @@ paths:
         - Triggers
       security:
         - workspaceKey: []
-        - agentToken: []
       requestBody:
         required: true
         content:
@@ -9105,6 +9127,8 @@ paths:
                 pattern:
                   type: string
                   nullable: true
+                  maxLength: 256
+                  description: Regex pattern (max 256 chars); unsafe backtracking constructs are rejected with `400 invalid_pattern`.
                 mention:
                   type: boolean
                   nullable: true
@@ -9127,6 +9151,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
+        '400':
+          description: '`invalid_pattern` — invalid, oversized (>256 chars), or unsafe backtracking regex pattern'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: '`trigger_limit_exceeded` — workspace trigger cap (100) reached'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
     get:
       summary: List message triggers
       description: List declarative message triggers for the workspace.
@@ -9176,7 +9212,6 @@ paths:
         - Triggers
       security:
         - workspaceKey: []
-        - agentToken: []
       parameters:
         - name: id
           in: path
@@ -9196,6 +9231,8 @@ paths:
                 pattern:
                   type: string
                   nullable: true
+                  maxLength: 256
+                  description: Regex pattern (max 256 chars); unsafe backtracking constructs are rejected with `400 invalid_pattern`.
                 mention:
                   type: boolean
                   nullable: true
@@ -9218,6 +9255,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
+        '400':
+          description: '`invalid_pattern` — invalid, oversized (>256 chars), or unsafe backtracking regex pattern'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: Trigger not found
           content:
@@ -9230,7 +9273,6 @@ paths:
         - Triggers
       security:
         - workspaceKey: []
-        - agentToken: []
       parameters:
         - name: id
           in: path
@@ -9457,7 +9499,6 @@ paths:
         - Subscriptions
       security:
         - workspaceKey: []
-        - agentToken: []
       requestBody:
         required: true
         content:
@@ -9473,6 +9514,8 @@ paths:
       responses:
         '400':
           description: Invalid subscription or payload mode
+        '403':
+          description: Workspace key required for full event subscriptions
         '201':
           description: Subscription created with the effective payload_mode
           content:
@@ -11258,6 +11301,8 @@ paths:
     post:
       summary: Register an external A2A agent
       tags: [A2A]
+      security:
+        - workspaceKey: []
       requestBody:
         required: true
         content:
@@ -11287,6 +11332,12 @@ paths:
             application/json:
               schema:
                 type: object
+        '403':
+          description: '`forbidden` for agent tokens, or `device_token_forbidden` for device tokens'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /a2a/agents:
     get:
@@ -11308,6 +11359,8 @@ paths:
         rotating the inbound relay token. Use this after reciprocal
         registration to complete authenticated delivery in both directions.
       tags: [A2A]
+      security:
+        - workspaceKey: []
       parameters:
         - name: name
           in: path
@@ -11338,9 +11391,17 @@ paths:
             application/json:
               schema:
                 type: object
+        '403':
+          description: '`forbidden` for agent tokens, or `device_token_forbidden` for device tokens'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
     delete:
       summary: Remove an A2A agent
       tags: [A2A]
+      security:
+        - workspaceKey: []
       parameters:
         - name: name
           in: path
@@ -11354,6 +11415,12 @@ paths:
             application/json:
               schema:
                 type: object
+        '403':
+          description: '`forbidden` for agent tokens, or `device_token_forbidden` for device tokens'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /a2a/agents/{name}/card:
     get:

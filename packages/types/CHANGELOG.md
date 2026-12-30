@@ -13,6 +13,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Added private evidence envelopes and optional evidence presence flags for message and delivery records.
 
+## [15.2.2] - 2026-12-29
+
+### Fixed
+
+- `SubscribableEventTypeSchema` now includes `'*'`, `'member.channel_muted'`, and `'member.channel_unmuted'` so valid engine wildcard and channel-mute subscriptions parse cleanly.
+
 ## [15.1.0] - 2026-12-27
 
 ### Added

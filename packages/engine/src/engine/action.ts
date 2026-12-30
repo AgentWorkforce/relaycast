@@ -4,7 +4,7 @@ import { invalidateDirectPresence, nodeLive, nodeReady, providerLive } from './n
 import { and, asc, eq, gt, inArray, isNotNull, isNull, like, lt, lte, or, sql, type AnyColumn } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { actions, actionInvocations, agentDeviceTokens, agents, agentNodeBindings, channelMembers, dmParticipants, nodes } from '../db/tables.js';
-import { disconnectDeadNodeDeviceSockets, forgetDeviceLiveness } from './agentDevice.js';
+import { disconnectFencedNode, forgetDeviceLiveness } from './agentDevice.js';
 import { waitForPendingInvocationRetry } from './invocationRetry.js';
 import { generateId } from './snowflake.js';
 import {
@@ -388,9 +388,20 @@ export async function registerAction(
     output_schema?: Record<string, unknown>;
     available_to?: string[];
   },
-  options: { completionDeps?: InvocationCompletionDeps } = {},
+  options: {
+    completionDeps?: InvocationCompletionDeps;
+    callerAgent?: { id: string; name: string };
+  } = {},
 ) {
   requireOneHandler(data);
+
+  if (options.callerAgent && (data.handler_node || data.handler_agent !== options.callerAgent.name)) {
+    throw codedError(
+      `Agent "${options.callerAgent.name}" may only register actions it will handle itself`,
+      'forbidden',
+      403,
+    );
+  }
 
   let handlerAgentId: string | null = null;
   let handlerAgentName: string | null = null;
@@ -455,6 +466,36 @@ export async function registerAction(
       // Read the row the upsert may refresh so a handler move can be detected.
       // The agent branch conflicts on the agent-hosted partial index, the node
       // branch on the per-node index.
+      if (options.callerAgent) {
+        const existingRows = await tx
+          .select({
+            id: actions.id,
+            handlerAgentId: actions.handlerAgentId,
+            handlerNodeId: actions.handlerNodeId,
+            handlerProvider: actions.handlerProvider,
+            isGlobal: actions.isGlobal,
+          })
+          .from(actions)
+          .where(and(eq(actions.workspaceId, workspaceId), eq(actions.name, data.name)));
+        const ownsAgentAction = existingRows.some(
+          (existing) =>
+            existing.handlerNodeId === null
+            && existing.handlerProvider === null
+            && !existing.isGlobal
+            && existing.handlerAgentId === options.callerAgent!.id,
+        );
+        if (!ownsAgentAction) {
+          for (const existing of existingRows) {
+            if (existing.isGlobal || existing.handlerNodeId !== null || existing.handlerProvider !== null) {
+              throw codedError(
+                `Agent "${options.callerAgent.name}" cannot overwrite global or provider-owned action "${data.name}"`,
+                'forbidden',
+                403,
+              );
+            }
+          }
+        }
+      }
       const [previous] = await tx
         .select({ id: actions.id, handlerAgentId: actions.handlerAgentId })
         .from(actions)
@@ -610,7 +651,10 @@ export async function deleteAction(
   db: Db,
   workspaceId: string,
   name: string,
-  options: { completionDeps?: InvocationCompletionDeps } = {},
+  options: {
+    completionDeps?: InvocationCompletionDeps;
+    callerAgent?: { id: string; name: string };
+  } = {},
 ) {
   // Fail open invocations WITH the delete in one atomic step: actionId is set
   // null on action delete, which would orphan them outside every
@@ -621,9 +665,37 @@ export async function deleteAction(
   const hasInteractiveTransaction = typeof (db as Db & { withTransaction?: unknown }).withTransaction === 'function';
   const { deleted, stranded } = await runAtomic(db, async (tx) => {
     const rows = await tx
-      .select({ id: actions.id, handlerProvider: actions.handlerProvider })
+      .select({
+        id: actions.id,
+        handlerAgentId: actions.handlerAgentId,
+        handlerNodeId: actions.handlerNodeId,
+        handlerProvider: actions.handlerProvider,
+        isGlobal: actions.isGlobal,
+      })
       .from(actions)
       .where(and(eq(actions.workspaceId, workspaceId), eq(actions.name, name)));
+    if (options.callerAgent) {
+      if (rows.length === 0) return { deleted: false, stranded: [] };
+      const ownAgentRow = rows.find(
+        (row) =>
+          row.handlerNodeId === null
+          && row.handlerProvider === null
+          && !row.isGlobal
+          && row.handlerAgentId === options.callerAgent!.id,
+      );
+      const unauthorizedNonProvider = rows.some(
+        (row) =>
+          row.handlerProvider === null
+          && (row.handlerNodeId !== null || row.isGlobal || row.handlerAgentId !== options.callerAgent!.id),
+      );
+      if (!ownAgentRow || unauthorizedNonProvider) {
+        throw codedError(
+          `Agent "${options.callerAgent.name}" cannot delete action "${name}"`,
+          'forbidden',
+          403,
+        );
+      }
+    }
     const ids = rows.filter((row) => row.handlerProvider === null).map((row) => row.id);
     if (ids.length === 0 && rows.length > 0) {
       throw codedError(
@@ -1896,13 +1968,8 @@ async function dispatchRelease(args: {
         : [];
       if (deletedDeviceHashes.length > 0) forgetDeviceLiveness(deletedDeviceHashes);
       if (args.registry) {
-        await disconnectDeadNodeDeviceSockets(
-          args.db,
-          args.registry,
-          args.workspaceId,
-          `node_direct_${agent.id}`,
-          deletedDeviceHashes,
-        );
+        // The direct node row is gone, whichever token opened its sockets.
+        await disconnectFencedNode(args.registry, args.workspaceId, `node_direct_${agent.id}`);
       }
       await invalidateDirectPresence(args.db, args.workspaceId, [agent.id]);
     }
@@ -2064,30 +2131,30 @@ async function dispatchRelease(args: {
   // The provider can disconnect between the liveness check and send. Complete
   // the DB lifecycle locally instead of creating an ownerless pending request.
   if (!dispatched.accepted) {
-    if (expectedTokenHash || expectedAgentId) {
-      const [settled] = await args.db
-        .select({ error: actionInvocations.error })
-        .from(actionInvocations)
-        .where(and(
-          eq(actionInvocations.workspaceId, args.workspaceId),
-          eq(actionInvocations.id, invocation.id),
-        ));
-      if (settled?.error === RELEASE_GENERATION_CONFLICT_CODE || settled?.error === RELEASE_IDENTITY_MISMATCH_CODE) {
-        throw codedError(
-          expectedAgentId
-            ? `Agent "${name}" no longer matches the expected immutable identity`
-            : `Agent "${name}" no longer matches the expected token generation`,
-          expectedAgentId ? RELEASE_IDENTITY_MISMATCH_CODE : RELEASE_GENERATION_CONFLICT_CODE,
-          409,
-        );
-      }
-      if (settled?.error === 'node_dispatch_unavailable') {
-        throw codedError(
-          'Node adapter does not support generation-authorized release dispatch',
-          'node_dispatch_unavailable',
-          503,
-        );
-      }
+    // Also for an unguarded release: a takeover or revocation that ended its
+    // target's host mid-send failed it, and nothing was released.
+    const [settled] = await args.db
+      .select({ error: actionInvocations.error })
+      .from(actionInvocations)
+      .where(and(
+        eq(actionInvocations.workspaceId, args.workspaceId),
+        eq(actionInvocations.id, invocation.id),
+      ));
+    if (settled?.error === RELEASE_GENERATION_CONFLICT_CODE || settled?.error === RELEASE_IDENTITY_MISMATCH_CODE) {
+      throw codedError(
+        expectedAgentId
+          ? `Agent "${name}" no longer matches the expected immutable identity`
+          : `Agent "${name}" no longer matches the expected token generation`,
+        expectedAgentId ? RELEASE_IDENTITY_MISMATCH_CODE : RELEASE_GENERATION_CONFLICT_CODE,
+        409,
+      );
+    }
+    if (settled?.error === 'node_dispatch_unavailable') {
+      throw codedError(
+        'Node adapter does not support generation-authorized release dispatch',
+        'node_dispatch_unavailable',
+        503,
+      );
     }
     return input.delete_agent === true ? completeLocally() : failClosed();
   }
@@ -3499,7 +3566,7 @@ async function completeReleaseNodeInvocation(
       // Completing on the agent's own direct node may run inside its
       // `serializeNodeOp` lock — avoid awaiting disconnect synchronously so
       // closing a provider-attached socket cannot deadlock on the same lock.
-      const disconnect = disconnectDeadNodeDeviceSockets(db, registry, workspaceId, directNodeId, deletedDeviceHashes);
+      const disconnect = disconnectFencedNode(registry, workspaceId, directNodeId);
       if (nodeId === directNodeId) {
         void disconnect.catch((err) => {
           console.warn('[action.release] direct device disconnect failed', {

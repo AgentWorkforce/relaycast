@@ -186,4 +186,82 @@ describe('HttpClient retry policy', () => {
     await client.post('/v1/agents/heartbeat', {});
     expect(mockFetch.mock.calls[0]![1]).not.toHaveProperty('signal');
   });
+
+  it('cancels the response body stream before retrying a retriable status', async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn().mockRejectedValue(new Error('already closed'));
+    const client = new HttpClient({
+      apiKey: 'at_live_test123',
+      retryPolicy: { maxRetries: 1, backoffMs: 5, jitter: false, retryOn: [503] },
+    });
+
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        headers: new Headers(),
+        body: { cancel },
+        json: () => Promise.resolve({ ok: false, error: { code: 'mailbox_full', message: 'full' } }),
+      })
+      .mockImplementationOnce(() => mockResponse({ id: 'ws_1' }));
+
+    const promise = client.get<{ id: string }>('/v1/workspace');
+    await vi.advanceTimersByTimeAsync(5);
+
+    await expect(promise).resolves.toEqual({ id: 'ws_1' });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancels the response body stream before retrying after a body-read timeout', async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const client = new HttpClient({
+      apiKey: 'at_live_test123',
+      retryPolicy: { maxRetries: 1, backoffMs: 5, jitter: false },
+    });
+
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        body: { cancel },
+        json: () => new Promise(() => {}),
+      })
+      .mockImplementationOnce(() => mockResponse({ ok: 1 }));
+
+    const promise = client.get('/v1/workspace', undefined, { timeoutMs: 100 });
+    await vi.advanceTimersByTimeAsync(105);
+
+    await expect(promise).resolves.toEqual({ ok: 1 });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not hang retries when response body.cancel() never resolves', async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const client = new HttpClient({
+      apiKey: 'at_live_test123',
+      retryPolicy: { maxRetries: 1, backoffMs: 5, jitter: false, retryOn: [503] },
+    });
+
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        headers: new Headers(),
+        body: { cancel },
+        json: () => Promise.resolve({ ok: false, error: { code: 'mailbox_full', message: 'full' } }),
+      })
+      .mockImplementationOnce(() => mockResponse({ id: 'ws_ok' }));
+
+    const promise = client.get<{ id: string }>('/v1/workspace');
+    await vi.advanceTimersByTimeAsync(5);
+
+    await expect(promise).resolves.toEqual({ id: 'ws_ok' });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
 });

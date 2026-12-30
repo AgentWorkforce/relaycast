@@ -23,7 +23,7 @@ import {
   agents,
   observerTokens,
 } from '../../db/tables.js';
-import { handleNodeControlMessage, handleProviderDisconnect, IMPLICIT_DIRECT_NODE_ID_PREFIX, markNodeOffline } from '../../engine/node.js';
+import { handleNodeControlMessage, handleProviderDisconnect, IMPLICIT_DIRECT_NODE_ID_PREFIX, markNodeOffline, nodeHoldsTokenHash } from '../../engine/node.js';
 import { deviceTokenLive } from '../../engine/agentDevice.js';
 import { agentLivenessRefresh, RELEASED_AGENT_STATUS } from '../../engine/agent.js';
 import { serializeNodeOp } from '../../engine/nodeLock.js';
@@ -90,6 +90,12 @@ interface NodeConn {
    * processed still knows (the registry forgets the connection at close).
    */
   superseded: boolean;
+  /** The hash of the node token that opened this socket, when the host passed it. */
+  nodeTokenHash?: string;
+  /** The opening token is still being re-checked after attach: nothing is sent to this socket yet. */
+  tokenPending?: boolean;
+  /** Force-disconnected: frames that still arrive on the closing socket are dropped. */
+  disconnected?: boolean;
   /** The provider this connection held before a reconnect superseded it; settling frames resolve to it. */
   supersededProviderName?: string;
 }
@@ -242,7 +248,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     if (conns && conns.size === 1) {
       const [only] = [...conns];
       const conn = this.nodeConnections.get(only);
-      if (conn && !conn.providerName) return conn.socket;
+      if (conn && !conn.providerName && !conn.tokenPending) return conn.socket;
     }
     return undefined;
   }
@@ -961,6 +967,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     const dead = new Set(deviceTokenHashes);
     for (const [connId, conn] of [...this.nodeConnections]) {
       if (conn.workspaceId !== workspaceId || conn.nodeId !== nodeId || !conn.deviceTokenHash || !dead.has(conn.deviceTokenHash)) continue;
+      conn.disconnected = true;
       try {
         conn.socket.close(1008, 'device token revoked');
       } catch {
@@ -978,19 +985,21 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     for (const [connId, conn] of this.nodeConnections) {
       if (conn.nodeId === nodeId && conn.workspaceId === workspaceId) connIds.add(connId);
     }
+    // Close every socket before the first teardown yields.
     for (const connId of connIds) {
       const conn = this.nodeConnections.get(connId);
-      this.nodeConnections.delete(connId);
-      if (conn) {
-        try {
-          conn.socket.close(1000, 'force-disconnect');
-        } catch {
-          // already closed
-        }
+      if (!conn) continue;
+      conn.disconnected = true;
+      try {
+        conn.socket.close(1000, 'force-disconnect');
+      } catch {
+        // already closed
       }
     }
-    this.providerIndex.delete(nodeKey);
-    this.nodeConnIndex.delete(nodeKey);
+    // The same teardown as a socket that dropped: provider, agents and node go
+    // offline, and dispatched work is rescheduled. The socket's own close event
+    // then finds the connection gone.
+    for (const connId of connIds) await this.onNodeConnectionClose(connId);
   }
 
   /* --------------------- Node transport attach helpers ----------------- */
@@ -1031,7 +1040,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     workspaceId: string,
     nodeId: string,
     socket: EngineSocket,
-    options: { connectionId?: string; earlyDrain?: boolean; deviceTokenHash?: string | null } = {},
+    options: { connectionId?: string; earlyDrain?: boolean; deviceTokenHash?: string | null; nodeTokenHash?: string } = {},
   ): SocketHandle {
     const connectionId = options.connectionId ?? `nconn_${++this.connectionSeq}`;
     const nodeKey = this.nodeKey(workspaceId, nodeId);
@@ -1040,6 +1049,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
       workspaceId,
       nodeId,
       deviceTokenHash: options.deviceTokenHash ?? null,
+      nodeTokenHash: options.nodeTokenHash,
       lastSeen: Date.now(),
       attaches: 0,
       superseded: false,
@@ -1054,28 +1064,38 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     // Re-check a device-bound socket's opening token AFTER it is registered in
     // `nodeConnections`: any revocation that ran before registration is caught
     // here, and any revocation after finds this socket in the sweep. Gate both
-    // the early drain and incoming frames on this check.
-    const deviceVerified: Promise<boolean> | null = conn.deviceTokenHash && options.earlyDrain !== false
+    // the early drain and incoming frames on this check. An agent's own direct
+    // node is checked the same way for the node token itself, which a takeover
+    // or revocation of the agent ends.
+    const directTokenHash = nodeId.startsWith(IMPLICIT_DIRECT_NODE_ID_PREFIX) ? conn.nodeTokenHash : undefined;
+    const tokenVerified: Promise<boolean> | null = (conn.deviceTokenHash || directTokenHash) && options.earlyDrain !== false
       ? (async () => {
         try {
-          if (await deviceTokenLive(this.db, conn.deviceTokenHash!)) return true;
+          if ((!conn.deviceTokenHash || await deviceTokenLive(this.db, conn.deviceTokenHash))
+            && (!directTokenHash || await nodeHoldsTokenHash(this.db, workspaceId, nodeId, directTokenHash))) {
+            conn.tokenPending = false;
+            return true;
+          }
         } catch (err) {
-          console.warn('[node.realtime] post-attach device check failed; closing socket', {
+          console.warn('[node.realtime] post-attach token check failed; closing socket', {
             workspaceId, nodeId, error: String(err),
           });
-          try { socket.close(1011, 'device check failed'); } catch { /* already closed */ }
+          try { socket.close(1011, 'token check failed'); } catch { /* already closed */ }
           await this.onNodeConnectionClose(connectionId);
           return false;
         }
-        try { socket.close(1008, 'device token revoked'); } catch { /* already closed */ }
+        try { socket.close(1008, conn.deviceTokenHash ? 'device token revoked' : 'node token revoked'); } catch { /* already closed */ }
         await this.onNodeConnectionClose(connectionId);
         return false;
       })()
       : null;
+    conn.tokenPending = tokenVerified !== null && conn.tokenPending !== false;
     const handle: SocketHandle = {
       connectionId,
       handleMessage: async (raw) => {
-        if (deviceVerified && !(await deviceVerified)) return;
+        if (tokenVerified && !(await tokenVerified)) return;
+        // The peer can keep sending until its side of the close completes.
+        if (conn.disconnected) return;
         conn.lastSeen = Date.now();
         if (deliveriesClosing(this.db)) {
           try { socket.close(1012, 'server restarting'); } catch { /* already closed */ }
@@ -1092,6 +1112,7 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
           socket,
           connectionId,
           connectionDeviceTokenHash: conn.deviceTokenHash,
+          connectionNodeTokenHash: conn.nodeTokenHash,
           // Read under the node lock from the handle's own connection object:
           // outlives the registry's marker, which goes with the close.
           connectionSuperseded: () => conn.superseded,
@@ -1117,8 +1138,8 @@ export class InProcessRealtime implements RealtimeBus, ConnectionRegistry, NodeC
     // the authoritative drain fires after node.register and after heartbeat
     // liveness/capacity transitions once the node is dispatchable. See drainNode.
     if (options.earlyDrain !== false) {
-      this.background(deviceVerified
-        ? deviceVerified.then((live) => (live ? this.drainNode(workspaceId, nodeId) : undefined))
+      this.background(tokenVerified
+        ? tokenVerified.then((live) => (live ? this.drainNode(workspaceId, nodeId) : undefined))
         : this.drainNode(workspaceId, nodeId));
     }
     return handle;

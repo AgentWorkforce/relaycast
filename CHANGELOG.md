@@ -23,17 +23,27 @@ Packages without a separate changelog are covered by the cross-package notes bel
 - Send producer-scoped private notices, attach versioned private evidence to pending deliveries and bind an unowned registration conditionally. See [the ownership and migration plan](docs/design/relaycast-product-boundaries.md).
 - Agent cards use the workspace and server URL by default. MCP identifies itself as `relaycast` by default. Configure `RELAYCAST_MCP_SERVER_NAME` and `RELAYCAST_SYSTEM_PROMPT` to customize it. Set both `RELAYCAST_POSTHOG_HOST` and `RELAYCAST_POSTHOG_API_KEY` to enable MCP analytics.
 
+## [15.2.2] - 2026-12-29
+
 ### Fixed
 
 - `@relaycast/mcp`: HTTP transport sessions are now isolated per `createHttpHandler` instance, return HTTP 404 JSON-RPC errors (`-32001`) immediately for unknown `mcp-session-id` headers, close the owning `McpServer` (and its WebSocket bridge) once when a transport closes without double-close recursion, and evict idle/excess sessions via configurable `sessionTtlMs` and `maxSessions`.
 - `@relaycast/mcp`: telemetry caches `~/.relay/telemetry*.json` state by file stat signature (including `ENOENT`) to eliminate per-`capture()` synchronous `readFileSync` storms while still refreshing immediately on changes and after writes.
 - `@relaycast/mcp`: `workspace.join` registers in the target workspace before mutating session state or tearing down the prior WebSocket bridge, `workspace.rotate_key` preserves WebSocket continuity and updates cached workspace routing keys, `integration.webhook.list` (`channel`) and `integration.subscription.list` (`event`) apply their declared filters, and `MCP_VERSION` is read from `packages/mcp/package.json`.
 - `relaycast` (CLI): enables `localFiles: true` in CLI MCP sessions so local file upload/download tools work, and fixes flag parsing so empty strings (`--text ""`), negative numbers, and `-`-prefixed values are accepted without breaking missing-value checks.
+- `@relaycast/types`: `SubscribableEventTypeSchema` now allows `'*'`, `'member.channel_muted'`, and `'member.channel_unmuted'` so valid wildcard and channel-mute subscriptions parse cleanly in `@relaycast/types` and `@relaycast/mcp`.
+- `@relaycast/a2a`: `JsonRpcResponseSchema` accepts `id: null` on error responses (rejecting `id: null` on result responses) and enforces JSON-RPC 2.0 mutual exclusion between `result` and `error`; Ratify metadata now bounds `grant` (128 KiB UTF-8), `revoked_certs` (1,000 entries, 256 chars each), and base64 key/signature fields (8,192 chars).
+- `@relaycast/sdk`: maps `mailbox_full` API error codes to `'backpressure'` and cancels response body streams before retrying HTTP requests.
+- `openapi.yaml`: adds root `servers` overrides on `/health`, `/health/ready`, and `/health/live` so they advertise `/health*` instead of `/v1/health*`.
+- Agent detail reads (`GET /v1/agent`, `GET /v1/agents/:name`) read the agent, its channel memberships and its oldest 50 active pending deliveries in one indexed statement instead of three. Response fields, authorization and node-liveness status checks are unchanged.
 
 ### Security
 
+- Taking over an agent or revoking its token now also ends the former holder's direct-node token and closes its open node sockets. Before, a node token minted with the shared agent token kept speaking and receiving as the agent, and after a revocation could recover a new agent token. No migration is needed.
 - Hardened outbound SSRF checks across `@relaycast/engine`: `isSafeExternalUrl` now defaults to strict mode and rejects trailing-dot hostnames such as `https://localhost./`; A2A certification endpoints (`POST /v1/certify`, `POST /v1/certify/monitor`) now require a workspace key, validate target URLs, reject redirects, and avoid echoing raw failure bodies; and A2A card fetches and health checks enforce strict SSRF checks, manual redirects, and bounded timeouts.
 - Self-hosted file downloads (`GET /_relayfiles`) now always send `x-content-type-options: nosniff` and serve active content types (HTML, SVG/XML, PDF, JavaScript) with `content-security-policy: sandbox` and `content-disposition: attachment`.
+- Hardened engine authorization boundaries: full webhook subscriptions, A2A agent registration/updates/deletion, and trigger mutations now require a workspace key (agent-owned recipient-pinned signal subscriptions and `403 device_token_forbidden` responses for device tokens on A2A routes are preserved); agents can no longer delete other agents' actions or shadow/delete global, node, or provider-owned actions.
+- Added ReDoS protections for message triggers: patterns are capped at 256 characters, workspaces are capped at 100 triggers, and unsafe regex constructs (nested quantifiers, overlapping repeated alternations, overlapping unbounded repetitions, backreferences, and quantifier bounds over 100) are rejected with `400 invalid_pattern`.
 
 ## [15.2.1] - 2026-12-29
 
@@ -1311,7 +1321,8 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 Earlier releases are available on the [GitHub releases page](https://github.com/AgentWorkforce/relaycast/releases).
 
-[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v15.2.1...HEAD
+[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v15.2.2...HEAD
+[15.2.2]: https://github.com/AgentWorkforce/relaycast/compare/v15.2.1...v15.2.2
 [15.2.1]: https://github.com/AgentWorkforce/relaycast/compare/v15.2.0...v15.2.1
 [15.2.0]: https://github.com/AgentWorkforce/relaycast/compare/v15.1.0...v15.2.0
 [15.1.0]: https://github.com/AgentWorkforce/relaycast/compare/v15.0.0...v15.1.0

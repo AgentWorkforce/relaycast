@@ -6,6 +6,8 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 
 ## [Unreleased]
 
+## [15.2.2] - 2026-12-29
+
 ### Fixed
 
 - `WsClient` no longer resets `reconnectAttempt` or emits `.open` before the WebSocket handshake succeeds, guards scheduled reconnects against `Task.isCancelled` and `closed` so `disconnect()` cannot reopen the socket, and protects `options`/`reconnectAttempt` accesses under `lock`.

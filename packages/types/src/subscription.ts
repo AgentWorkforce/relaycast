@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 export const SubscribableEventTypeSchema = z.enum([
+  '*',
   'message.created',
   'message.updated',
   'thread.reply',
@@ -19,6 +20,8 @@ export const SubscribableEventTypeSchema = z.enum([
   'channel.archived',
   'member.joined',
   'member.left',
+  'member.channel_muted',
+  'member.channel_unmuted',
   'dm.received',
   'group_dm.received',
   'message.read',

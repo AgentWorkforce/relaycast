@@ -30,6 +30,8 @@ import { errorText } from './log.js';
 import { BOOTSTRAP_PROOF_HEADER, chooseWorkspaceId, isWorkspaceIdTaken } from './workspaceId.js';
 
 export const SERVICE_NAME = 'relaycast-actors-gateway';
+/** Dedicated cap for non-upload API request bodies (separate from `maxUploadBytes`). */
+export const MAX_JSON_BODY_BYTES = 1024 * 1024;
 /** How long a readiness answer from the control plane is reused. */
 const READINESS_CACHE_MS = 5_000;
 /** Between re-polls of an empty `GET /v1/deliveries?wait=`. */
@@ -145,6 +147,7 @@ export function createRequestHandler(ctx: GatewayContext, options: RequestHandle
     }
 
     const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
+    const apiBodyLimit = Math.min(MAX_JSON_BODY_BYTES, ctx.config.maxUploadBytes);
     if (req.method === 'POST' && path === '/v1/workspaces') {
       if (!ctx.config.publicWorkspaceCreate) return sendError(res, 404, 'not_found', 'Route not found');
       // Credentials carry a tag only this gateway's keyring signs, so a
@@ -160,7 +163,7 @@ export function createRequestHandler(ctx: GatewayContext, options: RequestHandle
       if ('error' in chosen) return sendError(res, chosen.error.status, chosen.error.code, chosen.error.message);
       const workspaceId = chosen.workspaceId;
       setWorkspace(workspaceId);
-      const body = await readBody(req, ctx.config.maxUploadBytes);
+      const body = await readBody(req, apiBodyLimit);
       let request = toActorRequest(req, url, body, requestId);
       const bearer = bearerToken(req);
       const owner = chosen.keyed && bearer ? parseArCredential(bearer) : undefined;
@@ -216,7 +219,7 @@ export function createRequestHandler(ctx: GatewayContext, options: RequestHandle
     }
     const workspaceId = credential.workspaceId;
     setWorkspace(workspaceId);
-    const body = hasBody ? await readBody(req, ctx.config.maxUploadBytes) : null;
+    const body = hasBody ? await readBody(req, apiBodyLimit) : null;
     const request = toActorRequest(req, url, body, requestId);
     const waitMs = deliveriesWaitMs(req, url);
     const response = waitMs === undefined

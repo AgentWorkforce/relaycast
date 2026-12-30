@@ -24,6 +24,7 @@ const RAW_CODE_MAP: Record<string, RelayErrorCode> = {
   agent_not_found: 'not_found',
   rate_limit_exceeded: 'rate_limited',
   backpressure: 'backpressure',
+  mailbox_full: 'backpressure',
   queue_overloaded: 'backpressure',
   workspace_stream_backpressure: 'backpressure',
   unauthorized: 'unauthorized',

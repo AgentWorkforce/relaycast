@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { requireTransactionCapability } from '../../ports/database.js';
-import { pendingEvents, webhookDeliveries } from '../../db/tables.js';
+import { eventSubscriptions, pendingEvents, webhookDeliveries } from '../../db/tables.js';
 import { deliverEvent, replayWebhookDelivery, signPayload } from '../../engine/eventDelivery.js';
 import { verifyStandardWebhook } from '../../lib/standardWebhook.js';
 import { createWorkspace, makeNodeStack, registerAgent, type TestStack } from './harness.js';
@@ -160,20 +160,23 @@ describe('subscription payload modes', () => {
     expect(posts[0]!.headers.get('webhook-id')).not.toBe(posts[1]!.headers.get('webhook-id'));
   });
 
-  it('does not reset either row if conversion revokes replay access after preflight', async () => {
+  it('does not reset either row if ownership revocation removes replay access after preflight', async () => {
     const agent = await registerAgent(stack.app, key, 'former-manager');
-    const sub = await create({});
+    const wsSub = await create({});
+    const sub = await create({ payload_mode: 'signal', filter: { recipients: [agent.agentId] } }, agent.token);
     const db = requireTransactionCapability(stack.runtime.deps.db);
     await db.insert(pendingEvents).values({
       id: 'evt', workspaceId, eventType: 'custom.event', payload: {}, status: 'completed', attempts: 3,
     });
-    await db.insert(webhookDeliveries).values({
-      id: 'whd', eventId: 'evt', subscriptionId: sub.id, status: 'failed', attempts: 3, lastStatus: 400,
-    });
+    await db.insert(webhookDeliveries).values([
+      { id: 'whd_ws', eventId: 'evt', subscriptionId: wsSub.id, status: 'failed', attempts: 3, lastStatus: 400 },
+      { id: 'whd', eventId: 'evt', subscriptionId: sub.id, status: 'failed', attempts: 3, lastStatus: 400 },
+    ]);
+    // Workspace full subscriptions are already refused at preflight for agents.
+    expect((await replayWebhookDelivery(db, workspaceId, wsSub.id, 'whd_ws', agent.agentId)).kind).toBe('not_found');
     const original = db.withTransaction.bind(db);
     const hook = vi.spyOn(db, 'withTransaction').mockImplementationOnce(async fn => {
-      const converted = await request('PATCH', '/' + sub.id + '/signal', { payload_mode: 'signal' });
-      expect(converted.status).toBe(200);
+      await db.update(eventSubscriptions).set({ signalAgentId: null }).where(eq(eventSubscriptions.id, sub.id));
       return original(fn);
     });
     try {
