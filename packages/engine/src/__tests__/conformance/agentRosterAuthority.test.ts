@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_ROSTER_RECENCY_MS, listAgents } from '../../engine/agent.js';
 import { directNodeIdForAgent, NODE_ONLINE_CANDIDATE_RECENCY_MS } from '../../engine/node.js';
 import { configureNodeLiveness, inspectNodesLiveness } from '../../engine/nodeLiveness.js';
-import { createWorkspace, makeNodeStack, type TestStack } from './harness.js';
+import { createWorkspace, enforceD1ParameterLimit, makeNodeStack, type TestStack } from './harness.js';
 import { RESTORE_INDEX, RESTORE_INDEX_DDL } from './livenessRestoreIndex.js';
 import type { NodeLivenessSnapshot } from '../../ports/nodeLiveness.js';
 
@@ -141,6 +141,29 @@ describe('hosted roster reads under node authority', () => {
       const plan = stack.runtime.handle.sqlite.prepare(`EXPLAIN QUERY PLAN ${statements[0].source}`)
         .all(...statements[0].params) as Array<{ detail: string }>;
       expect(plan.map(step => step.detail).join('\n')).toMatch(/SEARCH agents USING INDEX (agents_workspace_name_unique|idx_agents_roster)/);
+    });
+
+    it.each([99, 100])('looks up %i distinct names inside the D1 parameter limit', async (count) => {
+      vi.mocked(stack.runtime.handle.sqlite.prepare).mockRestore();
+      const other = await createWorkspace(stack.app, 'other-roster');
+      const names = Array.from({ length: count }, (_, i) => `bulk-${i}`);
+      const insert = stack.runtime.handle.sqlite.prepare(
+        'INSERT INTO agents (id, workspace_id, name, token_hash, status, last_seen) VALUES (?, ?, ?, ?, ?, ?)',
+      );
+      for (const name of names) {
+        insert.run(`ag_${name}`, workspaceId, name, `hash-${name}`, name === 'bulk-0' ? 'released' : 'idle', STALE);
+        insert.run(`ag_other_${name}`, other.workspaceId, name, `hash-other-${name}`, 'idle', STALE);
+      }
+
+      const guard = enforceD1ParameterLimit(stack);
+      try {
+        const response = await get(`/v1/agents?${names.map(name => `names=${name}`).join('&')}`);
+        expect(response.status).toBe(200);
+        const body = await response.json() as { data: Array<{ id: string }> };
+        expect(body.data.map(row => row.id).sort()).toEqual(names.slice(1).map(name => `ag_${name}`).sort());
+      } finally {
+        guard.restore();
+      }
     });
 
     it('drops metadata on request', async () => {
