@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { actionInvocations, agents, nodes } from '../../db/tables.js';
 import { createCredentialTagSigner } from '../../auth/credentialTags.js';
@@ -300,8 +300,9 @@ describe('direct node credential fencing', () => {
         v: 1, type: 'action.invoke', invocation_id: 'inv_late', action: 'secret', input: {},
       });
       await stack.settle();
+      // The check is a database read that settle() does not wait for.
+      await vi.waitFor(() => expect(sock.closed).toBe(true));
       expect(sock.received).toEqual([]);
-      expect(sock.closed).toBe(true);
     });
 
     for (const guarded of [true, false]) {
