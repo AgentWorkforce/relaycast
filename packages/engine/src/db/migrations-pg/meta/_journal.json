@@ -211,6 +211,20 @@
       "when": 1798520897171,
       "tag": "0029_agents_liveness_restore_index",
       "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1798563981132,
+      "tag": "0030_private_evidence",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1798563981559,
+      "tag": "0031_private_evidence_immutable",
+      "breakpoints": true
     }
   ]
 }

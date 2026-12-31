@@ -802,6 +802,8 @@ export const messages = sqliteTable(
     // refuses any UPDATE that changes it. Only the recipient's by-message
     // proof route returns the content; payloads carry `has_owner_approval`.
     ownerApproval: text('owner_approval', { mode: 'json' }).$type<Record<string, unknown>>(),
+    // Only a pending recipient may read this immutable attachment.
+    privateEvidence: text('private_evidence', { mode: 'json' }).$type<Record<string, unknown>>(),
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
     updatedAt: integer('updated_at', { mode: 'timestamp' }),
     // FTS5 search handled via separate virtual table + triggers

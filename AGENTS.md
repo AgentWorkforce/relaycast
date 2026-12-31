@@ -43,3 +43,8 @@ Khaliq, 2026-12-15 10:25 CET: "owner decisions channel should not be used, the m
 - Evaluate every finding. Address applicable feedback and explain declined changes; a PR with unaddressed feedback or conflicts is not ready.
 - When ready, loudly alert the CODEOWNERS and the agent that spawned you on Agent Relay.
 - Keep related older PRs moving by contacting their author agent; if unavailable, escalate to the CODEOWNERS or layered owner.
+
+## Product boundaries
+
+- Keep transactional messaging and registration guarantees in the engine. Put application rules, human-facing copy, account recovery decisions, credentials for external providers and device management in the consuming service.
+- For a new route, stored field, reserved identity or SDK option, document the invariant, a second application that can use it, the policy owner and the behavior without that owner. Protect legacy wire behavior with fixtures. See [the migration plan](docs/design/relaycast-product-boundaries.md).

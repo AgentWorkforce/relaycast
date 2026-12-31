@@ -88,9 +88,12 @@ const NON_SDK_OPENAPI_PATHS = new Set([
   '/v1/internal/workspaces',
   '/v1/internal/workspaces/{param}',
   '/v1/internal/workspaces/{param}/api-key',
+  '/v1/internal/workspaces/{param}/notices',
   '/v1/internal/workspaces/{param}/owner-approval-decisions',
+  '/v1/internal/workspaces/{param}/messages/{param}/private-evidence/redact-excerpt',
   '/v1/internal/workspaces/{param}/expiry',
   '/v1/internal/workspaces/{param}/import',
+  '/v1/internal/workspaces/{param}/agents/{param}/owner-binding',
   '/v1/internal/workspaces/{param}/messaging-policy',
   '/v1/internal/workspaces/{param}/agents',
   // Per-device person tokens: minted and revoked by the host that owns the person's sign-ins (Cloud).

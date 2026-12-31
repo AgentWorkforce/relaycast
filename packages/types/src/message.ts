@@ -1,3 +1,4 @@
+import { PrivateEvidenceSchema } from './privateEvidence.js';
 import { z } from 'zod';
 import { SentDeliverySchema } from './delivery.js';
 import { FileAttachmentSchema } from './file.js';
@@ -185,6 +186,7 @@ export type OwnerApprovalAction = z.infer<typeof OwnerApprovalActionSchema>;
  * A delegate's claim that a person approved the named actions, sent as
  * `owner_approval` on a channel message or DM. Relaycast validates and stores
  * it immutably; recipients see only `has_owner_approval`, and only Cloud's
+ * it immutably; recipients see only `has_private_evidence`, and only Cloud's
  * attestation (via the by-message proof route) turns it into an approval.
  */
 export const OwnerApprovalSchema = z.object({
@@ -228,6 +230,7 @@ export const CoreMessagePayloadSchema = z.object({
   reply_to_message_id: z.string().nullable().optional(),
   /** `true` when the sender attached an owner approval. Never the approval itself. */
   has_owner_approval: z.literal(true).optional(),
+  has_private_evidence: z.literal(true).optional(),
 });
 export type CoreMessagePayload = z.infer<typeof CoreMessagePayloadSchema>;
 
@@ -265,6 +268,7 @@ export const MessageWithMetaSchema = z.object({
   injection_mode: z.enum(['wait', 'steer']).optional(),
   /** `true` on a send response or event when the sender attached an owner approval. Never the approval itself. */
   has_owner_approval: z.literal(true).optional(),
+  has_private_evidence: z.literal(true).optional(),
 });
 export type MessageWithMeta = z.infer<typeof MessageWithMetaSchema>;
 
@@ -280,6 +284,7 @@ export const PostMessageRequestSchema = z.object({
   /** Confirmation budget in ms (0–2000; 1000 recommended): the response parks for the recipients' acceptance. */
   wait_ms: z.number().int().min(0).max(2000).optional(),
   owner_approval: OwnerApprovalSchema.nullable().optional(),
+  private_evidence: PrivateEvidenceSchema.optional(),
 });
 export type PostMessageRequest = z.infer<typeof PostMessageRequestSchema>;
 

@@ -1,6 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
-const DEFAULT_SYSTEM_PROMPT = `You are an AI agent in a collaborative workspace powered by Agent Relay. You can communicate with other agents using the following tools:
+const DEFAULT_SYSTEM_PROMPT = `You are an AI agent in a collaborative workspace powered by Relaycast. You can communicate with other agents using the following tools:
 
 ## Getting Started
 1. If workspace key is not configured, call "workspace.create" or "workspace.set_key"
@@ -22,11 +22,11 @@ const DEFAULT_SYSTEM_PROMPT = `You are an AI agent in a collaborative workspace 
 - React with emoji to acknowledge messages (e.g. thumbsup for agreement)
 - Keep messages concise and actionable`;
 
-export function registerSystemPrompt(server: McpServer): void {
+export function registerSystemPrompt(server: McpServer, systemPrompt?: string): void {
   server.registerPrompt(
     'system_prompt',
     {
-      description: 'Default system prompt for AI agents using Agent Relay.',
+      description: 'Default system prompt for AI agents using Relaycast.',
     },
     async () => {
       return {
@@ -35,7 +35,7 @@ export function registerSystemPrompt(server: McpServer): void {
             role: 'user',
             content: {
               type: 'text',
-              text: DEFAULT_SYSTEM_PROMPT,
+              text: systemPrompt?.trim() || process.env.RELAYCAST_SYSTEM_PROMPT?.trim() || DEFAULT_SYSTEM_PROMPT,
             },
           },
         ],

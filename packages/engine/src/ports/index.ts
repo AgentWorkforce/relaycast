@@ -1,5 +1,9 @@
+import type { MessageProjection } from './messageProjection.js';
+export type { MessageProjection, MessageProjectionFacts } from './messageProjection.js';
 import type { SenderIncarnationConfig } from './senderIncarnation.js';
 export * from './senderIncarnation.js';
+// Compatibility for existing @relaycast/engine/ports consumers.
+export { controlSenderEnrollmentResolver } from '../adapters/control/senderEnrollment.js';
 export type { NodeLivenessAuthority, NodeLivenessSnapshot } from './nodeLiveness.js';
 import type { NodeLivenessAuthority } from './nodeLiveness.js';
 export type { DeliveryWaiters, DeliveryWaitArgs, DeliveryStateWaitArgs } from './deliveryWaiters.js';
@@ -97,6 +101,8 @@ import type { CredentialTagger } from '../auth/credentialTags.js';
 
 /** Infrastructure ports the engine reads off the request context. */
 export interface EnginePorts {
+  /** Optional host-owned, content-free projection in the message commit. */
+  messageProjection?: MessageProjection;
   db: EngineDb;
   /** Optional message-search backend; omission preserves the existing SQLite/D1 FTS5 behavior. */
   search?: SearchIndex;
@@ -250,6 +256,10 @@ export interface EngineConfig {
    * Unset disables the surface entirely: every `/internal/*` route is 404.
    */
   internalSecret?: string;
+  /** Migrated deployments can refuse workspace-key owner repairs while retaining v1 readers. */
+  disableLegacyOwnerRecovery?: boolean;
+  /** Private notice producers. Dedicated credentials scoped to one workspace. */
+  noticeSenders?: readonly { workspaceId: string; producerId: string; secret: string }[];
   /**
    * Anonymous/public `POST /v1/workspaces`. Defaults to enabled (unset or
    * `true`). Set `false` on a deployment whose workspaces are provisioned by a

@@ -48,6 +48,7 @@ describe('0089_agent_canonical_name migration', () => {
         '0098_mobile_push.sql',
         '0099_mobile_push_credentials_and_queue.sql',
         '0100_agents_liveness_restore_index.sql',
+        '0101_private_evidence.sql',
       ]);
 
       const rows = handle.sqlite

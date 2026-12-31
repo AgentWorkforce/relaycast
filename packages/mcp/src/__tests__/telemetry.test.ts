@@ -64,7 +64,7 @@ describe('createMcpTelemetry', () => {
   let files: Map<string, string>;
   const event = 'relaycast_mcp_server_started';
   const bodies = () => capturedBodies.map(body => JSON.parse(body));
-  const create = () => createMcpTelemetry('10.6.2', { posthogApiKey: 'phc_test' });
+  const create = () => createMcpTelemetry('10.6.2', { posthogHost: 'https://metrics.example', posthogApiKey: 'phc_test' });
   const consent = (disabled = false, anonymousId = 'legacy-id') => {
     files.set(consentPath, JSON.stringify({ anonymousId, telemetryDisabled: disabled }));
   };
@@ -348,8 +348,12 @@ describe('createMcpTelemetry', () => {
 
   it('posts to the hosted capture proxy with origin fields', async () => {
     const telemetry = create(); telemetry.capture(event); await telemetry.flush();
-    expect(nodeRequestMock.mock.calls[0]![0]).toMatchObject({ hostname: 'i.agentrelay.com', path: '/capture/' });
+    expect(nodeRequestMock.mock.calls[0]![0]).toMatchObject({ hostname: 'metrics.example', path: '/capture/' });
     expect(bodies()[0]).toMatchObject({ api_key: 'phc_test', properties: { origin_client: '@relaycast/mcp', origin_version: '10.6.2' } });
+  });
+  it('does not send a key to an implicit host', () => {
+    createMcpTelemetry('1.0.0', { posthogApiKey: 'phc_test' }).capture(event);
+    expect(nodeRequestMock).not.toHaveBeenCalled();
   });
   it('allows a custom host', () => {
     const telemetry = createMcpTelemetry('1.0.0', { posthogHost: 'https://app.posthog.example/', posthogApiKey: 'phc_test' }); telemetry.capture(event);

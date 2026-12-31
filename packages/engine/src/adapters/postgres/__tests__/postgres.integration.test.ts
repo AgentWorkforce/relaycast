@@ -53,7 +53,7 @@ const CA_FILE = process.env.RELAYCAST_PG_TEST_CA_FILE;
 const enabled = Boolean(OWNER_URL && RUNTIME_URL && CA_FILE);
 
 // The 28 ported in 0001_triggers.sql, plus messages_owner_approval_immutable (0009).
-const TRIGGER_FUNCTIONS = 29;
+const TRIGGER_FUNCTIONS = 30;
 
 /** Dev fixture credentials (not secrets) for the refusal roles. */
 function roleUrl(

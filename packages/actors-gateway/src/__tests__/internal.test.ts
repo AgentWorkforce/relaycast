@@ -211,6 +211,20 @@ describe('internal admin API', () => {
     expect(harness.controlPlane.invocations.map((call) => [call.method, call.actorId])).toEqual([['handle', WORKSPACE_ID], ['handle', WORKSPACE_ID], ['handle', WORKSPACE_ID], ['handle', WORKSPACE_ID]]);
   });
 
+  it('only forwards the owner binding read and conditional PUT to the workspace actor', async () => {
+    harness = await startHarness({ workspace: adminWorkspace, env: { RELAYCAST_INTERNAL_SECRET: INTERNAL_SECRET } });
+    const url = `${harness.baseUrl}/internal/workspaces/${WORKSPACE_ID}/agents/a1/owner-binding`;
+    const headers = { authorization: `Bearer ${INTERNAL_SECRET}` };
+    for (const method of ['GET', 'PUT']) {
+      const response = await fetch(url, { method, headers, body: method === 'PUT' ? '{}' : undefined });
+      expect(response.status).toBe(200);
+      expect((await readJson(response)).data).toMatchObject({ method, url, authorization: headers.authorization });
+    }
+    expect((await fetch(url, { method: 'POST', headers })).status).toBe(404);
+    expect((await fetch(url)).status).toBe(401);
+    expect(harness.controlPlane.invocations).toHaveLength(2);
+  });
+
   it('forwards the messaging policy push, its health read and the visible_to roster to the workspace actor', async () => {
     harness = await startHarness({ workspace: adminWorkspace, env: { RELAYCAST_INTERNAL_SECRET: INTERNAL_SECRET } });
     const policyUrl = `${harness.baseUrl}/internal/workspaces/${WORKSPACE_ID}/messaging-policy`;

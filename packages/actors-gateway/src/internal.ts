@@ -21,7 +21,7 @@ import { BOOTSTRAP_PROOF_HEADER, IDEMPOTENCY_KEY_HEADER, chooseWorkspaceId, isWo
 export { INTERNAL_CAPABILITIES };
 
 const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
-const WORKSPACE_ROUTE = /^\/internal\/workspaces\/([^/]+)(\/api-key|\/expiry|\/messaging-policy|\/agents|\/messages\/[^/]+\/owner-approval\/redact-quote)?$/;
+const WORKSPACE_ROUTE = /^\/internal\/workspaces\/([^/]+)(\/api-key|\/expiry|\/messaging-policy|\/agents|\/agents\/[^/]+\/owner-binding|\/messages\/[^/]+\/(?:owner-approval\/redact-quote|private-evidence\/redact-excerpt))?$/;
 const IMPORT_ROUTE = /^\/internal\/workspaces\/([^/]+)\/import$/;
 /** Admin bodies are small; this is not the upload cap. */
 const MAX_INTERNAL_BODY_BYTES = 64 * 1024;
@@ -157,8 +157,9 @@ export async function handleInternal(ctx: GatewayContext, { req, res, url, reque
     // Control's messaging policy push and health read, and the roster it asks
     // for one agent (`?visible_to=`); the actor validates them.
     const isMessagingPolicy = (req.method === 'PUT' || req.method === 'GET') && match[2] === '/messaging-policy';
+    const isOwnerBinding = (req.method === 'GET' || req.method === 'PUT') && match[2]?.endsWith('/owner-binding');
     const isRoster = req.method === 'GET' && match[2] === '/agents';
-    if (isDelete || isKeyPush || isExpiry || isRedaction || isMessagingPolicy || isRoster) {
+    if (isDelete || isKeyPush || isExpiry || isRedaction || isMessagingPolicy || isRoster || isOwnerBinding) {
       const workspaceId = decodePathSegment(match[1]);
       if (workspaceId === undefined || !WORKSPACE_ID_PATTERN.test(workspaceId)) return sendError(res, 400, 'invalid_request', 'Invalid workspace id');
       // A workspace actor's id is a 64-bit snowflake (the engine refuses any

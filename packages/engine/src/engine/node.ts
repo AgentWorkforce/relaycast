@@ -1,5 +1,6 @@
 import { nodeMayOwn, providerLive, filterAsync, nodeLivenessAuthority, inspectNodeLiveness, snapshotOnline, invalidateDirectPresence } from './nodeLiveness.js';
 import { z } from 'zod';
+import { isEngineOwnedSender } from './messageMetadata.js';
 import { invalidateChannelCache } from './cache.js';
 import { and, asc, eq, exists, gt, gte, inArray, isNotNull, isNull, like, lt, lte, ne, notExists, or, sql } from 'drizzle-orm';
 import type {
@@ -3047,6 +3048,9 @@ export async function recoverAgentViaNode(
       ));
     if (!target) {
       throw codedError(`Agent "${message.name}" not found`, 'agent_not_found', 404);
+    }
+    if (isEngineOwnedSender(target)) {
+      throw codedError(`Agent name "${message.name}" is reserved`, 'invalid_agent_name', 400);
     }
     if (target.id !== message.expected_agent_id || target.originNodeId !== nodeId) {
       throw codedError(

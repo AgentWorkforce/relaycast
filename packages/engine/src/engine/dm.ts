@@ -1,3 +1,4 @@
+import { messageProjection } from '../ports/messageProjection.js';
 import * as sqlx from '../db/sqlx.js';
 import { z } from 'zod';
 import { eq, and, sql, lte, isNull, inArray, desc } from 'drizzle-orm';
@@ -57,7 +58,9 @@ import {
 import type { AgentDeviceStamp } from '../ports/auth.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
-import { APPROVAL_NOTICE_AGENT_NAME, APPROVAL_NOTICE_ORIGIN, canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
+import { APPROVAL_NOTICE_AGENT_NAME, APPROVAL_NOTICE_ORIGIN, PRIVATE_NOTICE_AGENT_NAME, PRIVATE_NOTICE_ORIGIN, PRIVATE_SENDER_MARKER, canonicalJson, canonicalUserMessageMetadata, publicMessageMetadata, sanitizeUserMessageMetadata } from './messageMetadata.js';
+import type { PrivateEvidence } from '@relaycast/types';
+import { messageHasPrivateEvidence, privateEvidenceFlag } from './privateEvidence.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
 import { newestSnowflakePage } from './snowflakePage.js';
 import { queryInChunks } from '../lib/queryChunks.js';
@@ -104,8 +107,8 @@ interface SendDmOptions {
   expectedRecipientAgentId?: string;
   /** A server-selected recipient for a system notice, never a name or address alias. */
   recipientAgentId?: string;
-  /** Set only by the owner-approval notice route. A matching sender name is not enough. */
-  systemNotice?: boolean;
+  /** Set only by protected notice handlers. A matching sender name is not enough. */
+  systemNotice?: true | 'private';
   /**
    * Server-derived material included in the direct-DM idempotency claim and
    * not stored on the message. A retry whose rendered text matches still
@@ -381,6 +384,7 @@ function buildDmMessageWrites(
     reply_to_message_id?: string;
     reply_required?: boolean;
     owner_approval?: OwnerApproval | null;
+    private_evidence?: PrivateEvidence;
   },
   attachments: AttachmentRow[],
   messageId: string,
@@ -436,6 +440,7 @@ function buildDmMessageWrites(
         metadata,
         sessionRef,
         ownerApproval: data.owner_approval ?? null,
+        privateEvidence: data.private_evidence ?? null,
         createdAt,
       })
       .returning(),
@@ -473,12 +478,12 @@ function buildDmMessageWrites(
 
 function buildDmResult(
   message: Pick<typeof messages.$inferSelect, 'id' | 'agentId' | 'body' | 'metadata' | 'createdAt'>
-    & Partial<Pick<typeof messages.$inferSelect, 'ownerApproval'>>,
+    & Partial<Pick<typeof messages.$inferSelect, 'ownerApproval' | 'privateEvidence'>>,
   conv: { id: string }, fromAgent: { name: string }, data: { to: string; mode?: 'wait' | 'steer'; reply_to_message_id?: string },
   attachments: AttachmentRow[],
 ) {
   const injectionMode = data.mode ?? 'wait';
-  const approvalFlag = ownerApprovalFlag(message.ownerApproval);
+  const approvalFlag = { ...ownerApprovalFlag(message.ownerApproval), ...privateEvidenceFlag(message.privateEvidence) };
   return {
     // Canonical converged shape (new)
     conversation_id: conv.id,
@@ -645,6 +650,7 @@ export async function sendDm(
     reply_to_message_id?: string;
     reply_required?: boolean;
     owner_approval?: OwnerApproval | null;
+    private_evidence?: PrivateEvidence;
   },
   options: SendDmOptions = {},
 ): Promise<SendDmResult> {
@@ -793,8 +799,8 @@ export async function sendDm(
     throw codedError(`Agent "${data.to}" not found`, 'agent_not_found', 404);
   }
   // Messaging policy: a denial is the same 404 as a missing agent. The
-  // owner-approval notice is a server-selected system message, never policy-gated.
-  const messagingGate = options.systemNotice === true || !(await messagingPolicyActive(db, workspaceId))
+  // private notice is a server-selected system message, never policy-gated.
+  const messagingGate = options.systemNotice || !(await messagingPolicyActive(db, workspaceId))
     ? null
     : await assertMayMessage(db, workspaceId, fromAgentId, toAgent.id, {
       surface: 'dm',
@@ -805,7 +811,10 @@ export async function sendDm(
     });
 
   const [fromAgent] = await db
-    .select({ name: agents.name, type: agents.type, node: addressNodeSelection() })
+    .select({
+      name: agents.name, type: agents.type, node: addressNodeSelection(),
+      ...(options.systemNotice === 'private' ? { privateSender: sqlx.startsWith(db, agents.tokenHash, PRIVATE_SENDER_MARKER) } : {}),
+    })
     .from(agents)
     .leftJoin(nodes, eq(nodes.id, agents.locationNodeId))
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, fromAgentId)));
@@ -814,13 +823,15 @@ export async function sendDm(
     throw codedError('Sender agent not found', 'internal_error', 500);
   }
   const senderStamp = senderStampMetadata(fromAgent, options.senderDevice);
-  const approvalNotice = options.systemNotice === true
-    && fromAgent.name === APPROVAL_NOTICE_AGENT_NAME
-    && fromAgent.type === 'system';
+  const privateNotice = options.systemNotice !== undefined
+    && fromAgent.name === (options.systemNotice === 'private' ? PRIVATE_NOTICE_AGENT_NAME : APPROVAL_NOTICE_AGENT_NAME)
+    && fromAgent.type === 'system'
+    && (options.systemNotice !== 'private' || Boolean(fromAgent.privateSender));
   // A notice is private to its recipient. If the sender row changed after the
   // route resolved it, fail closed: an ordinary DM would publish the decision
   // to the workspace stream and the message log. Nothing has been written yet.
-  if (options.systemNotice === true && !approvalNotice) {
+  if (options.systemNotice && !privateNotice) {
+    if (options.systemNotice === 'private') throw codedError('Private notice sender is unavailable', 'private_notice_unavailable', 503);
     throw codedError('Approval notice sender is unavailable', 'approval_notice_unavailable', 503);
   }
 
@@ -839,6 +850,9 @@ export async function sendDm(
   // before anything is written.
   if (data.reply_required !== undefined && (a2aTarget || options.receivedA2aAgentId)) {
     throw codedError('Explicit reply intent is not supported for A2A transport', 'reply_intent_not_allowed', 400);
+  }
+  if (data.private_evidence && a2aTarget) {
+    throw codedError('private_evidence cannot be sent to an external A2A agent', 'invalid_private_evidence', 400);
   }
   if (data.owner_approval && a2aTarget) {
     throw codedError('owner_approval cannot be sent to an external A2A agent', 'invalid_owner_approval', 400);
@@ -905,12 +919,13 @@ export async function sendDm(
 
   const deliveryId = toAgent.id !== fromAgentId ? `del_${generateId()}` : null;
   const metadata = dmMessageMetadata(data, senderStamp);
-  if (approvalNotice) metadata.__relaycast_origin = APPROVAL_NOTICE_ORIGIN;
+  if (privateNotice) metadata.__relaycast_origin = options.systemNotice === 'private' ? PRIVATE_NOTICE_ORIGIN : APPROVAL_NOTICE_ORIGIN;
 
   const publicResult = buildDmResult({
     id: messageId, agentId: fromAgentId, body: data.text, createdAt,
     metadata,
     ownerApproval: data.owner_approval ?? null,
+    privateEvidence: data.private_evidence ?? null,
   }, conv, fromAgent, options.address !== undefined ? { ...data, to: toAgent.name } : data, attachments);
   const eventData = buildDmReceivedEventData(publicResult, { fromName: fromAgent.name });
   const workspacePayload = transformForClient({
@@ -918,7 +933,7 @@ export async function sendDm(
   });
   const directClaimId = directRequestId;
   const notificationsDurable = Boolean(options.senderQualified || egressId || options.receivedA2aAgentId || inboundId || directClaimId);
-  const publishWorkspaceEvent = notificationsDurable && !approvalNotice;
+  const publishWorkspaceEvent = notificationsDurable && !privateNotice;
   // Webhook payload only. The subscription pre-filter sees the intended
   // recipient; the stored and delivered copies carry what the committed
   // delivery row says (none for a self-DM or a mailbox rejection).
@@ -983,7 +998,7 @@ export async function sendDm(
       );
     }
 
-    if (!approvalNotice) writes.push(
+    if (!privateNotice) writes.push(
       buildMessageLogWrite(writeDb, {
         workspaceId,
         messageId,
@@ -1039,6 +1054,11 @@ export async function sendDm(
     }
     // Reply exception (mode not off): the recipient may answer this sender.
     if (deliveryId) writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, fromAgentId, [toAgent.id], conv.id));
+    if (!privateNotice) writes.push(...(messageProjection(db)?.buildWrites(writeDb, {
+      workspaceId, messageId, channelId: conv.channelId, conversationId: conv.id,
+      senderAgentId: fromAgentId, kind: 'direct', mentionHandles: [],
+      ...(data.reply_to_message_id ? { replyToMessageId: data.reply_to_message_id } : {}),
+    }) ?? []));
     if (persistWebhookOutbox) {
       // `recipients` is read from the delivery row written earlier in this
       // batch, so the stored copy carries its SQL-assigned `seq`; no row
@@ -1075,7 +1095,7 @@ export async function sendDm(
       ));
     }
     return writes;
-  }, { requireAtomic: Boolean(workspacePolicy || a2aTarget || options.receivedA2aAgentId || inboundId || directClaimId) || data.reply_required !== undefined });
+  }, { requireAtomic: Boolean(messageProjection(db)) || Boolean(data.private_evidence) || Boolean(workspacePolicy || a2aTarget || options.receivedA2aAgentId || inboundId || directClaimId) || data.reply_required !== undefined });
   let admittedEventSeq: number | undefined;
   let repliedDeliveryIds: string[] | undefined;
   try {
@@ -1339,6 +1359,7 @@ export async function getDmMessages(
         agentName: agents.name,
         body: messages.body,
         metadata: messages.metadata,
+        hasPrivateEvidence: messageHasPrivateEvidence(),
         threadId: messages.threadId,
         replyToMessageId: messages.replyToMessageId,
         createdAt: messages.createdAt,
@@ -1361,6 +1382,7 @@ export async function getDmMessages(
     agent_id: r.agentId,
     agent_name: r.agentName,
     ...senderFields(r.metadata),
+    ...privateEvidenceFlag(r.hasPrivateEvidence),
     text: r.body,
     injection_mode: r.metadata?.injection_mode as 'wait' | 'steer' | undefined,
     metadata: publicMessageMetadata(r.metadata),

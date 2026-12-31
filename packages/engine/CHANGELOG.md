@@ -7,7 +7,13 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Added
+
+- Hosts can [project message facts](../../docs/host-message-projection.md) in the admission transaction. Private system notices are excluded.
+
+- Added [scoped notices](../../docs/private-notices.md), conditional owner binding and private evidence with excerpt redaction. Apply SQLite migration 0101 or PostgreSQL migrations 0030 and 0031 before upgrading. Existing approval routes remain supported. Agent cards default to the server URL.
 
 ## [15.2.2] - 2026-12-29
 

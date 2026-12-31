@@ -1,3 +1,5 @@
+import { configureMessageProjection } from './ports/messageProjection.js';
+import { validateNoticeSenders } from './config/noticeSenders.js';
 import { configureNodeLiveness } from './engine/nodeLiveness.js';
 import { isArWorkspaceId } from '@relaycast/types';
 import { acceptsOnlyAr, configureCredentials } from './auth/credentials.js';
@@ -80,6 +82,8 @@ import { mobilePushRoutes } from './routes/mobilePush.js';
  */
 export function createEngine(deps: EngineDeps): Hono<AppEnv> {
   assertInternalSecretStrength(deps.config?.internalSecret);
+  const noticeSenders = validateNoticeSenders(deps.config?.noticeSenders, deps.config?.internalSecret);
+  if (deps.messageProjection) configureMessageProjection(deps.db, deps.messageProjection);
   if (deps.nodeLiveness) configureNodeLiveness(deps.db, deps.nodeLiveness);
   if (deps.config?.credentialFormat === 'ar' && deps.config.workspaceId !== undefined && !isArWorkspaceId(deps.config.workspaceId)) {
     throw new Error('EngineConfig.workspaceId must be a 64-bit snowflake to mint ar_ credentials');
@@ -112,7 +116,7 @@ export function createEngine(deps: EngineDeps): Hono<AppEnv> {
     deliveryWaiters: deps.deliveryWaiters,
     mobilePush: deps.mobilePush,
     telemetry: safeTelemetrySink(deps.telemetry ?? new NoopTelemetrySink()),
-    config: deps.config ?? {},
+    config: noticeSenders ? { ...deps.config, noticeSenders } : deps.config ?? {},
   };
 
   const app = new Hono<AppEnv>();
@@ -137,8 +141,7 @@ export function createEngine(deps: EngineDeps): Hono<AppEnv> {
   // Health check
   app.route('/health', healthRoutes);
 
-  // Internal admin API for a trusted control plane; 404 unless
-  // config.internalSecret is set.
+  // Internal admin routes and separately scoped private notices.
   app.route('/internal', internalRoutes);
 
   // WebSocket upgrade route — delegates to the ConnectionRegistry port

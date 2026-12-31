@@ -1126,6 +1126,7 @@ export class WsClient {
             ...(isRecord(data.metadata) ? { metadata: data.metadata } : {}),
             // A flag only; the approval itself is never on the wire to recipients.
             ...(data.has_owner_approval === true ? { has_owner_approval: true } : {}),
+            ...(data.has_private_evidence === true ? { has_private_evidence: true } : {}),
           },
         };
       case 'thread.reply':
@@ -1198,6 +1199,7 @@ export class WsClient {
             ...(attachments.length ? { attachments } : {}),
             ...(typeof message.reply_to_message_id === 'string' ? { reply_to_message_id: message.reply_to_message_id } : {}),
             ...((message.has_owner_approval ?? data.has_owner_approval) === true ? { has_owner_approval: true } : {}),
+            ...((message.has_private_evidence ?? data.has_private_evidence) === true ? { has_private_evidence: true } : {}),
           },
         };
       }

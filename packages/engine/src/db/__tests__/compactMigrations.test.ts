@@ -83,11 +83,12 @@ function snapshot(handle: SqliteDbHandle) {
       // the new columns.
       // 0081 adds the receiver-acceptance and reply confirmation columns,
       // nullable and never backfilled; 0087 adds the nullable, immutable
-      // owner approval.
+      // owner approval. 0101 adds nullable private evidence.
       if (name === 'messages') {
         const {
           reply_to_message_id: _replyToMessageId,
           owner_approval: _ownerApproval,
+          private_evidence: _privateEvidence,
           reply_required: _replyRequired,
           ...existing
         } = row as Record<string, unknown>;
@@ -250,11 +251,11 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
         table = { ...table, sql: table.sql.replace(', last_read_id TEXT', '') };
       }
       // 0081 appends nullable confirmation columns and 0087 the owner
-      // approval. Remove only that additive DDL.
+      // approval and 0101 the private evidence. Remove only that additive DDL.
       if (table.name === 'messages') {
         table = {
           ...table,
-          sql: table.sql.replace(', reply_to_message_id TEXT', '').replace(', owner_approval TEXT', '').replace(', reply_required INTEGER CHECK (reply_required IS NULL OR reply_required IN (0, 1))', ''),
+          sql: table.sql.replace(', reply_to_message_id TEXT', '').replace(', owner_approval TEXT', '').replace(', private_evidence TEXT', '').replace(', reply_required INTEGER CHECK (reply_required IS NULL OR reply_required IN (0, 1))', ''),
         };
       }
       if (table.name === 'deliveries') {

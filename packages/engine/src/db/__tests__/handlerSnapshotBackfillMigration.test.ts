@@ -60,6 +60,7 @@ describe('registered invocation handler snapshot backfill', () => {
         '0098_mobile_push.sql',
         '0099_mobile_push_credentials_and_queue.sql',
         '0100_agents_liveness_restore_index.sql',
+        '0101_private_evidence.sql',
       ]);
       expect(handle.sqlite.prepare(`
         SELECT id, handler_agent_id, handler_node_id, spawn_dispatch_generation

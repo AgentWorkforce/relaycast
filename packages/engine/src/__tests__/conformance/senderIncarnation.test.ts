@@ -78,6 +78,30 @@ describe('qualified OP sender admission', () => {
     const copiedBearer = await request('/v1/dm', alice.token, body, { ...headers, 'Relay-Sender-Proof': encode({ ...JSON.parse(Buffer.from(headers['Relay-Sender-Proof'], 'base64url').toString()), signature: 'A'.repeat(86) }) });
     expect(copiedBearer.response.status).toBe(403);
   });
+  it('binds signed evidence to the exact DM path, body and recipient', async () => {
+    const epoch = (await enroll()).json.data.sender_incarnation.id;
+    const path = '/v1/dm/with-evidence';
+    const evidence = { kind: 'org.example.receipt', version: 1, payload: { ref: 'private' } };
+    const input = { to: 'bob', expected_recipient_id: bob.agentId, text: 'signed receipt', private_evidence: evidence };
+    const body = JSON.stringify(input);
+    const frozen = proofHeaders(epoch, body, 'evidence', path);
+    const invalid = JSON.stringify({ ...input, private_evidence: { ...evidence, version: 0 } });
+    const malformed = await request(path, alice.token, invalid, proofHeaders(epoch, invalid, 'bad-evidence', path).headers);
+    expect(malformed.response.status).toBe(400);
+    expect((await request(path, alice.token, body, proofHeaders(epoch, body).headers)).response.status).toBe(403);
+    const changed = JSON.stringify({ ...input, private_evidence: { ...evidence, version: 2 } });
+    expect((await request(path, alice.token, changed, frozen.headers)).response.status).toBe(403);
+    const wrong = JSON.stringify({ ...input, expected_recipient_id: alice.agentId });
+    expect((await request(path, alice.token, wrong, proofHeaders(epoch, wrong, 'wrong-target', path).headers)).response.status).toBe(409);
+    expect(await stack.runtime.deps.db.select().from(messages)).toHaveLength(0);
+    const sent = await request(path, alice.token, body, frozen.headers);
+    expect(sent.response.status).toBe(201);
+    expect(sent.json.data.has_private_evidence).toBe(true);
+    expect(sent.json.data).not.toHaveProperty('private_evidence');
+    expect((await request(path, alice.token, body, frozen.headers)).json.data.id).toBe(sent.json.data.id);
+    expect(await stack.runtime.deps.db.select().from(messages)).toMatchObject([{ privateEvidence: evidence }]);
+  });
+
   it('binds a guarded DM proof to its path and recipient ID, with exact replay', async () => {
     const epoch = (await enroll()).json.data.sender_incarnation.id;
     const path = '/v1/dm/guarded';
@@ -270,32 +294,36 @@ describe('qualified OP sender admission', () => {
     expect((await stack.runtime.deps.db.select().from(messages))).toHaveLength(0);
     expect((await stack.runtime.deps.db.select().from(directDmIdempotency))).toHaveLength(0);
   });
-  it('requires scoped Gate translation of the original proof and rejects target substitution', async () => {
+  it.each(['/v1/dm', '/v1/dm/with-evidence'])('requires scoped Gate translation and rejects target substitution on %s', async path => {
+    const extra = path === '/v1/dm' ? {} : {
+      expected_recipient_id: bob.agentId, private_evidence: { kind: 'org.example.receipt', version: 1, payload: { ref: 'private' } },
+    };
     translator = 'gate-test'; const epoch = (await enroll()).json.data.sender_incarnation.id;
-    const original = JSON.stringify({ to: '@bob', text: 'Gate original intent' });
-    const final = JSON.stringify({ to: 'bob', text: 'Gate original intent', data: { relaygate: { group: 'allowed' } } });
-    const frozen = proofHeaders(epoch, original, 'gate-operation');
+    const original = JSON.stringify({ ...extra, to: '@bob', text: 'Gate original intent' });
+    const final = JSON.stringify({ ...extra, to: 'bob', text: 'Gate original intent', data: { relaygate: { group: 'allowed' } } });
+    const frozen = proofHeaders(epoch, original, 'gate-operation', path);
     const now = Date.now();
-    const t = { v: 3, translator_id: 'gate-test', key_id: 'key-test', audience: 'https://engine.example', purpose: 'op-sender:attest', issued_at: new Date(now).toISOString(), expires_at: new Date(now + 25000).toISOString(), original_proof_sha256: frozen.originalHash, final_path: '/v1/dm', final_body_sha256: digest(final), target_kind: 'agent', target_id: bob.agentId, mapping_revision: 'policy-1-target-bob' };
+    const t = { v: 3, translator_id: 'gate-test', key_id: 'key-test', audience: 'https://engine.example', purpose: 'op-sender:attest', issued_at: new Date(now).toISOString(), expires_at: new Date(now + 25000).toISOString(), original_proof_sha256: frozen.originalHash, final_path: path, final_body_sha256: digest(final), target_kind: 'agent', target_id: bob.agentId, mapping_revision: 'policy-1-target-bob' };
     const translation = (target: string, expired = false, requestKey = 'gate-operation', originalHash = frozen.originalHash) => {
       const tr = { ...t, target_id: target, original_proof_sha256: originalHash, ...(expired ? { issued_at: new Date(now - 60000).toISOString(), expires_at: new Date(now - 35000).toISOString() } : {}) };
       const tuple = JSON.stringify(['relaycast.op-sender.translation.v3', tr.translator_id, tr.key_id, tr.audience, tr.purpose, tr.issued_at, tr.expires_at, workspace.workspaceId, alice.agentId, epoch, requestKey, tr.original_proof_sha256, 'POST', tr.final_path, tr.final_body_sha256, tr.target_kind, tr.target_id, tr.mapping_revision]);
       return encode({ ...tr, signature: createHmac('sha256', Buffer.from(vector.translation_key, 'base64url')).update(tuple).digest('base64url') });
     };
-    expect((await request('/v1/dm', alice.token, final, frozen.headers)).response.status).toBe(403);
-    expect((await request('/v1/dm', alice.token, final, { ...frozen.headers, 'Relay-Sender-Translation': translation(alice.agentId) })).response.status).toBe(403);
+    expect((await request(path, alice.token, final, frozen.headers)).response.status).toBe(403);
+    expect((await request(path, alice.token, final, { ...frozen.headers, 'Relay-Sender-Translation': translation(alice.agentId) })).response.status).toBe(403);
     const tampered = JSON.parse(Buffer.from(translation(bob.agentId), 'base64url').toString());
     tampered.expires_at = new Date(now + 24000).toISOString(); // Still fresh, but no new HMAC.
-    expect((await request('/v1/dm', alice.token, final, { ...frozen.headers, 'Relay-Sender-Translation': encode(tampered) })).response.status).toBe(403);
+    expect((await request(path, alice.token, final, { ...frozen.headers, 'Relay-Sender-Translation': encode(tampered) })).response.status).toBe(403);
     expect(await stack.runtime.deps.db.select().from(messages)).toHaveLength(0);
-    const accepted = await request('/v1/dm', alice.token, final, { ...frozen.headers, 'Relay-Sender-Translation': translation(bob.agentId) });
+    const accepted = await request(path, alice.token, final, { ...frozen.headers, 'Relay-Sender-Translation': translation(bob.agentId) });
     expect(accepted.response.status).toBe(201);
+    if (extra.private_evidence) expect(accepted.json.data.has_private_evidence).toBe(true);
     controlDown = true;
-    const replay = await request('/v1/dm', alice.token, final, { ...frozen.headers, 'Relay-Sender-Translation': translation(bob.agentId, true) });
+    const replay = await request(path, alice.token, final, { ...frozen.headers, 'Relay-Sender-Translation': translation(bob.agentId, true) });
     expect(replay.response.status).toBe(201); expect(replay.json.data.id).toBe(accepted.json.data.id);
     expect(replay.response.headers.get('Idempotency-Replayed')).toBe('true');
-    const fresh = proofHeaders(epoch, original, 'expired-new-operation');
-    expect((await request('/v1/dm', alice.token, final, { ...fresh.headers, 'Relay-Sender-Translation': translation(bob.agentId, true, 'expired-new-operation', fresh.originalHash) })).response.status).toBe(403);
+    const fresh = proofHeaders(epoch, original, 'expired-new-operation', path);
+    expect((await request(path, alice.token, final, { ...fresh.headers, 'Relay-Sender-Translation': translation(bob.agentId, true, 'expired-new-operation', fresh.originalHash) })).response.status).toBe(403);
     expect((await stack.runtime.deps.db.select().from(messages))).toHaveLength(1);
   });
   it('reports invalid capture proofs as expected client refusals without unhandled error logs', async () => {

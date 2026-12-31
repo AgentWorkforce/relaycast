@@ -1,3 +1,5 @@
+import { parseMessageMentions } from './mentions.js';
+import { messageProjection } from '../ports/messageProjection.js';
 import { assertMayPostToChannel } from './messagingPolicy.js';
 import { prepareAuthorityFanout } from './deliveryWrites.js';
 import { eq, and } from 'drizzle-orm';
@@ -309,6 +311,10 @@ export async function triggerWebhook(
         authorityLeases, rejectOnOverflow: true,
       workspacePolicy,
     }));
+    writes.push(...(messageProjection(db)?.buildWrites(writeDb, {
+      workspaceId: webhook.workspaceId, messageId, channelId: webhook.channelId,
+      senderAgentId: postingAgentId, kind: 'webhook', mentionHandles: parseMessageMentions(text),
+    }) ?? []));
     return writes;
   }, { requireAtomic: true }).catch(rethrowMailboxError);
   const [message] = results[0] as (typeof messages.$inferSelect)[];
@@ -431,6 +437,10 @@ export async function triggerIntegrationMessage(
       }),
     );
 
+    writes.push(...(messageProjection(db)?.buildWrites(writeDb, {
+      workspaceId, messageId, channelId, senderAgentId: postingAgentId,
+      kind: 'webhook', mentionHandles: parseMessageMentions(data.text),
+    }) ?? []));
     return writes;
   }, { requireAtomic: true }).catch(rethrowMailboxError);
   const [message] = results[0] as (typeof messages.$inferSelect)[];

@@ -98,7 +98,7 @@ export function buildAgentCard(agent: AgentCardSource, workspaceName: string, ba
   const description = card?.description
     ?? nonEmptyString(agent.persona)
     ?? nonEmptyString(metadata.description)
-    ?? `${agent.name} on Agent Relay`;
+    ?? `${agent.name} in ${workspaceName}`;
   const skills: AgentCardSkill[] = declared.map((skill) => ({
     id: skill.id,
     name: skill.name,
@@ -118,7 +118,7 @@ export function buildAgentCard(agent: AgentCardSource, workspaceName: string, ba
     url: `${baseUrl}/a2a/rpc`,
     preferredTransport: 'JSONRPC',
     version: card?.version ?? '1',
-    provider: { organization: workspaceName, url: 'https://agentrelay.com' },
+    provider: { organization: workspaceName, url: baseUrl },
     ...(card?.documentation_url ? { documentationUrl: card.documentation_url } : {}),
     capabilities: { streaming: false, pushNotifications: false },
     defaultInputModes: ['text/plain'],

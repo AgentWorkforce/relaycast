@@ -86,6 +86,7 @@ export function makeNodeStack(options?: {
   workspaceBootstrapProofRequired?: boolean;
   allowWorkspaceKeyRotation?: boolean;
   internalSecret?: string;
+  disableLegacyOwnerRecovery?: boolean;
   publicWorkspaceCreate?: boolean;
   admission?: AdmissionHooks;
   rateLimitPerMinute?: number;
@@ -124,6 +125,7 @@ export function makeNodeStack(options?: {
         workspaceBootstrapProofRequired: options?.workspaceBootstrapProofRequired,
         allowWorkspaceKeyRotation: options?.allowWorkspaceKeyRotation,
         internalSecret: options?.internalSecret,
+        disableLegacyOwnerRecovery: options?.disableLegacyOwnerRecovery,
         publicWorkspaceCreate: options?.publicWorkspaceCreate,
         rateLimitPerMinute: options?.rateLimitPerMinute,
         credentialFormat: options?.credentialFormat,

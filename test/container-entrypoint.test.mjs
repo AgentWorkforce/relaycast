@@ -316,6 +316,18 @@ test('the container config path reads the credential keyring and format through 
   }
 });
 
+test('the container can disable legacy owner recovery and rejects invalid opt-outs', async () => {
+  const engine = await import('@relaycast/engine/node');
+  const config = (value) => containerEngineConfig({ RELAYCAST_DISABLE_LEGACY_OWNER_RECOVERY: value }, {}, engine);
+  assert.equal(containerEngineConfig({}, {}, engine).disableLegacyOwnerRecovery, undefined);
+  assert.equal(config('false').disableLegacyOwnerRecovery, undefined);
+  assert.equal(config('true').disableLegacyOwnerRecovery, true);
+  for (const raw of ['', '1', 'yes', ' true ']) {
+    assert.throws(() => config(raw), (error) =>
+      error instanceof BaseUrlError && error.code === 'invalid_legacy_owner_recovery');
+  }
+});
+
 test('the container reads the APNs key from env or files and refuses an incomplete or malformed one', async (t) => {
   const engine = await import('@relaycast/engine/node');
   const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });

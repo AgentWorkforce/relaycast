@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { startPostgresServer, startServer } from '../entrypoints/node.js';
+import { noticeSendersFromEnv } from '../config/noticeEnv.js';
 import { apnsConfigFromEnv } from '../config/apnsEnv.js';
 import { credentialConfigFromEnv } from '../config/credentialEnv.js';
 import { ConfigError, secretFromEnv } from './secretEnv.js';
@@ -30,6 +31,9 @@ Options:
   -h, --help         Show this help
 
 Environment:
+  RELAYCAST_DISABLE_LEGACY_OWNER_RECOVERY
+                                    Set true to disable workspace-key owner repair
+  RELAYCAST_NOTICE_SENDERS(_FILE)   JSON list of workspace-scoped private notice senders
   RELAYCAST_INTERNAL_SECRET(_FILE)  Enable the /internal admin API for a trusted
                                     control plane (Authorization: Bearer <secret>;
                                     at least 32 characters)
@@ -198,6 +202,11 @@ async function main(): Promise<void> {
     throw new ConfigError('RELAYCAST_PUBLIC_WORKSPACE_CREATE must be "true" or "false"');
   }
 
+  const disableLegacyOwnerRecovery = process.env.RELAYCAST_DISABLE_LEGACY_OWNER_RECOVERY;
+  if (disableLegacyOwnerRecovery !== undefined && disableLegacyOwnerRecovery !== 'true' && disableLegacyOwnerRecovery !== 'false') {
+    throw new ConfigError('RELAYCAST_DISABLE_LEGACY_OWNER_RECOVERY must be "true" or "false"');
+  }
+  const noticeSenders = noticeSendersFromEnv(process.env);
   const credentials = credentialConfigFromEnv(process.env);
   const apns = apnsConfigFromEnv(process.env);
 
@@ -207,11 +216,13 @@ async function main(): Promise<void> {
     config: {
       environment: opts.environment,
       ...credentials,
+      ...(noticeSenders ? { noticeSenders } : {}),
       ...(workspaceBootstrapSecret ? { workspaceBootstrapSecret } : {}),
       ...(process.env.RELAYCAST_WORKSPACE_BOOTSTRAP_PROOF_REQUIRED === 'true'
         ? { workspaceBootstrapProofRequired: true }
         : {}),
       ...(internalSecret ? { internalSecret } : {}),
+      ...(disableLegacyOwnerRecovery === 'true' ? { disableLegacyOwnerRecovery: true } : {}),
       ...(publicWorkspaceCreate === 'false' ? { publicWorkspaceCreate: false } : {}),
       ...(Object.keys(mailbox).length > 0 ? { mailbox } : {}),
     },

@@ -1,3 +1,4 @@
+import { messageProjection } from '../ports/messageProjection.js';
 import { codedError } from '../lib/httpError.js';
 import { assertMayPostToChannel, noteReplyGrants, replyGrantWrites } from './messagingPolicy.js';
 import { prepareAuthorityFanout } from './deliveryWrites.js';
@@ -22,6 +23,8 @@ import { DEFAULT_MAILBOX_DEPTH_CAP, DEFAULT_MAILBOX_TTL_MS, DEFAULT_OFFLINE_FANO
 import type { WorkspaceDeliveryPolicy } from './workspaceDeliveryPolicy.js';
 import { fetchAttachmentsBatch, resolveSendAttachments, type AttachmentRow } from './attachments.js';
 import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessionMessages.js';
+import type { PrivateEvidence } from '@relaycast/types';
+import { messageHasPrivateEvidence, privateEvidenceFlag } from './privateEvidence.js';
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
 import { fetchThreadReplyStats } from './thread.js';
 import type { ObserverToken } from './observerToken.js';
@@ -43,6 +46,7 @@ export async function postMessage(
     reply_required?: boolean;
     /** Validated by the route; stored in its own immutable column. */
     owner_approval?: OwnerApproval | null;
+    private_evidence?: PrivateEvidence;
   },
   options: {
     mailbox?: MailboxConfig;
@@ -54,11 +58,13 @@ export async function postMessage(
 ) {
   const startedAtMs = Date.now();
   // Messaging policy: a channel backing a DM or group DM is that conversation.
-  // Ordinary channels are out of scope; mode off returns before any query.
-  const { gate: messagingGate, recipientIds, conversationId: messagingConversationId } = await assertMayPostToChannel(db, workspaceId, channelId, agentId, {
+  const projection = messageProjection(db);
+  const { gate: messagingGate, recipientIds, conversation } = await assertMayPostToChannel(db, workspaceId, channelId, agentId, {
     surface: 'channel.dm_post',
+    resolveConversation: Boolean(projection),
     notFound: options.messagingNotFound ?? (() => codedError('Channel not found', 'channel_not_found', 404)),
   });
+  const messagingConversationId = conversation?.id ?? null;
   const messageId = generateId();
 
   const mentionedHandles = new Set(parseMessageMentions(data.text));
@@ -103,6 +109,7 @@ export async function postMessage(
           sessionRef,
           hasAttachments,
           ownerApproval: data.owner_approval ?? null,
+          privateEvidence: data.private_evidence ?? null,
           replyRequired: data.reply_required ?? null,
           createdAt,
         })
@@ -164,8 +171,14 @@ export async function postMessage(
 
     writes.push(...replyGrantWrites(writeDb, workspaceId, messagingGate, agentId, recipientIds, messagingConversationId));
 
+    writes.push(...(projection?.buildWrites(writeDb, {
+      workspaceId, messageId, channelId, senderAgentId: agentId,
+      kind: !conversation ? 'channel' : conversation.dmType === '1:1' ? 'direct' : 'group',
+      ...(conversation && { conversationId: conversation.id }),
+      mentionHandles: conversation ? [] : Array.from(mentionedHandles),
+    }) ?? []));
     return writes;
-  }, { requireAtomic: Boolean(options.workspaceDeliveryPolicy) || data.reply_required !== undefined });
+  }, { requireAtomic: Boolean(projection) || Boolean(data.private_evidence) || Boolean(options.workspaceDeliveryPolicy) || data.reply_required !== undefined });
   noteReplyGrants(db, workspaceId, messagingGate, agentId, recipientIds, messagingConversationId);
   const [message] = results[0] as (typeof messages.$inferSelect)[];
   const deliveryOutcomes: DeliveryOutcomeRecords = await fetchChannelDeliveryOutcomes(db, {
@@ -194,6 +207,7 @@ export async function postMessage(
     attachments,
     injection_mode: data.mode ?? 'wait',
     ...ownerApprovalFlag(message.ownerApproval),
+    ...privateEvidenceFlag(message.privateEvidence),
     _deliveries: deliveryOutcomes.deliveries,
     _delivery_rejections: deliveryOutcomes.rejections,
   };
@@ -231,6 +245,7 @@ export async function getMessages(
         metadata: sql`${messages.metadata}`.mapWith(messages.metadata),
         hasAttachments: sql`${messages.hasAttachments}`.mapWith(messages.hasAttachments),
         createdAt: sql`${messages.createdAt}`.mapWith(messages.createdAt),
+        hasPrivateEvidence: messageHasPrivateEvidence(),
         updatedAt: sql`${messages.updatedAt}`.mapWith(messages.updatedAt),
       })
       .from(sql`${messages} ${sqlx.indexedBy(db, 'idx_messages_channel_length_id')}`)
@@ -302,6 +317,7 @@ export async function getMessages(
     agent_id: row.agentId,
     agent_name: displayAgentName(row.metadata, row.agentName),
     ...senderFields(row.metadata),
+    ...privateEvidenceFlag(row.hasPrivateEvidence),
     text: row.body,
     blocks: (row.blocks as unknown[] | null) || null,
     metadata: publicMessageMetadata(row.metadata),
@@ -336,6 +352,7 @@ export async function getMessage(
       metadata: messages.metadata,
       hasAttachments: messages.hasAttachments,
       createdAt: messages.createdAt,
+      hasPrivateEvidence: messageHasPrivateEvidence(),
       updatedAt: messages.updatedAt,
     })
     .from(messages)
@@ -368,6 +385,7 @@ export async function getMessage(
     agent_id: row.agentId,
     agent_name: displayAgentName(row.metadata, row.agentName),
     ...senderFields(row.metadata),
+    ...privateEvidenceFlag(row.hasPrivateEvidence),
     text: row.body,
     blocks: (row.blocks as unknown[] | null) || null,
     metadata: publicMessageMetadata(row.metadata),

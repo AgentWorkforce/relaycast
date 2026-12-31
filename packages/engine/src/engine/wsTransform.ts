@@ -44,6 +44,7 @@ export function transformForClient(event: WsEvent): Record<string, unknown> {
           ...(isRecord(d.metadata) ? { metadata: d.metadata } : {}),
           // A flag only: the recipient's node asks Cloud to attest the approval.
           ...(d.has_owner_approval === true ? { has_owner_approval: true } : {}),
+          ...(d.has_private_evidence === true ? { has_private_evidence: true } : {}),
         },
       };
 
@@ -119,6 +120,7 @@ export function transformForClient(event: WsEvent): Record<string, unknown> {
           ...(injectionMode ? { injection_mode: injectionMode } : {}),
           ...(attachments.length ? { attachments } : {}),
           ...((msg.has_owner_approval ?? d.has_owner_approval) === true ? { has_owner_approval: true } : {}),
+          ...((msg.has_private_evidence ?? d.has_private_evidence) === true ? { has_private_evidence: true } : {}),
         },
       };
     }

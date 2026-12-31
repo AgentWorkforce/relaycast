@@ -1,8 +1,8 @@
 import { nodeLivenessAuthority, inspectNodeLiveness, inspectNodesLiveness, invalidateDirectPresence } from './nodeLiveness.js';
 import type { NodeLivenessSnapshot } from '../ports/nodeLiveness.js';
-import { eq, and, exists, gt, lt, ne, or, sql, inArray, isNull, type Column, type SQL } from 'drizzle-orm';
+import { eq, and, desc, exists, gt, lt, ne, not, or, sql, inArray, isNull, type Column, type SQL } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
-import { agents, agentNodeBindings, agentRecoveryCredentials, channels, channelMembers, dmParticipants, deliveries, nodes } from '../db/tables.js';
+import { agents, agentIdentityAudit, agentNodeBindings, agentRecoveryCredentials, channels, channelMembers, dmParticipants, deliveries, nodes } from '../db/tables.js';
 import { randomHex, sha256Hex } from '../lib/crypto.js';
 import { generateId } from './snowflake.js';
 import { invalidateChannelCache } from './cache.js';
@@ -18,7 +18,7 @@ import {
   canonicalizeAgentName,
   validateAgentName,
 } from '@relaycast/types';
-import { APPROVAL_NOTICE_AGENT_NAME, WEBHOOK_AGENT_NAME } from './messageMetadata.js';
+import { APPROVAL_NOTICE_AGENT_NAME, PRIVATE_NOTICE_AGENT_NAME, PRIVATE_SENDER_MARKER, WEBHOOK_AGENT_NAME } from './messageMetadata.js';
 import { issueCredential } from '../auth/credentials.js';
 import * as sqlx from '../db/sqlx.js';
 
@@ -38,6 +38,15 @@ export const AGENT_IDENTITY_HASH_PATTERN = /^[a-f0-9]{64}$/;
 const AGENT_IDENTITY_METADATA_JSON_PATH = `$.${AGENT_IDENTITY_METADATA_KEY}`;
 export const DESKTOP_OWNER_RECOVERY_AUDIT_KEY = 'desktop_owner_recovery_audit_id';
 export const DESKTOP_OWNER_METADATA_KEYS = ['owner_hash', 'cloud_user_id', 'cloud_workspace_id'] as const;
+export const OWNER_REVOCATION_AUDIT_KEY = 'owner_binding_revoked_by';
+
+export function withoutOwnerBinding(db: Db, metadata: SQL): SQL {
+  for (const key of [...DESKTOP_OWNER_METADATA_KEYS, DESKTOP_OWNER_RECOVERY_AUDIT_KEY]) {
+    metadata = sqlx.jsonRemove(db, metadata, { bind: `$.${key}` });
+  }
+  return metadata;
+}
+
 const DESKTOP_SESSION_BINDING_KEYS = ['source', 'session_kind', 'session_id'] as const;
 
 function hasValidRegistrationIdentity(
@@ -202,6 +211,9 @@ export function assertRegistrableAgentName(name: string): string {
     throw codedError(validation.reason, 'invalid_agent_name', 400);
   }
   assertUnreservedAgentName(name);
+  if (validation.canonical === PRIVATE_NOTICE_AGENT_NAME) {
+    throw codedError(`Agent name "${name}" is reserved for private notices`, 'invalid_agent_name', 400);
+  }
   return validation.canonical;
 }
 
@@ -645,6 +657,13 @@ export async function listAgents(
       && Date.parse(a.last_seen) < now - AGENT_ROSTER_RECENCY_MS));
 }
 
+// Historical approval identities have a separate internal reclamation path.
+function assertMutableIdentity(name: string, isPrivateSender: boolean) {
+  if (isPrivateSender) {
+    throw codedError(`Agent name "${name}" is reserved`, 'invalid_agent_name', 400);
+  }
+}
+
 /** Pending deliveries listed on the agent detail, oldest first. */
 export const AGENT_DETAIL_PENDING_DELIVERY_LIMIT = 50;
 
@@ -676,6 +695,7 @@ type AgentDetailRow = {
   node_name: string | null;
   node_role: string | null;
   node_machine_id: string | null;
+  private_sender: boolean | number | null;
   role: string | null;
   message_id: string | null;
   mode: string | null;
@@ -716,18 +736,19 @@ export function agentDetailQuery(db: sqlx.DialectSource, workspaceId: string, na
     SELECT 'agent' AS kind, ${agents.id} AS id, ${agents.name} AS name, ${agents.createdAt} AS at,
       ${agents.status} AS status, ${none('bigint')} AS ord,
       ${sql.join(agentOnly.map(([column, as]) => sql`${column} AS ${sql.identifier(as)}`), sql`, `)},
+      ${sqlx.startsWith(db, agents.tokenHash, PRIVATE_SENDER_MARKER)} AS private_sender,
       ${none('text')} AS role, ${none('text')} AS message_id, ${none('text')} AS mode, ${none('text')} AS reason
     FROM ${agents} LEFT JOIN ${nodes} ON ${nodes.id} = ${agents.locationNodeId}
     WHERE ${agents.workspaceId} = ${workspaceId} AND ${agents.name} = ${name}
     UNION ALL
     SELECT 'channel', ${channelMembers.channelId}, ${channels.name}, ${channelMembers.joinedAt},
-      ${none('text')}, ${none('bigint')}, ${agentNulls},
+      ${none('text')}, ${none('bigint')}, ${agentNulls}, NULL,
       ${channelMembers.role}, ${none('text')}, ${none('text')}, ${none('text')}
     FROM ${channelMembers} INNER JOIN ${channels} ON ${channels.id} = ${channelMembers.channelId}
     WHERE ${channelMembers.agentId} = ${agentId}
     UNION ALL
     SELECT 'delivery', pending.id, ${none('text')}, pending.created_at,
-      pending.status, row_number() OVER (ORDER BY pending.created_at, pending.id), ${agentNulls},
+      pending.status, row_number() OVER (ORDER BY pending.created_at, pending.id), ${agentNulls}, NULL,
       ${none('text')}, pending.message_id, pending.mode, pending.reason
     FROM (
       SELECT ${deliveries.id} AS id, ${deliveries.messageId} AS message_id, ${deliveries.mode} AS mode,
@@ -741,10 +762,11 @@ export function agentDetailQuery(db: sqlx.DialectSource, workspaceId: string, na
     ) pending`;
 }
 
-export async function getAgentByName(db: Db, workspaceId: string, name: string) {
+export async function getAgentByName(db: Db, workspaceId: string, name: string, options?: { forMutation: boolean }) {
   const rows = await sqlx.all<AgentDetailRow>(db, agentDetailQuery(db, workspaceId, name));
   const row = rows.find(r => r.kind === 'agent');
   if (!row) return null;
+  if (options?.forMutation) assertMutableIdentity(name, Boolean(row.private_sender));
 
   // Raw rows: decode each value with its source column's driver mapping
   // (epoch seconds to Date, JSON text or jsonb to objects), as a builder
@@ -911,7 +933,17 @@ export async function updateAgentById(
       const path = { bind: `$.${field}` };
       withRecoveredBinding = sqlx.jsonSet(db, withRecoveredBinding, path, sqlx.jsonGet(db, currentMetadata, path), 'text');
     }
+    // A pre-takeover metadata snapshot must never restore the former owner.
+    const revocationPath = { bind: `$.${OWNER_REVOCATION_AUDIT_KEY}` };
+    // Older handlers wrote the takeover audit without clearing the projection.
+    const priorTakeover = db.select({ id: agentIdentityAudit.id }).from(agentIdentityAudit).where(and(
+      eq(agentIdentityAudit.workspaceId, workspaceId), eq(agentIdentityAudit.agentId, agentId),
+      eq(agentIdentityAudit.action, 'takeover'),
+    )).orderBy(desc(agentIdentityAudit.createdAt)).limit(1);
+    const revoked = sql`COALESCE(${sqlx.jsonGet(db, currentMetadata, revocationPath)}, (${priorTakeover}))`;
+    const withRevocation = sqlx.jsonSet(db, withoutOwnerBinding(db, withVerifier), revocationPath, revoked, 'text');
     setClause.metadata = sql`CASE
+      WHEN ${revoked} IS NOT NULL THEN ${withRevocation}
       WHEN ${audit} IS NULL THEN ${withVerifier}
       ELSE ${withRecoveredBinding}
     END`;
@@ -988,6 +1020,7 @@ export async function claimLegacyAgentIdentity(
     .where(and(
       eq(agents.workspaceId, workspaceId),
       eq(agents.name, name),
+      not(sqlx.startsWith(db, agents.tokenHash, PRIVATE_SENDER_MARKER)),
       eq(agents.status, 'offline'),
       sql`${sqlx.jsonType(db, sql`COALESCE(${agents.metadata}, '{}')`, { bind: AGENT_IDENTITY_METADATA_JSON_PATH })} IS NULL`,
     ))
@@ -1025,6 +1058,7 @@ export async function deleteAgent(
     .where(and(eq(agents.workspaceId, workspaceId), eq(agents.name, name)));
 
   if (!agent) return false;
+  assertMutableIdentity(agent.name, agent.tokenHash.startsWith(PRIVATE_SENDER_MARKER));
 
   // Tombstone rather than DELETE, matching both release paths
   // (`dispatchRelease` -> `completeLocally`, and `completeReleaseNodeInvocation`).

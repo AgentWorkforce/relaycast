@@ -29,6 +29,8 @@ Environment:
                                         NODE_EXTRA_CA_CERTS); --db is then ignored
   RELAYCAST_WORKSPACE_BOOTSTRAP_SECRET(_FILE)  Stable secret for anonymous keyed workspace retries
   RELAYCAST_WORKSPACE_BOOTSTRAP_PROOF_REQUIRED  Set true to require bootstrap-secret proof for anonymous keyed creates
+  RELAYCAST_DISABLE_LEGACY_OWNER_RECOVERY  Set true to disable workspace-key owner repair
+  RELAYCAST_NOTICE_SENDERS(_FILE)       JSON list of workspace-scoped private notice senders
   RELAYCAST_INTERNAL_SECRET(_FILE)      Enable the /internal admin API for a trusted control plane
                                         (at least 32 characters)
   RELAYCAST_PUBLIC_WORKSPACE_CREATE     Set false to 404 the public POST /v1/workspaces
@@ -634,6 +636,10 @@ export function buildEngineConfig(env, mailbox = {}) {
   // Verbatim: the bootstrap secret's exact bytes derive keyed-create replay
   // keys, so trimming would break retries of workspaces created before.
   const workspaceBootstrapSecret = secretFromEnv(env, 'RELAYCAST_WORKSPACE_BOOTSTRAP_SECRET', { exact: true });
+  const disableRecovery = env.RELAYCAST_DISABLE_LEGACY_OWNER_RECOVERY;
+  if (disableRecovery !== undefined && disableRecovery !== 'true' && disableRecovery !== 'false') {
+    refusal('invalid_legacy_owner_recovery', 'RELAYCAST_DISABLE_LEGACY_OWNER_RECOVERY must be "true" or "false".');
+  }
   const publicCreate = env.RELAYCAST_PUBLIC_WORKSPACE_CREATE?.trim();
   if (publicCreate && publicCreate !== 'true' && publicCreate !== 'false') {
     refusal(
@@ -648,6 +654,7 @@ export function buildEngineConfig(env, mailbox = {}) {
       ? { workspaceBootstrapProofRequired: true }
       : {}),
     ...(internalSecret ? { internalSecret } : {}),
+    ...(disableRecovery === 'true' ? { disableLegacyOwnerRecovery: true } : {}),
     ...(publicCreate === 'false' ? { publicWorkspaceCreate: false } : {}),
     ...(Object.keys(mailbox).length > 0 ? { mailbox } : {}),
   };
@@ -663,6 +670,9 @@ export function containerEngineConfig(env, mailbox, engine) {
   let credentials;
   try {
     credentials = engine.credentialConfigFromEnv(env);
+    if (env.RELAYCAST_NOTICE_SENDERS || env.RELAYCAST_NOTICE_SENDERS_FILE) {
+      credentials.noticeSenders = engine.noticeSendersFromEnv(env);
+    }
   } catch (error) {
     if (error instanceof engine.ConfigError) refusal('invalid_credential_config', `${error.message}.`);
     throw error;

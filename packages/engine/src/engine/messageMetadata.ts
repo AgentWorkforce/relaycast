@@ -7,14 +7,29 @@ export const WEBHOOK_AGENT_NAME = '__relay_webhook__';
 export const APPROVAL_NOTICE_AGENT_NAME = '__relay_approval_notice__';
 export const APPROVAL_NOTICE_ORIGIN = 'owner_approval_decision';
 
+export const PRIVATE_NOTICE_AGENT_NAME = '__relay_private_notice__';
+export const PRIVATE_NOTICE_ORIGIN = 'private_notice';
+// Human-created agents can have type system and arbitrary public metadata.
+// A normal token digest is hexadecimal and cannot contain this prefix.
+export const PRIVATE_SENDER_MARKER = 'unissued:private-notice:';
+
+export function isPrivateNotice(metadata: Record<string, unknown> | null | undefined): boolean {
+  return isApprovalDecisionNotice(metadata) || metadata?.__relaycast_origin === PRIVATE_NOTICE_ORIGIN;
+}
+
 export function isApprovalDecisionNotice(metadata: Record<string, unknown> | null | undefined): boolean {
   return metadata?.__relaycast_origin === APPROVAL_NOTICE_ORIGIN;
 }
 
-/** Names only the engine may send as. External tokens and rotations never own them. */
-export function isEngineOwnedSenderName(name: string): boolean {
+/** These historical reservations apply even before a sender has been provisioned. */
+export function isAlwaysReservedSenderName(name: string): boolean {
   const canonical = canonicalizeAgentName(name);
   return canonical === WEBHOOK_AGENT_NAME || canonical === APPROVAL_NOTICE_AGENT_NAME;
+}
+
+/** An existing agent may predate the private notice reservation. Never adopt or lock it out by name. */
+export function isEngineOwnedSender(agent: { name: string; tokenHash: string }): boolean {
+  return isAlwaysReservedSenderName(agent.name) || agent.tokenHash.startsWith(PRIVATE_SENDER_MARKER);
 }
 
 export function sanitizeUserMessageMetadata(

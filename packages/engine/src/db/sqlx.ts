@@ -331,6 +331,14 @@ export function jsonSet(
   });
 }
 
+/** Remove a JSON member, leaving an absent path untouched. */
+export function jsonRemove(source: DialectSource, target: Fragment, path: JsonPath): SQL {
+  return pick(source, {
+    sqlite: () => sql`json_remove(${target}, ${sqlitePath(path)})`,
+    pg: () => sql`((${target})::jsonb #- ${pgPath(path)})`,
+  });
+}
+
 /** `json_insert(target, '$[#]', value)`: append one element to a JSON array. */
 export function jsonAppend(source: DialectSource, target: Fragment, value: Fragment, kind: JsonValueKind): SQL {
   return pick(source, {

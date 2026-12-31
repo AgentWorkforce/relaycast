@@ -4,7 +4,7 @@ import type { AdmissionHooks, RegistrationAdmissionAction } from '../ports/admis
 import type { Workspace } from '../ports/auth.js';
 import { agents, nodes, workspaces } from '../db/tables.js';
 import { AdmissionDeniedError } from '../lib/admissionError.js';
-import { APPROVAL_NOTICE_AGENT_NAME, WEBHOOK_AGENT_NAME } from './messageMetadata.js';
+import { APPROVAL_NOTICE_AGENT_NAME, PRIVATE_SENDER_MARKER, WEBHOOK_AGENT_NAME } from './messageMetadata.js';
 import * as sqlx from '../db/sqlx.js';
 
 /**
@@ -17,10 +17,8 @@ import * as sqlx from '../db/sqlx.js';
  *   The prefix is reserved at enrollment (`createNodeToken`), so a host cannot
  *   enroll into it.
  * - `register_agent`: non-human identities that have not been released, except
- *   the engine-provisioned inbound-webhook identity ({@link WEBHOOK_AGENT_NAME}).
- *   `createWebhook` provisions it on a workspace's first webhook; no caller
- *   registers it, and its name is reserved at registration
- *   (`assertRegistrableAgentName`), so it never holds a slot.
+ *   engine-provisioned webhook and notice senders. A historical agent with
+ *   the private notice name still holds a slot until it is released.
  * - `register_human`: `type = 'human'` identities that have not been released.
  */
 export async function countRegistrations(
@@ -48,7 +46,12 @@ export async function countRegistrations(
         ne(agents.status, 'released'),
         action === 'register_human'
           ? eq(agents.type, 'human')
-          : and(ne(agents.type, 'human'), ne(agents.name, WEBHOOK_AGENT_NAME), ne(agents.name, APPROVAL_NOTICE_AGENT_NAME)),
+          : and(
+            ne(agents.type, 'human'),
+            ne(agents.name, WEBHOOK_AGENT_NAME),
+            ne(agents.name, APPROVAL_NOTICE_AGENT_NAME),
+            not(sqlx.startsWith(db, agents.tokenHash, PRIVATE_SENDER_MARKER)),
+          ),
       ));
   return Number(rows[0]?.count ?? 0);
 }

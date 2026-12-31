@@ -3,7 +3,7 @@ import { agents, channels, deliveries, dmConversations, messages } from '../db/t
 import { queryInChunks } from '../lib/queryChunks.js';
 import { toIso } from '../lib/serialize.js';
 import { publishEventsToAgents, type EventDispatchDeps } from './eventDispatch.js';
-import { isApprovalDecisionNotice } from './messageMetadata.js';
+import { isPrivateNotice } from './messageMetadata.js';
 import { messageObserverColumns, messageObserverEventContext, observerEventMessage } from './observerToken.js';
 
 /** The delivery transitions a sender is told about. */
@@ -71,7 +71,7 @@ export async function notifySenderDeliveryReceipts(
 
   const fallbackAt = new Date().toISOString();
   const events = rows
-    .filter((row) => row.messageAgentId !== null && row.messageAgentId !== row.recipientId && !isApprovalDecisionNotice(row.metadata))
+    .filter((row) => row.messageAgentId !== null && row.messageAgentId !== row.recipientId && !isPrivateNotice(row.metadata))
     .filter((row) => status !== 'delivered' || ((row.status === 'delivered' || (opts.accepted && row.settlement !== null))
       && (opts.accepted || row.acceptedAt === null)))
     // A reply link recorded while the row was queued is pending, not a reply.

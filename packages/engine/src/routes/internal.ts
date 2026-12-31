@@ -26,8 +26,11 @@ import {
   setWorkspaceExpiry,
 } from '../engine/internalAdmin.js';
 import { WORKSPACE_KEY_MAX_GRACE_MS } from '../engine/tokenRotate.js';
+import { redactPrivateExcerpt } from '../engine/privateEvidence.js';
 import { redactOwnerApprovalQuote } from '../engine/ownerApproval.js';
+import { sendPrivateNotice } from './privateNotice.js';
 import { sendApprovalDecisionNotice } from './approvalDecisionNotice.js';
+import { bindAgentOwner, readOwnerBinding } from '../engine/agentIdentity.js';
 import * as agentEngine from '../engine/agent.js';
 import {
   getMessagingPolicyStatus,
@@ -40,7 +43,8 @@ import {
  * Internal admin API for a trusted control plane (self-host).
  *
  * Mounted at `/internal`. Enabled only when `config.internalSecret` is set
- * (RELAYCAST_INTERNAL_SECRET); otherwise every route answers the generic 404
+ * (RELAYCAST_INTERNAL_SECRET). Except for separately authorized private notices,
+ * an unconfigured route answers the generic 404
  * so the surface is indistinguishable from an engine that has none. Callers
  * authenticate with `Authorization: Bearer <secret>`, compared in constant
  * time. Request and response shapes match the hosted gateway's
@@ -64,6 +68,9 @@ const requireInternalSecret = createMiddleware<AppEnv>(async (c, next) => {
   await next();
 });
 
+// Deliberately separate the narrowly scoped notice endpoint from admin auth.
+// It always terminates the request, including when notice delivery is disabled.
+internalRoutes.post('/workspaces/:id/notices', c => sendPrivateNotice(c, c.req.param('id')));
 internalRoutes.use('*', requireInternalSecret);
 
 /**
@@ -92,9 +99,15 @@ internalRoutes.post('/workspaces/:id/owner-approval-decisions', async c => {
 // GET /internal/capabilities — non-mutating capability advertisement. A
 // single-workspace host creates no workspaces (its gateway does), so it does
 // not advertise `create`.
-internalRoutes.get('/capabilities', (c) => jsonOk(c, singleWorkspaceId(c) === undefined
-  ? INTERNAL_CAPABILITIES
-  : { ...INTERNAL_CAPABILITIES, workspace_admin: { ...INTERNAL_CAPABILITIES.workspace_admin, create: false } }));
+internalRoutes.get('/capabilities', (c) => {
+  const id = singleWorkspaceId(c);
+  const notices = c.get('engine').config.noticeSenders?.some(entry => id === undefined || entry.workspaceId === id);
+  return jsonOk(c, {
+    ...INTERNAL_CAPABILITIES,
+    ...(notices ? { private_notices: { version: 1 } } : {}),
+    ...(id === undefined ? {} : { workspace_admin: { ...INTERNAL_CAPABILITIES.workspace_admin, create: false } }),
+  });
+});
 
 const createWorkspaceSchema = z.object({
   name: z.string().trim().min(1).max(128),
@@ -258,6 +271,37 @@ internalRoutes.post('/workspaces/:id/expiry', async (c) => {
   }
 });
 
+const bindingRef = z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/);
+const ownerBindingSchema = z.object({
+  expected_registration_revision: z.string().regex(/^[a-f0-9]{64}$/),
+  expected_credential_hash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  principal_ref: bindingRef,
+  audit_ref: bindingRef,
+  legacy_owner: z.object({
+    cloud_user_id: bindingRef,
+    cloud_workspace_id: bindingRef,
+  }).strict().optional(),
+}).strict().refine(input => !input.legacy_owner || input.expected_credential_hash !== undefined, {
+  path: ['expected_credential_hash'], message: 'Required when projecting a legacy owner',
+});
+
+internalRoutes.on(['GET', 'PUT'], '/workspaces/:id/agents/:agentId/owner-binding', async c => {
+  const { id, agentId } = c.req.param();
+  if (!WORKSPACE_ID_PATTERN.test(id) || !WORKSPACE_ID_PATTERN.test(agentId)) {
+    return jsonError(c, 'invalid_request', 'Invalid workspace or agent id', 400);
+  }
+  if (foreignWorkspace(c, id)) return jsonNotFound(c, 'not_found', 'Workspace not found');
+  c.header('Cache-Control', 'no-store');
+  try {
+    if (c.req.method === 'GET') return jsonOk(c, await readOwnerBinding(c.get('db'), id, agentId));
+    const parsed = await parseJsonBody(c, ownerBindingSchema, 'Invalid owner binding');
+    if (!parsed.ok) return parsed.response;
+    return jsonOk(c, await bindAgentOwner(c.get('db'), id, agentId, parsed.data));
+  } catch (err: unknown) {
+    return errorResponse(c, err);
+  }
+});
+
 const MESSAGE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
 // POST /internal/workspaces/:id/messages/:messageId/owner-approval/redact-quote
@@ -280,6 +324,25 @@ internalRoutes.post('/workspaces/:id/messages/:messageId/owner-approval/redact-q
     if (foreignWorkspace(c, workspaceId)) return jsonNotFound(c, 'not_found', 'Workspace not found');
     const result = await redactOwnerApprovalQuote(c.get('db'), workspaceId, messageId);
     if (!result) return jsonNotFound(c, 'owner_approval_not_found', 'Message has no owner approval');
+    return jsonOk(c, result);
+  } catch (err: unknown) {
+    return errorResponse(c, err);
+  }
+});
+
+internalRoutes.post('/workspaces/:id/messages/:messageId/private-evidence/redact-excerpt', async (c) => {
+  try {
+    const workspaceId = c.req.param('id');
+    const messageId = c.req.param('messageId');
+    if (!WORKSPACE_ID_PATTERN.test(workspaceId)) {
+      return jsonError(c, 'invalid_request', 'Invalid workspace id', 400);
+    }
+    if (!MESSAGE_ID_PATTERN.test(messageId)) {
+      return jsonError(c, 'invalid_request', 'Invalid message id', 400);
+    }
+    if (foreignWorkspace(c, workspaceId)) return jsonNotFound(c, 'not_found', 'Workspace not found');
+    const result = await redactPrivateExcerpt(c.get('db'), workspaceId, messageId);
+    if (!result) return jsonNotFound(c, 'private_evidence_not_found', 'Message has no private evidence excerpt');
     return jsonOk(c, result);
   } catch (err: unknown) {
     return errorResponse(c, err);

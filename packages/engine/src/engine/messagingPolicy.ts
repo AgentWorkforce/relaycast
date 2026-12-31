@@ -545,26 +545,28 @@ export async function activeConversationParticipants(db: Db, conversationId: str
  * or group DM (a `dm_conversations` row names it) is checked like that
  * conversation: every other active participant is a recipient, and one denial
  * refuses the whole post. An ordinary channel is out of scope and passes. Mode
- * `off` returns before any query.
+ * `off` skips the lookup unless a host projection needs conversation facts.
  */
 export async function assertMayPostToChannel(
   db: Db,
   workspaceId: string,
   channelId: string,
   fromAgentId: string,
-  ctx: Omit<MessagingCheckContext, 'recipientName' | 'conversationId'>,
-): Promise<{ gate: MessagingGate | null; recipientIds: string[]; conversationId: string | null }> {
-  if (!(await messagingPolicyActive(db, workspaceId))) return { gate: null, recipientIds: [], conversationId: null };
+  ctx: Omit<MessagingCheckContext, 'recipientName' | 'conversationId'> & { resolveConversation?: boolean },
+) {
+  const active = await messagingPolicyActive(db, workspaceId);
+  const ungated = { gate: null, recipientIds: [] as string[], conversation: undefined };
+  if (!active && !ctx.resolveConversation) return ungated;
   const [conversation] = await db
-    .select({ id: dmConversations.id })
+    .select({ id: dmConversations.id, dmType: dmConversations.dmType })
     .from(dmConversations)
     .where(and(eq(dmConversations.channelId, channelId), eq(dmConversations.workspaceId, workspaceId)));
-  if (!conversation) return { gate: null, recipientIds: [], conversationId: null };
+  if (!conversation || !active) return { ...ungated, conversation };
   const result = await assertMayMessageEach(db, workspaceId, fromAgentId, () => activeConversationParticipants(db, conversation.id), {
     ...ctx,
     conversationId: conversation.id,
   });
-  return { ...result, conversationId: conversation.id };
+  return { ...result, conversation };
 }
 
 // ---------------------------------------------------------------------------

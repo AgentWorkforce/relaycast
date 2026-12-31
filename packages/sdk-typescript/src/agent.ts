@@ -2,6 +2,7 @@ import { DeliveryCapabilitiesSchema, RecordedDeliveryEvidenceSchema } from '@rel
 import type {
   PostMessageRequest,
   OwnerApproval,
+  PrivateEvidence,
   MessageListQuery,
   MessageWithMeta,
   SearchMessageResult,
@@ -130,6 +131,8 @@ export interface SendDmOptions extends IdempotencyOption, DeliveryConfirmationOp
   replyTo?: string;
   /** Attach a delegate's owner approval claim; stored immutably, attested by Cloud. */
   ownerApproval?: OwnerApproval;
+  /** Requires an evidence-capable server. Never combined with ownerApproval. */
+  privateEvidence?: PrivateEvidence;
 }
 
 export interface SendMessageOptions extends IdempotencyOption, DeliveryConfirmationOption {
@@ -141,6 +144,8 @@ export interface SendMessageOptions extends IdempotencyOption, DeliveryConfirmat
   mode?: 'wait' | 'steer';
   /** Attach a delegate's owner approval claim; stored immutably, attested by Cloud. */
   ownerApproval?: OwnerApproval;
+  /** Requires an evidence-capable server. Never combined with ownerApproval. */
+  privateEvidence?: PrivateEvidence;
 }
 
 interface ChannelListOptions {
@@ -649,13 +654,16 @@ export class AgentClient {
       ...(opts?.attachments ? { attachments: opts.attachments } : {}),
       ...(opts?.blocks ? { blocks: opts.blocks } : {}),
       ...(opts?.data !== undefined ? { data: opts.data } : {}),
+      ...(opts?.privateEvidence !== undefined ? { privateEvidence: opts.privateEvidence } : {}),
       ...(opts?.ownerApproval ? { ownerApproval: opts.ownerApproval } : {}),
       ...(opts?.replyRequired !== undefined ? { replyRequired: opts.replyRequired } : {}),
       mode: opts?.mode ?? 'wait',
       ...(opts?.waitMs != null ? { waitMs: opts.waitMs } : {}),
     };
     return this.client.post(
-      `/v1/channels/${encodeURIComponent(name)}/messages`,
+      opts?.privateEvidence !== undefined
+        ? `/v1/channels/${encodeURIComponent(name)}/messages/with-evidence`
+        : `/v1/channels/${encodeURIComponent(name)}/messages`,
       body,
       idempotencyHeaders(opts),
     );
@@ -742,13 +750,14 @@ export class AgentClient {
       ...(opts?.expectedRecipientId !== undefined ? { expectedRecipientId: opts.expectedRecipientId } : {}),
       ...(opts?.attachments ? { attachments: opts.attachments } : {}),
       ...(opts?.data !== undefined ? { data: opts.data } : {}),
+      ...(opts?.privateEvidence !== undefined ? { privateEvidence: opts.privateEvidence } : {}),
       ...(opts?.ownerApproval ? { ownerApproval: opts.ownerApproval } : {}),
       ...(opts?.replyRequired !== undefined ? { replyRequired: opts.replyRequired } : {}),
       mode: opts?.mode ?? 'wait',
       ...(opts?.replyTo ? { replyToMessageId: opts.replyTo } : {}),
       ...(opts?.waitMs != null ? { waitMs: opts.waitMs } : {}),
     };
-    return this.client.post(opts?.expectedRecipientId === undefined ? '/v1/dm' : '/v1/dm/guarded', body, idempotencyHeaders(opts));
+    return this.client.post(opts?.privateEvidence !== undefined ? '/v1/dm/with-evidence' : opts?.expectedRecipientId === undefined ? '/v1/dm' : '/v1/dm/guarded', body, idempotencyHeaders(opts));
   }
 
   /** DM an `agent@machine` address; fails if the agent is no longer on that machine. */
@@ -763,13 +772,14 @@ export class AgentClient {
       ...(opts?.expectedRecipientId !== undefined ? { expectedRecipientId: opts.expectedRecipientId } : {}),
       ...(opts?.attachments ? { attachments: opts.attachments } : {}),
       ...(opts?.data !== undefined ? { data: opts.data } : {}),
+      ...(opts?.privateEvidence !== undefined ? { privateEvidence: opts.privateEvidence } : {}),
       ...(opts?.ownerApproval ? { ownerApproval: opts.ownerApproval } : {}),
       ...(opts?.replyRequired !== undefined ? { replyRequired: opts.replyRequired } : {}),
       mode: opts?.mode ?? 'wait',
       ...(opts?.replyTo ? { replyToMessageId: opts.replyTo } : {}),
       ...(opts?.waitMs != null ? { waitMs: opts.waitMs } : {}),
     };
-    return this.client.post(opts?.expectedRecipientId === undefined ? '/v1/dm' : '/v1/dm/guarded', body, idempotencyHeaders(opts));
+    return this.client.post(opts?.privateEvidence !== undefined ? '/v1/dm/with-evidence' : opts?.expectedRecipientId === undefined ? '/v1/dm' : '/v1/dm/guarded', body, idempotencyHeaders(opts));
   }
 
   dms = {

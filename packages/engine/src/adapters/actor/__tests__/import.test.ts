@@ -218,12 +218,12 @@ describe('workspace actor import', () => {
     expect((await importAll(target, exported)).status).toBe(200);
   });
 
-  it('keeps the owner_approval immutability trigger installed through an import and its abort', async () => {
+  it.each(['owner_approval', 'private_evidence'])('keeps the %s immutability trigger installed through an import and its abort', async (column) => {
     const { source } = await seededSource();
     const exported = await exportFrom(source);
     const target = new FakeWorkspaceActor(WORKSPACE_ID);
     const guard = () => target.sql.raw
-      .prepare(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_owner_approval_immutable'`).all();
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_${column}_immutable'`).all();
     expect((await step(target, { op: 'begin', run_id: RUN, tables: exported.tables })).status).toBe(201);
     // Suspended triggers are dropped while the import runs; this one is a
     // pure update check and stays.
@@ -258,6 +258,7 @@ describe('workspace actor import', () => {
         '0098_mobile_push.sql',
         '0099_mobile_push_credentials_and_queue.sql',
         '0100_agents_liveness_restore_index.sql',
+        '0101_private_evidence.sql',
       ]);
       sql.exec(`CREATE TRIGGER import_version_guard BEFORE UPDATE ON workspaces BEGIN SELECT RAISE(ABORT, 'new definition'); END`);
       const empty = new FakeWorkspaceActor(WORKSPACE_ID);
