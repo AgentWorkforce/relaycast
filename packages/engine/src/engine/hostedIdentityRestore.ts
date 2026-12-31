@@ -16,6 +16,7 @@ const id = z.string().min(1).max(128);
  * historical grant inference, or customer identifier is built into this code. */
 export const hostedRestoreManifestSchema = z.object({
   operation_id: z.string().uuid(),
+  grant_id: z.string().uuid(),
   cloud_workspace_id: id,
   owner_hash: z.string().regex(/^[a-f0-9]{64}$/),
   targets: z.array(z.object({
@@ -44,6 +45,7 @@ export function canonicalRestoreManifest(input: HostedRestoreManifest): HostedRe
   const parsed = hostedRestoreManifestSchema.parse(input);
   return {
     operation_id: parsed.operation_id,
+    grant_id: parsed.grant_id,
     cloud_workspace_id: parsed.cloud_workspace_id,
     owner_hash: parsed.owner_hash,
     targets: parsed.targets.map(target => ({
@@ -141,6 +143,7 @@ export async function planHostedIdentityRestore(db: EngineDb, workspaceId: strin
               handle: `@${target.original_name}`, status: 'active', token_hash: 'fresh credential generation',
               location_type: 'via_node', location_node_id: directNodeIdForAgent(target.agent_id),
               origin_node_id: directNodeIdForAgent(target.agent_id), status_updated_at: 'database activation time' } },
+          metadata: { action: 'merge', chat_grant_id: manifest.grant_id, other_fields: 'preserved' },
           nodes: { action: 'insert_if_absent', id: directNodeIdForAgent(target.agent_id),
             name: `direct-${target.agent_id}`, machine_id: target.original_machine_id, role: 'direct', kind: 'ws',
             delivery_adapter: 'ws.node.v1', status: 'offline', token_hash: 'unheld random fence',
@@ -328,6 +331,7 @@ export async function activateHostedIdentityRestore(
         name: target.original_name, canonicalName: target.original_name.toLowerCase(), handle: `@${target.original_name}`,
         status: 'active', tokenHash: hashes.find(value => value.agent_id === target.agent_id)!.hash,
         locationType: 'via_node', locationNodeId: nodeId, originNodeId: nodeId,
+        metadata: { ...plan.beforeImages[index].agent.metadata, chat_grant_id: manifest.grant_id },
       }).where(and(eq(agents.id, target.agent_id), exists(writeDb.select({ operationId: hostedIdentityRestores.operationId })
         .from(hostedIdentityRestores).where(proof)))));
       writes.push(insertWhen(writeDb, agentNodeBindings, {

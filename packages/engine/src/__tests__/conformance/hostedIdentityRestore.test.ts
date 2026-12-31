@@ -20,7 +20,7 @@ describe('hosted identity restore', () => {
     const db = stack.runtime.deps.db;
     const ownerHash = await sha256Hex('test-owner');
     const manifest: HostedRestoreManifest = {
-      operation_id: crypto.randomUUID(), cloud_workspace_id: 'test-cloud-workspace', owner_hash: ownerHash, targets: [],
+      operation_id: crypto.randomUUID(), grant_id: crypto.randomUUID(), cloud_workspace_id: 'test-cloud-workspace', owner_hash: ownerHash, targets: [],
     };
     const credentials: string[] = [];
     for (let i = 0; i < 3; i++) {
@@ -133,6 +133,7 @@ describe('hosted identity restore', () => {
           const credential = prepared.credentials.find(row => row.agent_id === target.agent_id)!;
           const [agent] = await db.select().from(agents).where(eq(agents.id, target.agent_id));
           expect(agent.name).toBe(target.original_name);
+          expect(agent.metadata?.chat_grant_id).toBe(manifest.grant_id);
           const [node] = await db.select().from(nodes).where(eq(nodes.id, agent.locationNodeId!));
           expect(`${agent.name}@${node.machineId}`).toBe(`${target.original_name}@${target.original_machine_id}`);
           const history = await stack.app.request(`/v1/dm/${target.conversation_ids[0]}/messages`, {

@@ -11,7 +11,7 @@ read-only preview, and the owner's separate approval for the exact restore.
 
 ## Reviewed manifest and preview
 
-`POST /v1/agents/hosted-restore/plan` accepts an operation UUID, Cloud workspace,
+`POST /v1/agents/hosted-restore/plan` accepts an operation UUID, replacement grant UUID, Cloud workspace,
 owner hash, and exactly three targets. Each target pins the immutable agent ID,
 original name, original direct-machine ID, exact release timestamp, and all
 retained 1:1 conversation reservation IDs. Target IDs/names/machine IDs must be
@@ -44,7 +44,7 @@ in its response.
 4. While holding its grant and participant locks and rechecking the live grant,
    the coordinator calls `POST .../activate` with the same handoff. One engine
    transaction/D1 batch revives all three original rows, inserts their direct
-   nodes/bindings and proven DM memberships, and appends identity audit entries.
+   nodes/bindings and proven DM memberships, sets `metadata.chat_grant_id` to the reviewed replacement grant, preserving all other metadata, and appends identity audit entries.
    PostgreSQL locks the target agents; bounded compare-state statements keep
    each D1 statement below its parameter limit. A stale check changes no identity.
 5. The coordinator records activation and allows an authenticated chat on the

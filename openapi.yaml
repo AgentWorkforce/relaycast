@@ -738,11 +738,15 @@ components:
     HostedRestoreManifest:
       type: object
       additionalProperties: false
-      required: [operation_id, cloud_workspace_id, owner_hash, targets]
+      required: [operation_id, grant_id, cloud_workspace_id, owner_hash, targets]
       properties:
         operation_id:
           type: string
           format: uuid
+        grant_id:
+          type: string
+          format: uuid
+          description: Reviewed replacement grant; activation writes this new attribution, without inferring any historical grant.
         cloud_workspace_id:
           type: string
           minLength: 1
