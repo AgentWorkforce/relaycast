@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { eq, sql } from 'drizzle-orm';
-import { agents, dmConversationReservations, dmParticipants, hostedIdentityRestores, agentIdentityAudit, nodes } from '../../db/tables.js';
+import { agents, dmConversationReservations, dmParticipants, hostedIdentityRestores, agentIdentityAudit, nodes, dmConversations, agentRecoveryCredentials, senderIncarnations } from '../../db/tables.js';
 import * as sqlx from '../../db/sqlx.js';
 import { deleteAgent } from '../../engine/agent.js';
 import { planHostedIdentityRestore, prepareHostedIdentityRestore, activateHostedIdentityRestore,
-  cancelHostedIdentityRestore, type HostedRestoreManifest } from '../../engine/hostedIdentityRestore.js';
+  cancelHostedIdentityRestore, hostedRestoreManifestSchema, type HostedRestoreManifest } from '../../engine/hostedIdentityRestore.js';
 import { sha256Hex, randomHex } from '../../lib/crypto.js';
 import { createWorkspace, makeNodeStack, registerAgent, attachFakeBatch, enforceD1ParameterLimit, type TestStack } from './harness.js';
 import { conformancePgDb } from './pgMode.js';
@@ -236,4 +236,83 @@ describe('hosted identity restore', () => {
       expect(await db.select().from(agentIdentityAudit)).toHaveLength(1);
     });
   }
+  it('rejects names that collide after canonicalization before preview', async () => {
+    const { manifest } = await fixture();
+    manifest.targets[1].original_name = manifest.targets[0].original_name.toUpperCase();
+    expect(hostedRestoreManifestSchema.safeParse(manifest).success).toBe(false);
+  });
+
+  it('retires former recovery proofs and sender incarnations atomically', async () => {
+    const { manifest, workspace } = await fixture();
+    const db = stack.runtime.deps.db;
+    const target = manifest.targets[0];
+    await db.insert(agentRecoveryCredentials).values({ id: 'old-proof', workspaceId: workspace.workspaceId, agentId: target.agent_id,
+      proofKind: 'work_unit', verifierHash: await sha256Hex('former-proof'), workUnitId: 'old-work-unit' });
+    const now = new Date();
+    await db.insert(senderIncarnations).values({ id: 'old-incarnation', workspaceId: workspace.workspaceId, agentId: target.agent_id,
+      publicKey: 'test-public-key', enrollmentRef: 'test-enrollment', enrollmentRevision: '1', logicalRuntimeId: 'old-runtime',
+      issuedAt: now, observedAt: now, validUntil: new Date(now.getTime()+60_000) });
+    const plan = await planHostedIdentityRestore(db, workspace.workspaceId, manifest);
+    const args = [db, workspace.workspaceId, manifest, plan.manifestDigest, randomHex(32)] as const;
+    await prepareHostedIdentityRestore(...args, 'test-operator');
+    await activateHostedIdentityRestore(...args);
+    expect(await db.select().from(agentRecoveryCredentials)).toEqual([]);
+    const [incarnation] = await db.select().from(senderIncarnations);
+    expect(incarnation.retiredAt).not.toBeNull();
+    expect(incarnation.fence).toBe(1);
+    expect((JSON.parse((await db.select().from(hostedIdentityRestores))[0].beforeImages) as Array<{ recoveryCredentials: unknown[] }>)[0].recoveryCredentials).toHaveLength(1);
+    await activateHostedIdentityRestore(...args);
+    expect((await db.select().from(senderIncarnations))[0].fence).toBe(1);
+  });
+
+  it.skipIf(Boolean(conformancePgDb()))('plans and activates 100 retained conversations within the D1 parameter limit', async () => {
+    const { manifest, workspace } = await fixture();
+    const db = stack.runtime.deps.db;
+    const target = manifest.targets[0];
+    const [conversation] = await db.select().from(dmConversations).where(eq(dmConversations.id, target.conversation_ids[0]));
+    for (let index=1; index<100; index++) {
+      const id = `retained-${index}`;
+      await db.insert(dmConversations).values({ id, workspaceId: workspace.workspaceId, channelId: conversation.channelId, dmType: '1:1' });
+      const pair = [target.agent_id, `peer-${index}`].sort();
+      await db.insert(dmConversationReservations).values({ conversationId:id, workspaceId:workspace.workspaceId, participantOneId:pair[0], participantTwoId:pair[1] });
+      target.conversation_ids.push(id);
+    }
+    attachFakeBatch(stack, db);
+    const limit = enforceD1ParameterLimit(stack);
+    try {
+      const plan=await planHostedIdentityRestore(db,workspace.workspaceId,manifest);
+      const args=[db,workspace.workspaceId,manifest,plan.manifestDigest,randomHex(32)] as const;
+      await prepareHostedIdentityRestore(...args,'test-operator');
+      await activateHostedIdentityRestore(...args);
+      expect((await db.select().from(dmParticipants).where(eq(dmParticipants.agentId,target.agent_id)))).toHaveLength(100);
+      expect(limit.maxObserved()).toBeLessThanOrEqual(100);
+    } finally { limit.restore(); }
+  });
+
+  it.skipIf(Boolean(conformancePgDb()))('refuses a node-address conflict introduced after the last plan read', async () => {
+    const { args, manifest }=await preparedFixture();
+    const db=stack.runtime.deps.db;
+    const [peerNode]=await db.select().from(nodes);
+    attachFakeBatch(stack,db,async()=>{
+      await db.update(nodes).set({ machineId:manifest.targets[0].original_machine_id }).where(eq(nodes.id,peerNode.id));
+    });
+    await expect(activateHostedIdentityRestore(...args)).rejects.toMatchObject({code:'restore_before_state_changed'});
+    expect((await db.select().from(hostedIdentityRestores))[0].phase).toBe('prepared');
+  });
+
+  it.skipIf(Boolean(conformancePgDb()))('a losing activation verifies live generation before reporting replay', async () => {
+    const { args, manifest, prepared }=await preparedFixture();
+    const db=stack.runtime.deps.db;
+    attachFakeBatch(stack,db,async()=>{
+      // Another activation committed after this call planned, then a holder rotated.
+      await db.update(hostedIdentityRestores).set({phase:'active',activationNonce:'another-winner'});
+      for (const target of manifest.targets) {
+        await db.update(agents).set({name:target.original_name,status:'active',tokenHash:await sha256Hex(prepared.credentials.find(value=>value.agent_id===target.agent_id)!.token)})
+          .where(eq(agents.id,target.agent_id));
+      }
+      await db.update(agents).set({tokenHash:await sha256Hex('subsequent-rotation')}).where(eq(agents.id,manifest.targets[0].agent_id));
+    });
+    await expect(activateHostedIdentityRestore(...args)).rejects.toMatchObject({code:'restore_active_generation_changed'});
+  });
+
 });

@@ -2,7 +2,7 @@ import { and, eq, inArray, or, sql, exists, notExists, isNull, getTableColumns, 
 import { z } from 'zod';
 import {
   agents, agentNodeBindings, agentRecoveryCredentials, channelMembers,
-  dmConversationReservations, dmConversations, dmParticipants, nodes, hostedIdentityRestores, agentIdentityAudit,
+  dmConversationReservations, dmConversations, dmParticipants, nodes, hostedIdentityRestores, agentIdentityAudit, senderIncarnations, agentDeviceTokens,
 } from '../db/tables.js';
 import { sha256Hex, randomHex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
@@ -30,7 +30,7 @@ export const hostedRestoreManifestSchema = z.object({
   }).strict()).length(3),
 }).strict().superRefine((manifest, ctx) => {
   for (const key of ['agent_id', 'original_name', 'original_machine_id'] as const) {
-    if (new Set(manifest.targets.map(target => target[key])).size !== 3) {
+    if (new Set(manifest.targets.map(target => key === 'original_name' ? target[key].toLowerCase() : target[key])).size !== 3) {
       ctx.addIssue({ code: 'custom', message: `Duplicate ${key}` });
     }
   }
@@ -62,6 +62,7 @@ function refuse(code: string): never {
 export type HostedRestoreBefore = {
   agent: typeof agents.$inferSelect;
   recoveryCredentials: (typeof agentRecoveryCredentials.$inferSelect)[];
+  senderIncarnations: (typeof senderIncarnations.$inferSelect)[];
   reservations: (typeof dmConversationReservations.$inferSelect)[];
   conversations: (typeof dmConversations.$inferSelect)[];
 };
@@ -97,7 +98,7 @@ export async function planHostedIdentityRestore(db: EngineDb, workspaceId: strin
         || (other.status !== 'released' && other.name.toLowerCase() === target.original_name.toLowerCase())))) {
       refuse('restore_name_conflict');
     }
-    const [nodeRows, bindings, channels, memberships, credentials, reservations] = await Promise.all([
+    const [nodeRows, bindings, channels, memberships, credentials, reservations, incarnations] = await Promise.all([
       db.select().from(nodes).where(or(eq(nodes.id, directNodeIdForAgent(agent.id)), and(
         eq(nodes.workspaceId, workspaceId), eq(nodes.machineId, target.original_machine_id),
       ))),
@@ -109,6 +110,7 @@ export async function planHostedIdentityRestore(db: EngineDb, workspaceId: strin
         eq(dmConversationReservations.workspaceId, workspaceId),
         or(eq(dmConversationReservations.participantOneId, agent.id), eq(dmConversationReservations.participantTwoId, agent.id)),
       )),
+      db.select().from(senderIncarnations).where(and(eq(senderIncarnations.workspaceId, workspaceId), eq(senderIncarnations.agentId, agent.id))),
     ]);
     if (nodeRows.length || bindings.length || channels.length || memberships.length) refuse('restore_routing_conflict');
     if (credentials.some(row => row.workspaceId !== workspaceId)) refuse('restore_owner_mismatch');
@@ -117,11 +119,12 @@ export async function planHostedIdentityRestore(db: EngineDb, workspaceId: strin
     const reservedIds = reservations.map(row => row.conversationId).sort();
     if (JSON.stringify(reservedIds) !== JSON.stringify(target.conversation_ids)) refuse('restore_membership_changed');
     const conversations = reservedIds.length === 0 ? [] : await db.select().from(dmConversations)
-      .where(and(eq(dmConversations.workspaceId, workspaceId), inArray(dmConversations.id, reservedIds)));
+      .where(and(eq(dmConversations.workspaceId, workspaceId), sqlx.inJsonArray(db, dmConversations.id, reservedIds)));
     if (conversations.length !== reservedIds.length || conversations.some(row => row.dmType !== '1:1')) {
       refuse('restore_membership_changed');
     }
     beforeImages.push({ agent,
+      senderIncarnations: incarnations.sort((a, b) => a.id.localeCompare(b.id)),
       recoveryCredentials: credentials.sort((a, b) => a.id.localeCompare(b.id)),
       reservations: reservations.sort((a, b) => a.conversationId.localeCompare(b.conversationId)),
       conversations: conversations.sort((a, b) => a.id.localeCompare(b.id)),
@@ -153,6 +156,9 @@ export async function planHostedIdentityRestore(db: EngineDb, workspaceId: strin
           dm_participants: { action: 'insert_if_absent', conversation_ids: target.conversation_ids,
             agent_id: target.agent_id, joined_at: 'activation time', left_at: null, last_read_id: null },
           agent_identity_audit: { action: 'append' },
+          agent_recovery_credentials: { action: 'delete old recovery verifiers for this actor' },
+          sender_incarnations: { action: 'retire open incarnations and increment their fences' },
+          agent_device_tokens: { action: 'delete remaining former-holder tokens' },
         },
       })),
       history: 'retained_in_place' as const,
@@ -262,8 +268,8 @@ export async function activateHostedIdentityRestore(
   if (row.phase === 'cancelled') refuse('restore_cancelled');
   const credentials = await openCredentials(row.sealedCredentials, handoffSecret, aad(workspaceId, manifest.operation_id, expectedDigest));
   const hashes = await Promise.all(credentials.map(async credential => ({ ...credential, hash: await sha256Hex(credential.token) })));
-  if (row.phase === 'active') {
-    // Do not silently declare a released/replaced generation restored.
+  async function activeReplay() {
+    // An active receipt proves historical activation, not current authority.
     for (const target of manifest.targets) {
       const [current] = await db.select().from(agents).where(and(eq(agents.id, target.agent_id), eq(agents.workspaceId, workspaceId)));
       if (!current || current.status === 'released' || current.name !== target.original_name
@@ -271,8 +277,17 @@ export async function activateHostedIdentityRestore(
     }
     return { operation_id: manifest.operation_id, phase: 'active', replayed: true };
   }
-  const plan = await planHostedIdentityRestore(db, workspaceId, manifest);
-  if (JSON.stringify(plan.beforeImages) !== row.beforeImages) refuse('restore_before_state_changed');
+  if (row.phase === 'active') return activeReplay();
+  let plan: Awaited<ReturnType<typeof planHostedIdentityRestore>>;
+  try {
+    plan = await planHostedIdentityRestore(db, workspaceId, manifest);
+    if (JSON.stringify(plan.beforeImages) !== row.beforeImages) refuse('restore_before_state_changed');
+  } catch (error) {
+    const raced = await receipt(db, workspaceId, manifest.operation_id);
+    if (raced?.phase === 'active') return activeReplay();
+    if (raced?.phase === 'cancelled') refuse('restore_cancelled');
+    throw error;
+  }
   const nonce = randomHex(16);
   const nodeHashes = await Promise.all(manifest.targets.map(() => sha256Hex(randomHex(32))));
   await runAtomicWrites(db, writeDb => {
@@ -280,6 +295,14 @@ export async function activateHostedIdentityRestore(
       eq(hostedIdentityRestores.operationId, manifest.operation_id), eq(hostedIdentityRestores.activationNonce, nonce),
       eq(hostedIdentityRestores.phase, 'active'))!;
     const writes: AtomicWrite[] = [];
+    // One-time operator activation must also fence node namespace phantoms.
+    // PostgreSQL row locks cannot lock an absent machine ID. This brief table
+    // lock serializes node INSERT/UPDATE writers until the atomic unit commits.
+    if (sqlx.dialectOf(writeDb) === 'pg') {
+      const statement = sql`LOCK TABLE ${nodes} IN SHARE ROW EXCLUSIVE MODE`;
+      writes.push({ getSQL: () => statement, then: (resolve, reject) => sqlx.run(writeDb, statement).then(resolve, reject) });
+    }
+
     // PostgreSQL row locks serialize identity mutation before evaluating the
     // compare-state transition. SQLite/D1 serialize the whole atomic batch.
     writes.push(sqlx.lockSelectedRows(writeDb, writeDb.select({ id: agents.id }).from(agents)
@@ -294,6 +317,10 @@ export async function activateHostedIdentityRestore(
     const checks = [
       ...plan.beforeImages.map(before => exists(writeDb.select({ id: agents.id }).from(agents).where(exactAgent(before.agent)))),
       ...plan.beforeImages.flatMap(before => [
+        notExists(writeDb.select({ id: nodes.id }).from(nodes).where(or(eq(nodes.id, directNodeIdForAgent(before.agent.id)), and(
+          eq(nodes.workspaceId, workspaceId), eq(nodes.machineId, manifest.targets.find(target => target.agent_id === before.agent.id)!.original_machine_id),
+        )))),
+
         notExists(writeDb.select({ id: agentNodeBindings.id }).from(agentNodeBindings).where(eq(agentNodeBindings.agentId, before.agent.id))),
         notExists(writeDb.select({ id: channelMembers.channelId }).from(channelMembers).where(eq(channelMembers.agentId, before.agent.id))),
         notExists(writeDb.select({ id: dmParticipants.conversationId }).from(dmParticipants).where(eq(dmParticipants.agentId, before.agent.id))),
@@ -329,11 +356,18 @@ export async function activateHostedIdentityRestore(
       }, proof));
       writes.push(writeDb.update(agents).set({
         name: target.original_name, canonicalName: target.original_name.toLowerCase(), handle: `@${target.original_name}`,
-        status: 'active', tokenHash: hashes.find(value => value.agent_id === target.agent_id)!.hash,
+        status: 'active', statusUpdatedAt: sqlx.now(writeDb), tokenHash: hashes.find(value => value.agent_id === target.agent_id)!.hash,
         locationType: 'via_node', locationNodeId: nodeId, originNodeId: nodeId,
         metadata: { ...plan.beforeImages[index].agent.metadata, chat_grant_id: manifest.grant_id },
       }).where(and(eq(agents.id, target.agent_id), exists(writeDb.select({ operationId: hostedIdentityRestores.operationId })
         .from(hostedIdentityRestores).where(proof)))));
+      const activated = exists(writeDb.select({ operationId: hostedIdentityRestores.operationId }).from(hostedIdentityRestores).where(proof));
+      writes.push(writeDb.delete(agentRecoveryCredentials).where(and(eq(agentRecoveryCredentials.workspaceId, workspaceId),
+        eq(agentRecoveryCredentials.agentId, target.agent_id), activated)));
+      writes.push(writeDb.update(senderIncarnations).set({ retiredAt: sqlx.greatest(writeDb, sqlx.now(writeDb), senderIncarnations.issuedAt),
+        fence: sql`${senderIncarnations.fence} + 1` }).where(and(eq(senderIncarnations.workspaceId, workspaceId),
+        eq(senderIncarnations.agentId, target.agent_id), isNull(senderIncarnations.retiredAt), activated)));
+      writes.push(writeDb.delete(agentDeviceTokens).where(and(eq(agentDeviceTokens.workspaceId, workspaceId), eq(agentDeviceTokens.agentId, target.agent_id), activated)));
       writes.push(insertWhen(writeDb, agentNodeBindings, {
         id: `restore_${manifest.operation_id}_${index}`, workspaceId, agentId: target.agent_id,
         nodeId, status: 'active', priority: 0,
@@ -350,8 +384,10 @@ export async function activateHostedIdentityRestore(
     return writes;
   }, { requireAtomic: true });
   const committed = await receipt(db, workspaceId, manifest.operation_id);
+  if (committed?.phase === 'cancelled') refuse('restore_cancelled');
   if (committed?.phase !== 'active') refuse('restore_before_state_changed');
-  return { operation_id: manifest.operation_id, phase: 'active', replayed: committed.activationNonce !== nonce };
+  if (committed.activationNonce !== nonce) return activeReplay();
+  return { operation_id: manifest.operation_id, phase: 'active', replayed: false };
 }
 
 /** Cancellation before activation needs no identity undo: the tombstones were
