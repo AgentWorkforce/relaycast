@@ -70,6 +70,12 @@ const NON_SDK_OPENAPI_PATHS = new Set([
   // Workspace-admin maintenance is exposed by scripts/retain-agents.mts,
   // not by the agent SDKs.
   '/v1/agents/retention',
+  // Service-owned operator restore coordinator; never an agent SDK operation.
+  '/v1/agents/hosted-restore/plan',
+  '/v1/agents/hosted-restore/prepare',
+  '/v1/agents/hosted-restore/activate',
+  '/v1/agents/hosted-restore/cancel',
+  '/v1/agents/hosted-restore/{param}',
   // Workspace-owner subscription provisioning, called by the Relay integration CLI.
   '/v1/agents/{param}/subscription-channel',
   // Node-token self lookup: a service handed a node token (Cloud's node claim)

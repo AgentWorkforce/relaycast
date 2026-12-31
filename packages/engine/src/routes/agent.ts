@@ -23,6 +23,10 @@ import { rateLimit } from '../middleware/rateLimit.js';
 import { registrationAdmission } from '../middleware/admission.js';
 import * as agentEngine from '../engine/agent.js';
 import { agentRetentionSchema, retainAgents } from '../engine/agentRetention.js';
+import {
+  hostedRestoreManifestSchema, planHostedIdentityRestore, prepareHostedIdentityRestore,
+  activateHostedIdentityRestore, cancelHostedIdentityRestore, getHostedIdentityRestore,
+} from '../engine/hostedIdentityRestore.js';
 import * as agentIdentityEngine from '../engine/agentIdentity.js';
 import * as agentDeviceEngine from '../engine/agentDevice.js';
 import * as nodeEngine from '../engine/node.js';
@@ -66,6 +70,73 @@ function reservedSenderName(c: Context<AppEnv>, name: string) {
   return jsonError(c, 'invalid_agent_name', `Agent name "${name}" is reserved`, 400);
 }
 export const agentRoutes = new Hono<AppEnv>();
+
+// Explicit operator operation: normal recover/takeover still refuse tombstones.
+// Never log request bodies, credential handoffs, before-images or driver errors.
+const restoreHandoffSchema = z.object({
+  manifest: hostedRestoreManifestSchema,
+  manifest_digest: z.string().regex(/^[a-f0-9]{64}$/),
+  handoff_secret: z.string().regex(/^[a-f0-9]{64}$/),
+}).strict();
+
+function restoreError(c: Context<AppEnv>, error: unknown) {
+  const code = error instanceof Error && 'code' in error ? error.code : undefined;
+  if (typeof code === 'string' && code.startsWith('restore_')) {
+    return jsonError(c, code, 'Hosted identity restore precondition failed', 409);
+  }
+  return jsonError(c, 'restore_failed', 'Hosted identity restore failed; inspect operation status before retrying', 500);
+}
+
+agentRoutes.post('/agents/hosted-restore/plan', requireWorkspaceKey, rateLimit, async c => {
+  try {
+    const parsed = await parseJsonBody(c, hostedRestoreManifestSchema, 'Invalid restore manifest');
+    if (!parsed.ok) return parsed.response;
+    const plan = await planHostedIdentityRestore(c.get('db'), c.get('workspace').id, parsed.data);
+    return jsonOk(c, plan.preview);
+  } catch (error) { return restoreError(c, error); }
+});
+
+agentRoutes.post('/agents/hosted-restore/prepare', requireWorkspaceKey, rateLimit, async c => {
+  try {
+    const parsed = await parseJsonBody(c, restoreHandoffSchema, 'Invalid restore handoff');
+    if (!parsed.ok) return parsed.response;
+    const input = parsed.data;
+    const result = await prepareHostedIdentityRestore(c.get('db'), c.get('workspace').id,
+      input.manifest, input.manifest_digest, input.handoff_secret,
+      c.req.header('x-relaycast-origin-actor') ?? 'workspace-admin');
+    c.header('Cache-Control', 'no-store');
+    return jsonOk(c, result);
+  } catch (error) { return restoreError(c, error); }
+});
+
+agentRoutes.post('/agents/hosted-restore/activate', requireWorkspaceKey, rateLimit, async c => {
+  try {
+    const parsed = await parseJsonBody(c, restoreHandoffSchema, 'Invalid restore handoff');
+    if (!parsed.ok) return parsed.response;
+    const input = parsed.data;
+    return jsonOk(c, await activateHostedIdentityRestore(c.get('db'), c.get('workspace').id,
+      input.manifest, input.manifest_digest, input.handoff_secret));
+  } catch (error) { return restoreError(c, error); }
+});
+
+agentRoutes.post('/agents/hosted-restore/cancel', requireWorkspaceKey, rateLimit, async c => {
+  try {
+    const parsed = await parseJsonBody(c, z.object({ operation_id: z.string().uuid(),
+      manifest_digest: z.string().regex(/^[a-f0-9]{64}$/) }).strict(), 'Invalid restore cancellation');
+    if (!parsed.ok) return parsed.response;
+    return jsonOk(c, await cancelHostedIdentityRestore(c.get('db'), c.get('workspace').id,
+      parsed.data.operation_id, parsed.data.manifest_digest));
+  } catch (error) { return restoreError(c, error); }
+});
+
+agentRoutes.get('/agents/hosted-restore/:operation_id', requireWorkspaceKey, rateLimit, async c => {
+  const operationId = z.string().uuid().safeParse(c.req.param('operation_id'));
+  if (!operationId.success) return jsonError(c, 'invalid_request', 'Invalid restore operation ID', 400);
+  try {
+    c.header('Cache-Control', 'no-store');
+    return jsonOk(c, await getHostedIdentityRestore(c.get('db'), c.get('workspace').id, operationId.data));
+  } catch (error) { return restoreError(c, error); }
+});
 
 // Explicit workspace-admin maintenance; never run implicitly on roster reads.
 agentRoutes.post('/agents/retention', requireWorkspaceKey, rateLimit, async (c) => {

@@ -35,6 +35,7 @@ type TableName =
   | 'agentRecoveryCredentials'
   | 'agentDeviceTokens'
   | 'agentIdentityAudit'
+  | 'hostedIdentityRestores'
   | 'nodes'
   | 'nodeProviders'
   | 'observerTokens'
@@ -183,6 +184,7 @@ export let credentialUpgrades: EngineSchema['credentialUpgrades'] = unbound('cre
 export let agents: EngineSchema['agents'] = unbound('agents');
 export let agentRecoveryCredentials: EngineSchema['agentRecoveryCredentials'] = unbound('agentRecoveryCredentials');
 export let agentDeviceTokens: EngineSchema['agentDeviceTokens'] = unbound('agentDeviceTokens');
+export let hostedIdentityRestores: EngineSchema['hostedIdentityRestores'] = unbound('hostedIdentityRestores');
 export let agentIdentityAudit: EngineSchema['agentIdentityAudit'] = unbound('agentIdentityAudit');
 export let nodes: EngineSchema['nodes'] = unbound('nodes');
 export let nodeProviders: EngineSchema['nodeProviders'] = unbound('nodeProviders');
@@ -248,6 +250,7 @@ function assign(s: EngineSchema): void {
   agentRecoveryCredentials = s.agentRecoveryCredentials;
   agentDeviceTokens = s.agentDeviceTokens;
   agentIdentityAudit = s.agentIdentityAudit;
+  hostedIdentityRestores = s.hostedIdentityRestores;
   nodes = s.nodes;
   nodeProviders = s.nodeProviders;
   observerTokens = s.observerTokens;

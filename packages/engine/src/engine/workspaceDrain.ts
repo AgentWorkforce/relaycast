@@ -60,6 +60,7 @@ const DRAIN_STEPS: readonly DrainStep[] = [
   // Append-only history that outlives message retention and agent deletion.
   { table: 'message_sessions', chunk: 500 },
   { table: 'agent_identity_audit', chunk: 500 },
+  { table: 'hosted_identity_restores', chunk: 100 },
   { table: 'direct_dm_idempotency', chunk: 500 },
   { table: 'routing_failures', chunk: 500 },
   { table: 'a2a_inbound', chunk: 500 },

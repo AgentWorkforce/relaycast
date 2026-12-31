@@ -374,6 +374,8 @@ export const PG_UNIQUE_CONSTRAINTS: Readonly<Record<string, readonly [table: str
   agent_device_tokens_pkey: ['agent_device_tokens', ['id']],
   agent_device_tokens_rowid_unique: ['agent_device_tokens', ['rowid']],
   agent_device_tokens_token_hash_unique: ['agent_device_tokens', ['token_hash']],
+  hosted_identity_restores_rowid_unique: ['hosted_identity_restores', ['rowid']],
+  hosted_identity_restores_workspace_id_operation_id_pk: ['hosted_identity_restores', ['workspace_id', 'operation_id']],
   agent_identity_audit_pkey: ['agent_identity_audit', ['id']],
   agent_identity_audit_rowid_unique: ['agent_identity_audit', ['rowid']],
   agent_node_bindings_agent_node_unique: ['agent_node_bindings', ['agent_id', 'node_id']],

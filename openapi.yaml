@@ -735,6 +735,70 @@ components:
           items:
             $ref: '#/components/schemas/AgentChannelMembership'
 
+    HostedRestoreManifest:
+      type: object
+      additionalProperties: false
+      required: [operation_id, cloud_workspace_id, owner_hash, targets]
+      properties:
+        operation_id:
+          type: string
+          format: uuid
+        cloud_workspace_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        owner_hash:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+        targets:
+          type: array
+          minItems: 3
+          maxItems: 3
+          description: Exact reviewed original IDs, names, addresses and retained 1:1 conversation reservations. IDs, names and machine IDs must be distinct.
+          items:
+            type: object
+            additionalProperties: false
+            required: [agent_id, original_name, original_machine_id, released_at, conversation_ids]
+            properties:
+              agent_id:
+                type: string
+                minLength: 1
+                maxLength: 128
+              original_name:
+                type: string
+                minLength: 1
+                maxLength: 128
+              original_machine_id:
+                type: string
+                minLength: 1
+                maxLength: 128
+              released_at:
+                type: string
+                format: date-time
+              conversation_ids:
+                type: array
+                maxItems: 100
+                uniqueItems: true
+                items:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+    HostedRestoreHandoff:
+      type: object
+      additionalProperties: false
+      required: [manifest, manifest_digest, handoff_secret]
+      properties:
+        manifest:
+          $ref: '#/components/schemas/HostedRestoreManifest'
+        manifest_digest:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+          description: Digest of the canonical manifest and exact before-state returned by the read-only plan.
+        handoff_secret:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+          writeOnly: true
+          description: Random 32-byte coordinator secret. Persist encrypted in the coordinator journal before prepare; never log it.
     AgentRetentionCursor:
       type: object
       additionalProperties: false
@@ -4151,6 +4215,128 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /agents/hosted-restore/plan:
+    post:
+      summary: Preview restoration of three released hosted identities
+      description: >-
+        SELECT-only. Does not generate credentials, reserve names, or write a journal. Returns every target and intended row/field change, with a before-state-bound manifest_digest. Workspace admin must verify original routing and approve the exact manifest independently.
+      tags: [Agents]
+      security:
+        - workspaceKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HostedRestoreManifest'
+      responses:
+        '200':
+          description: Successful operation in the standard ok/data envelope.
+        '400':
+          description: Invalid request shape.
+        '401':
+          description: Workspace key required.
+        '409':
+          description: Restore precondition failed. Stable restore_* code; no credential or database details.
+        '500':
+          description: Unknown outcome. Inspect the operation status before retrying with the same operation ID.
+  /agents/hosted-restore/prepare:
+    post:
+      summary: Stage an encrypted hosted restore handoff
+      description: >-
+        Writes only the protected restore receipt. All original agents remain released. Repeated requests with the same operation, digest and handoff secret recover exactly the same credentials. Different manifests, before-state or secrets are refused. The coordinator must save the returned credentials encrypted before activation. Returns credentials containing agent_id and token; Cache-Control is no-store.
+      tags: [Agents]
+      security:
+        - workspaceKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HostedRestoreHandoff'
+      responses:
+        '200':
+          description: Successful operation in the standard ok/data envelope.
+        '400':
+          description: Invalid request shape.
+        '401':
+          description: Workspace key required.
+        '409':
+          description: Restore precondition failed. Stable restore_* code; no credential or database details.
+        '500':
+          description: Unknown outcome. Inspect the operation status before retrying with the same operation ID.
+  /agents/hosted-restore/activate:
+    post:
+      summary: Activate the three original hosted identities atomically
+      description: >-
+        Requires a prepared receipt and unchanged before-state. Revives the original immutable IDs, exact reviewed names and direct-node addresses, and only the retained reviewed 1:1 DM memberships. The coordinator must first commit its participant handoff and reconnect reservations. No new agents or messages are created. The same operation is idempotent; changed generations are refused.
+      tags: [Agents]
+      security:
+        - workspaceKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HostedRestoreHandoff'
+      responses:
+        '200':
+          description: Successful operation in the standard ok/data envelope.
+        '400':
+          description: Invalid request shape.
+        '401':
+          description: Workspace key required.
+        '409':
+          description: Restore precondition failed. Stable restore_* code; no credential or database details.
+        '500':
+          description: Unknown outcome. Inspect the operation status before retrying with the same operation ID.
+  /agents/hosted-restore/cancel:
+    post:
+      summary: Cancel a prepared hosted restore
+      description: >-
+        Clears the encrypted credential handoff and retains the audit receipt.
+        No agent undo is needed because prepare never changed the tombstones.
+        Refuses an active operation with restore_forward_repair_required; restored
+        history may already have been read, so automatic rollback is unsafe.
+      tags: [Agents]
+      security:
+        - workspaceKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operation_id, manifest_digest]
+              properties:
+                operation_id:
+                  type: string
+                  format: uuid
+                manifest_digest:
+                  type: string
+                  pattern: '^[a-f0-9]{64}$'
+      responses:
+        '200':
+          description: Cancelled receipt in the standard ok/data envelope, including repeated cancellations.
+        '409':
+          description: Unknown operation, changed digest or active operation; no destructive compensation attempted.
+  /agents/hosted-restore/{operation_id}:
+    get:
+      summary: Read hosted restore status without mutation
+      tags: [Agents]
+      security:
+        - workspaceKey: []
+      parameters:
+        - in: path
+          name: operation_id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Standard ok/data envelope with operation_id, phase (absent, prepared, active or cancelled), and manifest_digest when present. No credentials or before-images. Active is a historical receipt, not a promise that later identity changes have not occurred.
   /agents/retention:
     post:
       summary: Preview or reclaim a bounded page of stale unowned agents
