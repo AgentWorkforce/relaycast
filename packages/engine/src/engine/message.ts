@@ -4,7 +4,7 @@ import { prepareAuthorityFanout } from './deliveryWrites.js';
 import { parseMessageMentions } from './mentions.js';
 import { eq, and, sql, isNull, inArray } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
-import { messages, agents, reactions, readReceipts, messageAttachments } from '../db/tables.js';
+import { messages, agents, reactions, readReceipts, messageAttachments, dmConversations } from '../db/tables.js';
 import { runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import * as sqlx from '../db/sqlx.js';
 import { generateId } from './snowflake.js';
@@ -337,9 +337,12 @@ export async function getMessage(
       hasAttachments: messages.hasAttachments,
       createdAt: messages.createdAt,
       updatedAt: messages.updatedAt,
+      conversationId: dmConversations.id,
+      dmType: dmConversations.dmType,
     })
     .from(messages)
     .leftJoin(agents, eq(messages.agentId, agents.id))
+    .leftJoin(dmConversations, eq(dmConversations.channelId, messages.channelId))
     .where(and(eq(messages.id, messageId), eq(messages.workspaceId, workspaceId)));
 
   if (!row) return null;
@@ -373,6 +376,9 @@ export async function getMessage(
     metadata: publicMessageMetadata(row.metadata),
     has_attachments: row.hasAttachments,
     thread_id: row.threadId,
+    // A DM's backing channel id does not say which kind of conversation it is
+    // (a group DM's looks like any channel's), so name the conversation here.
+    ...(row.conversationId ? { conversation_id: row.conversationId, dm_type: row.dmType === 'group' ? 'group' as const : '1:1' as const } : {}),
     reply_to_message_id: row.replyToMessageId,
     created_at: row.createdAt.toISOString(),
     reply_count: replyStats.get(row.id)?.replyCount ?? 0,

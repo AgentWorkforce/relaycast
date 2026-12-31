@@ -257,8 +257,10 @@ export const MessageWithMetaSchema = z.object({
   unread_reply_count: z.number().optional(),
   /** On a DM thread read's parent, for agent callers: the caller's thread cursor; null before its first mark-read. */
   last_read_reply_id: z.string().nullable().optional(),
-  /** The DM conversation, on thread reads of a DM message. Omitted for channel messages. */
+  /** The DM conversation, on single-message and thread reads of a DM message. Omitted for channel messages. */
   conversation_id: z.string().optional(),
+  /** Whether `conversation_id` is a one-to-one or a group DM, on single-message reads. Omitted for channel messages. */
+  dm_type: z.enum(['1:1', 'group']).optional(),
   reactions: z.array(ReactionGroupSchema),
   read_by_count: z.number(),
   mentions: z.array(z.string()).optional(),
