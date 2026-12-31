@@ -16,7 +16,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Added
+
+- Add an explicit workspace-admin staged restore for three released hosted identities: read-only preview, encrypted resumable handoff, atomic same-ID activation with retained 1:1 history, and cancellation before activation. Normal recovery continues to refuse released identities. Requires the additive hosted restore journal migration.
 
 ## [15.2.3] - 2026-12-31
 

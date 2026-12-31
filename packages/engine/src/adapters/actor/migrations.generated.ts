@@ -1010,6 +1010,12 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
     [
       "CREATE INDEX IF NOT EXISTS idx_agents_liveness_restore\n  ON agents(workspace_id, status, status_before_liveness_loss)\n  WHERE status = 'offline' AND location_type = 'via_node' AND location_node_id IS NOT NULL"
     ]
+  ],
+  [
+    "0102_hosted_identity_restores.sql",
+    [
+      "CREATE TABLE hosted_identity_restores (\n operation_id TEXT NOT NULL,\n workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,\n manifest_digest TEXT NOT NULL,\n manifest TEXT NOT NULL,\n before_images TEXT NOT NULL,\n handoff_hash TEXT NOT NULL,\n sealed_credentials TEXT NOT NULL,\n phase TEXT NOT NULL,\n activation_nonce TEXT,\n actor TEXT NOT NULL,\n created_at INTEGER NOT NULL DEFAULT (unixepoch()),\n PRIMARY KEY(workspace_id, operation_id),\n CONSTRAINT hosted_identity_restores_phase_check CHECK (phase IN ('prepared', 'active', 'cancelled'))\n)"
+    ]
   ]
 ];
 

@@ -211,6 +211,13 @@
       "when": 1798520897171,
       "tag": "0029_agents_liveness_restore_index",
       "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1798742757049,
+      "tag": "0032_hosted_identity_restores",
+      "breakpoints": true
     }
   ]
 }

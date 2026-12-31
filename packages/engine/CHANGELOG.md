@@ -7,7 +7,11 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Added
+
+- Add an explicit workspace-admin staged restore for three released hosted identities: read-only preview, encrypted resumable handoff, atomic same-ID activation with retained 1:1 history, and cancellation before activation. Normal recovery continues to refuse released identities. Requires the additive hosted restore journal migration.
 
 ## [15.2.2] - 2026-12-29
 

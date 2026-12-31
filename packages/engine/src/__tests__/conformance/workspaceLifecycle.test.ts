@@ -836,7 +836,8 @@ describe('workspace lifecycle', () => {
     const withoutDirectCascade = coverage.filter((table) => table.on_delete !== 'CASCADE');
 
     expect(stack.runtime.handle.sqlite.pragma('foreign_keys', { simple: true })).toBe(1);
-    expect(coverage).toHaveLength(48);
+    expect(coverage).toHaveLength(49);
+    expect(coverage).toContainEqual({ table_name: 'hosted_identity_restores', on_delete: 'CASCADE' });
     expect(coverage).toContainEqual({ table_name: 'agent_device_tokens', on_delete: 'CASCADE' });
     expect(coverage).toContainEqual({ table_name: 'a2a_inbound', on_delete: 'CASCADE' });
     expect(coverage).toContainEqual({ table_name: 'a2a_egress', on_delete: 'CASCADE' });

@@ -397,6 +397,33 @@ export const agentDeviceTokens = pgTable(
 );
 
 
+/** Durable staging receipt for an explicitly reviewed hosted tombstone restore.
+ * Preparation never changes an agent. Sealed credentials are recoverable only
+ * with the coordinator secret, which its owner stores encrypted before prepare.
+ * Active receipts are permanent audit; cancellation cannot erase a receipt. */
+export const hostedIdentityRestores = pgTable(
+  'hosted_identity_restores',
+  {
+    rowid: rowid(),
+    operationId: text('operation_id').notNull(),
+    workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+    manifestDigest: text('manifest_digest').notNull(),
+    manifest: text('manifest').notNull(),
+    beforeImages: text('before_images').notNull(),
+    handoffHash: text('handoff_hash').notNull(),
+    sealedCredentials: text('sealed_credentials').notNull(),
+    phase: text('phase').notNull(),
+    activationNonce: text('activation_nonce'),
+    actor: text('actor').notNull(),
+    createdAt: epochSeconds('created_at').notNull().default(epochNow),
+  },
+  (table) => [
+    primaryKey({ columns: [table.workspaceId, table.operationId] }),
+    uniqueIndex('hosted_identity_restores_rowid_unique').on(table.rowid),
+    check('hosted_identity_restores_phase_check', sql`${table.phase} IN ('prepared', 'active', 'cancelled')`),
+  ],
+);
+
 /**
  * Append-only security record. There is intentionally no agent foreign key:
  * an identity audit must survive release/deletion and retention pruning.
