@@ -29,6 +29,7 @@ export function transformForClient(event: WsEvent): Record<string, unknown> {
         type: 'message.created',
         ...withCreatedAt,
         ...(event.channel_id ? { channel_id: event.channel_id } : {}),
+        ...conversationOf(d),
         channel: d.channel_name as string,
         message: {
           id: d.id as string,
@@ -52,6 +53,7 @@ export function transformForClient(event: WsEvent): Record<string, unknown> {
         type: 'message.updated',
         ...withCreatedAt,
         ...(event.channel_id ? { channel_id: event.channel_id } : {}),
+        ...conversationOf(d),
         channel: d.channel_name as string,
         message: {
           id: d.id as string,
@@ -69,6 +71,7 @@ export function transformForClient(event: WsEvent): Record<string, unknown> {
         ...withCreatedAt,
         ...(event.channel_id ? { channel_id: event.channel_id } : {}),
         ...(d.conversation_id ? { conversation_id: d.conversation_id as string } : {}),
+        ...conversationOf(d),
         channel: d.channel_name as string,
         parent_id: d.thread_id as string,
         message: {
@@ -106,6 +109,7 @@ export function transformForClient(event: WsEvent): Record<string, unknown> {
         type: 'dm.received',
         ...withCreatedAt,
         conversation_id: d.conversation_id as string,
+        ...conversationOf(d, 'dm'),
         message: {
           id: (msg.id ?? d.id) as string,
           agent_id: (msg.agent_id ?? d.from_agent_id ?? d.agent_id) as string,
@@ -132,6 +136,7 @@ export function transformForClient(event: WsEvent): Record<string, unknown> {
         type: 'group_dm.received',
         ...withCreatedAt,
         conversation_id: d.conversation_id as string,
+        ...conversationOf(d, 'group_dm'),
         message: {
           id: (msg.id ?? d.id) as string,
           agent_id: (msg.agent_id ?? d.agent_id) as string,
@@ -286,6 +291,23 @@ export function transformForClient(event: WsEvent): Record<string, unknown> {
 }
 
 /** Narrow public metadata to a JSON object before projecting it to clients. */
+/**
+ * The sender-side `conversation` reference, passed through untouched. Only a
+ * DM event may fall back to its own type: a `thread.reply` or
+ * `message.created` can come from a DM-backed channel, so its kind is never
+ * inferred here.
+ */
+function conversationOf(d: Record<string, unknown>, fallbackKind?: 'dm' | 'group_dm'): { conversation?: { id: string; kind: string } } {
+  const given = d.conversation;
+  if (isRecord(given) && typeof given.id === 'string' && typeof given.kind === 'string') {
+    return { conversation: { id: given.id, kind: given.kind } };
+  }
+  if (fallbackKind && typeof d.conversation_id === 'string') {
+    return { conversation: { id: d.conversation_id, kind: fallbackKind } };
+  }
+  return {};
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

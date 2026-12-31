@@ -39,6 +39,7 @@ import {
 } from './workspaceDeliveryPolicy.js';
 import { A2A_EGRESS_RETRY_WINDOW_MS, dispatchA2aEgress, expireA2aEgressForReuse } from './a2aEgress.js';
 import { buildDmReceivedEventData } from './deliveryWire.js';
+import { conversationField } from './conversationRef.js';
 import { fetchThreadReplyStats, threadUnreadFields } from './thread.js';
 import { buildReplyLinkWrite, repliedByReplyLinkWrite } from './delivery.js';
 import { buildWorkspaceEventWrite } from './workspaceEvents.js';
@@ -482,6 +483,8 @@ function buildDmResult(
   return {
     // Canonical converged shape (new)
     conversation_id: conv.id,
+    // Only one-to-one sends build this result; group DMs have their own.
+    ...conversationField({ conversationId: conv.id, dmType: '1:1' }),
     message: {
       id: message.id,
       agent_id: message.agentId,
@@ -1370,6 +1373,7 @@ export async function getDmMessages(
     reply_count: threadStats.get(r.id)?.replyCount ?? 0,
     last_reply_at: threadStats.get(r.id)?.lastReplyAt ?? null,
     ...threadUnreadFields(threadStats.get(r.id)),
+    ...conversationField({ conversationId: conv.id, dmType: conv.dmType }),
     created_at: r.createdAt.toISOString(),
   }));
 }

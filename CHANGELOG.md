@@ -21,6 +21,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 ### Added
 
 - `GET /v1/messages/:id` returns `conversation_id` and `dm_type` (`1:1` or `group`) for a message in a DM, and omits both for a channel message. A group DM's `channel_id` has the same form as an ordinary channel's, so a single-message read could not tell them apart before.
+- Messages carry `conversation: { id, kind }`, where `kind` is `channel`, `dm` or `group_dm` and `id` is the DM conversation id or, for a channel, the channel id. It is on single-message reads, thread reads and reply responses, DM and group DM sends and history, deliveries, session messages, activity, search and console log rows, and on `thread.reply`, `dm.received` and `group_dm.received` events, live and replayed. Channel history, the channel send response and the `message.created` event do not carry it yet.
 
 ## [15.2.3] - 2026-12-31
 

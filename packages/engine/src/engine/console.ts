@@ -1,4 +1,5 @@
 import { and, desc, eq, lt, gte, sql } from 'drizzle-orm';
+import { conversationField } from './conversationRef.js';
 import type { getDb } from '../db/index.js';
 import { agents, channels, messageLogs } from '../db/tables.js';
 import type { AtomicWrite } from '../ports/database.js';
@@ -68,6 +69,7 @@ function publicMessageLog(row: MessageLogRow) {
     agent_id: row.agentId,
     agent_name: row.agentName,
     conversation_id: row.conversationId,
+    ...conversationField(row),
     delivery_kind: row.deliveryKind,
     text: row.body,
     content_type: row.contentType,

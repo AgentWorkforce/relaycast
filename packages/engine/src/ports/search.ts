@@ -1,3 +1,4 @@
+import type { ConversationRef } from '../engine/conversationRef.js';
 /** Backend-neutral message search input. workspaceId is supplied by authenticated engine context. */
 export interface MessageSearchOptions {
   q: string;
@@ -24,6 +25,8 @@ export interface MessageSearchResult {
   channel_name: string;
   channel_type: number;
   conversation_id: string | null;
+  /** Where the message lives; absent only when the kind cannot be told. */
+  conversation?: ConversationRef;
   agent_id: string;
   agent_name: string;
   text: string;

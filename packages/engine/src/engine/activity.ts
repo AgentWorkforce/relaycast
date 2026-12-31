@@ -1,4 +1,5 @@
 import { eq, desc } from 'drizzle-orm';
+import { conversationRef } from './conversationRef.js';
 import type { getDb } from '../db/index.js';
 import { messages, channels, agents, dmConversations } from '../db/tables.js';
 
@@ -43,6 +44,7 @@ export async function getActivityFeed(
         type: 'dm' as const,
         id: r.id,
         conversation_id: r.conversationId ?? r.channelId,
+        conversation: conversationRef(r),
         agent_id: r.agentId,
         agent_name: r.agentName,
         text: r.body,
@@ -55,6 +57,7 @@ export async function getActivityFeed(
       channel_id: r.channelId,
       channel_name: r.channelName,
       channel_type: r.channelType,
+      conversation: conversationRef(r),
       agent_id: r.agentId,
       agent_name: r.agentName,
       text: r.body,

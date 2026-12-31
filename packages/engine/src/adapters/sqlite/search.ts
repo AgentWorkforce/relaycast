@@ -1,3 +1,4 @@
+import { conversationField } from '../../engine/conversationRef.js';
 import { eq, and, sql } from 'drizzle-orm';
 import type { EngineDb } from '../../ports/database.js';
 import type { SearchIndex, MessageSearchQuery, MessageSearchResult } from '../../ports/search.js';
@@ -103,6 +104,7 @@ export class SqliteSearchIndex implements SearchIndex {
       channel_name: row.channel_name || 'unknown',
       channel_type: row.channel_type,
       conversation_id: row.conversation_id,
+      ...conversationField({ channelId: row.channel_id, conversationId: row.conversation_id, channelType: row.channel_type }),
       agent_id: row.agent_id,
       agent_name: row.agent_name || 'unknown',
       text: row.body,

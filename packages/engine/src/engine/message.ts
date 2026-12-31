@@ -25,6 +25,7 @@ import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessi
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
 import { fetchThreadReplyStats } from './thread.js';
 import type { ObserverToken } from './observerToken.js';
+import { conversationField } from './conversationRef.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -379,6 +380,7 @@ export async function getMessage(
     // A DM's backing channel id does not say which kind of conversation it is
     // (a group DM's looks like any channel's), so name the conversation here.
     ...(row.conversationId ? { conversation_id: row.conversationId, dm_type: row.dmType === 'group' ? 'group' as const : '1:1' as const } : {}),
+    ...conversationField(row),
     reply_to_message_id: row.replyToMessageId,
     created_at: row.createdAt.toISOString(),
     reply_count: replyStats.get(row.id)?.replyCount ?? 0,

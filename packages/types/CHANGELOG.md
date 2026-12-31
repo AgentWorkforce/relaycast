@@ -12,6 +12,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - `MessageWithMetaSchema` has an optional `dm_type` (`1:1` or `group`), set with `conversation_id` on single-message reads of a DM message.
+- `ConversationRefSchema` (`{ id, kind }`, kind `channel`, `dm` or `group_dm`), optional as `conversation` on `MessageWithMetaSchema` and on the `message.created`, `message.updated`, `thread.reply`, `dm.received` and `group_dm.received` event schemas.
 
 ## [15.2.2] - 2026-12-29
 

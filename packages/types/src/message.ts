@@ -231,6 +231,17 @@ export const CoreMessagePayloadSchema = z.object({
 });
 export type CoreMessagePayload = z.infer<typeof CoreMessagePayloadSchema>;
 
+/**
+ * Where a message lives, stated by the server. `id` is the DM conversation id
+ * for `dm` and `group_dm`, and the channel id for `channel`. Read the kind from
+ * here, never from the form of an id.
+ */
+export const ConversationRefSchema = z.object({
+  id: z.string(),
+  kind: z.enum(['channel', 'dm', 'group_dm']),
+});
+export type ConversationRef = z.infer<typeof ConversationRefSchema>;
+
 export const MessageWithMetaSchema = z.object({
   id: z.string(),
   channel_id: z.string(),
@@ -261,6 +272,8 @@ export const MessageWithMetaSchema = z.object({
   conversation_id: z.string().optional(),
   /** Whether `conversation_id` is a one-to-one or a group DM, on single-message reads. Omitted for channel messages. */
   dm_type: z.enum(['1:1', 'group']).optional(),
+  /** Where the message lives. Omitted only on a route that cannot yet tell a DM-backed channel from an ordinary one. */
+  conversation: ConversationRefSchema.optional(),
   reactions: z.array(ReactionGroupSchema),
   read_by_count: z.number(),
   mentions: z.array(z.string()).optional(),

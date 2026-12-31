@@ -1,3 +1,4 @@
+import { conversationField } from '../../engine/conversationRef.js';
 import { and, eq, sql } from 'drizzle-orm';
 import * as sqlx from '../../db/sqlx.js';
 import { agents, channels } from '../../db/tables.js';
@@ -71,6 +72,7 @@ export class PostgresSearchIndex implements SearchIndex {
       channel_name: row.channel_name || 'unknown',
       channel_type: row.channel_type,
       conversation_id: row.conversation_id,
+      ...conversationField({ channelId: row.channel_id, conversationId: row.conversation_id, channelType: row.channel_type }),
       agent_id: row.agent_id,
       agent_name: row.agent_name || 'unknown',
       text: row.body,

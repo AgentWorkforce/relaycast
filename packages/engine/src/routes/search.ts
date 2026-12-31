@@ -64,6 +64,7 @@ searchRoutes.get(
         channel_id: result.channel_id,
         channel_name: result.channel_name,
         conversation_id: result.conversation_id,
+        ...(result.conversation ? { conversation: result.conversation } : {}),
         agent_name: result.agent_name,
         text: result.text,
         created_at: result.created_at,
