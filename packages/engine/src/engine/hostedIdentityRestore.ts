@@ -1,7 +1,7 @@
 import { and, eq, inArray, or, sql, exists, notExists, isNull, getTableColumns, SQL, type Table } from 'drizzle-orm';
 import { z } from 'zod';
 import {
-  agents, agentNodeBindings, agentRecoveryCredentials, channelMembers,
+  workspaces, agents, agentNodeBindings, agentRecoveryCredentials, channelMembers,
   dmConversationReservations, dmConversations, dmParticipants, nodes, hostedIdentityRestores, agentIdentityAudit, senderIncarnations, agentDeviceTokens,
 } from '../db/tables.js';
 import { sha256Hex, randomHex } from '../lib/crypto.js';
@@ -10,6 +10,10 @@ import { runAtomicWrites, type EngineDb, type AtomicWrite } from '../ports/datab
 import { directNodeIdForAgent } from './node.js';
 import { issueCredential } from '../auth/credentials.js';
 import * as sqlx from '../db/sqlx.js';
+
+const MAX_PREPARED_OPERATIONS = 10;
+const MAX_SEALED_CREDENTIAL_BYTES = 65_536;
+const credentialSchema = z.array(z.object({ agent_id: z.string().min(1).max(128), token: z.string().min(1).max(4096) }).strict()).min(1).max(10);
 
 const id = z.string().min(1).max(128);
 /** An operator-reviewed manifest. No ordinal lookup, replacement registration,
@@ -27,10 +31,10 @@ export const hostedRestoreManifestSchema = z.object({
     // Explicit review of the retained pair reservations is required. A message
     // authored in a channel is never permission to join that channel.
     conversation_ids: z.array(id).max(100),
-  }).strict()).length(3),
+  }).strict()).min(1).max(10),
 }).strict().superRefine((manifest, ctx) => {
   for (const key of ['agent_id', 'original_name', 'original_machine_id'] as const) {
-    if (new Set(manifest.targets.map(target => key === 'original_name' ? target[key].toLowerCase() : target[key])).size !== 3) {
+    if (new Set(manifest.targets.map(target => key === 'original_name' ? target[key].toLowerCase() : target[key])).size !== manifest.targets.length) {
       ctx.addIssue({ code: 'custom', message: `Duplicate ${key}` });
     }
   }
@@ -62,6 +66,7 @@ function refuse(code: string): never {
 export type HostedRestoreBefore = {
   agent: typeof agents.$inferSelect;
   recoveryCredentials: (typeof agentRecoveryCredentials.$inferSelect)[];
+  deviceTokens: (typeof agentDeviceTokens.$inferSelect)[];
   senderIncarnations: (typeof senderIncarnations.$inferSelect)[];
   reservations: (typeof dmConversationReservations.$inferSelect)[];
   conversations: (typeof dmConversations.$inferSelect)[];
@@ -98,7 +103,7 @@ export async function planHostedIdentityRestore(db: EngineDb, workspaceId: strin
         || (other.status !== 'released' && other.name.toLowerCase() === target.original_name.toLowerCase())))) {
       refuse('restore_name_conflict');
     }
-    const [nodeRows, bindings, channels, memberships, credentials, reservations, incarnations] = await Promise.all([
+    const [nodeRows, bindings, channels, memberships, credentials, reservations, incarnations, deviceTokens] = await Promise.all([
       db.select().from(nodes).where(or(eq(nodes.id, directNodeIdForAgent(agent.id)), and(
         eq(nodes.workspaceId, workspaceId), eq(nodes.machineId, target.original_machine_id),
       ))),
@@ -111,6 +116,7 @@ export async function planHostedIdentityRestore(db: EngineDb, workspaceId: strin
         or(eq(dmConversationReservations.participantOneId, agent.id), eq(dmConversationReservations.participantTwoId, agent.id)),
       )),
       db.select().from(senderIncarnations).where(and(eq(senderIncarnations.workspaceId, workspaceId), eq(senderIncarnations.agentId, agent.id))),
+      db.select().from(agentDeviceTokens).where(and(eq(agentDeviceTokens.workspaceId, workspaceId), eq(agentDeviceTokens.agentId, agent.id))),
     ]);
     if (nodeRows.length || bindings.length || channels.length || memberships.length) refuse('restore_routing_conflict');
     if (credentials.some(row => row.workspaceId !== workspaceId)) refuse('restore_owner_mismatch');
@@ -124,6 +130,7 @@ export async function planHostedIdentityRestore(db: EngineDb, workspaceId: strin
       refuse('restore_membership_changed');
     }
     beforeImages.push({ agent,
+      deviceTokens: deviceTokens.sort((a, b) => a.id.localeCompare(b.id)),
       senderIncarnations: incarnations.sort((a, b) => a.id.localeCompare(b.id)),
       recoveryCredentials: credentials.sort((a, b) => a.id.localeCompare(b.id)),
       reservations: reservations.sort((a, b) => a.conversationId.localeCompare(b.conversationId)),
@@ -145,8 +152,8 @@ export async function planHostedIdentityRestore(db: EngineDb, workspaceId: strin
             values: { name: target.original_name, canonical_name: target.original_name.toLowerCase(),
               handle: `@${target.original_name}`, status: 'active', token_hash: 'fresh credential generation',
               location_type: 'via_node', location_node_id: directNodeIdForAgent(target.agent_id),
-              origin_node_id: directNodeIdForAgent(target.agent_id), status_updated_at: 'database activation time' } },
-          metadata: { action: 'merge', chat_grant_id: manifest.grant_id, other_fields: 'preserved' },
+              origin_node_id: directNodeIdForAgent(target.agent_id), status_updated_at: 'database activation time' },
+            metadata: { action: 'merge', chat_grant_id: manifest.grant_id, other_fields: 'preserved' } },
           nodes: { action: 'insert_if_absent', id: directNodeIdForAgent(target.agent_id),
             name: `direct-${target.agent_id}`, machine_id: target.original_machine_id, role: 'direct', kind: 'ws',
             delivery_adapter: 'ws.node.v1', status: 'offline', token_hash: 'unheld random fence',
@@ -185,17 +192,20 @@ const aad = (workspaceId: string, operationId: string, digest: string) =>
   new TextEncoder().encode(JSON.stringify(['hosted-restore:v1', workspaceId, operationId, digest]));
 
 async function sealCredentials(value: RestoreCredential[], secret: string, additionalData: Uint8Array<ArrayBuffer>) {
+  credentialSchema.parse(value);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData }, await handoffKey(secret),
     new TextEncoder().encode(JSON.stringify(value)));
-  return `${encode64(iv)}.${encode64(new Uint8Array(encrypted))}`;
+  const sealed = `${encode64(iv)}.${encode64(new Uint8Array(encrypted))}`;
+  if (sealed.length > MAX_SEALED_CREDENTIAL_BYTES) refuse('restore_handoff_limit');
+  return sealed;
 }
 
 async function openCredentials(sealed: string, secret: string, additionalData: Uint8Array<ArrayBuffer>): Promise<RestoreCredential[]> {
+  if (sealed.length > MAX_SEALED_CREDENTIAL_BYTES) refuse('restore_handoff_limit');
   const [iv, payload] = sealed.split('.');
   const clear = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: decode64(iv), additionalData }, await handoffKey(secret), decode64(payload));
-  return z.array(z.object({ agent_id: id, token: z.string().min(1) }).strict()).length(3)
-    .parse(JSON.parse(new TextDecoder().decode(clear)));
+  return credentialSchema.parse(JSON.parse(new TextDecoder().decode(clear)));
 }
 
 async function receipt(db: EngineDb, workspaceId: string, operationId: string) {
@@ -223,12 +233,21 @@ export async function prepareHostedIdentityRestore(
       agent_id: target.agent_id, token: await issueCredential(db, 'agent', workspaceId),
     })));
     const sealed = await sealCredentials(credentials, handoffSecret, aad(workspaceId, manifest.operation_id, digest));
-    await db.insert(hostedIdentityRestores).values({
-      operationId: manifest.operation_id, workspaceId, manifestDigest: digest, manifest: manifestText,
-      beforeImages: JSON.stringify(plan.beforeImages), handoffHash, sealedCredentials: sealed,
-      phase: 'prepared', actor,
-    }).onConflictDoNothing();
+    // Serialize workspace quota decisions on PostgreSQL; D1/SQLite serialize
+    // the atomic unit. The guarded INSERT also makes retries safe at capacity.
+    await runAtomicWrites(db, writeDb => [
+      sqlx.lockSelectedRows(writeDb, writeDb.select({ id: workspaces.id }).from(workspaces)
+        .where(eq(workspaces.id, workspaceId))),
+      insertFrom(writeDb, hostedIdentityRestores, {
+        operationId: manifest.operation_id, workspaceId, manifestDigest: digest, manifest: manifestText,
+        beforeImages: JSON.stringify(plan.beforeImages), handoffHash, sealedCredentials: sealed,
+        phase: 'prepared', actor,
+      }, workspaces, and(eq(workspaces.id, workspaceId),
+        sql`(SELECT count(*) FROM ${hostedIdentityRestores} WHERE ${hostedIdentityRestores.workspaceId} = ${workspaceId}
+          AND ${hostedIdentityRestores.phase} = 'prepared') < ${MAX_PREPARED_OPERATIONS}`)!, true),
+    ], { requireAtomic: true });
     row = await receipt(db, workspaceId, manifest.operation_id);
+    if (!row) refuse('restore_prepared_limit');
   }
   if (!row || row.manifest !== manifestText || row.manifestDigest !== digest || row.handoffHash !== handoffHash) {
     refuse('restore_operation_conflict');
@@ -241,11 +260,15 @@ export async function prepareHostedIdentityRestore(
 /** All values use their bound column encoder (including JSON and dates), and
  * every insert is gated by the receipt transition in the same atomic unit. */
 function insertWhen(db: EngineDb, table: Table, values: Record<string, unknown>, proof: SQL): AtomicWrite {
+  return insertFrom(db, table, values, hostedIdentityRestores, proof);
+}
+
+function insertFrom(db: EngineDb, table: Table, values: Record<string, unknown>, source: Table, proof: SQL, onConflictDoNothing = false): AtomicWrite {
   const fields = Object.entries(sqlx.insertColumns(table)).map(([key, column]) => {
     const value = values[key] === undefined ? column.default ?? null : values[key];
     return value instanceof SQL ? value : sql`${sql.param(value, column)}`;
   });
-  return sqlx.insertSelect(db, table, sql`SELECT ${sql.join(fields, sql`, `)} FROM ${hostedIdentityRestores} WHERE ${proof}`);
+  return sqlx.insertSelect(db, table, sql`SELECT ${sql.join(fields, sql`, `)} FROM ${source} WHERE ${proof}`, { onConflictDoNothing });
 }
 
 function exactAgent(before: typeof agents.$inferSelect): SQL {
@@ -256,7 +279,7 @@ function exactAgent(before: typeof agents.$inferSelect): SQL {
 }
 
 /** Activate only after the coordinator has committed the encrypted participant
- * handoff and reconnect reservations. All three immutable IDs activate in one
+ * handoff and reconnect reservations. All selected immutable IDs activate in one
  * local atomic unit. Unknown outcomes are reconciled by this operation ID. */
 export async function activateHostedIdentityRestore(
   db: EngineDb, workspaceId: string, input: HostedRestoreManifest, expectedDigest: string, handoffSecret: string,

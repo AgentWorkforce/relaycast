@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { eq, sql } from 'drizzle-orm';
-import { agents, dmConversationReservations, dmParticipants, hostedIdentityRestores, agentIdentityAudit, nodes, dmConversations, agentRecoveryCredentials, senderIncarnations } from '../../db/tables.js';
+import { agents, dmConversationReservations, dmParticipants, hostedIdentityRestores, agentIdentityAudit, nodes, dmConversations, agentRecoveryCredentials, senderIncarnations, agentDeviceTokens } from '../../db/tables.js';
 import * as sqlx from '../../db/sqlx.js';
 import { deleteAgent } from '../../engine/agent.js';
 import { planHostedIdentityRestore, prepareHostedIdentityRestore, activateHostedIdentityRestore,
   cancelHostedIdentityRestore, hostedRestoreManifestSchema, type HostedRestoreManifest } from '../../engine/hostedIdentityRestore.js';
 import { sha256Hex, randomHex } from '../../lib/crypto.js';
 import { createWorkspace, makeNodeStack, registerAgent, attachFakeBatch, enforceD1ParameterLimit, type TestStack } from './harness.js';
+import { requireTransactionCapability } from '../../ports/database.js';
 import { conformancePgDb } from './pgMode.js';
 
 describe('hosted identity restore', () => {
@@ -14,7 +15,7 @@ describe('hosted identity restore', () => {
   beforeEach(() => { stack = makeNodeStack(); });
   afterEach(() => stack.close());
 
-  async function fixture() {
+  async function fixture(count = 3) {
     const workspace = await createWorkspace(stack.app, 'restore-fixture');
     const peer = await registerAgent(stack.app, workspace.workspaceKey, 'retained-peer');
     const db = stack.runtime.deps.db;
@@ -23,7 +24,7 @@ describe('hosted identity restore', () => {
       operation_id: crypto.randomUUID(), grant_id: crypto.randomUUID(), cloud_workspace_id: 'test-cloud-workspace', owner_hash: ownerHash, targets: [],
     };
     const credentials: string[] = [];
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < count; i++) {
       const name = `original-${i}`;
       const response = await stack.app.request('/v1/agents', {
         method: 'POST', headers: { authorization: `Bearer ${workspace.workspaceKey}`, 'content-type': 'application/json' },
@@ -64,6 +65,10 @@ describe('hosted identity restore', () => {
     const plan = await planHostedIdentityRestore(db, workspace.workspaceId, manifest);
     expect(plan.preview.targets.map(row => row.agent_id).sort()).toEqual(manifest.targets.map(row => row.agent_id).sort());
     expect(plan.preview.dry_run).toBe(true);
+    for (const target of plan.preview.targets) {
+      expect(target.changes.agents.metadata).toEqual({ action: 'merge', chat_grant_id: manifest.grant_id, other_fields: 'preserved' });
+      expect(target.changes).not.toHaveProperty('metadata');
+    }
     expect(JSON.stringify(plan.preview)).not.toContain('tokenHash');
     for (const token of credentials) expect(JSON.stringify(plan.preview)).not.toContain(token);
     expect(await db.select().from(agents)).toEqual(before);
@@ -73,6 +78,94 @@ describe('hosted identity restore', () => {
       ...manifest, targets: [...manifest.targets].reverse(),
     });
     expect(repeated.manifestDigest).toBe(plan.manifestDigest);
+  });
+
+  it.each([1, 10])('restores a reviewed batch of %i identities with bounded credentials', async count => {
+    const { workspace, manifest } = await fixture(count);
+    const db = stack.runtime.deps.db;
+    if (!conformancePgDb()) attachFakeBatch(stack, db);
+    const limit = !conformancePgDb() ? enforceD1ParameterLimit(stack) : undefined;
+    try {
+      const plan = await planHostedIdentityRestore(db, workspace.workspaceId, manifest);
+      const args = [db, workspace.workspaceId, manifest, plan.manifestDigest, randomHex(32)] as const;
+      const prepared = await prepareHostedIdentityRestore(...args, 'test-operator');
+      expect(prepared.credentials).toHaveLength(count);
+      await expect(activateHostedIdentityRestore(...args)).resolves.toMatchObject({ phase: 'active', replayed: false });
+      expect((await db.select().from(agentIdentityAudit)).filter(row => row.action === 'hosted_restore')).toHaveLength(count);
+      expect(hostedRestoreManifestSchema.safeParse({ ...manifest, targets: [] }).success).toBe(false);
+      expect(hostedRestoreManifestSchema.safeParse({ ...manifest, targets: Array(11).fill(manifest.targets[0]) }).success).toBe(false);
+      await db.update(hostedIdentityRestores).set({ sealedCredentials: 'x'.repeat(65_537) });
+      await expect(prepareHostedIdentityRestore(...args, 'test-operator')).rejects.toMatchObject({ code: 'restore_handoff_limit' });
+    } finally { limit?.restore(); }
+  });
+
+  it('caps prepared operations, preserves retries at capacity, and frees cancelled slots', async () => {
+    const { workspace, manifest } = await fixture(1);
+    const db = stack.runtime.deps.db;
+    if (!conformancePgDb()) attachFakeBatch(stack, db);
+    const argsList = [];
+    for (let i = 0; i < 11; i++) {
+      const next = { ...manifest, operation_id: crypto.randomUUID() };
+      const plan = await planHostedIdentityRestore(db, workspace.workspaceId, next);
+      argsList.push([db, workspace.workspaceId, next, plan.manifestDigest, randomHex(32)] as const);
+    }
+    for (const args of argsList.slice(0, 10)) await prepareHostedIdentityRestore(...args, 'test-operator');
+    const repeated = await prepareHostedIdentityRestore(...argsList[0], 'test-operator');
+    expect(await prepareHostedIdentityRestore(...argsList[0], 'test-operator')).toEqual(repeated);
+    await expect(prepareHostedIdentityRestore(...argsList[10], 'test-operator')).rejects.toMatchObject({ code: 'restore_prepared_limit' });
+    await cancelHostedIdentityRestore(db, workspace.workspaceId, argsList[0][2].operation_id, argsList[0][3]);
+    await expect(prepareHostedIdentityRestore(...argsList[10], 'test-operator')).resolves.toMatchObject({ phase: 'prepared' });
+    expect((await db.select().from(hostedIdentityRestores)).filter(row => row.phase === 'prepared')).toHaveLength(10);
+  });
+
+  it.skipIf(!conformancePgDb())('serializes concurrent PostgreSQL prepare quota decisions', async () => {
+    const { workspace, manifest } = await fixture(1);
+    const db = stack.runtime.deps.db;
+    const attempts = await Promise.all(Array.from({ length: 12 }, async () => {
+      const next = { ...manifest, operation_id: crypto.randomUUID() };
+      const plan = await planHostedIdentityRestore(db, workspace.workspaceId, next);
+      return [db, workspace.workspaceId, next, plan.manifestDigest, randomHex(32)] as const;
+    }));
+    const results = await Promise.allSettled(attempts.map(args => prepareHostedIdentityRestore(...args, 'test-operator')));
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(10);
+    for (const result of results) if (result.status === 'rejected') expect(result.reason).toMatchObject({ code: 'restore_prepared_limit' });
+    expect(await db.select().from(hostedIdentityRestores)).toHaveLength(10);
+  });
+
+  it.skipIf(!conformancePgDb())('commits one PostgreSQL activation under three concurrent calls', async () => {
+    const { args } = await preparedFixture();
+    const results = await Promise.all(Array.from({ length: 3 }, () => activateHostedIdentityRestore(...args)));
+    expect(results.filter(result => !result.replayed)).toHaveLength(1);
+    expect(results.filter(result => result.replayed)).toHaveLength(2);
+    expect((await stack.runtime.deps.db.select().from(agentIdentityAudit)).filter(row => row.action === 'hosted_restore')).toHaveLength(3);
+  });
+
+  it.skipIf(!conformancePgDb())('keeps PostgreSQL cancel versus activate atomic', async () => {
+    const { args, workspace, manifest } = await preparedFixture();
+    const db = stack.runtime.deps.db;
+    await Promise.allSettled([activateHostedIdentityRestore(...args), cancelHostedIdentityRestore(db, workspace.workspaceId, manifest.operation_id, args[3])]);
+    const [receipt] = await db.select().from(hostedIdentityRestores);
+    const audits = (await db.select().from(agentIdentityAudit)).filter(row => row.action === 'hosted_restore');
+    const restored = (await db.select().from(agents)).filter(row => manifest.targets.some(target => target.agent_id === row.id) && row.status !== 'released');
+    expect(['active', 'cancelled']).toContain(receipt.phase);
+    expect(audits).toHaveLength(receipt.phase === 'active' ? 3 : 0);
+    expect(restored).toHaveLength(receipt.phase === 'active' ? 3 : 0);
+  });
+
+  it.each([['Web/Operator/Restore', 'web/operator/restore'], ['invalid actor!', 'unknown']])('audits the validated origin actor %s', async (header, expected) => {
+    const { workspace, manifest } = await fixture(1);
+    const db = stack.runtime.deps.db;
+    const plan = await planHostedIdentityRestore(db, workspace.workspaceId, manifest);
+    const handoff = { manifest, manifest_digest: plan.manifestDigest, handoff_secret: randomHex(32) };
+    const response = await stack.app.request('/v1/agents/hosted-restore/prepare', {
+      method: 'POST', headers: { authorization: `Bearer ${workspace.workspaceKey}`, 'content-type': 'application/json', 'x-relaycast-origin-actor': header },
+      body: JSON.stringify(handoff),
+    });
+    expect(response.status).toBe(200);
+    await activateHostedIdentityRestore(db, workspace.workspaceId, manifest, plan.manifestDigest, handoff.handoff_secret);
+    const audit = (await db.select().from(agentIdentityAudit)).find(row => row.action === 'hosted_restore')!;
+    expect(audit.actor).toBe(expected);
+    expect(audit.originActor).toBe(expected);
   });
 
   it('refuses another owner, workspace, release generation, or invented conversation', async () => {
@@ -248,19 +341,30 @@ describe('hosted identity restore', () => {
     const target = manifest.targets[0];
     await db.insert(agentRecoveryCredentials).values({ id: 'old-proof', workspaceId: workspace.workspaceId, agentId: target.agent_id,
       proofKind: 'work_unit', verifierHash: await sha256Hex('former-proof'), workUnitId: 'old-work-unit' });
+    await db.insert(agentDeviceTokens).values({ id: 'old-device', workspaceId: workspace.workspaceId, agentId: target.agent_id, deviceId: 'old-device', deviceName: 'old-device', deviceKind: 'test', tokenHash: await sha256Hex('old-device-token') });
     const now = new Date();
     await db.insert(senderIncarnations).values({ id: 'old-incarnation', workspaceId: workspace.workspaceId, agentId: target.agent_id,
       publicKey: 'test-public-key', enrollmentRef: 'test-enrollment', enrollmentRevision: '1', logicalRuntimeId: 'old-runtime',
       issuedAt: now, observedAt: now, validUntil: new Date(now.getTime()+60_000) });
+    const oldProofRequest = () => stack.app.request(`/v1/agents/${target.original_name}/recover`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ expected_agent_id: target.agent_id, recovery_proof: 'former-proof' }),
+    });
+    expect((await oldProofRequest()).status).toBe(403);
     const plan = await planHostedIdentityRestore(db, workspace.workspaceId, manifest);
     const args = [db, workspace.workspaceId, manifest, plan.manifestDigest, randomHex(32)] as const;
     await prepareHostedIdentityRestore(...args, 'test-operator');
     await activateHostedIdentityRestore(...args);
+    expect((await oldProofRequest()).status).toBe(403);
     expect(await db.select().from(agentRecoveryCredentials)).toEqual([]);
+    expect(await db.select().from(agentDeviceTokens)).toEqual([]);
     const [incarnation] = await db.select().from(senderIncarnations);
     expect(incarnation.retiredAt).not.toBeNull();
     expect(incarnation.fence).toBe(1);
-    expect((JSON.parse((await db.select().from(hostedIdentityRestores))[0].beforeImages) as Array<{ recoveryCredentials: unknown[] }>)[0].recoveryCredentials).toHaveLength(1);
+    const captured = JSON.parse((await db.select().from(hostedIdentityRestores))[0].beforeImages) as Array<{ agent: { id: string }; recoveryCredentials: unknown[]; deviceTokens: unknown[] }>;
+    const before = captured.find(row => row.agent.id === target.agent_id)!;
+    expect(before.recoveryCredentials).toHaveLength(1);
+    expect(before.deviceTokens).toHaveLength(1);
     await activateHostedIdentityRestore(...args);
     expect((await db.select().from(senderIncarnations))[0].fence).toBe(1);
   });
@@ -287,6 +391,65 @@ describe('hosted identity restore', () => {
       expect((await db.select().from(dmParticipants).where(eq(dmParticipants.agentId,target.agent_id)))).toHaveLength(100);
       expect(limit.maxObserved()).toBeLessThanOrEqual(100);
     } finally { limit.restore(); }
+  });
+
+  it('fences restored credentials by expected immutable ID without deleting identity or history', async () => {
+    const { args, manifest, workspace, prepared } = await preparedFixture();
+    const db = stack.runtime.deps.db;
+    await activateHostedIdentityRestore(...args);
+    const target = manifest.targets[0];
+    const messages = await sqlx.all(db, sql`SELECT id, agent_id FROM messages ORDER BY id`);
+    const memberships = await db.select().from(dmParticipants);
+    const fence = (expectedId: string) => stack.app.request(`/v1/agents/${target.original_name}/revoke-token`, {
+      method: 'POST', headers: { authorization: `Bearer ${workspace.workspaceKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ expected_agent_id: expectedId, actor: 'restore-operator', reason: 'hosted restore containment' }),
+    });
+    expect((await fence('different-identity')).status).toBe(409);
+    const token = prepared.credentials.find(row => row.agent_id === target.agent_id)!.token;
+    expect((await stack.app.request('/v1/agent', { headers: { authorization: `Bearer ${token}` } })).status).toBe(200);
+    const response = await fence(target.agent_id);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ data: { agent_id: target.agent_id } });
+    expect((await stack.app.request('/v1/agent', { headers: { authorization: `Bearer ${token}` } })).status).toBe(401);
+    const [current] = await db.select().from(agents).where(eq(agents.id, target.agent_id));
+    expect(current.name).toBe(target.original_name);
+    expect(current.status).not.toBe('released');
+    expect(await sqlx.all(db, sql`SELECT id, agent_id FROM messages ORDER BY id`)).toEqual(messages);
+    expect(await db.select().from(dmParticipants)).toEqual(memberships);
+    await expect(activateHostedIdentityRestore(...args)).rejects.toMatchObject({ code: 'restore_active_generation_changed' });
+  });
+
+  it.skipIf(!conformancePgDb())('refuses a PostgreSQL node-address writer committed after the last plan read', async () => {
+    const { args, manifest } = await preparedFixture();
+    const db = stack.runtime.deps.db;
+    const [peerNode] = await db.select().from(nodes);
+    const atomic = requireTransactionCapability(db);
+    const original = atomic.withTransaction.bind(atomic);
+    let releaseWriter!: () => void;
+    let writerReady!: () => void;
+    let activationReady!: () => void;
+    const release = new Promise<void>(resolve => { releaseWriter = resolve; });
+    const ready = new Promise<void>(resolve => { writerReady = resolve; });
+    const activating = new Promise<void>(resolve => { activationReady = resolve; });
+    const writer = original(async tx => {
+      await tx.update(nodes).set({ machineId: manifest.targets[0].original_machine_id }).where(eq(nodes.id, peerNode.id));
+      writerReady();
+      await release;
+    });
+    await ready;
+    atomic.withTransaction = fn => { activationReady(); return original(fn); };
+    const activation = activateHostedIdentityRestore(...args);
+    try {
+      await activating;
+      releaseWriter();
+      await writer;
+      await expect(activation).rejects.toMatchObject({ code: 'restore_before_state_changed' });
+      expect((await db.select().from(hostedIdentityRestores))[0].phase).toBe('prepared');
+    } finally {
+      releaseWriter();
+      atomic.withTransaction = original;
+      await writer;
+    }
   });
 
   it.skipIf(Boolean(conformancePgDb()))('refuses a node-address conflict introduced after the last plan read', async () => {

@@ -746,7 +746,7 @@ components:
         grant_id:
           type: string
           format: uuid
-          description: Reviewed replacement grant; activation writes this new attribution, without inferring any historical grant.
+          description: The coordinator must verify this replacement grant exists, is live, and belongs to the owner and workspace before prepare and again under locks before activate. Relaycast validates UUID syntax only; activation records new attribution without inferring historical ownership.
         cloud_workspace_id:
           type: string
           minLength: 1
@@ -756,8 +756,8 @@ components:
           pattern: '^[a-f0-9]{64}$'
         targets:
           type: array
-          minItems: 3
-          maxItems: 3
+          minItems: 1
+          maxItems: 10
           description: Exact reviewed original IDs, names, addresses and retained 1:1 conversation reservations. IDs, names and machine IDs must be distinct.
           items:
             type: object
@@ -4221,7 +4221,7 @@ paths:
 
   /agents/hosted-restore/plan:
     post:
-      summary: Preview restoration of three released hosted identities
+      summary: Preview restoration of 1–10 released hosted identities
       description: >-
         SELECT-only. Does not generate credentials, reserve names, or write a journal. Returns every target and intended row/field change, with a before-state-bound manifest_digest. Workspace admin must verify original routing and approve the exact manifest independently.
       tags: [Agents]
@@ -4248,7 +4248,7 @@ paths:
     post:
       summary: Stage an encrypted hosted restore handoff
       description: >-
-        Writes only the protected restore receipt. All original agents remain released. Repeated requests with the same operation, digest and handoff secret recover exactly the same credentials. Different manifests, before-state or secrets are refused. The coordinator must save the returned credentials encrypted before activation. Returns credentials containing agent_id and token; Cache-Control is no-store.
+        Writes only the protected restore receipt. All original agents remain released. Repeated requests with the same operation, digest and handoff secret recover exactly the same credentials. Different manifests, before-state or secrets are refused. The coordinator must save the returned credentials encrypted before activation. At most 10 prepared operations are allowed per workspace; retries remain allowed at capacity. Sealed payloads are bounded to 64 KiB and individual tokens to 4096 characters. Returns credentials containing agent_id and token; Cache-Control is no-store.
       tags: [Agents]
       security:
         - workspaceKey: []
@@ -4271,7 +4271,7 @@ paths:
           description: Unknown outcome. Inspect the operation status before retrying with the same operation ID.
   /agents/hosted-restore/activate:
     post:
-      summary: Activate the three original hosted identities atomically
+      summary: Activate the selected original hosted identities atomically
       description: >-
         Requires a prepared receipt and unchanged before-state. Revives the original immutable IDs, exact reviewed names and direct-node addresses, and only the retained reviewed 1:1 DM memberships. The coordinator must first commit its participant handoff and reconnect reservations. No new agents or messages are created. The same operation is idempotent; changed generations are refused.
       tags: [Agents]

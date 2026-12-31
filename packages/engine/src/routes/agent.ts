@@ -103,7 +103,7 @@ agentRoutes.post('/agents/hosted-restore/prepare', requireWorkspaceKey, rateLimi
     const input = parsed.data;
     const result = await prepareHostedIdentityRestore(c.get('db'), c.get('workspace').id,
       input.manifest, input.manifest_digest, input.handoff_secret,
-      c.req.header('x-relaycast-origin-actor') ?? 'workspace-admin');
+      c.get('originActor'));
     c.header('Cache-Control', 'no-store');
     return jsonOk(c, result);
   } catch (error) { return restoreError(c, error); }
