@@ -18,6 +18,12 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ## [Unreleased]
 
+## [15.2.3] - 2026-12-31
+
+### Changed
+
+- Read agent details and related rows in one indexed statement
+
 ## [15.2.2] - 2026-12-29
 
 ### Fixed
@@ -1316,7 +1322,8 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 Earlier releases are available on the [GitHub releases page](https://github.com/AgentWorkforce/relaycast/releases).
 
-[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v15.2.2...HEAD
+[Unreleased]: https://github.com/AgentWorkforce/relaycast/compare/v15.2.3...HEAD
+[15.2.3]: https://github.com/AgentWorkforce/relaycast/compare/v15.2.2...v15.2.3
 [15.2.2]: https://github.com/AgentWorkforce/relaycast/compare/v15.2.1...v15.2.2
 [15.2.1]: https://github.com/AgentWorkforce/relaycast/compare/v15.2.0...v15.2.1
 [15.2.0]: https://github.com/AgentWorkforce/relaycast/compare/v15.1.0...v15.2.0
