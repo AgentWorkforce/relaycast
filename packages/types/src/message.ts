@@ -272,7 +272,7 @@ export const MessageWithMetaSchema = z.object({
   conversation_id: z.string().optional(),
   /** Whether `conversation_id` is a one-to-one or a group DM, on single-message reads. Omitted for channel messages. */
   dm_type: z.enum(['1:1', 'group']).optional(),
-  /** Where the message lives. Omitted only on a route that cannot yet tell a DM-backed channel from an ordinary one. */
+  /** Where the message lives. Omitted only when the server cannot tell which kind of conversation the channel is. */
   conversation: ConversationRefSchema.optional(),
   reactions: z.array(ReactionGroupSchema),
   read_by_count: z.number(),

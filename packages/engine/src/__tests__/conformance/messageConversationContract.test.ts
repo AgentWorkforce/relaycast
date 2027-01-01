@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createWorkspace, makeNodeStack, registerAgent, type TestStack } from './harness.js';
+import { attachDirectNodeSocket, createWorkspace, deliverFramesOfType, makeNodeStack, registerAgent, type TestStack } from './harness.js';
 import { conversationRef } from '../../engine/conversationRef.js';
 import { transformForClient } from '../../engine/wsTransform.js';
 
@@ -142,17 +142,67 @@ describe('message conversation reference', () => {
     }
   });
 
-  // These routes read or write a channel row without its DM conversation, so
-  // they cannot yet say whether a DM-backed channel is a DM. They send no
-  // `conversation` rather than a guessed one. When they gain the lookup, move
-  // them into the tests above.
-  it('is not yet on channel history or the channel send response', async () => {
-    const { alice, channelSend } = await setup();
-    expect(channelSend.data).not.toHaveProperty('conversation');
-    const history = await call<WithRef[]>('GET', '/channels/plain/messages', alice.token);
+  it('is on the channel send response and channel history', async () => {
+    const { alice, channelSend, cases } = await setup();
+    const [channel] = cases;
+    expect(channelSend.data.conversation).toEqual(channel.expected);
+
+    const history = await call<Array<{ id: string } & WithRef>>('GET', '/channels/plain/messages', alice.token);
     expect(history.status).toBe(200);
-    expect(history.data.length).toBeGreaterThan(0);
-    for (const message of history.data) expect(message).not.toHaveProperty('conversation');
+    expect(history.data.map((message) => String(message.id))).toEqual([channel.messageId]);
+    for (const message of history.data) expect(message.conversation).toEqual(channel.expected);
+  });
+
+  it('names the DM, not the backing channel, on channel routes addressed by name', async () => {
+    const { ws, alice, cases } = await setup();
+    const [, dm, group] = cases;
+    // A DM's backing channel is an ordinary channel row, reachable by name.
+    const backing = [
+      { name: `dm-${dm.expected.id.replace(/^dm_/, '')}`, expected: dm.expected },
+      { name: `group-dm-${group.expected.id}`, expected: group.expected },
+    ];
+
+    for (const { name, expected } of backing) {
+      const sent = await call<{ id: string; channel_id: string } & WithRef>(
+        'POST', `/channels/${name}/messages`, alice.token, { text: 'by channel name' },
+      );
+      expect(sent.status).toBe(201);
+      expect(sent.data.conversation).toEqual(expected);
+      expect(sent.data.channel_id).not.toBe(expected.id);
+
+      for (const token of [alice.token, ws.workspaceKey]) {
+        const history = await call<WithRef[]>('GET', `/channels/${name}/messages`, token);
+        expect(history.status).toBe(200);
+        expect(history.data).toHaveLength(2);
+        for (const message of history.data) expect(message.conversation).toEqual(expected);
+      }
+    }
+  });
+
+  it('is on the message.created a recipient is delivered', async () => {
+    const ws = await createWorkspace(stack.app, 'conversation-created-ws');
+    const alice = await registerAgent(stack.app, ws.workspaceKey, 'alice');
+    const bob = await registerAgent(stack.app, ws.workspaceKey, 'bob');
+    const node = await attachDirectNodeSocket(stack, ws.workspaceId, bob);
+
+    const sent = await call<{ id: string; channel_id: string } & WithRef>(
+      'POST', '/channels/general/messages', alice.token, { text: 'hello' },
+    );
+    expect(sent.status).toBe(201);
+    const expected = { id: sent.data.channel_id, kind: 'channel' };
+    expect(sent.data.conversation).toEqual(expected);
+    await stack.settle();
+
+    const frames = deliverFramesOfType(node.sock, 'message.created');
+    expect(frames).toHaveLength(1);
+    const payload = frames[0].payload as { data: Record<string, unknown> };
+    expect(payload.data.conversation).toEqual(expected);
+    // What a subscriber sees once the event is shaped for clients.
+    const shaped = transformForClient({
+      type: 'message.created', workspace_id: ws.workspaceId, channel_id: sent.data.channel_id,
+      data: payload.data, timestamp: '2026-01-01T00:00:00.000Z',
+    });
+    expect(shaped.conversation).toEqual(expected);
   });
 });
 

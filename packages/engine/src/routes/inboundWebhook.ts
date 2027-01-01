@@ -193,10 +193,13 @@ inboundWebhookRoutes.post('/hooks/:webhookId', async (c) => {
     }
     // Only a token the webhook required and verified authenticated this call.
     if (token && result._token_verified) noteAuthenticatedCredential(c, token);
-    const { workspace_id, channel_id, agent_id, _deliveries, _delivery_rejections, _token_verified, ...responseData } = result;
+    const { workspace_id, channel_id, agent_id, _deliveries, _delivery_rejections, _token_verified, _conversation, ...responseData } = result;
 
     const eventData = { ...responseData, id: responseData.message_id, channel_id, agent_id };
-    const messageEventData = buildMessageCreatedEventData(eventData, { channelName: result.channel, fromName: result.author });
+    const messageEventData = buildMessageCreatedEventData(
+      { ...eventData, ...(_conversation ? { conversation: _conversation } : {}) },
+      { channelName: result.channel, fromName: result.author },
+    );
     runInBackground(c, routeDeliveryOutcomes(c, _deliveries, 'message.created', messageEventData, { workspaceId: workspace_id }), 'route webhook deliveries');
     if (channel_id) {
       runInBackground(
@@ -251,6 +254,7 @@ inboundWebhookRoutes.post('/hooks/:webhookId', async (c) => {
           created_at: result.created_at,
           from_name: result.author,
           metadata: inboundWebhookEventMetadata(result.metadata),
+          ...(_conversation ? { conversation: _conversation } : {}),
         },
       }, _deliveries);
     }

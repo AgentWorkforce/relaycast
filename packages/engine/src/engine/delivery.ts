@@ -71,6 +71,7 @@ type PendingDeliveryRow = {
   channelName: string;
   conversationId: string | null;
   dmType: string | null;
+  channelType: number;
   senderAgentId: string | null;
   senderAgentName: string | null;
   /** 1 when the message carries an owner approval; its content is never read here. */
@@ -1692,9 +1693,6 @@ function buildRoutableDeliveryEvent(
   const mentions = parseMessageMentions(row.body);
   return {
     eventType,
-    // No `conversation` yet: a replay must equal the live event, and the live
-    // `message.created` is built from a channel send that does not look up a
-    // DM conversation.
     eventData: buildMessageCreatedEventData({
       id: row.delivery.messageId,
       channel_id: row.channelId,
@@ -1706,6 +1704,7 @@ function buildRoutableDeliveryEvent(
       metadata: publicMessageMetadata(row.metadata as Record<string, unknown> | null),
       has_attachments: row.hasAttachments,
       thread_id: row.threadId,
+      ...conversationField(row),
       reply_to_message_id: row.replyToMessageId,
       created_at: row.createdAt.toISOString(),
       mentions,
@@ -1779,6 +1778,7 @@ export async function fetchDueNodeDeliveryEvents(
       channelName: channels.name,
       conversationId: dmConversations.id,
       dmType: dmConversations.dmType,
+      channelType: channels.channelType,
       senderAgentId: messages.agentId,
       senderAgentName: sql<string | null>`(
         SELECT a.name FROM agents a WHERE a.id = ${messages.agentId}
@@ -1918,6 +1918,7 @@ export async function fetchQueuedWsBacklogEvents(
       channelName: channels.name,
       conversationId: dmConversations.id,
       dmType: dmConversations.dmType,
+      channelType: channels.channelType,
       senderAgentId: messages.agentId,
       senderAgentName: sql<string | null>`(
         SELECT a.name FROM agents a WHERE a.id = ${messages.agentId}
@@ -2127,7 +2128,8 @@ async function replayPendingToNode(
       replyToMessageId: messages.replyToMessageId,
         createdAt: messages.createdAt, channelId: messages.channelId,
         channelName: channels.name, conversationId: dmConversations.id,
-        dmType: dmConversations.dmType, senderAgentId: messages.agentId,
+        dmType: dmConversations.dmType, channelType: channels.channelType,
+        senderAgentId: messages.agentId,
         senderAgentName: sql<string | null>`(
           SELECT a.name FROM agents a WHERE a.id = ${messages.agentId}
         )`,

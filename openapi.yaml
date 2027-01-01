@@ -1254,7 +1254,7 @@ components:
         conversation:
           allOf:
             - $ref: '#/components/schemas/ConversationRef'
-          description: Where the message lives. Present on `GET /messages/{id}`, thread reads and reply responses, DM and group DM sends and history, deliveries, session messages, activity, search and console log rows, and on `thread.reply`, `dm.received` and `group_dm.received` events, live and replayed. Not yet present on `GET /channels/{name}/messages`, the `POST /channels/{name}/messages` response, or the `message.created` event.
+          description: Where the message lives. Present on `GET /messages/{id}`, `GET /channels/{name}/messages` and the `POST /channels/{name}/messages` response, thread reads and reply responses, DM and group DM sends and history, deliveries, session messages, activity, search and console log rows, and on `message.created`, `thread.reply`, `dm.received` and `group_dm.received` events, live and replayed. A DM's backing channel addressed by name gives the DM conversation.
         reply_count:
           type: integer
           description: Number of replies under this message. For scoped observer tokens, counts only replies allowed by the token's `agent_ids` filter.

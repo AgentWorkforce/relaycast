@@ -2032,6 +2032,9 @@ describe('durable delivery api', () => {
     const replayed = latestDeliverOfType(reconnected.sock, 'message.created');
     expect(replayed).toMatchObject({ msg_id: messageId });
     expect(replayed.payload).toEqual(live.payload);
+    // Live and replayed both say where the message lives.
+    const data = (replayed.payload as { data: { channel_id: string; conversation: unknown } }).data;
+    expect(data.conversation).toEqual({ id: data.channel_id, kind: 'channel' });
   });
 
   it('exports node reconnect delivery replay for adapters that own node.register', async () => {

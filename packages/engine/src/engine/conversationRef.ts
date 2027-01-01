@@ -1,3 +1,7 @@
+import { and, eq } from 'drizzle-orm';
+import type { getDb } from '../db/index.js';
+import { channels, dmConversations } from '../db/tables.js';
+
 /**
  * Where a message lives, stated by the server so no caller has to infer it
  * from an id's form or from which optional fields a route happens to send.
@@ -46,4 +50,29 @@ export function conversationRef(input: ConversationRefInput): ConversationRef | 
 export function conversationField(input: ConversationRefInput): { conversation?: ConversationRef } {
   const conversation = conversationRef(input);
   return conversation ? { conversation } : {};
+}
+
+/**
+ * What `conversationRef` needs for every message of one channel, read in one
+ * statement: the channel's type and, for a DM-backed channel, its conversation.
+ * A caller that serves many messages of the channel reads this once. An
+ * unknown channel gives an empty input, so no `conversation` is sent.
+ */
+export async function fetchChannelConversation(
+  db: ReturnType<typeof getDb>,
+  workspaceId: string,
+  channelId: string,
+): Promise<ConversationRefInput> {
+  const [row] = await db
+    .select({
+      channelId: channels.id,
+      channelType: channels.channelType,
+      conversationId: dmConversations.id,
+      dmType: dmConversations.dmType,
+    })
+    .from(channels)
+    .leftJoin(dmConversations, eq(dmConversations.channelId, channels.id))
+    .where(and(eq(channels.id, channelId), eq(channels.workspaceId, workspaceId)))
+    .limit(1);
+  return row ?? {};
 }
