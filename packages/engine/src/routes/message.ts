@@ -293,6 +293,7 @@ messageRoutes.post(
                 mentions: Array.isArray(publicData.mentions) ? publicData.mentions as string[] : [],
                 metadata: (publicData.metadata ?? null) as Record<string, unknown> | null,
                 created_at: String(publicData.created_at),
+                thread_id: publicData.thread_id ? String(publicData.thread_id) : null,
               },
             });
           })(),

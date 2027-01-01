@@ -23,8 +23,10 @@ const MAX_QUANTIFIER_BOUND = 100;
  *
  * A matching message is written to a durable buffer keyed by (trigger, key).
  * An idle key fires at once; while it is inside `min_interval_ms` of its last
- * firing, later messages wait and reach the action together as one batch when
- * the buffer comes due. Nothing that matched is skipped. A wake (see
+ * firing, later messages wait and reach the action in batches when the buffer
+ * comes due. A match is given up only at the two stated limits: a full buffer
+ * counts further messages instead of storing them, and a message that could
+ * not be dispatched for {@link TRIGGER_BATCH_MAX_AGE_MS} is dropped with a warning. A wake (see
  * {@link TriggerWake}) or {@link sweepDueTriggerBuffers} delivers the trailing
  * batch.
  */
@@ -968,10 +970,20 @@ function batchInput(triggerId: string, key: string, messages: TriggerMessageInpu
   };
 }
 
+/**
+ * True while the flusher that set `lease` still owns the buffer. Every write a
+ * flush makes carries it, in the same atomic group, so a flusher that stalled
+ * past its lease cannot undo the work of the one that took over.
+ */
+function leaseHeld(bufferId: string, lease: number) {
+  return sql`EXISTS (SELECT 1 FROM ${triggerBuffers}
+    WHERE ${triggerBuffers.id} = ${bufferId} AND ${triggerBuffers.leaseUntil} = ${lease})`;
+}
+
 /** Empty a buffer whose trigger no longer fires. */
-async function discardBuffer(db: Db, bufferId: string): Promise<void> {
+async function discardBuffer(db: Db, bufferId: string, lease: number): Promise<void> {
   await runAtomicWrites(db, (tx) => [
-    tx.delete(triggerBufferEvents).where(eq(triggerBufferEvents.bufferId, bufferId)),
+    tx.delete(triggerBufferEvents).where(and(eq(triggerBufferEvents.bufferId, bufferId), leaseHeld(bufferId, lease))),
     tx
       .update(triggerBuffers)
       .set({
@@ -983,7 +995,7 @@ async function discardBuffer(db: Db, bufferId: string): Promise<void> {
         attempts: 0,
         leaseUntil: null,
       })
-      .where(eq(triggerBuffers.id, bufferId)),
+      .where(and(eq(triggerBuffers.id, bufferId), eq(triggerBuffers.leaseUntil, lease))),
   ]);
 }
 
@@ -995,9 +1007,11 @@ async function discardBuffer(db: Db, bufferId: string): Promise<void> {
  * the same invocation instead of creating a second one.
  */
 async function flushBuffer(db: Db, deps: TriggerFlushDeps, bufferId: string, now: number): Promise<FlushOutcome> {
+  const lease = now + TRIGGER_FLUSH_LEASE_MS;
+  const owned = and(eq(triggerBuffers.id, bufferId), eq(triggerBuffers.leaseUntil, lease));
   const [claimed] = await db
     .update(triggerBuffers)
-    .set({ leaseUntil: now + TRIGGER_FLUSH_LEASE_MS })
+    .set({ leaseUntil: lease })
     .where(and(
       eq(triggerBuffers.id, bufferId),
       lte(triggerBuffers.flushAt, now),
@@ -1008,7 +1022,7 @@ async function flushBuffer(db: Db, deps: TriggerFlushDeps, bufferId: string, now
 
   const [row] = await db.select().from(triggers).where(eq(triggers.id, claimed.triggerId));
   if (!row || !row.enabled) {
-    await discardBuffer(db, bufferId);
+    await discardBuffer(db, bufferId, lease);
     return 'skipped';
   }
   const settings = coalesceSettings(row);
@@ -1033,7 +1047,7 @@ async function flushBuffer(db: Db, deps: TriggerFlushDeps, bufferId: string, now
       await db
         .update(triggerBuffers)
         .set({ leaseUntil: null, batchSeq: null, firstPendingAt: firstUnstampedAt(), flushAt: sql`CASE WHEN ${firstUnstampedAt()} IS NULL THEN NULL ELSE ${now} END` })
-        .where(eq(triggerBuffers.id, bufferId));
+        .where(owned);
       return 'skipped';
     }
     seq = claimed.flushSeq + 1;
@@ -1043,7 +1057,7 @@ async function flushBuffer(db: Db, deps: TriggerFlushDeps, bufferId: string, now
       ...eventIdChunks.map((ids): AtomicWrite => tx
         .update(triggerBufferEvents)
         .set({ batchSeq: stamp })
-        .where(inArray(triggerBufferEvents.id, ids))),
+        .where(and(inArray(triggerBufferEvents.id, ids), leaseHeld(bufferId, lease)))),
       tx
         .update(triggerBuffers)
         .set({
@@ -1052,13 +1066,15 @@ async function flushBuffer(db: Db, deps: TriggerFlushDeps, bufferId: string, now
           batchOverflowCount: sql`${triggerBuffers.overflowCount}`,
           overflowCount: 0,
         })
-        .where(eq(triggerBuffers.id, bufferId)),
+        .where(owned),
     ]);
     const [stamped] = await db
       .select({ batchOverflowCount: triggerBuffers.batchOverflowCount })
       .from(triggerBuffers)
-      .where(eq(triggerBuffers.id, bufferId));
-    overflowCount = stamped?.batchOverflowCount ?? 0;
+      .where(owned);
+    // Another flusher took the buffer over while this one was stamping.
+    if (!stamped) return 'skipped';
+    overflowCount = stamped.batchOverflowCount;
   }
   const batchSeq = seq as number;
   const messages = events.map((event) => event.payload as unknown as TriggerMessageInput);
@@ -1124,11 +1140,15 @@ async function flushBuffer(db: Db, deps: TriggerFlushDeps, bufferId: string, now
     // message ids for a handler that must dedupe. The batch's events (and its
     // overflow count) go back to the buffer.
     await runAtomicWrites(db, (tx) => [
-      tx.delete(triggerBufferEvents).where(expired),
+      tx.delete(triggerBufferEvents).where(and(expired, leaseHeld(bufferId, lease))),
       tx
         .update(triggerBufferEvents)
         .set({ batchSeq: null })
-        .where(and(eq(triggerBufferEvents.bufferId, bufferId), eq(triggerBufferEvents.batchSeq, batchSeq))),
+        .where(and(
+          eq(triggerBufferEvents.bufferId, bufferId),
+          eq(triggerBufferEvents.batchSeq, batchSeq),
+          leaseHeld(bufferId, lease),
+        )),
       tx
         .update(triggerBuffers)
         .set({
@@ -1141,7 +1161,7 @@ async function flushBuffer(db: Db, deps: TriggerFlushDeps, bufferId: string, now
           firstPendingAt: firstUnstampedAt(),
           flushAt: sql`CASE WHEN ${firstUnstampedAt()} IS NULL THEN NULL ELSE ${retryAt} END`,
         })
-        .where(eq(triggerBuffers.id, bufferId)),
+        .where(owned),
     ]);
     await scheduleWake(deps.triggerWake, row.workspaceId, retryAt);
     return 'failed';
@@ -1159,7 +1179,11 @@ async function flushBuffer(db: Db, deps: TriggerFlushDeps, bufferId: string, now
   await runAtomicWrites(db, (tx) => [
     tx
       .delete(triggerBufferEvents)
-      .where(and(eq(triggerBufferEvents.bufferId, bufferId), eq(triggerBufferEvents.batchSeq, batchSeq))),
+      .where(and(
+        eq(triggerBufferEvents.bufferId, bufferId),
+        eq(triggerBufferEvents.batchSeq, batchSeq),
+        leaseHeld(bufferId, lease),
+      )),
     tx
       .update(triggerBuffers)
       .set({
@@ -1171,7 +1195,7 @@ async function flushBuffer(db: Db, deps: TriggerFlushDeps, bufferId: string, now
         firstPendingAt: firstUnstampedAt(),
         flushAt: sql`CASE WHEN ${firstUnstampedAt()} IS NULL THEN NULL ELSE ${nextDue} END`,
       })
-      .where(eq(triggerBuffers.id, bufferId)),
+      .where(owned),
     tx
       .update(triggers)
       .set({ lastTriggeredAt: new Date(now), updatedAt: new Date(now) })

@@ -523,7 +523,7 @@ export interface Trigger {
 export interface TriggerCoalesce {
   /** What shares one batching window, per sender. Default `thread`: a channel's top-level posts, or one thread. */
   keyBy?: 'thread' | 'channel' | 'trigger' | 'sender';
-  /** Minimum time between two invocations for one key. Default 5000. */
+  /** Minimum time between two invocations for one key. Default 5000. A key that reaches `maxCount` waiting messages is invoked sooner. */
   minIntervalMs?: number;
   /** Quiet time to wait after the newest message. Default 0. */
   debounceMs?: number;

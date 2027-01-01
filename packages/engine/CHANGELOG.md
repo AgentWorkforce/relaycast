@@ -18,7 +18,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
-- A message that matched a trigger within 5 seconds of the trigger's last firing was skipped and never delivered. Matching messages now wait in a durable buffer and reach the action as one batch when the interval ends.
+- A message that matched a trigger within 5 seconds of the trigger's last firing was skipped and never delivered. Matching messages now wait in a durable buffer and reach the action when the interval ends, in batches of at most `max_count`; a key that reaches `max_count` is invoked at once. A buffer stores at most 500 messages and counts further ones in `batch.overflow_count`.
 - The 5 second interval applied to the whole trigger, so a match in one channel or thread suppressed a match in another. It now applies per thread and sender by default.
 - A trigger whose action could not be dispatched lost the message and stayed muted for 5 seconds. The batch is now kept and retried with backoff as a new invocation, so delivery is at least once. A message is dropped, with a warning, only after it has waited one hour.
 

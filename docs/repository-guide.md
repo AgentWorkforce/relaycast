@@ -1391,7 +1391,8 @@ and does not release an agent. Release an agent with `POST /v1/actions/release/i
 Direct `POST /actions/:name/invoke` calls remain limited to agent-hosted and
 workspace-global actions; use the node-addressed endpoint for a specific node action.
 
-Message triggers coalesce; they do not drop. This describes the engine on the Node and
+Message triggers coalesce: a match inside the interval waits for the next batch and is no
+longer skipped. Two limits, both below, still give a message up. This describes the engine on the Node and
 actor adapters. The hosted runtime keeps the earlier behaviour, one firing per trigger per
 5 seconds with later matches skipped, until its adapter runs the sweep described below.
 
@@ -1402,7 +1403,9 @@ sender's messages, because the action's access checks run against that one calle
 key invokes the action at once. Messages that match within `min_interval_ms` (5000) of that
 key's last invocation wait and go out when the interval ends, in one or more batches of at
 most `max_count` (25) messages; `debounce_ms` (0) and `max_wait_ms` (30000) add a quiet
-period. The action input is `{ trigger_id, message, messages, batch }`, where `message` is
+period. Two settings change that timing: `debounce_ms` above 0 also delays the first message
+of an idle key, and a key that reaches `max_count` waiting messages is invoked at once, so
+`min_interval_ms` is not a hard rate limit. The action input is `{ trigger_id, message, messages, batch }`, where `message` is
 the newest entry of `messages`.
 
 Hosts deliver the trailing batch by running `sweepDueTriggerBuffers`. The Node adapter runs

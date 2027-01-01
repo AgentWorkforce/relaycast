@@ -271,7 +271,9 @@ components:
           minimum: 1000
           maximum: 3600000
           default: 5000
-          description: Minimum time between two invocations for one key.
+          description: >-
+            Minimum time between two invocations for one key. Not a hard rate
+            limit: a key that reaches `max_count` waiting messages is invoked at once.
         debounce_ms:
           type: integer
           minimum: 0
