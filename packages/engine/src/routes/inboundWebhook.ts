@@ -208,10 +208,11 @@ inboundWebhookRoutes.post('/hooks/:webhookId', async (c) => {
     runInBackground(
       c,
       (async () => {
-        const { nodeConnections } = c.get('engine');
+        const { nodeConnections, triggerWake } = c.get('engine');
         await triggerEngine.fireMessageTriggers({
           db,
           nodeConnections,
+          triggerWake,
           workspaceId: workspace_id,
           message: {
             id: String(result.message_id),

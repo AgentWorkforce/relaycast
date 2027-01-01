@@ -277,10 +277,11 @@ messageRoutes.post(
         runInBackground(
           c,
           (async () => {
-            const { nodeConnections } = c.get('engine');
+            const { nodeConnections, triggerWake } = c.get('engine');
             await triggerEngine.fireMessageTriggers({
               db,
               nodeConnections,
+              triggerWake,
               workspaceId: workspace.id,
               message: {
                 id: String(publicData.id),
@@ -292,6 +293,7 @@ messageRoutes.post(
                 mentions: Array.isArray(publicData.mentions) ? publicData.mentions as string[] : [],
                 metadata: (publicData.metadata ?? null) as Record<string, unknown> | null,
                 created_at: String(publicData.created_at),
+                thread_id: publicData.thread_id ? String(publicData.thread_id) : null,
               },
             });
           })(),

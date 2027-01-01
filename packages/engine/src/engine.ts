@@ -111,6 +111,7 @@ export function createEngine(deps: EngineDeps): Hono<AppEnv> {
     admission: deps.admission,
     deliveryWaiters: deps.deliveryWaiters,
     mobilePush: deps.mobilePush,
+    triggerWake: deps.triggerWake,
     telemetry: safeTelemetrySink(deps.telemetry ?? new NoopTelemetrySink()),
     config: deps.config ?? {},
   };

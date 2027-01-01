@@ -12,6 +12,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - `GET /v1/messages/:id` returns `conversation_id` and `dm_type` (`1:1` or `group`) for a message in a DM, and omits both for a channel message. A group DM's `channel_id` has the same form as an ordinary channel's, so a single-message read could not tell them apart before.
+- Message triggers accept `coalesce` (`key_by`, `min_interval_ms`, `debounce_ms`, `max_wait_ms`, `max_count`) on `POST /v1/triggers` and `PATCH /v1/triggers/:id`, and return it.
+- A trigger's action input gains `messages` (the batch, oldest first) and `batch`. `message` is now the newest entry of the batch. A batch holds one sender's messages.
+- `sweepDueTriggerBuffers`, `nextTriggerFlushAt` and the optional `triggerWake` port let a host deliver a trigger's trailing batch. The Node and actor adapters run the sweep themselves.
+- Migration `0101_trigger_buffers` (PostgreSQL `0030_trigger_buffers`) adds `triggers.coalesce`, `trigger_buffers` and `trigger_buffer_events`. Hosts that mirror the SQLite chain must copy it.
+
+### Fixed
+
+- A message that matched a trigger within 5 seconds of the trigger's last firing was skipped and never delivered. Matching messages now wait in a durable buffer and reach the action when the interval ends, in batches of at most `max_count`; a key that reaches `max_count` is invoked at once. A buffer stores at most 500 messages and counts further ones in `batch.overflow_count`.
+- The 5 second interval applied to the whole trigger, so a match in one channel or thread suppressed a match in another. It now applies per thread and sender by default.
+- A trigger whose action could not be dispatched lost the message and stayed muted for 5 seconds. The batch is now kept and retried with backoff as a new invocation, so delivery is at least once. A message is dropped, with a warning, only after it has waited one hour.
 
 ## [15.2.2] - 2026-12-29
 

@@ -22,6 +22,7 @@ import { DiskBlobStore, LocalFileStorage, SignedRouteFileStorage, createFileRout
 import { sweepOfflineNodes } from '../../engine/node.js';
 import { sweepStaleAgents } from '../../engine/agent.js';
 import { sweepTimedOutInvocations } from '../../engine/action.js';
+import { sweepDueTriggerBuffers, type TriggerWake } from '../../engine/trigger.js';
 import { sendNodePresenceContext } from '../../engine/nodeContext.js';
 import { createDeliveryMaintenanceRunner } from './delivery-maintenance.js';
 import { sweepPendingA2aEgress } from '../../engine/a2aEgress.js';
@@ -318,6 +319,36 @@ function assembleRuntime(
     (err, ctx) => telemetry.captureException(err, ctx),
     options.ownerInbox,
   );
+  // One timer, armed for the earliest due message-trigger buffer. The 15 s
+  // sweep below also runs it, so a missed wake only delays a batch.
+  let triggerTimer: ReturnType<typeof setTimeout> | undefined;
+  let triggerDueAt = Infinity;
+  let triggersClosed = false;
+  const armTriggerSweep = (dueAtMs: number, minDelayMs: number) => {
+    if (triggersClosed || dueAtMs >= triggerDueAt) return;
+    if (triggerTimer) clearTimeout(triggerTimer);
+    triggerDueAt = dueAtMs;
+    triggerTimer = setTimeout(() => {
+      triggerDueAt = Infinity;
+      void runTriggerSweep();
+    }, Math.max(minDelayMs, dueAtMs - Date.now()));
+    (triggerTimer as { unref?: () => void }).unref?.();
+  };
+  const triggerWake: TriggerWake = { schedule: (_workspaceId, dueAtMs) => armTriggerSweep(dueAtMs, 0) };
+  const runTriggerSweep = () => {
+    const started = Date.now();
+    return sweepDueTriggerBuffers(db, { nodeConnections: realtime, triggerWake })
+      // Arm for a buffer that was not yet due when this pass began (a timer
+      // can fire a moment early), or again in a second when the pass did work
+      // and more is due. A buffer that was due but leased by another flusher
+      // is left to the 15 s sweep, so the timer does not spin on it.
+      .then((report) => {
+        if (report.nextDueAt === null) return;
+        if (report.nextDueAt > started) armTriggerSweep(report.nextDueAt, 0);
+        else if (report.fired + report.failed > 0) armTriggerSweep(report.nextDueAt, 1_000);
+      })
+      .catch(() => {});
+  };
 
   const deps: EngineDeps = {
     db,
@@ -327,6 +358,7 @@ function assembleRuntime(
     presence,
     rateLimiter,
     deliveryWaiters,
+    triggerWake,
     files: fileStorage,
     kv,
     webhookQueue,
@@ -351,6 +383,7 @@ function assembleRuntime(
     void sweepOfflineNodes(db, realtime, deps).catch(() => {});
     void sweepTimedOutInvocations(db, realtime, { completionDeps: deps }).catch(() => {});
     void reapExpiredWorkspaces(db, fileStorage).catch(() => {});
+    void runTriggerSweep();
     void runDeliveryMaintenance();
     if (!a2aRecoveryRunning) {
       a2aRecoveryRunning = true;
@@ -375,6 +408,8 @@ function assembleRuntime(
     close() {
       if (closing) return closing;
       clearInterval(sweepTimer);
+      triggersClosed = true;
+      if (triggerTimer) clearTimeout(triggerTimer);
       // Parked long-polls answer now instead of holding their connections open.
       deliveryWaiters.close();
       presence.stop();
