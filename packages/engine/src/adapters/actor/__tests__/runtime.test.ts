@@ -346,6 +346,13 @@ describe('workspace actor runtime', () => {
     actor.sql.exec('INSERT INTO file_cleanup_queue (storage_key, delete_after, process_after) VALUES (?, ?, ?)',
       `${WORKSPACE_ID}/f/x`, Math.floor(now / 1000), Math.floor(now / 1000) + 3600);
     expect(nextMaintenanceAt(actor.sql)).toBe((Math.floor(now / 1000) + 3600) * 1000);
+
+    // A message-trigger buffer waiting on its trailing batch arms it sooner
+    // (flush_at is epoch milliseconds).
+    actor.sql.exec("INSERT INTO triggers (id, workspace_id, action_name) VALUES ('trg_1', ?, 'act')", WORKSPACE_ID);
+    actor.sql.exec("INSERT INTO trigger_buffers (id, workspace_id, trigger_id, coalesce_key, flush_at, created_at) VALUES ('tbuf_1', ?, 'trg_1', 'k', ?, ?)",
+      WORKSPACE_ID, now + 60_000, now);
+    expect(nextMaintenanceAt(actor.sql)).toBe(Math.floor((now + 60_000) / 1000) * 1000);
   });
 
   it('arms the alarm at A2A egress leases and task deadlines, not for a queue waiting on its node', async () => {

@@ -75,6 +75,8 @@ type TableName =
   | 'actions'
   | 'actionInvocations'
   | 'triggers'
+  | 'triggerBuffers'
+  | 'triggerBufferEvents'
   | 'sessionEvents'
   | 'deliveries'
   | 'pendingEvents'
@@ -224,6 +226,8 @@ export let eventSubscriptions: EngineSchema['eventSubscriptions'] = unbound('eve
 export let actions: EngineSchema['actions'] = unbound('actions');
 export let actionInvocations: EngineSchema['actionInvocations'] = unbound('actionInvocations');
 export let triggers: EngineSchema['triggers'] = unbound('triggers');
+export let triggerBuffers: EngineSchema['triggerBuffers'] = unbound('triggerBuffers');
+export let triggerBufferEvents: EngineSchema['triggerBufferEvents'] = unbound('triggerBufferEvents');
 export let sessionEvents: EngineSchema['sessionEvents'] = unbound('sessionEvents');
 export let deliveries: EngineSchema['deliveries'] = unbound('deliveries');
 export let pendingEvents: EngineSchema['pendingEvents'] = unbound('pendingEvents');
@@ -288,6 +292,8 @@ function assign(s: EngineSchema): void {
   actions = s.actions;
   actionInvocations = s.actionInvocations;
   triggers = s.triggers;
+  triggerBuffers = s.triggerBuffers;
+  triggerBufferEvents = s.triggerBufferEvents;
   sessionEvents = s.sessionEvents;
   deliveries = s.deliveries;
   pendingEvents = s.pendingEvents;

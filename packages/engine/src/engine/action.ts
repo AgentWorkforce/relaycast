@@ -337,7 +337,7 @@ function actionResolutionRank(row: Pick<ActionRow, 'handlerNodeId' | 'isGlobal'>
  * node-addressed by {@link invokeAction}. `(workspaceId, name)` is not unique
  * across nodes, so a stable id tiebreak keeps resolution deterministic.
  */
-async function fetchAction(
+export async function fetchAction(
   db: Db,
   workspaceId: string,
   actionName: string,

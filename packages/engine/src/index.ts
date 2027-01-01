@@ -162,6 +162,19 @@ export { deliverPendingToNode } from './engine/delivery.js';
 export { handleNodeReconnect } from './node-reconnect.js';
 export { handleAgentDisconnect } from './agent-disconnect.js';
 export { drainNodeInvocations, sweepTimedOutInvocations } from './node-invocations.js';
+// Message-trigger coalescing: hosts run the sweep on a timer and when the
+// `triggerWake` port asks, so a burst's trailing batch is delivered.
+export {
+  sweepDueTriggerBuffers,
+  nextTriggerFlushAt,
+  TRIGGER_COALESCE_DEFAULTS,
+  type TriggerWake,
+  type TriggerActionInput,
+  type TriggerBatchInfo,
+  type TriggerMessageInput,
+  type SweepTriggerBuffersOptions,
+  type SweepTriggerBuffersReport,
+} from './engine/trigger.js';
 export {
   AGENT_LIVENESS_TTL_MS,
   AGENT_NAME_MAX_LENGTH,
