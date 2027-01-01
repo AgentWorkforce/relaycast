@@ -190,6 +190,29 @@ describe('DM content through channel and message routes', () => {
     }
   });
 
+  it('names the DM conversation and its type on a single-message read, and neither for a channel message', async () => {
+    const { ws, alice, bob, pair, group } = await setup();
+    type Read = { channel_id: string; conversation_id?: string; dm_type?: string };
+
+    for (const token of [bob.token, ws.workspaceKey]) {
+      const one = await call<Read>('GET', `/messages/${pair.messageId}`, token);
+      expect(one.data).toMatchObject({ conversation_id: pair.conversationId, dm_type: '1:1' });
+      const many = await call<Read>('GET', `/messages/${group.messageId}`, token);
+      expect(many.data).toMatchObject({ conversation_id: group.conversationId, dm_type: 'group' });
+      // The group DM's backing channel id carries no DM marker of its own.
+      expect(many.data.channel_id.startsWith('dmch_')).toBe(false);
+    }
+
+    const channel = await call('POST', '/channels', alice.token, { name: 'plain' });
+    expect(channel.status).toBe(201);
+    const posted = await call<{ id: string }>('POST', '/channels/plain/messages', alice.token, { text: 'public' });
+    expect(posted.status).toBe(201);
+    const plain = await call<Read>('GET', `/messages/${posted.data.id}`, alice.token);
+    expect(plain.status).toBe(200);
+    expect(plain.data).not.toHaveProperty('conversation_id');
+    expect(plain.data).not.toHaveProperty('dm_type');
+  });
+
   it('stops applying once a participant has left a group DM', async () => {
     const { dave, group } = await setup();
     const before = await call('GET', `/messages/${group.messageId}`, dave.token);

@@ -18,6 +18,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ## [Unreleased - Minor]
 
+### Added
+
+- `GET /v1/messages/:id` returns `conversation_id` and `dm_type` (`1:1` or `group`) for a message in a DM, and omits both for a channel message. A group DM's `channel_id` has the same form as an ordinary channel's, so a single-message read could not tell them apart before.
+
 ### Fixed
 
 - Message triggers no longer drop messages that match within 5 seconds of the trigger's last firing. Matches wait and reach the action in one or more batches of at most `max_count` messages each, by default per thread and sender (`coalesce.key_by` changes the grouping). A message is still given up when its buffer already holds 500 (it is counted, not stored) or when its action could not be dispatched for an hour. This applies to self-hosted servers; the hosted runtime follows in a later release.

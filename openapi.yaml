@@ -1235,7 +1235,11 @@ components:
           nullable: true
         conversation_id:
           type: string
-          description: DM conversation id when the message belongs to a direct or group DM. Present on thread reply creation responses and thread reads; omitted for channel messages.
+          description: DM conversation id when the message belongs to a direct or group DM. Present on `GET /messages/{id}`, thread reply creation responses and thread reads; omitted for channel messages.
+        dm_type:
+          type: string
+          enum: ['1:1', group]
+          description: Whether `conversation_id` is a one-to-one or a group DM. Present on `GET /messages/{id}` for a DM message; omitted for channel messages. A group DM's `channel_id` has the same form as an ordinary channel's, so this is how a single-message read tells them apart.
         reply_count:
           type: integer
           description: Number of replies under this message. For scoped observer tokens, counts only replies allowed by the token's `agent_ids` filter.
