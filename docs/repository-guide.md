@@ -1391,6 +1391,19 @@ and does not release an agent. Release an agent with `POST /v1/actions/release/i
 Direct `POST /actions/:name/invoke` calls remain limited to agent-hosted and
 workspace-global actions; use the node-addressed endpoint for a specific node action.
 
+Message triggers coalesce; they do not drop. Each matching message is written to a
+durable buffer keyed by trigger and `coalesce.key_by` (`thread` by default; also `channel`,
+`trigger`, `sender`). An idle key invokes the action at once. Messages that match within
+`min_interval_ms` (5000) of that key's last invocation wait and go out as one batch when
+the interval ends; `debounce_ms` (0), `max_wait_ms` (30000) and `max_count` (25) tune the
+batch. The action input is `{ trigger_id, message, messages, batch }`, where `message` is
+the newest entry of `messages`. Hosts deliver the trailing batch by running
+`sweepDueTriggerBuffers` when the optional `triggerWake` port asks and on their maintenance
+timer; the Node and actor adapters do both. A batch whose action cannot be dispatched is
+retried with backoff (5 s doubling to 60 s) and dropped with a `[trigger] batch dropped`
+warning after one hour. A buffer stores at most 500 messages; further ones are counted in
+`batch.overflow_count`. A trigger holds at most 500 open keys; further keys share one buffer.
+
 Inbound webhooks created with `POST /webhooks` return `{ url, token }`. External callers
 must post to `url` with `Authorization: Bearer <token>` and may send either
 `{ "message": "...", "author": "..." }` or the existing `{ "text": "...", "source": "..." }`

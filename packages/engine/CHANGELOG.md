@@ -7,7 +7,18 @@ See the [root changelog](../../CHANGELOG.md) for cross-package release highlight
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Added
+
+- Message triggers accept `coalesce` (`key_by`, `min_interval_ms`, `debounce_ms`, `max_wait_ms`, `max_count`) on `POST /v1/triggers` and `PATCH /v1/triggers/:id`, and return it. The action input gains `messages` (the batch, oldest first) and `batch`; `message` is now the newest entry of the batch.
+- `sweepDueTriggerBuffers`, `nextTriggerFlushAt` and the optional `triggerWake` port let a host deliver a trigger's trailing batch. The Node and actor adapters run the sweep themselves. Migration `0101_trigger_buffers` (PostgreSQL `0030_trigger_buffers`) adds `triggers.coalesce`, `trigger_buffers` and `trigger_buffer_events`; hosts that mirror the SQLite chain must copy it.
+
+### Fixed
+
+- A message that matched a trigger within 5 seconds of the trigger's last firing was skipped and never delivered. Matching messages now wait in a durable buffer and reach the action as one batch when the interval ends.
+- The 5 second interval applied to the whole trigger, so a match in one channel or thread suppressed a match in another. It now applies per thread by default.
+- A trigger whose action could not be dispatched lost the message and stayed muted for 5 seconds. The batch is now kept, retried with backoff, and dropped with a warning only after one hour.
 
 ## [15.2.2] - 2026-12-29
 

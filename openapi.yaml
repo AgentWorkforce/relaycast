@@ -250,6 +250,47 @@ components:
           type: string
           enum: [com.agentworkforce.relayipad, com.agentworkforce.relayipad.alpha]
           default: com.agentworkforce.relayipad
+    TriggerCoalesce:
+      type: object
+      nullable: true
+      additionalProperties: false
+      description: >-
+        How a message trigger batches matching messages. Omitted fields use the
+        defaults; `null` clears every override.
+      properties:
+        key_by:
+          type: string
+          enum: [thread, channel, trigger, sender]
+          default: thread
+          description: >-
+            What shares one batching window: a thread (a channel's top-level
+            posts count as one thread), a channel, the whole trigger, or a sender.
+        min_interval_ms:
+          type: integer
+          minimum: 1000
+          maximum: 3600000
+          default: 5000
+          description: Minimum time between two invocations for one key.
+        debounce_ms:
+          type: integer
+          minimum: 0
+          maximum: 600000
+          default: 0
+          description: >-
+            Quiet time to wait after the newest message before invoking. Above 0,
+            the first message of a burst also waits.
+        max_wait_ms:
+          type: integer
+          minimum: 0
+          maximum: 3600000
+          default: 30000
+          description: Longest a message waits on `debounce_ms` before it is delivered anyway.
+        max_count:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 25
+          description: Messages per batch. Reaching it invokes the action at once.
     AgentDevice:
       type: object
       description: >-
@@ -8956,6 +8997,16 @@ paths:
       summary: Create message trigger
       description: >-
         Create a declarative message trigger that invokes an action when matched.
+        Every matching message reaches the action. A message that matches while its
+        key is idle invokes the action at once; messages that match within
+        `min_interval_ms` of that key's last invocation wait and are delivered
+        together as one batch when the interval ends. The action `input` is
+        `{ trigger_id, message, messages, batch }`: `messages` lists the batch
+        oldest first, `message` is its newest entry, and `batch` carries `key`,
+        `count`, `first_message_id`, `last_message_id`, `first_at`, `last_at` and
+        `overflow_count` (matching messages counted but not included because more
+        than 500 were waiting). A batch whose action cannot be dispatched is
+        retried with backoff and dropped after one hour.
         A message trigger cannot invoke the builtin `release` action. When
         `action_name` is `release` and no registered action uses that name, the
         match fails with `action_not_found` and does not release an agent. Builtin
@@ -8997,6 +9048,8 @@ paths:
                     with `action_not_found` instead of releasing an agent.
                 enabled:
                   type: boolean
+                coalesce:
+                  $ref: '#/components/schemas/TriggerCoalesce'
       responses:
         '201':
           description: Trigger created
@@ -9101,6 +9154,8 @@ paths:
                     with `action_not_found` instead of releasing an agent.
                 enabled:
                   type: boolean
+                coalesce:
+                  $ref: '#/components/schemas/TriggerCoalesce'
       responses:
         '200':
           description: Trigger updated

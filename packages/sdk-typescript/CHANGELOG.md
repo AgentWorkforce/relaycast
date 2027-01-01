@@ -9,6 +9,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- `Trigger.coalesce` and `coalesce` on `triggers.create` / `triggers.update` (`TriggerCoalesce`: `keyBy`, `minIntervalMs`, `debounceMs`, `maxWaitMs`, `maxCount`) tune how a message trigger batches matching messages.
+
 ## [15.2.2] - 2026-12-29
 
 ### Fixed

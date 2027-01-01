@@ -94,6 +94,9 @@ import type { MobilePush } from './mobilePush.js';
 import type { EngineLogExport } from './logging.js';
 import type { CredentialFormat } from '../auth/credentials.js';
 import type { CredentialTagger } from '../auth/credentialTags.js';
+import type { TriggerWake } from '../engine/trigger.js';
+
+export type { TriggerWake } from '../engine/trigger.js';
 
 /** Infrastructure ports the engine reads off the request context. */
 export interface EnginePorts {
@@ -121,6 +124,12 @@ export interface EngineProviders {
   deliveryWaiters?: DeliveryWaiters;
   /** APNs device registration and the owner-inbox alert receiver (docs/mobile-push.md). Omitted: both routes are 404. */
   mobilePush?: MobilePush;
+  /**
+   * Wakes the host when a message-trigger buffer comes due, so the trailing
+   * batch of a burst is delivered on time. Omitted: the batch waits for the
+   * host's next `sweepDueTriggerBuffers` pass.
+   */
+  triggerWake?: TriggerWake;
   auth: AuthProvider;
   /** Host admission and metering hooks. Omitted: every request is admitted. */
   admission?: AdmissionHooks;

@@ -1010,6 +1010,20 @@ export const ACTOR_MIGRATIONS: readonly (readonly [string, readonly string[]])[]
     [
       "CREATE INDEX IF NOT EXISTS idx_agents_liveness_restore\n  ON agents(workspace_id, status, status_before_liveness_loss)\n  WHERE status = 'offline' AND location_type = 'via_node' AND location_node_id IS NOT NULL"
     ]
+  ],
+  [
+    "0101_trigger_buffers.sql",
+    [
+      "ALTER TABLE triggers ADD COLUMN coalesce TEXT",
+      "CREATE TABLE trigger_buffers (\n  id TEXT PRIMARY KEY NOT NULL,\n  workspace_id TEXT NOT NULL,\n  trigger_id TEXT NOT NULL,\n  coalesce_key TEXT NOT NULL,\n  first_pending_at INTEGER,\n  flush_at INTEGER,\n  last_fired_at INTEGER,\n  flush_seq INTEGER NOT NULL DEFAULT 0,\n  batch_seq INTEGER,\n  overflow_count INTEGER NOT NULL DEFAULT 0,\n  batch_overflow_count INTEGER NOT NULL DEFAULT 0,\n  lease_until INTEGER,\n  attempts INTEGER NOT NULL DEFAULT 0,\n  created_at INTEGER NOT NULL,\n  FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,\n  FOREIGN KEY (trigger_id) REFERENCES triggers(id) ON DELETE CASCADE\n)",
+      "CREATE UNIQUE INDEX trigger_buffers_trigger_key_unique\n  ON trigger_buffers(trigger_id, coalesce_key)",
+      "CREATE INDEX idx_trigger_buffers_flush ON trigger_buffers(flush_at)",
+      "CREATE INDEX idx_trigger_buffers_workspace ON trigger_buffers(workspace_id)",
+      "CREATE TABLE trigger_buffer_events (\n  id TEXT PRIMARY KEY NOT NULL,\n  workspace_id TEXT NOT NULL,\n  buffer_id TEXT NOT NULL,\n  trigger_id TEXT NOT NULL,\n  message_id TEXT NOT NULL,\n  payload TEXT NOT NULL,\n  batch_seq INTEGER,\n  created_at INTEGER NOT NULL,\n  FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,\n  FOREIGN KEY (buffer_id) REFERENCES trigger_buffers(id) ON DELETE CASCADE\n)",
+      "CREATE UNIQUE INDEX trigger_buffer_events_trigger_message_unique\n  ON trigger_buffer_events(trigger_id, message_id)",
+      "CREATE INDEX idx_trigger_buffer_events_buffer\n  ON trigger_buffer_events(buffer_id, created_at, id)",
+      "CREATE INDEX idx_trigger_buffer_events_workspace\n  ON trigger_buffer_events(workspace_id)"
+    ]
   ]
 ];
 

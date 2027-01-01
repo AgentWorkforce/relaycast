@@ -164,6 +164,8 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
       'sender_incarnations',
       'dm_thread_reads',
       'mobile_push_devices',
+      'trigger_buffers',
+      'trigger_buffer_events',
       'owner_inbox_alert_scopes',
       'owner_inbox_alert_credentials',
       'owner_inbox_alerts',
@@ -280,6 +282,10 @@ function expectConstraintsPreserved(before: ReturnType<typeof constraints>, afte
             .replace(', device_token_hash TEXT', ''),
         };
       }
+      // 0101 appends the nullable coalesce setting.
+      if (table.name === 'triggers') {
+        table = { ...table, sql: table.sql.replace(', coalesce TEXT', '') };
+      }
       if (table.name === 'node_providers') {
         table = {
           ...table,
@@ -349,6 +355,8 @@ describe('compact maintenance migration path', () => {
       'sender_incarnations',
       'dm_thread_reads',
       'mobile_push_devices',
+      'trigger_buffers',
+      'trigger_buffer_events',
       'owner_inbox_alert_scopes',
       'owner_inbox_alert_credentials',
       'owner_inbox_alerts',

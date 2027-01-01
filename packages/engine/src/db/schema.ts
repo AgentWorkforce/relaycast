@@ -1360,6 +1360,8 @@ export const triggers = sqliteTable(
     mention: integer('mention', { mode: 'boolean' }),
     actionName: text('action_name').notNull(),
     enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+    // Per-trigger coalescing overrides (engine/trigger.ts); NULL = defaults.
+    coalesce: text('coalesce', { mode: 'json' }).$type<TriggerCoalesceSettings>(),
     lastTriggeredAt: integer('last_triggered_at', { mode: 'timestamp' }),
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
     updatedAt: integer('updated_at', { mode: 'timestamp' }),
@@ -1368,6 +1370,77 @@ export const triggers = sqliteTable(
     index('idx_triggers_workspace').on(table.workspaceId),
     index('idx_triggers_enabled').on(table.workspaceId, table.enabled),
     index('idx_triggers_action').on(table.workspaceId, table.actionName),
+  ],
+);
+
+/** Stored `triggers.coalesce`; every field optional (see engine/trigger.ts). */
+export interface TriggerCoalesceSettings {
+  key_by?: 'thread' | 'channel' | 'trigger' | 'sender';
+  min_interval_ms?: number;
+  debounce_ms?: number;
+  max_wait_ms?: number;
+  max_count?: number;
+}
+
+/**
+ * One coalescing buffer per (trigger, key). Matching messages wait in
+ * `trigger_buffer_events` until `flush_at`, then go to the action as one
+ * batch. Times here are epoch MILLISECONDS (plain integers): the windows are
+ * sub-second, unlike the engine's second-resolution timestamps.
+ */
+export const triggerBuffers = sqliteTable(
+  'trigger_buffers',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    triggerId: text('trigger_id')
+      .notNull()
+      .references(() => triggers.id, { onDelete: 'cascade' }),
+    coalesceKey: text('coalesce_key').notNull(),
+    // Oldest undelivered event; NULL when the buffer is empty.
+    firstPendingAt: integer('first_pending_at'),
+    // When the buffer is next due; NULL when nothing is pending.
+    flushAt: integer('flush_at'),
+    lastFiredAt: integer('last_fired_at'),
+    flushSeq: integer('flush_seq').notNull().default(0),
+    // The batch in flight (its events carry the same value); NULL when none.
+    batchSeq: integer('batch_seq'),
+    // Messages counted but not stored because the buffer was full.
+    overflowCount: integer('overflow_count').notNull().default(0),
+    batchOverflowCount: integer('batch_overflow_count').notNull().default(0),
+    leaseUntil: integer('lease_until'),
+    attempts: integer('attempts').notNull().default(0),
+    createdAt: integer('created_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('trigger_buffers_trigger_key_unique').on(table.triggerId, table.coalesceKey),
+    index('idx_trigger_buffers_flush').on(table.flushAt),
+    index('idx_trigger_buffers_workspace').on(table.workspaceId),
+  ],
+);
+
+export const triggerBufferEvents = sqliteTable(
+  'trigger_buffer_events',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    bufferId: text('buffer_id')
+      .notNull()
+      .references(() => triggerBuffers.id, { onDelete: 'cascade' }),
+    triggerId: text('trigger_id').notNull(),
+    messageId: text('message_id').notNull(),
+    payload: text('payload', { mode: 'json' }).$type<Record<string, unknown>>().notNull(),
+    batchSeq: integer('batch_seq'),
+    createdAt: integer('created_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('trigger_buffer_events_trigger_message_unique').on(table.triggerId, table.messageId),
+    index('idx_trigger_buffer_events_buffer').on(table.bufferId, table.createdAt, table.id),
+    index('idx_trigger_buffer_events_workspace').on(table.workspaceId),
   ],
 );
 

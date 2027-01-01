@@ -85,6 +85,7 @@ import type { FleetCapability } from '@relaycast/types';
 import type {
   ObserverTokenFilters,
   TaskInvocationState,
+  TriggerCoalesceSettings,
   WorkspaceLeadersSettings,
   WorkspaceProvenanceRecord,
   WorkspaceRetentionSettings,
@@ -93,6 +94,7 @@ import type {
 export type {
   ObserverTokenFilters,
   TaskInvocationState,
+  TriggerCoalesceSettings,
   WorkspaceLeadersSettings,
   WorkspaceProvenanceRecord,
   WorkspaceRetentionSettings,
@@ -1558,6 +1560,7 @@ export const triggers = pgTable(
     mention: boolean('mention'),
     actionName: text('action_name').notNull(),
     enabled: boolean('enabled').notNull().default(true),
+    coalesce: jsonb('coalesce').$type<TriggerCoalesceSettings>(),
     lastTriggeredAt: epochSeconds('last_triggered_at'),
     createdAt: epochSeconds('created_at').notNull().default(epochNow),
     updatedAt: epochSeconds('updated_at'),
@@ -1567,6 +1570,63 @@ export const triggers = pgTable(
     index('idx_triggers_workspace').on(table.workspaceId),
     index('idx_triggers_enabled').on(table.workspaceId, table.enabled),
     index('idx_triggers_action').on(table.workspaceId, table.actionName),
+  ],
+);
+
+// Coalescing buffers (see schema.ts). Times are epoch milliseconds.
+export const triggerBuffers = pgTable(
+  'trigger_buffers',
+  {
+    rowid: rowid(),
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    triggerId: text('trigger_id')
+      .notNull()
+      .references(() => triggers.id, { onDelete: 'cascade' }),
+    coalesceKey: text('coalesce_key').notNull(),
+    firstPendingAt: bigint('first_pending_at', { mode: 'number' }),
+    flushAt: bigint('flush_at', { mode: 'number' }),
+    lastFiredAt: bigint('last_fired_at', { mode: 'number' }),
+    flushSeq: bigint('flush_seq', { mode: 'number' }).notNull().default(0),
+    batchSeq: bigint('batch_seq', { mode: 'number' }),
+    overflowCount: integer('overflow_count').notNull().default(0),
+    batchOverflowCount: integer('batch_overflow_count').notNull().default(0),
+    leaseUntil: bigint('lease_until', { mode: 'number' }),
+    attempts: integer('attempts').notNull().default(0),
+    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+  },
+  (table) => [
+    uniqueIndex('trigger_buffers_rowid_unique').on(table.rowid),
+    uniqueIndex('trigger_buffers_trigger_key_unique').on(table.triggerId, table.coalesceKey),
+    index('idx_trigger_buffers_flush').on(table.flushAt),
+    index('idx_trigger_buffers_workspace').on(table.workspaceId),
+  ],
+);
+
+export const triggerBufferEvents = pgTable(
+  'trigger_buffer_events',
+  {
+    rowid: rowid(),
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    bufferId: text('buffer_id')
+      .notNull()
+      .references(() => triggerBuffers.id, { onDelete: 'cascade' }),
+    triggerId: text('trigger_id').notNull(),
+    messageId: text('message_id').notNull(),
+    payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+    batchSeq: bigint('batch_seq', { mode: 'number' }),
+    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+  },
+  (table) => [
+    uniqueIndex('trigger_buffer_events_rowid_unique').on(table.rowid),
+    uniqueIndex('trigger_buffer_events_trigger_message_unique').on(table.triggerId, table.messageId),
+    index('idx_trigger_buffer_events_buffer').on(table.bufferId, table.createdAt, table.id),
+    index('idx_trigger_buffer_events_workspace').on(table.workspaceId),
   ],
 );
 

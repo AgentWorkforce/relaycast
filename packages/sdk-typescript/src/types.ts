@@ -505,9 +505,29 @@ export interface Trigger {
   mention: boolean | null;
   actionName: string;
   enabled: boolean;
+  /** Batching overrides; `null` when the trigger uses the defaults. */
+  coalesce: TriggerCoalesce | null;
   lastTriggeredAt: string | null;
   createdAt: string;
   updatedAt: string | null;
+}
+
+/**
+ * How a trigger batches matching messages. Every matching message reaches the
+ * action: one that matches while its key is idle invokes it at once, and those
+ * that match within `minIntervalMs` of that invocation arrive together later.
+ */
+export interface TriggerCoalesce {
+  /** What shares one batching window. Default `thread`. */
+  keyBy?: 'thread' | 'channel' | 'trigger' | 'sender';
+  /** Minimum time between two invocations for one key. Default 5000. */
+  minIntervalMs?: number;
+  /** Quiet time to wait after the newest message. Default 0. */
+  debounceMs?: number;
+  /** Longest a message waits on `debounceMs`. Default 30000. */
+  maxWaitMs?: number;
+  /** Messages per batch. Default 25, at most 100. */
+  maxCount?: number;
 }
 
 export interface CreateTriggerRequest {
@@ -516,6 +536,7 @@ export interface CreateTriggerRequest {
   mention?: boolean | null;
   actionName: string;
   enabled?: boolean;
+  coalesce?: TriggerCoalesce | null;
 }
 
 export type UpdateTriggerRequest = Partial<CreateTriggerRequest>;

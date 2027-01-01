@@ -277,10 +277,11 @@ messageRoutes.post(
         runInBackground(
           c,
           (async () => {
-            const { nodeConnections } = c.get('engine');
+            const { nodeConnections, triggerWake } = c.get('engine');
             await triggerEngine.fireMessageTriggers({
               db,
               nodeConnections,
+              triggerWake,
               workspaceId: workspace.id,
               message: {
                 id: String(publicData.id),

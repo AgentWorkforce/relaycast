@@ -16,7 +16,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Packages without a separate changelog are covered by the cross-package notes below.
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Fixed
+
+- Message triggers no longer drop messages that match within 5 seconds of the trigger's last firing. Matches are buffered per thread and delivered to the action as one batch; the action input gains `messages` and `batch`, and `message` is the newest entry. A new `coalesce` setting on triggers tunes the batching. Hosts other than the Node and actor adapters must run `sweepDueTriggerBuffers` to deliver trailing batches.
 
 ## [15.2.3] - 2026-12-31
 
