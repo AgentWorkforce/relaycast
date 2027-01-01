@@ -42,7 +42,7 @@ describe('message triggers coalesce a burst instead of dropping it', () => {
   });
   afterEach(() => stack.close());
 
-  const db = () => stack.runtime.handle.db;
+  const db = () => stack.runtime.deps.db;
   const deps = () => ({ nodeConnections: stack.runtime.realtime });
 
   /** Connect node_a's provider and register `names` as node-scoped actions. */
@@ -104,7 +104,7 @@ describe('message triggers coalesce a burst instead of dropping it', () => {
     // `message` is the newest of the batch and keeps its single-message shape.
     expect(trailing.message).toEqual(trailing.messages[3]);
     expect(trailing.batch).toEqual({
-      key: 'chan_general:msg_root',
+      key: `chan_general:msg_root|agent:${caller.agentId}`,
       count: 4,
       first_message_id: 'm1',
       last_message_id: 'm4',
@@ -253,8 +253,12 @@ describe('message triggers coalesce a burst instead of dropping it', () => {
       await fire(message('m0'), T0);
       await fire(message('m1'), T0 + 100);
 
-      const report = await sweepDueTriggerBuffers(db(), deps(), { now: T0 + TRIGGER_BATCH_MAX_AGE_MS + 1 });
-      expect(report).toMatchObject({ fired: 0, failed: 1, nextDueAt: null });
+      await fire(message('m2'), T0 + 60_000);
+
+      // m0 and m1 have waited the full hour; m2 has not and keeps waiting.
+      const report = await sweepDueTriggerBuffers(db(), deps(), { now: T0 + TRIGGER_BATCH_MAX_AGE_MS + 100 });
+      expect(report).toMatchObject({ fired: 0, failed: 1 });
+      expect(report.nextDueAt).not.toBeNull();
       expect(warn).toHaveBeenCalledWith('[trigger] batch dropped', expect.objectContaining({
         triggerId: trigger.id,
         code: 'trigger_batch_expired',
@@ -262,9 +266,32 @@ describe('message triggers coalesce a burst instead of dropping it', () => {
         first_message_id: 'm0',
         last_message_id: 'm1',
       }));
+      expect((await db().select().from(triggerBufferEvents)).map((event) => event.messageId)).toEqual(['m2']);
+
+      // Its own hour passes: it is dropped too and the buffer goes idle.
+      const last = await sweepDueTriggerBuffers(db(), deps(), { now: T0 + 60_000 + TRIGGER_BATCH_MAX_AGE_MS });
+      expect(last).toMatchObject({ fired: 0, failed: 1, nextDueAt: null });
       expect(await db().select().from(triggerBufferEvents)).toHaveLength(0);
     } finally {
       warn.mockRestore();
+    }
+  });
+
+  it('never puts two senders in one batch, so each is checked as its own caller', async () => {
+    await registerActions('on-mixed');
+    await createTrigger(db(), workspaceId, { action_name: 'on-mixed', coalesce: { key_by: 'channel' } });
+    const other = await registerAgent(stack.app, wsKey, 'other');
+    const fromOther = { agent_id: other.agentId, agent_name: other.name };
+
+    await fire(message('a0'), T0);
+    await fire(message('b0', fromOther), T0 + 10);
+    await fire(message('a1'), T0 + 20);
+    await fire(message('b1', fromOther), T0 + 30);
+    await sweepDueTriggerBuffers(db(), deps(), { now: T0 + 5_100 });
+
+    expect(invocations('on-mixed').map(ids).sort()).toEqual([['a0'], ['a1'], ['b0'], ['b1']]);
+    for (const input of invocations('on-mixed')) {
+      expect(new Set(input.messages.map((entry) => entry.agent_id)).size).toBe(1);
     }
   });
 

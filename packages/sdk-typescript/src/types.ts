@@ -505,20 +505,23 @@ export interface Trigger {
   mention: boolean | null;
   actionName: string;
   enabled: boolean;
-  /** Batching overrides; `null` when the trigger uses the defaults. */
-  coalesce: TriggerCoalesce | null;
+  /** Batching overrides; `null` when the trigger uses the defaults. Absent from engines that predate batching. */
+  coalesce?: TriggerCoalesce | null;
   lastTriggeredAt: string | null;
   createdAt: string;
   updatedAt: string | null;
 }
 
 /**
- * How a trigger batches matching messages. Every matching message reaches the
- * action: one that matches while its key is idle invokes it at once, and those
- * that match within `minIntervalMs` of that invocation arrive together later.
+ * How a trigger batches matching messages. A message that matches while its
+ * key is idle invokes the action at once (after `debounceMs`, when that is
+ * above 0), and those that match within `minIntervalMs` of that invocation
+ * arrive later in batches of at most `maxCount`. A batch holds one sender's
+ * messages. A key stores at most 500 waiting messages; further ones are only
+ * counted, in the batch's `overflow_count`.
  */
 export interface TriggerCoalesce {
-  /** What shares one batching window. Default `thread`. */
+  /** What shares one batching window, per sender. Default `thread`: a channel's top-level posts, or one thread. */
   keyBy?: 'thread' | 'channel' | 'trigger' | 'sender';
   /** Minimum time between two invocations for one key. Default 5000. */
   minIntervalMs?: number;

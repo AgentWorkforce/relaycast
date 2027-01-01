@@ -20,7 +20,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Fixed
 
-- Message triggers no longer drop messages that match within 5 seconds of the trigger's last firing. Matches are buffered per thread and delivered to the action as one batch; the action input gains `messages` and `batch`, and `message` is the newest entry. A new `coalesce` setting on triggers tunes the batching. Hosts other than the Node and actor adapters must run `sweepDueTriggerBuffers` to deliver trailing batches.
+- Message triggers no longer drop messages that match within 5 seconds of the trigger's last firing. Matches wait and reach the action in batches, per thread and sender. This applies to self-hosted servers; the hosted runtime follows in a later release.
+- A trigger's action input gains `messages` and `batch`. `message` is now the newest message of the batch.
+- Triggers accept a `coalesce` setting that tunes the batching.
+- Hosts other than the Node and actor adapters must run `sweepDueTriggerBuffers` to deliver trailing batches.
 
 ## [15.2.3] - 2026-12-31
 

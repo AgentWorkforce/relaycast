@@ -139,7 +139,7 @@ describe('inbound webhook message triggers', () => {
       message,
       messages: [message],
       batch: {
-        key: `${webhook.channelId}:`,
+        key: `${webhook.channelId}:|agent:${webhook.createdBy}`,
         count: 1,
         first_message_id: message.id,
         last_message_id: message.id,
@@ -174,9 +174,13 @@ describe('inbound webhook message triggers', () => {
       .ofType('action.invoke')
       .filter((event) => event.action === actionName)
       .map((event) => (event.input as { messages: { id: string }[] }).messages.map((message) => message.id));
-    expect(batches()).toEqual([[posted[0]]]);
-    // The runtime's own timer delivers the other four when the interval ends.
-    await vi.waitFor(() => expect(batches()).toEqual([[posted[0]], posted.slice(1)]), { timeout: 4_000, interval: 50 });
+    // The idle trigger fired on the first post. The runtime's own timer
+    // delivers the rest when the interval ends: every message exactly once and
+    // in order. On a slow machine the interval can end before the last post,
+    // which splits the rest over two batches, so only the total is asserted.
+    expect(batches()[0]).toEqual([posted[0]]);
+    await vi.waitFor(() => expect(batches().flat()).toEqual(posted), { timeout: 6_000, interval: 50 });
+    expect(batches().length).toBeLessThan(posted.length);
   });
 
   it('does not re-fire a trigger for an action-generated webhook message', async () => {

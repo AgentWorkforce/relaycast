@@ -1391,18 +1391,31 @@ and does not release an agent. Release an agent with `POST /v1/actions/release/i
 Direct `POST /actions/:name/invoke` calls remain limited to agent-hosted and
 workspace-global actions; use the node-addressed endpoint for a specific node action.
 
-Message triggers coalesce; they do not drop. Each matching message is written to a
-durable buffer keyed by trigger and `coalesce.key_by` (`thread` by default; also `channel`,
-`trigger`, `sender`). An idle key invokes the action at once. Messages that match within
-`min_interval_ms` (5000) of that key's last invocation wait and go out as one batch when
-the interval ends; `debounce_ms` (0), `max_wait_ms` (30000) and `max_count` (25) tune the
-batch. The action input is `{ trigger_id, message, messages, batch }`, where `message` is
-the newest entry of `messages`. Hosts deliver the trailing batch by running
-`sweepDueTriggerBuffers` when the optional `triggerWake` port asks and on their maintenance
-timer; the Node and actor adapters do both. A batch whose action cannot be dispatched is
-retried with backoff (5 s doubling to 60 s) and dropped with a `[trigger] batch dropped`
-warning after one hour. A buffer stores at most 500 messages; further ones are counted in
-`batch.overflow_count`. A trigger holds at most 500 open keys; further keys share one buffer.
+Message triggers coalesce; they do not drop. This describes the engine on the Node and
+actor adapters. The hosted runtime keeps the earlier behaviour, one firing per trigger per
+5 seconds with later matches skipped, until its adapter runs the sweep described below.
+
+Each matching message is written to a durable buffer keyed by trigger, `coalesce.key_by`
+and sender. `key_by` is `thread` by default (a channel's top-level posts share one key, and
+each thread has its own); it can also be `channel`, `trigger` or `sender`. A batch holds one
+sender's messages, because the action's access checks run against that one caller. An idle
+key invokes the action at once. Messages that match within `min_interval_ms` (5000) of that
+key's last invocation wait and go out when the interval ends, in one or more batches of at
+most `max_count` (25) messages; `debounce_ms` (0) and `max_wait_ms` (30000) add a quiet
+period. The action input is `{ trigger_id, message, messages, batch }`, where `message` is
+the newest entry of `messages`.
+
+Hosts deliver the trailing batch by running `sweepDueTriggerBuffers`. The Node adapter runs
+it when the optional `triggerWake` port asks and on its maintenance timer. The actor adapter
+runs it from its maintenance pass only, whose alarm has a 5 second floor, so a batch there
+can go out a few seconds after it is due.
+
+A batch whose action cannot be dispatched is retried with backoff (5 s doubling to 60 s).
+Each retry is a new invocation, so delivery is at least once. A message that has waited one
+hour is dropped with a `[trigger] batch dropped` warning; younger messages keep waiting. A
+buffer stores at most 500 messages; further ones are counted in `batch.overflow_count`. A
+trigger holds about 500 open keys; past that, each sender's further keys share one buffer.
+Both limits are checked before the write, so concurrent writers can pass them by a few.
 
 Inbound webhooks created with `POST /webhooks` return `{ url, token }`. External callers
 must post to `url` with `Authorization: Bearer <token>` and may send either

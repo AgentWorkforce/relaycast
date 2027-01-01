@@ -1,14 +1,14 @@
 import { and, asc, eq, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import type { TriggerCoalesceSettings } from '../db/schema.js';
-import { actions, triggerBufferEvents, triggerBuffers, triggers } from '../db/tables.js';
+import { triggerBufferEvents, triggerBuffers, triggers } from '../db/tables.js';
 import * as sqlx from '../db/sqlx.js';
 import { codedError } from '../lib/httpError.js';
 import { chunkValues } from '../lib/queryChunks.js';
 import { requireTransactionCapability, runAtomic, runAtomicWrites, type AtomicWrite } from '../ports/database.js';
 import type { NodeConnectionRegistry } from '../ports/realtime.js';
 import { generateId } from './snowflake.js';
-import { invokeAction } from './action.js';
+import { fetchAction, invokeAction } from './action.js';
 
 type Db = ReturnType<typeof getDb>;
 type TriggerRow = typeof triggers.$inferSelect;
@@ -43,7 +43,7 @@ const COALESCE_LIMITS = {
   max_count: [1, 100],
 } as const;
 
-/** Open buffers one trigger may hold; further keys share {@link TRIGGER_OVERFLOW_KEY}. */
+/** Open buffers one trigger may hold; past it, each sender's further keys share one {@link TRIGGER_OVERFLOW_KEY} buffer. */
 export const TRIGGER_MAX_OPEN_KEYS = 500;
 export const TRIGGER_OVERFLOW_KEY = '__overflow__';
 /** Messages one buffer stores; further ones are counted in `batch.overflow_count`. */
@@ -577,11 +577,17 @@ function coalesceSettings(row: Pick<TriggerRow, 'coalesce'>): Required<TriggerCo
   return { ...TRIGGER_COALESCE_DEFAULTS, ...(row.coalesce ?? {}) };
 }
 
+/**
+ * The buffer key for `message`. Every key ends in the sender: a batch is
+ * invoked as one caller, and the action's access checks (`availableTo`, the
+ * messaging policy) run against that caller, so a batch never mixes senders.
+ */
 function coalesceKey(keyBy: TriggerCoalesceSettings['key_by'], message: TriggerMessageInput): string {
-  if (keyBy === 'trigger') return '*';
-  if (keyBy === 'channel') return message.channel_id;
-  if (keyBy === 'sender') return `agent:${message.agent_id}`;
-  return `${message.channel_id}:${message.thread_id ?? ''}`;
+  const sender = `agent:${message.agent_id}`;
+  if (keyBy === 'sender') return sender;
+  if (keyBy === 'trigger') return `*|${sender}`;
+  if (keyBy === 'channel') return `${message.channel_id}|${sender}`;
+  return `${message.channel_id}:${message.thread_id ?? ''}|${sender}`;
 }
 
 function publicTrigger(row: TriggerRow) {
@@ -834,8 +840,8 @@ async function scheduleWake(wake: TriggerWake | undefined, workspaceId: string, 
   }
 }
 
-/** The buffer for (trigger, key), created if absent; past the open-key cap, the shared overflow buffer. */
-async function ensureBuffer(db: Db, row: TriggerRow, key: string, now: number): Promise<BufferRow> {
+/** The buffer for (trigger, key), created if absent; past the open-key cap, the sender's overflow buffer. */
+async function ensureBuffer(db: Db, row: TriggerRow, key: string, overflowKey: string, now: number): Promise<BufferRow> {
   const find = async (coalesceKeyValue: string) => {
     const [found] = await db
       .select()
@@ -851,7 +857,7 @@ async function ensureBuffer(db: Db, row: TriggerRow, key: string, now: number): 
       .from(triggerBuffers)
       .where(and(eq(triggerBuffers.triggerId, row.id), isNotNull(triggerBuffers.firstPendingAt)));
     if (Number(open?.n ?? 0) >= TRIGGER_MAX_OPEN_KEYS) {
-      target = TRIGGER_OVERFLOW_KEY;
+      target = overflowKey;
       existing = await find(target);
     }
   }
@@ -877,7 +883,9 @@ async function ensureBuffer(db: Db, row: TriggerRow, key: string, now: number): 
  */
 async function bufferMessage(db: Db, row: TriggerRow, message: TriggerMessageInput, now: number): Promise<string> {
   const settings = coalesceSettings(row);
-  const buffer = await ensureBuffer(db, row, coalesceKey(settings.key_by, message), now);
+  const buffer = await ensureBuffer(
+    db, row, coalesceKey(settings.key_by, message), `${TRIGGER_OVERFLOW_KEY}|agent:${message.agent_id}`, now,
+  );
   const dueAt = sqlx.greatest<number>(
     db,
     sql`COALESCE(${triggerBuffers.lastFiredAt}, 0) + ${settings.min_interval_ms}`,
@@ -906,8 +914,8 @@ async function bufferMessage(db: Db, row: TriggerRow, message: TriggerMessageInp
     return buffer.id;
   }
 
-  await runAtomicWrites(db, [
-    db
+  await runAtomicWrites(db, (tx) => [
+    tx
       .insert(triggerBufferEvents)
       .values({
         id: `tevt_${generateId()}`,
@@ -920,7 +928,7 @@ async function bufferMessage(db: Db, row: TriggerRow, message: TriggerMessageInp
       })
       // The same message reaching the same trigger twice is buffered once.
       .onConflictDoNothing(),
-    db
+    tx
       .update(triggerBuffers)
       .set({
         firstPendingAt: sql`COALESCE(${triggerBuffers.firstPendingAt}, ${now})`,
@@ -960,11 +968,11 @@ function batchInput(triggerId: string, key: string, messages: TriggerMessageInpu
   };
 }
 
-/** Empty a buffer whose trigger no longer fires, or whose batch aged out. */
+/** Empty a buffer whose trigger no longer fires. */
 async function discardBuffer(db: Db, bufferId: string): Promise<void> {
-  await runAtomicWrites(db, [
-    db.delete(triggerBufferEvents).where(eq(triggerBufferEvents.bufferId, bufferId)),
-    db
+  await runAtomicWrites(db, (tx) => [
+    tx.delete(triggerBufferEvents).where(eq(triggerBufferEvents.bufferId, bufferId)),
+    tx
       .update(triggerBuffers)
       .set({
         firstPendingAt: null,
@@ -1030,12 +1038,13 @@ async function flushBuffer(db: Db, deps: TriggerFlushDeps, bufferId: string, now
     }
     seq = claimed.flushSeq + 1;
     const stamp = seq;
-    await runAtomicWrites(db, [
-      ...chunkValues(events.map((event) => event.id)).map((ids): AtomicWrite => db
+    const eventIdChunks = chunkValues(events.map((event) => event.id));
+    await runAtomicWrites(db, (tx) => [
+      ...eventIdChunks.map((ids): AtomicWrite => tx
         .update(triggerBufferEvents)
         .set({ batchSeq: stamp })
         .where(inArray(triggerBufferEvents.id, ids))),
-      db
+      tx
         .update(triggerBuffers)
         .set({
           batchSeq: stamp,
@@ -1057,17 +1066,12 @@ async function flushBuffer(db: Db, deps: TriggerFlushDeps, bufferId: string, now
 
   try {
     // Task actions need a caller-chosen Idempotency-Key; the engine's own batch
-    // key does not make a trigger eligible to start one.
-    const [task] = await db
-      .select({ id: actions.id })
-      .from(actions)
-      .where(and(
-        eq(actions.workspaceId, row.workspaceId),
-        eq(actions.name, row.actionName),
-        eq(actions.executionMode, 'task'),
-      ))
-      .limit(1);
-    if (task) throw codedError('Task actions require a node handler and Idempotency-Key', 'task_idempotency_required', 400);
+    // key does not make a trigger eligible to start one. Judge the action the
+    // invoke would resolve, not every action that shares its name.
+    const resolved = await fetchAction(db, row.workspaceId, row.actionName, true);
+    if (resolved?.executionMode === 'task') {
+      throw codedError('Task actions require a node handler and Idempotency-Key', 'task_idempotency_required', 400);
+    }
 
     await invokeAction(db, row.workspaceId, row.actionName, {
       caller_id: newest.agent_id,
@@ -1093,38 +1097,49 @@ async function flushBuffer(db: Db, deps: TriggerFlushDeps, bufferId: string, now
       workspaceId: row.workspaceId,
       message: error.message,
     });
-    const oldest = Math.min(claimed.firstPendingAt ?? now, ...events.map((event) => event.createdAt));
-    if (now - oldest >= TRIGGER_BATCH_MAX_AGE_MS) {
-      const dropped = await countEvents(db, eq(triggerBufferEvents.bufferId, bufferId));
-      await discardBuffer(db, bufferId);
+    // Only messages that have waited the full age are given up on; younger
+    // ones, in this batch or behind it, keep their own retry window.
+    const expiredAt = now - TRIGGER_BATCH_MAX_AGE_MS;
+    const expired = and(eq(triggerBufferEvents.bufferId, bufferId), lte(triggerBufferEvents.createdAt, expiredAt));
+    const dropped = await db
+      .select({ messageId: triggerBufferEvents.messageId })
+      .from(triggerBufferEvents)
+      .where(expired)
+      .orderBy(asc(triggerBufferEvents.createdAt), asc(triggerBufferEvents.id));
+    if (dropped.length > 0) {
       console.warn('[trigger] batch dropped', {
         triggerId: row.id,
         actionName: row.actionName,
         code: 'trigger_batch_expired',
         workspaceId: row.workspaceId,
-        dropped,
-        first_message_id: messages[0].id,
-        last_message_id: newest.id,
+        dropped: dropped.length,
+        first_message_id: dropped[0].messageId,
+        last_message_id: dropped[dropped.length - 1].messageId,
       });
-      return 'failed';
     }
     const retryAt = now + Math.min(TRIGGER_RETRY_BASE_MS * 2 ** claimed.attempts, TRIGGER_RETRY_MAX_MS);
-    // A thrown invoke delivered nothing, so the retry is a new batch with a
-    // new key: return its events (and its overflow count) to the buffer.
-    await runAtomicWrites(db, [
-      db
+    // The retry is a new batch with a new key: a thrown invoke may or may not
+    // have reached the handler, and replaying the old key could only return
+    // the failed claim. Delivery is therefore at least once; the batch carries
+    // message ids for a handler that must dedupe. The batch's events (and its
+    // overflow count) go back to the buffer.
+    await runAtomicWrites(db, (tx) => [
+      tx.delete(triggerBufferEvents).where(expired),
+      tx
         .update(triggerBufferEvents)
         .set({ batchSeq: null })
         .where(and(eq(triggerBufferEvents.bufferId, bufferId), eq(triggerBufferEvents.batchSeq, batchSeq))),
-      db
+      tx
         .update(triggerBuffers)
         .set({
           batchSeq: null,
-          overflowCount: sql`${triggerBuffers.overflowCount} + ${triggerBuffers.batchOverflowCount}`,
+          overflowCount: sql`CASE WHEN ${firstUnstampedAt()} IS NULL THEN 0
+            ELSE ${triggerBuffers.overflowCount} + ${triggerBuffers.batchOverflowCount} END`,
           batchOverflowCount: 0,
-          attempts: sql`${triggerBuffers.attempts} + 1`,
+          attempts: sql`CASE WHEN ${firstUnstampedAt()} IS NULL THEN 0 ELSE ${triggerBuffers.attempts} + 1 END`,
           leaseUntil: null,
-          flushAt: retryAt,
+          firstPendingAt: firstUnstampedAt(),
+          flushAt: sql`CASE WHEN ${firstUnstampedAt()} IS NULL THEN NULL ELSE ${retryAt} END`,
         })
         .where(eq(triggerBuffers.id, bufferId)),
     ]);
@@ -1141,11 +1156,11 @@ async function flushBuffer(db: Db, deps: TriggerFlushDeps, bufferId: string, now
       sql`${firstUnstampedAt()} + ${settings.max_wait_ms}`,
     ),
   );
-  await runAtomicWrites(db, [
-    db
+  await runAtomicWrites(db, (tx) => [
+    tx
       .delete(triggerBufferEvents)
       .where(and(eq(triggerBufferEvents.bufferId, bufferId), eq(triggerBufferEvents.batchSeq, batchSeq))),
-    db
+    tx
       .update(triggerBuffers)
       .set({
         lastFiredAt: now,
@@ -1157,7 +1172,7 @@ async function flushBuffer(db: Db, deps: TriggerFlushDeps, bufferId: string, now
         flushAt: sql`CASE WHEN ${firstUnstampedAt()} IS NULL THEN NULL ELSE ${nextDue} END`,
       })
       .where(eq(triggerBuffers.id, bufferId)),
-    db
+    tx
       .update(triggers)
       .set({ lastTriggeredAt: new Date(now), updatedAt: new Date(now) })
       .where(eq(triggers.id, row.id)),

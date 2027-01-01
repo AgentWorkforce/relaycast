@@ -1,3 +1,4 @@
+-- min_compatible_generation: 29
 CREATE TABLE "trigger_buffer_events" (
 	"rowid" bigint GENERATED ALWAYS AS IDENTITY (sequence name "trigger_buffer_events_rowid_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 START WITH 1 CACHE 1),
 	"id" text PRIMARY KEY NOT NULL,

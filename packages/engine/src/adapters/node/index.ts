@@ -337,8 +337,13 @@ function assembleRuntime(
   const triggerWake: TriggerWake = { schedule: (_workspaceId, dueAtMs) => armTriggerSweep(dueAtMs, 0) };
   const runTriggerSweep = () =>
     sweepDueTriggerBuffers(db, { nodeConnections: realtime, triggerWake })
-      // A buffer still leased by another flusher stays due; do not spin on it.
-      .then((report) => { if (report.nextDueAt !== null) armTriggerSweep(report.nextDueAt, 1_000); })
+      // Arm for a buffer due later, or again soon when this pass did work and
+      // more is due. A buffer that is due but leased by another flusher is
+      // left to the 15 s sweep, so the timer does not spin on it.
+      .then((report) => {
+        if (report.nextDueAt === null) return;
+        if (report.nextDueAt > Date.now() || report.fired + report.failed > 0) armTriggerSweep(report.nextDueAt, 1_000);
+      })
       .catch(() => {});
 
   const deps: EngineDeps = {
