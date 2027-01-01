@@ -31,6 +31,10 @@
       "types": "./dist/adapters/actor/index.d.ts",
       "import": "./dist/adapters/actor/index.js"
     },
+    "./adapters/migration": {
+      "types": "./dist/adapters/migration/index.d.ts",
+      "import": "./dist/adapters/migration/index.js"
+    },
     "./gateway": {
       "types": "./dist/gateway.d.ts",
       "import": "./dist/gateway.js"

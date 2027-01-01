@@ -17,7 +17,7 @@ import { sendWebhookEvent } from './webhookOutbox.js';
 import { emitServerEvent } from '../lib/serverTelemetry.js';
 import { inboundWebhookEventMetadata } from '../engine/messageMetadata.js';
 import { noteAuthenticatedCredential } from '../lib/credentialNotice.js';
-import { acceptsOnlyAr } from '../auth/credentials.js';
+import { refusesLegacyCredentials } from '../auth/credentials.js';
 import { constantTimeEqual } from '../lib/crypto.js';
 import { parseCredential } from '@relaycast/types';
 import {
@@ -157,7 +157,7 @@ inboundWebhookRoutes.post('/hooks/:webhookId', async (c) => {
       );
     }
     const { token } = presented;
-    if (token && acceptsOnlyAr(db) && parseCredential(token)?.family !== 'ar') {
+    if (token && parseCredential(token)?.family !== 'ar' && refusesLegacyCredentials(db)) {
       return jsonError(c, 'webhook_token_invalid', 'Invalid webhook bearer token', 401);
     }
     const parsed = await parseJsonBody(c, triggerInboundWebhookSchema, 'invalid webhook payload');

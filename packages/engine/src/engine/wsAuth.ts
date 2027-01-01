@@ -5,7 +5,7 @@ import { getNodeByTokenHash, getNodeById } from './node.js';
 import { nodeBindingDead } from './agentDevice.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { upgradedLegacyCredential } from './credentialUpgrade.js';
-import { acceptsOnlyAr } from '../auth/credentials.js';
+import { refusesLegacyCredentials } from '../auth/credentials.js';
 import { parseCredential } from '@relaycast/types';
 import { hasObserverScope } from './observerToken.js';
 import { getWorkspaceExpiry } from './workspace.js';
@@ -135,7 +135,7 @@ export function attachAuthenticatedNodeSocket<H>(
 
 export async function authenticateNodeWs(deps: WsAuthDeps, token: string): Promise<NodeWsAuthResult> {
   const family = parseCredential(token)?.family;
-  if (getAuthTokenKind(token) !== 'node' || (family !== 'ar' && acceptsOnlyAr(deps.db))) {
+  if (getAuthTokenKind(token) !== 'node' || (family !== 'ar' && refusesLegacyCredentials(deps.db))) {
     return invalidWsToken('Invalid node token format');
   }
 
