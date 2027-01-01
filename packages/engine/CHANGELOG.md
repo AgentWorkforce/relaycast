@@ -12,6 +12,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - `GET /v1/messages/:id` returns `conversation_id` and `dm_type` (`1:1` or `group`) for a message in a DM, and omits both for a channel message. A group DM's `channel_id` has the same form as an ordinary channel's, so a single-message read could not tell them apart before.
+- Messages carry `conversation: { id, kind }`, where `kind` is `channel`, `dm` or `group_dm` and `id` is the DM conversation id or, for a channel, the channel id. It is on single-message reads, thread reads and reply responses, DM and group DM sends and history, deliveries, session messages, activity, search and console log rows, and on `thread.reply`, `dm.received` and `group_dm.received` events, live and replayed. Channel history, the channel send response and the `message.created` event do not carry it yet.
 - Message triggers accept `coalesce` (`key_by`, `min_interval_ms`, `debounce_ms`, `max_wait_ms`, `max_count`) on `POST /v1/triggers` and `PATCH /v1/triggers/:id`, and return it.
 - A trigger's action input gains `messages` (the batch, oldest first) and `batch`. `message` is now the newest entry of the batch. A batch holds one sender's messages.
 - `sweepDueTriggerBuffers`, `nextTriggerFlushAt` and the optional `triggerWake` port let a host deliver a trigger's trailing batch. The Node and actor adapters run the sweep themselves.

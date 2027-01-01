@@ -1,4 +1,5 @@
 import { buildThreadReplyEventData } from './deliveryWire.js';
+import { conversationField } from './conversationRef.js';
 import { buildReplyWebhookWrite } from './threadReplyEvents.js';
 import { buildWorkspaceEventWrite } from './workspaceEvents.js';
 import { transformForClient } from './wsTransform.js';
@@ -235,7 +236,7 @@ export async function postReply(
   const claimedResponse = claim ? replyResponse({
     id: replyId, channelId: parent.channelId, agentId, threadId, replyToMessageId: parent.id,
     body: data.text, blocks: data.blocks || null, metadata, hasAttachments: false, createdAt,
-  }, ch?.name, dmConversation?.id, agent?.name) : undefined;
+  }, ch?.name, dmConversation, agent?.name) : undefined;
   const eventData = claimedResponse && buildThreadReplyEventData(claimedResponse, {
     channelName: claimedResponse.channel_name ?? '', fromName: claimedResponse.agent_name,
   });
@@ -380,7 +381,7 @@ export async function postReply(
 
   // Post-commit reads may fail; the committed claim then replays this reply.
   return {
-    ...(claimedResponse ?? replyResponse(reply, ch?.name, dmConversation?.id, agent?.name)),
+    ...(claimedResponse ?? replyResponse(reply, ch?.name, dmConversation, agent?.name)),
     // Internal: delivery records for recipients — stripped by route before response
     _deliveries: deliveryOutcomes.deliveries,
     _delivery_rejections: deliveryOutcomes.rejections,
@@ -394,12 +395,14 @@ type ReplyRow = Pick<typeof messages.$inferSelect,
   'id' | 'channelId' | 'agentId' | 'threadId' | 'replyToMessageId' | 'body' | 'blocks' | 'metadata' | 'hasAttachments' | 'createdAt'>;
 
 /** The public reply receipt: the fresh response and a claimed reply's stored snapshot. */
-function replyResponse(reply: ReplyRow, channelName: string | undefined, conversationId: string | undefined, agentName: string | undefined) {
+function replyResponse(reply: ReplyRow, channelName: string | undefined, dm: { id: string; dmType: string } | undefined, agentName: string | undefined) {
+  const conversationId = dm?.id;
   return {
     id: reply.id,
     channel_id: reply.channelId,
     channel_name: channelName,
     ...(conversationId ? { conversation_id: conversationId } : {}),
+    ...conversationField({ channelId: reply.channelId, conversationId, dmType: dm?.dmType }),
     agent_id: reply.agentId,
     agent_name: agentName || 'unknown',
     ...senderFields(reply.metadata),
@@ -481,6 +484,7 @@ export async function getThread(
       hasAttachments: messages.hasAttachments,
       createdAt: messages.createdAt,
       conversationId: dmConversations.id,
+      dmType: dmConversations.dmType,
     })
     .from(messages)
     .leftJoin(agents, eq(messages.agentId, agents.id))
@@ -491,7 +495,10 @@ export async function getThread(
     throw codedError('Parent message not found', 'message_not_found', 404);
   }
   // Replies share the parent's channel, so they share its DM conversation.
-  const conversationField = parent.conversationId ? { conversation_id: parent.conversationId } : {};
+  const conversationFields = {
+    ...(parent.conversationId ? { conversation_id: parent.conversationId } : {}),
+    ...conversationField(parent),
+  };
 
   // Read cursors exist for DM threads only.
   const readerId = parent.conversationId ? opts.readerId : undefined;
@@ -548,7 +555,7 @@ export async function getThread(
     parent: {
       id: parent.id,
       channel_id: parent.channelId,
-      ...conversationField,
+      ...conversationFields,
       agent_id: parent.agentId,
       agent_name: displayAgentName(parent.metadata, parent.agentName),
       ...senderFields(parent.metadata),
@@ -566,7 +573,7 @@ export async function getThread(
     replies: replies.map((r) => ({
       id: r.id,
       channel_id: r.channelId,
-      ...conversationField,
+      ...conversationFields,
       agent_id: r.agentId,
       agent_name: displayAgentName(r.metadata, r.agentName),
       ...senderFields(r.metadata),

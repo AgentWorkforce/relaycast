@@ -262,6 +262,7 @@ describe('transformForClient - dm.received', () => {
       type: 'dm.received',
       created_at: BASE.timestamp,
       conversation_id: 'conv_1',
+      conversation: { id: 'conv_1', kind: 'dm' },
       message: {
         id: 'dm_1',
         agent_id: 'agent_1',
@@ -292,6 +293,7 @@ describe('transformForClient - dm.received', () => {
       type: 'dm.received',
       created_at: BASE.timestamp,
       conversation_id: 'conv_2',
+      conversation: { id: 'conv_2', kind: 'dm' },
       message: { id: 'dm_2', agent_id: 'agent_2', agent_name: 'Grace', text: 'flat' },
     });
     expect('attachments' in (out.message as object)).toBe(false);
@@ -319,6 +321,7 @@ describe('transformForClient - group_dm.received', () => {
       type: 'group_dm.received',
       created_at: BASE.timestamp,
       conversation_id: 'gc_1',
+      conversation: { id: 'gc_1', kind: 'group_dm' },
       message: { id: 'gdm_1', agent_id: 'agent_3', agent_name: 'Lin', text: 'group' },
     });
   });
@@ -346,6 +349,7 @@ describe('transformForClient - group_dm.received', () => {
       type: 'group_dm.received',
       created_at: BASE.timestamp,
       conversation_id: 'gc_2',
+      conversation: { id: 'gc_2', kind: 'group_dm' },
       message: {
         id: 'gdm_2',
         agent_id: 'agent_4',

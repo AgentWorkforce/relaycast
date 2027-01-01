@@ -1,4 +1,5 @@
 import { and, asc, eq, sql } from 'drizzle-orm';
+import { conversationField } from './conversationRef.js';
 import { z } from 'zod';
 import type { EffectiveMessageRetention, SessionMessagesResult } from '@relaycast/types';
 import type { getDb } from '../db/index.js';
@@ -203,6 +204,7 @@ export async function getMessagesBySessionRef(
         channelId: messages.channelId,
         channelName: channels.name,
         conversationId: dmConversations.id,
+        dmType: dmConversations.dmType,
         agentId: messages.agentId,
         agentName: agents.name,
         threadId: messages.threadId,
@@ -236,6 +238,7 @@ export async function getMessagesBySessionRef(
         channel_id: row.channelId,
         channel_name: row.channelName ?? 'unknown',
         conversation_id: row.conversationId ?? null,
+        ...conversationField(row),
         agent_id: row.agentId,
         agent_name: displayAgentName(row.metadata, row.agentName),
         ...senderFields(row.metadata),

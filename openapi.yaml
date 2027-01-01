@@ -1177,6 +1177,17 @@ components:
       discriminator:
         propertyName: type
 
+    ConversationRef:
+      type: object
+      required: [id, kind]
+      description: Where a message lives, stated by the server. Read the kind from here, never from the form of an id; a group DM's backing channel id has the same form as an ordinary channel's.
+      properties:
+        id:
+          type: string
+          description: The DM conversation id for `dm` and `group_dm`; the channel id for `channel`.
+        kind:
+          type: string
+          enum: [channel, dm, group_dm]
     Message:
       type: object
       properties:
@@ -1240,6 +1251,10 @@ components:
           type: string
           enum: ['1:1', group]
           description: Whether `conversation_id` is a one-to-one or a group DM. Present on `GET /messages/{id}` for a DM message; omitted for channel messages. A group DM's `channel_id` has the same form as an ordinary channel's, so this is how a single-message read tells them apart.
+        conversation:
+          allOf:
+            - $ref: '#/components/schemas/ConversationRef'
+          description: Where the message lives. Present on `GET /messages/{id}`, thread reads and reply responses, DM and group DM sends and history, deliveries, session messages, activity, search and console log rows, and on `thread.reply`, `dm.received` and `group_dm.received` events, live and replayed. Not yet present on `GET /channels/{name}/messages`, the `POST /channels/{name}/messages` response, or the `message.created` event.
         reply_count:
           type: integer
           description: Number of replies under this message. For scoped observer tokens, counts only replies allowed by the token's `agent_ids` filter.

@@ -1,4 +1,5 @@
 import { tryNextAck } from './pgAckBatch.js';
+import { conversationField } from './conversationRef.js';
 import { replyIntentField } from './replyIntent.js';
 import { nodeLivenessAuthority } from './nodeLiveness.js';
 import { parseMessageMentions } from './mentions.js';
@@ -200,6 +201,7 @@ async function listDeliveriesUnlabeled(
       hasOwnerApproval: messageHasOwnerApproval(),
       replyRequired: messages.replyRequired,
       conversationId: dmConversations.id,
+      dmType: dmConversations.dmType,
     })
     .from(messages)
     .leftJoin(agents, eq(messages.agentId, agents.id))
@@ -230,6 +232,7 @@ async function listDeliveriesUnlabeled(
           thread_id: msg.threadId ?? null,
           reply_to_message_id: msg.replyToMessageId ?? null,
           ...(msg.conversationId ? { conversation_id: msg.conversationId } : {}),
+          ...conversationField(msg),
           created_at: msg.createdAt.toISOString(),
           attachments: attachmentsByMessageId.get(msg.id) ?? [],
           ...ownerApprovalFlag(msg.hasOwnerApproval),
@@ -1609,6 +1612,7 @@ function buildRoutableDeliveryEvent(
       eventType,
       eventData: buildDmReceivedEventData({
         conversation_id: row.conversationId,
+        ...conversationField(row),
         message: {
           id: row.delivery.messageId,
           agent_id: row.senderAgentId,
@@ -1639,6 +1643,7 @@ function buildRoutableDeliveryEvent(
       eventType,
       eventData: buildGroupDmReceivedEventData({
         conversation_id: row.conversationId,
+        ...conversationField(row),
         message: {
           id: row.delivery.messageId,
           agent_id: row.senderAgentId,
@@ -1669,6 +1674,7 @@ function buildRoutableDeliveryEvent(
         channel_id: row.channelId,
         channel_name: row.channelName,
         ...(row.conversationId ? { conversation_id: row.conversationId } : {}),
+        ...conversationField(row),
         agent_id: row.senderAgentId,
         agent_name: senderName,
         ...senderFields(row.metadata as Record<string, unknown> | null),
@@ -1686,6 +1692,9 @@ function buildRoutableDeliveryEvent(
   const mentions = parseMessageMentions(row.body);
   return {
     eventType,
+    // No `conversation` yet: a replay must equal the live event, and the live
+    // `message.created` is built from a channel send that does not look up a
+    // DM conversation.
     eventData: buildMessageCreatedEventData({
       id: row.delivery.messageId,
       channel_id: row.channelId,

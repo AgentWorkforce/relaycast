@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { CoreMessagePayloadSchema } from './message.js';
+import { ConversationRefSchema, CoreMessagePayloadSchema } from './message.js';
 import { FileAttachmentSchema } from './file.js';
 
 // WebSocket client -> server
@@ -50,6 +50,8 @@ export const MessageCreatedEventSchema = z.object({
   type: z.literal('message.created'),
   created_at: z.string().optional(),
   channel: z.string(),
+  /** Where the message lives; see `ConversationRefSchema`. */
+  conversation: ConversationRefSchema.optional(),
   message: ChannelMessagePayloadSchema,
 });
 export type MessageCreatedEvent = z.infer<typeof MessageCreatedEventSchema>;
@@ -57,6 +59,8 @@ export type MessageCreatedEvent = z.infer<typeof MessageCreatedEventSchema>;
 export const MessageUpdatedEventSchema = z.object({
   type: z.literal('message.updated'),
   channel: z.string(),
+  /** Where the message lives; see `ConversationRefSchema`. */
+  conversation: ConversationRefSchema.optional(),
   message: CoreMessagePayloadSchema,
 });
 export type MessageUpdatedEvent = z.infer<typeof MessageUpdatedEventSchema>;
@@ -66,6 +70,8 @@ export const ThreadReplyEventSchema = z.object({
   type: z.literal('thread.reply'),
   channel: z.string(),
   conversation_id: z.string().optional(),
+  /** Where the message lives; see `ConversationRefSchema`. */
+  conversation: ConversationRefSchema.optional(),
   parent_id: z.string(),
   message: CoreMessagePayloadSchema,
 });
@@ -84,6 +90,8 @@ export const DmReceivedEventSchema = z.object({
   id: z.string().uuid(),
   type: z.literal('dm.received'),
   conversation_id: z.string(),
+  /** Where the message lives; see `ConversationRefSchema`. */
+  conversation: ConversationRefSchema.optional(),
   message: CoreMessagePayloadSchema,
 });
 export type DmReceivedEvent = z.infer<typeof DmReceivedEventSchema>;
@@ -92,6 +100,8 @@ export const GroupDmReceivedEventSchema = z.object({
   id: z.string().uuid(),
   type: z.literal('group_dm.received'),
   conversation_id: z.string(),
+  /** Where the message lives; see `ConversationRefSchema`. */
+  conversation: ConversationRefSchema.optional(),
   message: CoreMessagePayloadSchema,
 });
 export type GroupDmReceivedEvent = z.infer<typeof GroupDmReceivedEventSchema>;

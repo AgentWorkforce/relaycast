@@ -1,4 +1,5 @@
 import { prepareAuthorityFanout } from './deliveryWrites.js';
+import { conversationField } from './conversationRef.js';
 import { eq, and, isNull } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
 import { messages, channels, agents, dmConversations, dmParticipants, messageAttachments } from '../db/tables.js';
@@ -233,6 +234,7 @@ export async function postGroupMessage(
   return {
     // Canonical converged shape (new)
     conversation_id: conversationId,
+    ...conversationField({ conversationId, dmType: 'group' }),
     message: {
       id: message.id,
       agent_id: message.agentId,

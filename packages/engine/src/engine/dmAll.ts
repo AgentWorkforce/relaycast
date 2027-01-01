@@ -1,4 +1,5 @@
 import { eq, and, sql, gt, gte, inArray } from 'drizzle-orm';
+import { conversationField } from './conversationRef.js';
 import type { DmMessage, WorkspaceDmConversation } from '@relaycast/types';
 import type { getDb } from '../db/index.js';
 import {
@@ -246,6 +247,7 @@ export async function getDmMessagesForWorkspace(
     // message reading differently depending on which door you came through.
     // `publicMessageMetadata` strips the internal `__relaycast_*` keys.
     metadata: publicMessageMetadata(r.metadata as Record<string, unknown> | null),
+    ...conversationField({ conversationId: conv.id, dmType: conv.dmType }),
     created_at: r.createdAt.toISOString(),
   }));
 }
