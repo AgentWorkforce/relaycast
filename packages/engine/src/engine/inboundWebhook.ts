@@ -2,7 +2,8 @@ import { assertMayPostToChannel } from './messagingPolicy.js';
 import { prepareAuthorityFanout } from './deliveryWrites.js';
 import { eq, and } from 'drizzle-orm';
 import type { getDb } from '../db/index.js';
-import { webhooks, channels, messages, agents, workspaces } from '../db/tables.js';
+import { webhooks, channels, messages, agents, workspaces, dmConversations } from '../db/tables.js';
+import { conversationRef } from './conversationRef.js';
 import { isWorkspaceExpired } from '../auth/workspaceExpiry.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { codedError } from '../lib/httpError.js';
@@ -313,10 +314,11 @@ export async function triggerWebhook(
   }, { requireAtomic: true }).catch(rethrowMailboxError);
   const [message] = results[0] as (typeof messages.$inferSelect)[];
 
-  // Get channel name
+  // Get channel name, and where the message lives for its `message.created`.
   const [channel] = await db
-    .select({ name: channels.name })
+    .select({ name: channels.name, channelType: channels.channelType, conversationId: dmConversations.id, dmType: dmConversations.dmType })
     .from(channels)
+    .leftJoin(dmConversations, eq(dmConversations.channelId, channels.id))
     .where(eq(channels.id, webhook.channelId));
 
   const outcomes = await fetchChannelDeliveryOutcomes(db, {
@@ -329,6 +331,8 @@ export async function triggerWebhook(
     _delivery_rejections: outcomes.rejections,
     /** Whether the bearer token authenticated the call (the webhook requires one). */
     _token_verified: webhook.tokenHash !== null,
+    /** For the `message.created` event only; the webhook response does not carry it. */
+    _conversation: channel ? conversationRef({ ...channel, channelId: webhook.channelId }) : undefined,
     message_id: message.id,
     agent_id: message.agentId,
     webhook_id: webhook.id,
@@ -436,8 +440,9 @@ export async function triggerIntegrationMessage(
   const [message] = results[0] as (typeof messages.$inferSelect)[];
 
   const [channel] = await db
-    .select({ name: channels.name })
+    .select({ name: channels.name, channelType: channels.channelType, conversationId: dmConversations.id, dmType: dmConversations.dmType })
     .from(channels)
+    .leftJoin(dmConversations, eq(dmConversations.channelId, channels.id))
     .where(eq(channels.id, channelId));
 
   const outcomes = await fetchChannelDeliveryOutcomes(db, {
@@ -460,5 +465,6 @@ export async function triggerIntegrationMessage(
     metadata: sanitizeUserMessageMetadata(data.payload),
     _deliveries: outcomes.deliveries,
     _delivery_rejections: outcomes.rejections,
+    _conversation: channel ? conversationRef({ ...channel, channelId }) : undefined,
   };
 }

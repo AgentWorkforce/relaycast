@@ -25,7 +25,7 @@ import { buildMessageSessionWrite, requireSessionRefFromMetadata } from './sessi
 import { ownerApprovalFlag, type OwnerApproval } from './ownerApproval.js';
 import { fetchThreadReplyStats } from './thread.js';
 import type { ObserverToken } from './observerToken.js';
-import { conversationField } from './conversationRef.js';
+import { conversationField, fetchChannelConversation } from './conversationRef.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -72,9 +72,12 @@ export async function postMessage(
     offlineExcludeMs: DEFAULT_OFFLINE_FANOUT_EXCLUDE_MS,
   };
 
-  const [attachments, [agent]] = await Promise.all([
+  const [attachments, [agent], conversation] = await Promise.all([
     resolveSendAttachments(db, workspaceId, data.attachments),
     db.select({ name: agents.name, type: agents.type }).from(agents).where(eq(agents.id, agentId)),
+    // A channel's type and DM conversation never change, so reading them
+    // beside the write is as good as reading them inside it.
+    fetchChannelConversation(db, workspaceId, channelId),
   ]);
   // Channel posts carry no sender address; a person's device stamp goes after
   // the caller's sanitized metadata.
@@ -189,6 +192,7 @@ export async function postMessage(
     metadata: publicMessageMetadata(message.metadata),
     has_attachments: message.hasAttachments,
     thread_id: message.threadId,
+    ...conversationField(conversation),
     reply_to_message_id: message.replyToMessageId,
     created_at: message.createdAt.toISOString(),
     mentions: Array.from(mentionedHandles),
@@ -216,8 +220,9 @@ export async function getMessages(
 
   // Snowflake ids are variable-width decimal TEXT: page numerically. Pin the
   // channel index so SQLite cannot pick the workspace index and sort the whole
-  // workspace history.
-  const rows = await newestSnowflakePage(db, messages.id, { ...opts, limit }, (cursor, orderBy, pageLimit) =>
+  // workspace history. The channel's conversation is one lookup beside the
+  // page, not a join on it: it is the same for every row.
+  const fetchPage = () => newestSnowflakePage(db, messages.id, { ...opts, limit }, (cursor, orderBy, pageLimit) =>
     db
       .select({
         id: sql`${messages.id}`.mapWith(messages.id),
@@ -239,8 +244,13 @@ export async function getMessages(
       .where(and(...conditions, cursor))
       .orderBy(orderBy)
       .limit(pageLimit));
+  const [rows, conversation] = await Promise.all([
+    fetchPage(),
+    fetchChannelConversation(db, workspaceId, channelId),
+  ]);
 
   if (rows.length === 0) return [];
+  const conversationOfChannel = conversationField(conversation);
 
   const msgIds = rows.map((r) => r.id);
 
@@ -308,6 +318,7 @@ export async function getMessages(
     metadata: publicMessageMetadata(row.metadata),
     has_attachments: row.hasAttachments,
     thread_id: row.threadId,
+    ...conversationOfChannel,
     reply_to_message_id: row.replyToMessageId,
     created_at: row.createdAt.toISOString(),
     reply_count: replyStats.get(row.id)?.replyCount ?? 0,

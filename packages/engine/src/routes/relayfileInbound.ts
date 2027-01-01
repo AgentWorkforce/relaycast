@@ -271,6 +271,7 @@ async (c) => {
         created_at: result.data.created_at,
         from_name: result.data.author,
         metadata: result.data.metadata,
+        ...(result.data._conversation ? { conversation: result.data._conversation } : {}),
       };
       try {
         await sendWebhookEvent(c, { type: 'message.created', workspaceId, data: eventData }, result.data._deliveries);
