@@ -1184,6 +1184,11 @@ async function flushBuffer(db: Db, deps: TriggerFlushDeps, bufferId: string, now
         eq(triggerBufferEvents.batchSeq, batchSeq),
         leaseHeld(bufferId, lease),
       )),
+    // Before the buffer update, which releases the lease this write checks.
+    tx
+      .update(triggers)
+      .set({ lastTriggeredAt: new Date(now), updatedAt: new Date(now) })
+      .where(and(eq(triggers.id, row.id), leaseHeld(bufferId, lease))),
     tx
       .update(triggerBuffers)
       .set({
@@ -1196,10 +1201,6 @@ async function flushBuffer(db: Db, deps: TriggerFlushDeps, bufferId: string, now
         flushAt: sql`CASE WHEN ${firstUnstampedAt()} IS NULL THEN NULL ELSE ${nextDue} END`,
       })
       .where(owned),
-    tx
-      .update(triggers)
-      .set({ lastTriggeredAt: new Date(now), updatedAt: new Date(now) })
-      .where(eq(triggers.id, row.id)),
   ]);
   return 'fired';
 }

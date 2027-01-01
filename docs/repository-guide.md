@@ -1391,8 +1391,9 @@ and does not release an agent. Release an agent with `POST /v1/actions/release/i
 Direct `POST /actions/:name/invoke` calls remain limited to agent-hosted and
 workspace-global actions; use the node-addressed endpoint for a specific node action.
 
-Message triggers coalesce: a match inside the interval waits for the next batch and is no
-longer skipped. Two limits, both below, still give a message up. This describes the engine on the Node and
+Message triggers coalesce: a match inside the interval waits for the next batch. A message
+is not delivered in two cases: its buffer already holds 500 messages, when it is counted but
+not stored, or its action could not be dispatched for one hour, when it expires. This describes the engine on the Node and
 actor adapters. The hosted runtime keeps the earlier behaviour, one firing per trigger per
 5 seconds with later matches skipped, until its adapter runs the sweep described below.
 
