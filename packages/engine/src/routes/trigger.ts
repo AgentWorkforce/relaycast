@@ -21,6 +21,14 @@ const triggerBodySchema = z.object({
   mention: z.boolean().nullable().optional(),
   action_name: z.string().min(1),
   enabled: z.boolean().optional(),
+  // Ranges are enforced by the engine (`invalid_coalesce`).
+  coalesce: z.object({
+    key_by: z.enum(['thread', 'channel', 'trigger', 'sender']).optional(),
+    min_interval_ms: z.number().int().optional(),
+    debounce_ms: z.number().int().optional(),
+    max_wait_ms: z.number().int().optional(),
+    max_count: z.number().int().optional(),
+  }).strict().nullable().optional(),
 });
 
 const updateTriggerBodySchema = triggerBodySchema.partial();

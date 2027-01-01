@@ -18,6 +18,7 @@ import {
   sweepTimedOutInvocations,
 } from '../../engine/action.js';
 import { A2A_EGRESS_RETRY_WINDOW_MS, sweepPendingA2aEgress } from '../../engine/a2aEgress.js';
+import { sweepDueTriggerBuffers } from '../../engine/trigger.js';
 import { reapExpiredWorkspaces } from '../../engine/workspace.js';
 import { createActorEngineDb, type ActorDatabase, type ActorSql } from './database.js';
 import { ActorCredentialTag } from './credential-tag.js';
@@ -553,6 +554,7 @@ export function createActorRuntime(options: ActorRuntimeOptions): ActorRuntime {
             ['stale_agents', () => sweepStaleAgents(db)],
             ['offline_nodes', () => sweepOfflineNodes(db, realtime, deps)],
             ['invocations', () => sweepTimedOutInvocations(db, realtime, { completionDeps: deps })],
+            ['trigger_buffers', () => sweepDueTriggerBuffers(db, { nodeConnections: realtime })],
             ['workspace_expiry', () => reapExpiredWorkspaces(db, files)],
             ['deliveries', () => runDeliveryMaintenance()],
             ['a2a_egress', () => sweepPendingA2aEgress(db, undefined, outboundFetch)],
@@ -606,6 +608,7 @@ export function nextMaintenanceAt(sql: ActorSql): number | null {
       UNION ALL SELECT MIN(COALESCE(lease_until, 0)) FROM a2a_egress WHERE status IN ('pending', 'sending')
       UNION ALL SELECT MIN(dispatched_at + ?) FROM action_invocations WHERE status = 'dispatched'
       UNION ALL SELECT MIN(retry_after_at) FROM action_invocations WHERE status = 'pending'
+      UNION ALL SELECT MIN(flush_at) / 1000 FROM trigger_buffers
       UNION ALL SELECT MIN(created_at + ?) FROM action_invocations WHERE status = 'pending' AND dispatch_attempts = 0
       UNION ALL SELECT MIN(handler_unreachable_since + ?) FROM action_invocations WHERE status IN ('pending', 'dispatched')
       UNION ALL SELECT MIN(unixepoch(json_extract(task_state, '$.deadline'))) FROM action_invocations

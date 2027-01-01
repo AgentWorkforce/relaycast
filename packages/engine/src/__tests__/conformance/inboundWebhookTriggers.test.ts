@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { triggers, webhooks } from '../../db/tables.js';
 import { createTrigger } from '../../engine/trigger.js';
@@ -122,20 +122,65 @@ describe('inbound webhook message triggers', () => {
     expect(action).toBeDefined();
     expect(socket.ofType('action.invoke').filter((event) => event.action === actionName)).toHaveLength(1);
     expect(action?.action).toBe(actionName);
+    const message = {
+      id: body.data.message_id,
+      channel_id: webhook.channelId,
+      channel_name: body.data.channel,
+      agent_id: webhook.createdBy,
+      agent_name: body.data.author,
+      text: body.data.text,
+      mentions: [],
+      metadata,
+      created_at: body.data.created_at,
+    };
+    // An idle trigger fires at once with a batch of one; `message` keeps its shape.
     expect(action?.input).toEqual({
       trigger_id: trigger.id,
-      message: {
-        id: body.data.message_id,
-        channel_id: webhook.channelId,
-        channel_name: body.data.channel,
-        agent_id: webhook.createdBy,
-        agent_name: body.data.author,
-        text: body.data.text,
-        mentions: [],
-        metadata,
-        created_at: body.data.created_at,
+      message,
+      messages: [message],
+      batch: {
+        key: `${webhook.channelId}:|agent:${webhook.createdBy}`,
+        count: 1,
+        first_message_id: message.id,
+        last_message_id: message.id,
+        first_at: message.created_at,
+        last_at: message.created_at,
+        overflow_count: 0,
       },
     });
+  });
+
+  it('delivers a burst of webhook posts in full: the first at once, the rest as one batch', async () => {
+    const actionName = 'run-burst';
+    const { socket, trigger, created } = await setup(actionName);
+    await stack.runtime.handle.db
+      .update(triggers)
+      .set({ coalesce: { min_interval_ms: 1_000 } })
+      .where(eq(triggers.id, trigger.id));
+
+    const posted: string[] = [];
+    for (const text of ['one', 'two', 'three', 'four', 'five']) {
+      const response = await stack.app.request(`/v1/hooks/${created.webhook_id}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${created.token}` },
+        body: JSON.stringify({ text, source: 'github' }),
+      });
+      expect(response.status).toBe(201);
+      posted.push(((await response.json()) as { data: { message_id: string } }).data.message_id);
+      await stack.settle();
+    }
+
+    const batches = () => socket
+      .ofType('action.invoke')
+      .filter((event) => event.action === actionName)
+      .map((event) => (event.input as { messages: { id: string }[] }).messages.map((message) => message.id));
+    // The idle trigger fired on the first post. The runtime's own timer
+    // delivers the rest when the interval ends: every message exactly once and
+    // in order. On a slow machine the interval can end before the last post,
+    // which splits the rest over two batches, so only the total is asserted.
+    expect(batches()[0]).toEqual([posted[0]]);
+    await vi.waitFor(() => expect(batches().flat()).toEqual(posted), { timeout: 6_000, interval: 50 });
+    expect(batches().length).toBeLessThan(posted.length);
   });
 
   it('does not re-fire a trigger for an action-generated webhook message', async () => {

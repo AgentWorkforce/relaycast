@@ -505,9 +505,32 @@ export interface Trigger {
   mention: boolean | null;
   actionName: string;
   enabled: boolean;
+  /** Batching overrides; `null` when the trigger uses the defaults. Absent from engines that predate batching. */
+  coalesce?: TriggerCoalesce | null;
   lastTriggeredAt: string | null;
   createdAt: string;
   updatedAt: string | null;
+}
+
+/**
+ * How a trigger batches matching messages. A message that matches while its
+ * key is idle invokes the action at once (after `debounceMs`, when that is
+ * above 0), and those that match within `minIntervalMs` of that invocation
+ * arrive later in batches of at most `maxCount`. A batch holds one sender's
+ * messages. A key stores at most 500 waiting messages; further ones are only
+ * counted, in the batch's `overflow_count`.
+ */
+export interface TriggerCoalesce {
+  /** What shares one batching window, per sender. Default `thread`: a channel's top-level posts, or one thread. */
+  keyBy?: 'thread' | 'channel' | 'trigger' | 'sender';
+  /** Minimum time between two invocations for one key. Default 5000. A key that reaches `maxCount` waiting messages is invoked sooner. */
+  minIntervalMs?: number;
+  /** Quiet time to wait after the newest message. Default 0. */
+  debounceMs?: number;
+  /** Longest a message waits on `debounceMs`. Default 30000. */
+  maxWaitMs?: number;
+  /** Messages per batch. Default 25, at most 100. */
+  maxCount?: number;
 }
 
 export interface CreateTriggerRequest {
@@ -516,6 +539,7 @@ export interface CreateTriggerRequest {
   mention?: boolean | null;
   actionName: string;
   enabled?: boolean;
+  coalesce?: TriggerCoalesce | null;
 }
 
 export type UpdateTriggerRequest = Partial<CreateTriggerRequest>;

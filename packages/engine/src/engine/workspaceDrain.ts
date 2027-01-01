@@ -66,6 +66,8 @@ const DRAIN_STEPS: readonly DrainStep[] = [
   { table: 'a2a_egress', chunk: D1_SAFE_IN_QUERY_CHUNK_SIZE, children: [{ table: 'a2a_egress_context', key: 'id' }] },
   // One webhook delivery per (event, matching subscription).
   { table: 'pending_events', chunk: D1_SAFE_IN_QUERY_CHUNK_SIZE, children: [{ table: 'webhook_deliveries', key: 'event_id' }] },
+  // Coalescing trigger buffers and their waiting messages.
+  { table: 'trigger_buffers', chunk: D1_SAFE_IN_QUERY_CHUNK_SIZE, children: [{ table: 'trigger_buffer_events', key: 'buffer_id' }] },
   // Per-message fan-out (one receipt per reader). Deleting a message fires
   // the FTS delete triggers.
   {
