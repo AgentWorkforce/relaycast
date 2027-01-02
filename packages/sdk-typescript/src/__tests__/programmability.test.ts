@@ -469,6 +469,22 @@ describe('Programmability SDK', () => {
   // === New engine bindings (actions invocations, agent events, certify, directory, console) ===
 
   describe('engine bindings', () => {
+    it('actions.getInvocation() exposes spawn diagnostics in camelCase', async () => {
+      const me = new AgentClient(new HttpClient({ apiKey: 'at_live_agent123' }));
+      mockFetch.mockImplementation(() => mockResponse({
+        invocation_id: 'inv_1', action_name: 'spawn', status: 'pending',
+        spawn_diagnostics: {
+          explanation: 'Pending again.', dispatch_attempts: 2, initial_node_id: 'alpha',
+          last_target_node_id: 'beta', retry_after_at: '2026-12-17T00:00:00Z',
+        },
+      }));
+      const result = await me.actions.getInvocation('spawn', 'inv_1');
+      expect(result.spawnDiagnostics).toEqual({
+        explanation: 'Pending again.', dispatchAttempts: 2, initialNodeId: 'alpha',
+        lastTargetNodeId: 'beta', retryAfterAt: '2026-12-17T00:00:00Z',
+      });
+    });
+
     it('actions.completeInvocation() posts to the invocation complete route', async () => {
       const me = new AgentClient(new HttpClient({ apiKey: 'at_live_agent123' }));
       mockFetch.mockImplementation(() => mockResponse({ invocation_id: 'inv_1', action_name: 'deploy', status: 'completed' }));

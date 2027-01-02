@@ -302,6 +302,15 @@ export interface CompleteInvocationRequest {
 }
 
 export interface ActionInvocation {
+  /** Built-in spawn GET only. Targets and attempts do not confirm provider receipt or worker readiness. */
+  spawnDiagnostics?: {
+    explanation: string;
+    dispatchAttempts: number;
+    initialNodeId: string | null;
+    lastTargetNodeId: string | null;
+    /** Pending retry eligibility in UTC, when recorded. */
+    retryAfterAt: string | null;
+  };
   invocationId: string;
   actionName: string;
   callerId: string | null;

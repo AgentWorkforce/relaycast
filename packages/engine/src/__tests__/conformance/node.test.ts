@@ -2269,6 +2269,128 @@ describe('node adapter conformance', () => {
       expect(invocation.attemptedNodeIds).toEqual(['node_alpha']);
     });
 
+    async function readSpawn(token: string, invocationId: string) {
+      const response = await stack.app.request(`/v1/actions/spawn/invocations/${invocationId}`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(response.status).toBe(200);
+      return (await response.json() as { data: Record<string, unknown> }).data;
+    }
+
+    it('uses immutable origin for spawn diagnostics and keeps strict placement tokens private', async () => {
+      const ws = await createWorkspace(stack.app, 'spawn-diagnostics-origin');
+      const caller = await registerAgent(stack.app, ws.workspaceKey, 'caller');
+      const db = stack.runtime.deps.db;
+      const base = { actionName: 'spawn', workspaceId: ws.workspaceId, callerId: caller.agentId };
+      await db.insert(actionInvocations).values([
+        { ...base, id: 'registered', invocationOrigin: 'registered_action' },
+        { ...base, id: 'unknown', invocationOrigin: 'legacy_unknown' },
+        { ...base, id: 'strict', invocationOrigin: 'builtin', handlerNodeId: 'alpha', spawnPlacementToken: 'private' },
+        { ...base, id: 'failed', invocationOrigin: 'builtin', status: 'failed', error: 'handler_unavailable',
+          retryAfterAt: new Date(), completedAt: new Date() },
+      ]);
+      for (const id of ['registered', 'unknown']) {
+        expect(await readSpawn(caller.token, id)).not.toHaveProperty('spawn_diagnostics');
+      }
+      const strict = await readSpawn(caller.token, 'strict');
+      expect(strict.spawn_diagnostics).toEqual({
+        explanation: expect.stringContaining('exact target'), dispatch_attempts: 0,
+        initial_node_id: 'alpha', last_target_node_id: null, retry_after_at: null,
+      });
+      expect(strict).not.toHaveProperty('spawn_placement_token');
+      expect(await readSpawn(caller.token, 'failed')).toMatchObject({
+        status: 'failed', error: 'handler_unavailable',
+        spawn_diagnostics: { explanation: expect.stringContaining('failed'), retry_after_at: null },
+      });
+    });
+
+    it('keeps the original target through a timeout and records the new target on retry', async () => {
+      const ws = await createWorkspace(stack.app, 'spawn-retry-diagnostics');
+      const caller = await registerAgent(stack.app, ws.workspaceKey, 'caller');
+      const alpha = await enrollAndAttachNode(ws, {
+        id: 'node_alpha', name: 'alpha', load: 0,
+        capabilities: [capability('spawn:claude', 'spawn', { agent: 'claude' })],
+      });
+      const response = await stack.app.request('/v1/actions/spawn/invoke', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${caller.token}` },
+        body: JSON.stringify({ input: { cli: 'claude', name: 'worker', verify_ready: true } }),
+      });
+      expect(response.status).toBe(201);
+      const { data } = await response.json() as { data: { invocation_id: string } };
+      expect(data).not.toHaveProperty('spawn_diagnostics');
+      const id = data.invocation_id;
+      expect(await readSpawn(caller.token, id)).toMatchObject({
+        status: 'dispatched', dispatched_node_id: 'node_alpha',
+        spawn_diagnostics: { dispatch_attempts: 1, retry_after_at: null },
+      });
+
+      const db = stack.runtime.deps.db;
+      await sweepTimedOutInvocations(db, stack.runtime.realtime, { timeoutMs: 0 });
+      const [snapshot] = await db.select().from(actionInvocations).where(eq(actionInvocations.id, id));
+      expect(snapshot.retryAfterAt).toBeInstanceOf(Date);
+      const pending = await readSpawn(caller.token, id);
+      expect(pending).toMatchObject({
+        status: 'pending', dispatched_node_id: null, dispatched_at: null,
+        spawn_diagnostics: {
+          explanation: expect.stringContaining('pending again'),
+          dispatch_attempts: 1, initial_node_id: 'node_alpha', last_target_node_id: 'node_alpha',
+          retry_after_at: snapshot.retryAfterAt!.toISOString(),
+        },
+      });
+      expect(await readSpawn(caller.token, id)).toEqual(pending);
+      expect(await db.select().from(actionInvocations).where(eq(actionInvocations.id, id))).toEqual([snapshot]);
+      expect(alpha.sock.ofType('action.invoke')).toHaveLength(1);
+
+      // Advance to the recorded retry time and bring a second target online.
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(snapshot.retryAfterAt!);
+      const beta = await enrollAndAttachNode(ws, {
+        id: 'node_beta', name: 'beta', load: 0,
+        capabilities: [capability('spawn:claude', 'spawn', { agent: 'claude' })],
+      });
+      await sweepTimedOutInvocations(db, stack.runtime.realtime);
+      expect(beta.sock.ofType('action.invoke')).toEqual([expect.objectContaining({ invocation_id: id })]);
+      expect(await readSpawn(caller.token, id)).toMatchObject({
+        status: 'dispatched', dispatched_node_id: 'node_beta',
+        spawn_diagnostics: {
+          dispatch_attempts: 2, initial_node_id: 'node_alpha', last_target_node_id: 'node_beta',
+          retry_after_at: null,
+        },
+      });
+    });
+
+    it('keeps diagnostics out of completion delivery and reports the settled state on GET', async () => {
+      const ws = await createWorkspace(stack.app, 'spawn-settled-diagnostics');
+      const caller = await registerAgent(stack.app, ws.workspaceKey, 'caller');
+      const direct = await attachDirectNodeSocket(stack, ws.workspaceId, caller);
+      const alpha = await enrollAndAttachNode(ws, {
+        id: 'node_alpha', name: 'alpha', load: 0,
+        capabilities: [capability('spawn:claude', 'spawn', { agent: 'claude' })],
+      });
+      const response = await stack.app.request('/v1/actions/spawn/invoke', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${caller.token}` },
+        body: JSON.stringify({ input: { cli: 'claude', name: 'worker' } }),
+      });
+      expect(response.status).toBe(201);
+      const id = (await response.json() as { data: { invocation_id: string } }).data.invocation_id;
+      const result = JSON.stringify({ v: 1, type: 'action.result', invocation_id: id, output: { agent: 'worker' } });
+      await alpha.handle.handleMessage(result);
+      await alpha.handle.handleMessage(result);
+      await stack.settle();
+      expect(await readSpawn(caller.token, id)).toMatchObject({
+        status: 'completed', output: { agent: 'worker' },
+        spawn_diagnostics: { explanation: 'The spawn completed.', dispatch_attempts: 1, retry_after_at: null },
+      });
+      const notices = deliverFramesOfType(direct.sock, 'action.completed');
+      expect(notices).toHaveLength(1);
+      expect(notices[0].payload).toEqual({
+        type: 'action.completed',
+        data: { invocation_id: id, action_name: 'spawn', status: 'completed', output: { agent: 'worker' }, error: null },
+      });
+    });
+
     it('drains a queued spawn once the node registers without delaying the register-time drain', async () => {
       const ws = await createWorkspace(stack.app, 'fleet-spawn-drain-ws');
       const caller = await registerAgent(stack.app, ws.workspaceKey, 'caller');
@@ -2291,7 +2413,7 @@ describe('node adapter conformance', () => {
       expect(spawn.status).toBe(201);
       const invocationId = (await spawn.json() as { data: { invocation_id: string } }).data.invocation_id;
 
-      const db = stack.runtime.handle.db;
+      const db = stack.runtime.deps.db;
       const queued = await db
         .select()
         .from(actionInvocations)
@@ -2299,6 +2421,9 @@ describe('node adapter conformance', () => {
         .then((rows) => rows[0]);
       expect(queued).toMatchObject({ status: 'pending', dispatchedNodeId: 'node_alpha' });
       expect(queued.spawnReservedAt).toBeNull();
+      expect(await readSpawn(caller.token, invocationId)).toMatchObject({
+        spawn_diagnostics: { explanation: expect.stringContaining('queued for its assigned node') },
+      });
 
       // Reconnect the socket but DO NOT register yet: the node is still offline,
       // so the drain can't reserve spawn capacity. It must keep the frame queued
@@ -2392,7 +2517,7 @@ describe('node adapter conformance', () => {
       const invocationId = ack.invocation_id as string;
       expect(alpha.sock.ofType('action.invoke')).toHaveLength(0);
 
-      const db = stack.runtime.handle.db;
+      const db = stack.runtime.deps.db;
       const readInvocation = () => db
         .select()
         .from(actionInvocations)
@@ -2411,6 +2536,12 @@ describe('node adapter conformance', () => {
         handlerNodeId: 'node_alpha',
         dispatchedNodeId: null,
         dispatchAttempts: 0,
+      });
+      expect(await readSpawn(caller.token, invocationId)).toMatchObject({
+        spawn_diagnostics: {
+          explanation: expect.stringContaining('marked unsent'),
+          dispatch_attempts: 0, initial_node_id: 'node_alpha', last_target_node_id: 'node_alpha', retry_after_at: null,
+        },
       });
       // The reservation placement took for the attempt that never landed is
       // returned, so the drain below can take its own without double-counting.
