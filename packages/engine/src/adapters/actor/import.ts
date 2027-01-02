@@ -90,6 +90,7 @@ const quote = (identifier: string): string => `"${identifier.replace(/"/g, '""')
 export class ActorImport {
   /** Cached between calls of one activation: undefined = not read yet. */
   private importingCache: boolean | undefined;
+  private importedCache = false;
 
   constructor(private readonly sql: ActorSql, private readonly credentialTag: ActorCredentialTag) {}
 
@@ -100,6 +101,16 @@ export class ActorImport {
       this.importingCache = status === 'in_progress' || status === 'verified';
     }
     return this.importingCache;
+  }
+
+  /**
+   * Whether this workspace arrived through a finished import (`open` ran).
+   * An open import never reverts, so a positive answer is kept for the
+   * activation.
+   */
+  imported(): boolean {
+    this.importedCache ||= this.state()?.status === 'complete';
+    return this.importedCache;
   }
 
   async run(request: ImportRequest, tag: string): Promise<ImportResult> {

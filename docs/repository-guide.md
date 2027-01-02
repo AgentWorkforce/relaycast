@@ -1699,8 +1699,16 @@ and verifies its tag with the keyring.
   write group is a nested transaction, so a failed group rolls back alone and
   the request goes on, as on the Node adapter. The actor runtime mints and
   accepts only `ar_` credentials: legacy ones get 401, and it serves no
-  credential upgrade or deprecation headers. It is written against a minimal
+  credential upgrade or deprecation headers. With `acceptLegacyCredentials:
+  true`, a workspace that arrived through a finished import also authenticates
+  the legacy credentials whose hashes it imported (HTTP, socket upgrades and
+  inbound webhooks); the host must route those itself, since they name no
+  workspace, and the actor still mints only `ar_`. It is written against a minimal
   database/alarm interface; the engine does not depend on Terse.
+- `@relaycast/engine/adapters/migration`: the table plan (`migrationPlan`),
+  row encoding and digests (`encodeRow`, `blockDigest`, `tableDigest`) and the
+  import protocol schema an exporter for workspace actors needs. It loads no
+  database driver.
 - `@relaycast/engine/gateway`: `ar_` credential parsing and tag signing and
   verification (`parseArCredential`, `createCredentialTagSigner`,
   `parseCredentialKeyring`), workspace ids (`generateWorkspaceId`, plain

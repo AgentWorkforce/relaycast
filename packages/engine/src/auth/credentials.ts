@@ -108,28 +108,52 @@ export function configureCredentials(db: object, next: CredentialSettings): void
   settings.set(db, next);
 }
 
-const arOnlyHandles = new WeakSet<object>();
-
-/**
- * Accept only `ar_` credentials on `db`'s deployment: legacy ones are refused
- * with 401, `POST /v1/credentials/upgrade` is not served and no response is
- * marked deprecated. Inherent to the workspace actor runtime, whose
- * deployments never issued legacy credentials; call before `createEngine`.
- */
-export function restrictToArCredentials(db: object): void {
-  arOnlyHandles.add(db);
+interface ArRestriction {
+  /** Asked per legacy credential presented: whether this deployment authenticates it. */
+  acceptLegacy?: () => boolean;
 }
 
-/** Whether `db`'s deployment accepts only `ar_` credentials. */
+const arOnlyHandles = new WeakMap<object, ArRestriction>();
+
+/**
+ * Make `db`'s deployment an `ar_` deployment: legacy credentials are refused
+ * with 401, `POST /v1/credentials/upgrade` is not served, no response is
+ * marked deprecated and no legacy key can be pushed. Inherent to the
+ * workspace actor runtime; call before `createEngine`.
+ *
+ * `acceptLegacy` is the one exception, for a workspace imported from a
+ * deployment that issued legacy credentials: while it answers `true`, a
+ * legacy credential authenticates against the stored hashes as on any other
+ * deployment. Nothing else about the restriction changes.
+ */
+export function restrictToArCredentials(db: object, restriction: ArRestriction = {}): void {
+  arOnlyHandles.set(db, restriction);
+}
+
+/** Whether `db`'s deployment is an `ar_` deployment ({@link restrictToArCredentials}). */
 export function acceptsOnlyAr(db: object): boolean {
   return arOnlyHandles.has(db);
+}
+
+/**
+ * Whether `db`'s deployment refuses `token` for its family, before any lookup.
+ * An `ar_` deployment admits `ar_` credentials, and legacy ones only while
+ * `acceptLegacy` holds; a token of neither shape is always refused there.
+ */
+export function refusesCredential(db: object, token: string): boolean {
+  const restriction = arOnlyHandles.get(db);
+  if (restriction === undefined) return false;
+  const family = parseCredential(token)?.family;
+  if (family === 'ar') return false;
+  return family !== 'legacy' || restriction.acceptLegacy?.() !== true;
 }
 
 /** Carry `db`'s credential settings onto a derived handle (a transaction). */
 export function inheritCredentials(derived: object, db: object): void {
   const bound = settings.get(db);
   if (bound) configureCredentials(derived, bound);
-  if (arOnlyHandles.has(db)) arOnlyHandles.add(derived);
+  const restriction = arOnlyHandles.get(db);
+  if (restriction) arOnlyHandles.set(derived, restriction);
 }
 
 /** The credential family `db`'s deployment mints; `legacy` unless configured otherwise. */

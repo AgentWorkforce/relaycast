@@ -116,6 +116,17 @@ export interface ActorRuntimeOptions {
    */
   sockets?: ActorSocketSource;
   /**
+   * Authenticate legacy credentials (`rk_live_`, `at_live_`, `nt_live_`,
+   * `ot_live_`, `wh_live_`) against the hashes of a workspace that was
+   * imported from a deployment that issued them (`importData`, opened). Such
+   * a credential names no workspace, so the host must route it to this actor
+   * itself; the actor only checks it against what it stores. A workspace
+   * created on an actor never accepts a legacy credential, and the actor
+   * still mints only `ar_` credentials. Default `false`: every legacy
+   * credential answers 401.
+   */
+  acceptLegacyCredentials?: boolean;
+  /**
    * Total time one maintenance pass may spend deleting blobs through the
    * gateway; the rest wait for the next pass. Positive; default 15s.
    */
@@ -382,8 +393,9 @@ export function createActorRuntime(options: ActorRuntimeOptions): ActorRuntime {
     config,
   };
   realtime.setNodeCompletionDeps(deps);
-  // A workspace actor's deployment never issued legacy credentials.
-  restrictToArCredentials(db);
+  // A workspace actor's deployment never issued legacy credentials; only a
+  // workspace imported from one that did can hold their hashes.
+  restrictToArCredentials(db, options.acceptLegacyCredentials === true ? { acceptLegacy: () => importer.imported() } : {});
   const app = createEngine(deps);
   const runDeliveryMaintenance = createDeliveryMaintenanceRunner(deps);
 

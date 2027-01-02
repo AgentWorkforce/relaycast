@@ -40,10 +40,13 @@ export interface MigrationTable {
 export const SKIPPED_TABLES: Readonly<Record<string, string>> = {
   // A deployment-wide maintenance cursor; the actor keeps its own.
   maintenance_cursors: 'deployment-wide maintenance state',
-  // Maps legacy credential hashes to their ar_ replacements. Legacy
-  // credentials cannot reach a workspace actor (the gateway routes only ar_
-  // credentials), and the rows hold sealed credentials.
-  credential_upgrades: 'legacy credential grace records cannot route on actors',
+  // Maps legacy credential hashes to the ar_ credentials that replaced them
+  // during a grace window. An actor serves no `POST /v1/credentials/upgrade`,
+  // and the rows hold credentials sealed with a key derived from the legacy
+  // credential.
+  // A legacy credential that was never upgraded needs no row here: an actor
+  // with `acceptLegacyCredentials` checks it against the copied hash columns.
+  credential_upgrades: 'legacy credential grace records are not served by actors',
 };
 
 /** Tables without `workspace_id` reached through their storage key (`<workspace id>/...`). */

@@ -18,6 +18,11 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ## [Unreleased - Minor]
 
+### Added
+
+- Imported workspace actors can keep accepting legacy credentials with `createActorRuntime({ acceptLegacyCredentials: true })`. Off by default.
+- `@relaycast/engine/adapters/migration` exports what an exporter for workspace actors needs (table plan, row encoding, digests, import protocol).
+
 ### Fixed
 
 - Message triggers no longer drop messages that match within 5 seconds of the trigger's last firing. Matches wait and reach the action in one or more batches of at most `max_count` messages each, by default per thread and sender (`coalesce.key_by` changes the grouping). A message is still given up when its buffer already holds 500 (it is counted, not stored) or when its action could not be dispatched for an hour. This applies to self-hosted servers; the hosted runtime follows in a later release.
