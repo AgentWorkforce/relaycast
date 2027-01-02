@@ -376,12 +376,13 @@ export async function getMessage(
     reply_to_message_id: row.replyToMessageId,
     created_at: row.createdAt.toISOString(),
     reply_count: replyStats.get(row.id)?.replyCount ?? 0,
-    reactions: Object.values(reactionRows.reduce<Record<string, { emoji: string; count: number; agents: string[] }>>((acc, r) => {
-      if (!acc[r.emoji]) acc[r.emoji] = { emoji: r.emoji, count: 0, agents: [] };
-      acc[r.emoji].count++;
-      acc[r.emoji].agents.push(r.agentName);
+    reactions: Array.from(reactionRows.reduce((acc, r) => {
+      const group = acc.get(r.emoji) ?? { emoji: r.emoji, count: 0, agents: [] };
+      group.count++;
+      group.agents.push(r.agentName);
+      acc.set(r.emoji, group);
       return acc;
-    }, {})),
+    }, new Map<string, { emoji: string; count: number; agents: string[] }>()).values()),
     read_by_count: readCounts[0]?.count ?? 0,
     attachments: attachmentMap.get(row.id) || [],
   };

@@ -30,7 +30,10 @@ import { ephemeralEventFetch } from '../ports/index.js';
 export const reactionRoutes = new Hono<AppEnv>();
 
 const addReactionSchema = z.object({
-  emoji: z.string().min(1),
+  emoji: z.string().min(1).max(128).refine(
+    (emoji) => !(emoji in Object.prototype) && emoji !== 'prototype',
+    'emoji must not be a reserved object key',
+  ),
 });
 
 // POST /v1/messages/:id/reactions - add reaction (idempotent)

@@ -286,7 +286,7 @@ export function sanitizeTelemetryProperties(
 ): Record<string, TelemetryPropertyValue> {
   if (!input) return {};
 
-  const output: Record<string, TelemetryPropertyValue> = {};
+  const output: Record<string, TelemetryPropertyValue> = Object.create(null);
   for (const [rawKey, rawValue] of Object.entries(input)) {
     if (Object.keys(output).length >= TELEMETRY_MAX_PROPERTIES) break;
 

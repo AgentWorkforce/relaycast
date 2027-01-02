@@ -97,6 +97,11 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 - On Cloudflare D1, a thread reply retried with the same `Idempotency-Key` returns the original reply instead of posting a duplicate, even after a failure following the commit or a KV loss. The workspace event and any matching webhook remain available for recovery.
 
+### Fixed
+
+- Preserve reaction groups for all stored emoji keys and validate new reaction emoji lengths and reserved object keys.
+
+
 ## [15.0.0] - 2026-12-21
 
 ### Breaking Changes
