@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { refusesCredential, restrictToArCredentials } from '../../../auth/credentials.js';
 import { sha256Hex } from '../../../lib/crypto.js';
 import { migrationPlan } from '../../migration/plan.js';
 import { blockDigest, normalizeValue, tableDigest, type MigrationRow, type TableDigest } from '../../migration/rows.js';
@@ -195,5 +196,23 @@ describe('legacy credentials on an imported workspace actor', () => {
     expect((await call(created, 'POST', `/v1/hooks/${webhookId}`, { text: 'x' }, LEGACY.webhook)).status).toBe(401);
     expect((await created.handle(upgradeRequest('/v1/node/ws', LEGACY.node))).status).toBe(401);
     expect((await created.handle(upgradeRequest('/v1/ws', LEGACY.observer))).status).toBe(401);
+  });
+});
+
+describe('refusesCredential', () => {
+  it('admits only a legacy-shaped token through the imported-workspace exception', () => {
+    const open = {};
+    restrictToArCredentials(open, { acceptLegacy: () => true });
+    expect(refusesCredential(open, LEGACY.workspace)).toBe(false);
+    expect(refusesCredential(open, 'not-a-credential')).toBe(true);
+    expect(refusesCredential(open, 'ar_ws_malformed')).toBe(true);
+
+    const closed = {};
+    restrictToArCredentials(closed);
+    expect(refusesCredential(closed, LEGACY.workspace)).toBe(true);
+    expect(refusesCredential(closed, 'not-a-credential')).toBe(true);
+
+    // A deployment that is not restricted leaves every token to its auth provider.
+    expect(refusesCredential({}, 'not-a-credential')).toBe(false);
   });
 });

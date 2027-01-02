@@ -11,7 +11,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- `createActorRuntime` accepts `acceptLegacyCredentials`. When `true`, a workspace that arrived through a finished import (`importData`, after `open`) authenticates the legacy `rk_live_`, `at_live_`, `nt_live_`, `ot_live_` and `wh_live_` credentials whose hashes it imported, over HTTP, on the `/v1/ws` and `/v1/node/ws` upgrade and on `POST /v1/hooks/:id`. The host routes them to the workspace's actor itself. A workspace created on an actor still answers 401, the actor still mints only `ar_` credentials, and the default (`false`) is unchanged.
+- `createActorRuntime` accepts `acceptLegacyCredentials` (default `false`). When `true`, an imported workspace keeps authenticating its legacy `rk_live_`, `at_live_`, `nt_live_`, `ot_live_` and `wh_live_` credentials over HTTP, WebSocket and inbound webhooks.
+- With `acceptLegacyCredentials`, a workspace created on an actor still answers 401 to legacy credentials, and the actor still mints only `ar_` credentials.
 - `@relaycast/engine/adapters/migration` exports the migration plan, the row encoding and digests, and the import protocol schema, without loading a database driver.
 - Message triggers accept `coalesce` (`key_by`, `min_interval_ms`, `debounce_ms`, `max_wait_ms`, `max_count`) on `POST /v1/triggers` and `PATCH /v1/triggers/:id`, and return it.
 - A trigger's action input gains `messages` (the batch, oldest first) and `batch`. `message` is now the newest entry of the batch. A batch holds one sender's messages.

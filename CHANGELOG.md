@@ -20,7 +20,7 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ### Added
 
-- A workspace imported into a workspace actor can keep its legacy credentials: `createActorRuntime({ acceptLegacyCredentials: true })` authenticates them against the imported hashes. It is off by default and never applies to a workspace created on an actor.
+- Imported workspace actors can keep accepting legacy credentials with `createActorRuntime({ acceptLegacyCredentials: true })`. Off by default.
 - `@relaycast/engine/adapters/migration` exports what an exporter for workspace actors needs (table plan, row encoding, digests, import protocol).
 
 ### Fixed

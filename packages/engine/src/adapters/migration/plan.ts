@@ -42,7 +42,8 @@ export const SKIPPED_TABLES: Readonly<Record<string, string>> = {
   maintenance_cursors: 'deployment-wide maintenance state',
   // Maps legacy credential hashes to the ar_ credentials that replaced them
   // during a grace window. An actor serves no `POST /v1/credentials/upgrade`,
-  // and the rows hold credentials sealed with the source deployment's secret.
+  // and the rows hold credentials sealed with a key derived from the legacy
+  // credential.
   // A legacy credential that was never upgraded needs no row here: an actor
   // with `acceptLegacyCredentials` checks it against the copied hash columns.
   credential_upgrades: 'legacy credential grace records are not served by actors',

@@ -1,7 +1,6 @@
 import type { AuthProvider, AuthRequire, AuthResult, Workspace } from '../ports/auth.js';
 import type { EngineDb } from '../ports/database.js';
-import { parseCredential } from '@relaycast/types';
-import { refusesLegacyCredentials } from './credentials.js';
+import { refusesCredential } from './credentials.js';
 
 /** Error code every credential path returns for a workspace past `expires_at`. */
 export const WORKSPACE_EXPIRED_CODE = 'workspace_expired';
@@ -46,7 +45,7 @@ export async function authenticateUnexpired(
   auth: AuthProvider,
   args: { token: string; require: AuthRequire; db: EngineDb },
 ): Promise<AuthResult> {
-  if (parseCredential(args.token)?.family !== 'ar' && refusesLegacyCredentials(args.db)) {
+  if (refusesCredential(args.db, args.token)) {
     return { ok: false, status: 401, code: 'unauthorized', message: 'Invalid token format' };
   }
   const result = await auth.authenticate(args);

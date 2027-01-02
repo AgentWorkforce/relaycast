@@ -135,10 +135,17 @@ export function acceptsOnlyAr(db: object): boolean {
   return arOnlyHandles.has(db);
 }
 
-/** Whether `db`'s deployment refuses a legacy credential presented now. */
-export function refusesLegacyCredentials(db: object): boolean {
+/**
+ * Whether `db`'s deployment refuses `token` for its family, before any lookup.
+ * An `ar_` deployment admits `ar_` credentials, and legacy ones only while
+ * `acceptLegacy` holds; a token of neither shape is always refused there.
+ */
+export function refusesCredential(db: object, token: string): boolean {
   const restriction = arOnlyHandles.get(db);
-  return restriction !== undefined && restriction.acceptLegacy?.() !== true;
+  if (restriction === undefined) return false;
+  const family = parseCredential(token)?.family;
+  if (family === 'ar') return false;
+  return family !== 'legacy' || restriction.acceptLegacy?.() !== true;
 }
 
 /** Carry `db`'s credential settings onto a derived handle (a transaction). */
