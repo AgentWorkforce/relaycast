@@ -465,6 +465,21 @@ file, under the same workspace ids. The orchestration (snapshot, quiesce,
 chart changes, verification) lives in the deployment tooling; these are the
 pieces it runs:
 
+**Pause workspace provisioning before the snapshot.** For keyed
+`POST /internal/workspaces` requests made with this version, the gateway
+routes retries to the imported workspace. To recover the original key, keep
+the same `RELAYCAST_WORKSPACE_BOOTSTRAP_SECRET` on the server, gateway and
+actors and use the same current credential signing key and version at import
+that issued the workspace's still-current `ar_ws_` key. Resume retries only
+after the import is open. A change of bootstrap secret selects a different
+actor and can create another workspace.
+
+Resolve older or legacy-key creates before switching credentials. Retire
+outstanding retries for deleted workspaces before cutover. The export copies
+bindings only for workspaces still present, so a deleted workspace's
+tombstone stays behind and a retry could recreate it. See
+[retrying internal workspace creation](self-hosting.md#retrying-internal-workspace-creation).
+
 1. **Credentials first.** The actor gateway routes only `ar_` credentials.
    Run this server with `RELAYCAST_CREDENTIAL_FORMAT=ar` and the keyring the
    actor gateway will use, and upgrade every legacy credential

@@ -37,8 +37,8 @@ type CreateWorkspaceOptions =
       ownerApiKey?: string;
       ownerApiKeyHash?: string;
       /**
-       * The id the new workspace takes. Single-workspace hosts (one workspace
-       * per actor) assign it; otherwise a fresh snowflake id is generated.
+       * Assigned by single-workspace hosts and keyed internal creates.
+       * Otherwise a fresh snowflake id is generated.
        */
       workspaceId?: string;
       /** Deployment-configured secret used to derive the anonymous bootstrap child key. */

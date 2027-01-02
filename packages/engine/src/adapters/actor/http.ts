@@ -5,6 +5,8 @@
  * gateway's blob store, never through an actor.
  */
 export interface ActorHttpRequest {
+  /** Set only by the gateway after authenticating a keyed internal create. */
+  internalWorkspaceCreate?: boolean;
   method: string;
   /** Absolute URL, as the client sent it to the gateway. */
   url: string;
