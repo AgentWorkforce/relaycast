@@ -18,6 +18,10 @@ Packages without a separate changelog are covered by the cross-package notes bel
 
 ## [Unreleased - Minor]
 
+### Changed
+
+- `POST /v1/agents/spawn`, TypeScript `relay.agents.spawn()` and MCP `agent.add` accept any valid harness ID a node advertises as `spawn:<id>`. Nodes can add harnesses without a Relaycast update.
+
 ### Added
 
 - Imported workspace actors can keep accepting legacy credentials with `createActorRuntime({ acceptLegacyCredentials: true })`. Off by default.

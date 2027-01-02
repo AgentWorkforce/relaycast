@@ -27,6 +27,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `agent.presence.list({ skill })` and `relay.agents.presence({ skill })` find workspace agents by declared skill ID or name. Filtered calls reject unfiltered rows from older engines.
 - Added `subscriptions.capabilities()`, `subscriptions.update()` and `payloadMode` on subscription creation. Signal writes use dedicated paths and require explicit confirmation. Legacy responses default to full.
 
+### Changed
+
+- `relay.agents.spawn()` accepts a string `cli` for any node-advertised harness. The SDK validates the ID before sending the request.
+
 ## [15.0.0] - 2026-12-21
 
 ### Added

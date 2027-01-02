@@ -9,6 +9,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased - Minor]
 
+### Changed
+
+- `POST /v1/agents/spawn` accepts harness IDs advertised as `spawn:<id>`. Malformed IDs return `400` before dispatch. Fleet placement returns `503 handler_unavailable` when no live node offers the requested harness.
+
 ### Added
 
 - `createActorRuntime` accepts `acceptLegacyCredentials` (default `false`). When `true`, an imported workspace keeps authenticating its legacy `rk_live_`, `at_live_`, `nt_live_`, `ot_live_` and `wh_live_` credentials over HTTP, WebSocket and inbound webhooks.
