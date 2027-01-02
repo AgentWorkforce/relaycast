@@ -448,6 +448,21 @@ export function numericParam(source: DialectSource, value: number): SQL<number> 
 }
 
 /**
+ * A cutoff in seconds, bound for `column >= bound` or `column < bound` against
+ * a whole-seconds bigint column. On PostgreSQL a `::numeric` bound casts the
+ * column instead, so a btree on it can only filter, never seek the range. For
+ * an integer column, `>= v` and `< v` select the same rows as `>= ceil(v)` and
+ * `< ceil(v)`, so PostgreSQL gets the ceiling as a bigint. SQLite seeks either
+ * way and keeps the exact value. Not valid for `>` or `<=`.
+ */
+export function secondsBound(source: DialectSource, value: number): SQL<number> {
+  return pick(source, {
+    sqlite: () => sql<number>`${value}`,
+    pg: () => sql<number>`${Math.ceil(value)}::bigint`,
+  });
+}
+
+/**
  * A bound text value inside `jsonb_build_object`-style calls, where PostgreSQL
  * cannot infer a parameter's type.
  */
